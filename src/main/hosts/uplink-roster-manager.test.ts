@@ -184,6 +184,34 @@ async function pair() {
 afterEach(() => { vi.useRealTimers(); });
 
 describe("Uplink owner and signed roster", () => {
+  it("serializes owner export after initialization, including after acknowledgement and restart", async () => {
+    const relay = new Relay();
+    const first = await mac(relay);
+    await expect(first.manager.exportRecoveryKit()).rejects.toThrow("not initialized");
+    const [init, exported] = await Promise.all([first.manager.initSpaceOwner(), first.manager.exportRecoveryKit()]);
+    expect(exported).toEqual({ ...init.recoveryKit, createdAt: expect.any(String) });
+    expect((await first.manager.getOwnerStatus()).recoveryKitAcknowledged).toBe(false);
+    await expect(first.manager.acknowledgeRecoveryKit({ ...exported, rootEpoch: 2 })).rejects.toThrow("Space changed");
+    await first.manager.acknowledgeRecoveryKit(exported);
+    const reopened = first.open();
+    expect((await reopened.exportRecoveryKit()).code).toBe(init.recoveryKit.code);
+    expect((await reopened.getOwnerStatus()).recoveryKitAcknowledged).toBe(true);
+    expect(await first.read(stateFile)).not.toContain(exported.code);
+    expect(relay.signed.roster.version).toBe(1);
+  });
+
+  it("refuses secondary and stale owners, missing seeds and substituted seeds", async () => {
+    const { first, second, relay } = await pair();
+    await expect(second.manager.exportRecoveryKit()).rejects.toThrow("Primary Owner required");
+    relay.ownerId = "second";
+    await expect(first.manager.exportRecoveryKit()).rejects.toThrow("Primary Owner changed");
+    relay.ownerId = "main";
+    first.secrets.delete(seedRef);
+    await expect(first.manager.exportRecoveryKit()).rejects.toThrow("Owner seed unavailable");
+    first.secrets.set(seedRef, randomBytes(32).toString("base64"));
+    await expect(first.manager.exportRecoveryKit()).rejects.toThrow("owner key mismatch");
+  });
+
   it.each(["before", "after"] as const)("resumes owner setup when the first PUT fails %s commit", async (failure) => {
     const relay = new Relay();
     const first = await mac(relay);

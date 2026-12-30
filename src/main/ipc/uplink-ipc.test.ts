@@ -55,8 +55,11 @@ async function setup() {
   const deps = {
     store,
     orchestrator,
+    appleKeychain: {
+      getStatus: vi.fn(), saveRecoveryKit: vi.fn(), getRecoveryKitBundle: vi.fn(), deleteRecoveryKit: vi.fn(),
+    },
     roster: {
-      getOwnerStatus: vi.fn(), initSpaceOwner: vi.fn(), acknowledgeRecoveryKit: vi.fn(), syncRoster: vi.fn(),
+      getOwnerStatus: vi.fn(), exportRecoveryKit: vi.fn(), initSpaceOwner: vi.fn(), acknowledgeRecoveryKit: vi.fn(), syncRoster: vi.fn(),
       revokeDevice: vi.fn(), recoverOwner: vi.fn(), createPairingSession: vi.fn(), pollPairingSession: vi.fn(),
       cancelPairingSession: vi.fn(), acceptPairingUri: vi.fn(),
     },
@@ -91,6 +94,7 @@ describe("Uplink IPC boundary", () => {
     const { invoke, deps: { roster } } = await setup();
     for (const [channel, handler] of [
       [ch.rosterGetStatus, roster.getOwnerStatus], [ch.rosterInitOwner, roster.initSpaceOwner],
+      [ch.rosterExportRecoveryKit, roster.exportRecoveryKit],
       [ch.rosterAckRecoveryKit, roster.acknowledgeRecoveryKit], [ch.rosterSync, roster.syncRoster],
     ] as const) {
       await expect(invoke(channel, { seed: "private" })).rejects.toThrow();
@@ -122,6 +126,41 @@ describe("Uplink IPC boundary", () => {
     await expect(invoke(ch.pairAcceptUri, { ...join, clientId: "id" })).rejects.toThrow("Invalid Uplink pairing request");
     await invoke(ch.pairAcceptUri, join);
     expect(roster.acceptPairingUri).toHaveBeenCalledExactlyOnceWith(join);
+  });
+
+  it("keeps secrets within Main for Apple Keychain backup and recovery, acknowledging only a successful save", async () => {
+    const { invoke, deps: { appleKeychain, roster } } = await setup();
+    const summary = { spaceId: "team", ownerPubDigest: "0123456789abcdef" };
+    const bundle = { ...summary, code: "recovery-secret" };
+    const keychainStatus = { available: true, savedKits: [summary] };
+    const ownerStatus = { recoveryKitAcknowledged: true };
+    roster.exportRecoveryKit.mockResolvedValue(bundle);
+    roster.acknowledgeRecoveryKit.mockResolvedValue(ownerStatus);
+    appleKeychain.getStatus.mockReturnValue(keychainStatus);
+    appleKeychain.saveRecoveryKit.mockImplementationOnce(() => { throw new Error("locked"); }).mockReturnValue(summary);
+    appleKeychain.getRecoveryKitBundle.mockReturnValue(bundle);
+    roster.recoverOwner.mockResolvedValue({ ownerStatus });
+    appleKeychain.deleteRecoveryKit.mockReturnValue(true);
+
+    for (const channel of [ch.rosterAppleKeychainStatus, ch.rosterSaveRecoveryKitToAppleKeychain,
+      ch.rosterRecoverOwnerFromAppleKeychain, ch.rosterDeleteRecoveryKitFromAppleKeychain]) {
+      await expect(invoke(channel, bundle)).rejects.toThrow();
+    }
+    expect(roster.exportRecoveryKit).not.toHaveBeenCalled();
+    await expect(invoke(ch.rosterAppleKeychainStatus)).resolves.toEqual(keychainStatus);
+    await expect(invoke(ch.rosterSaveRecoveryKitToAppleKeychain)).rejects.toThrow("locked");
+    expect(roster.acknowledgeRecoveryKit).not.toHaveBeenCalled();
+    await expect(invoke(ch.rosterSaveRecoveryKitToAppleKeychain)).resolves.toEqual({ ownerStatus, keychainStatus });
+    expect(appleKeychain.saveRecoveryKit).toHaveBeenCalledWith(bundle);
+    expect(roster.acknowledgeRecoveryKit).toHaveBeenCalledExactlyOnceWith(summary);
+    const input = { spaceId: "team", spaceKey: "enrollment-only" };
+    await expect(invoke(ch.rosterRecoverOwnerFromAppleKeychain, { ...input, relayUrl: "https://other.test" })).rejects.toThrow();
+    await expect(invoke(ch.rosterRecoverOwnerFromAppleKeychain, input)).resolves.toEqual({ ownerStatus });
+    expect(appleKeychain.getRecoveryKitBundle).toHaveBeenCalledExactlyOnceWith(input.spaceId);
+    expect(roster.recoverOwner).toHaveBeenCalledExactlyOnceWith({ recoveryCode: JSON.stringify(bundle), spaceKey: input.spaceKey });
+    await expect(invoke(ch.rosterDeleteRecoveryKitFromAppleKeychain, input)).rejects.toThrow();
+    await expect(invoke(ch.rosterDeleteRecoveryKitFromAppleKeychain, { spaceId: "team" })).resolves.toBe(true);
+    expect(appleKeychain.deleteRecoveryKit).toHaveBeenCalledExactlyOnceWith("team");
   });
 
   it("restricts direct attachments to bound synthetic hosts and real destinations", async () => {
@@ -254,6 +293,23 @@ describe("Uplink IPC boundary", () => {
       expect(deps.testSpace).toHaveBeenCalledWith(saved, undefined);
     },
   );
+
+  it.each([
+    [new Error("Relay TLS fingerprint mismatch"), "Relay TLS fingerprint mismatch"],
+    [new Error("Relay TLS handshake timed out"), "Relay TLS handshake timed out"],
+    [new Error("Uplink HTTP 403"), "Uplink HTTP 403"],
+    [Object.assign(new Error("private"), { code: "ETIMEDOUT" }), "Uplink Space test timed out"],
+    [Object.assign(new Error("private"), { name: "AbortError" }), "Uplink Space test cancelled or timed out"],
+    [Object.assign(new Error("private"), { code: "ECONNREFUSED" }), "Relay connection refused"],
+    [Object.assign(new Error("private"), { code: "EAI_AGAIN" }), "Relay DNS lookup failed"],
+    [new Error("net::ERR_NAME_NOT_RESOLVED"), "Relay DNS lookup failed"],
+    [new TypeError("fetch failed", { cause: Object.assign(new Error("private"), { code: "ENOTFOUND" }) }), "Relay DNS lookup failed"],
+    [new Error("Uplink HTTP 403 private"), "Uplink Space test failed"],
+  ])("returns only a safe category for %s", async (error, expected) => {
+    const { invoke, deps } = await setup();
+    deps.testSpace.mockRejectedValueOnce(error);
+    await expect(invoke(ch.testSpace, { ...space, spaceKey: "private" })).resolves.toEqual({ ok: false, error: expected });
+  });
 
   it("keeps unsaved tests read-only and strips secrets from test and registration errors", async () => {
     const { invoke, deps, store } = await setup();

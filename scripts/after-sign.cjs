@@ -1,5 +1,6 @@
 const { execFileSync, spawnSync } = require("node:child_process");
-const { existsSync, readdirSync, readFileSync, statSync } = require("node:fs");
+const { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require("node:fs");
+const { release, tmpdir } = require("node:os");
 const { basename, join, resolve, sep } = require("node:path");
 const { createRequire } = require("node:module");
 
@@ -115,6 +116,75 @@ function signCapture(dir, identity, keychain) {
   verifyCapture(dir, adHoc);
 }
 
+const keychainAddonPath = (app) => join(app, "Contents", "Resources", "mac-icloud-keychain", "elo-icloud-keychain.node");
+
+function signKeychainAddon(binary, identity, keychain, run = execFileSync) {
+  // macOS 15+ otherwise drops the ordinary inherit entitlements on libraries.
+  const libraryFlags = Number(release().split(".")[0]) >= 24 ? ["--force-library-entitlements"] : [];
+  run("/usr/bin/codesign", [
+    "--force", "--options", "runtime", identity === "-" ? "--timestamp=none" : "--timestamp",
+    ...libraryFlags, ...(keychain ? ["--keychain", keychain] : []),
+    "--entitlements", join(__dirname, "..", "build", "entitlements.mac.inherit.plist"),
+    "--sign", identity, binary,
+  ], { stdio: "pipe" });
+  run("/usr/bin/codesign", ["--verify", "--strict", binary], { stdio: "pipe" });
+}
+
+const appIdKey = "com.apple.application-identifier";
+const teamKey = "com.apple.developer.team-identifier";
+const groupsKey = "keychain-access-groups";
+
+function mergeProfileEntitlements(base, claims, team) {
+  if (!team || claims?.[teamKey] !== team) throw new Error("Mac provisioning profile TeamID does not match the signing identity");
+  const appId = claims[appIdKey];
+  if (typeof appId !== "string" || !/^[A-Z0-9]{10}\.com\.misterraindrop\.moshihub$/u.test(appId)) {
+    throw new Error("Unexpected Mac provisioning profile application identifier");
+  }
+  const groups = claims[groupsKey];
+  if (!Array.isArray(groups) || !groups.length) throw new Error("Missing provisioning profile keychain access groups");
+  // A profile is an allowlist. A wildcard authorizes a concrete group, but is
+  // not itself a valid group in an app signature (Apple TN3125).
+  const concrete = groups.map((group) => {
+    if (typeof group === "string" && group.endsWith(".*") && appId.startsWith(group.slice(0, -1))) return appId;
+    if (typeof group !== "string" || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/u.test(group)) {
+      throw new Error("Invalid provisioning profile keychain access group");
+    }
+    return group;
+  });
+  return { ...base, [appIdKey]: appId, [teamKey]: team, [groupsKey]: [...new Set(concrete)] };
+}
+
+function signMainBundle({ appPath, projectDir, authority, team, reSigned, profile }, run = execFileSync) {
+  const base = join(projectDir, "build", "entitlements.mac.plist");
+  const sign = (entitlements) => run("/usr/bin/codesign", [
+    "--force", "--options", "runtime", "--timestamp", "--entitlements", entitlements, "--sign", authority, appPath,
+  ], { stdio: "inherit" });
+  if (!profile) {
+    if (reSigned) sign(base);
+    return reSigned;
+  }
+
+  const temp = mkdtempSync(join(tmpdir(), "elo-sign-"));
+  try {
+    // Verify and embed exactly the same bytes even if the configured file changes.
+    const staged = join(temp, "profile");
+    copyFileSync(profile, staged);
+    const decoded = run("/usr/bin/security", ["cms", "-D", "-i", staged], { stdio: "pipe" });
+    const plist = (args, input) => run("/usr/bin/plutil", [...args, "-o", "-", "-"], { input, stdio: "pipe" });
+    // Dates and certificate data elsewhere in the profile cannot be converted to JSON.
+    const claims = plist(["-extract", "Entitlements", "xml1"], decoded);
+    const json = (bytes) => JSON.parse(plist(["-convert", "json"], bytes).toString());
+    const merged = mergeProfileEntitlements(json(readFileSync(base)), json(claims), team);
+    const entitlements = join(temp, "main.plist");
+    writeFileSync(entitlements, plist(["-convert", "xml1"], JSON.stringify(merged)), { mode: 0o600 });
+    copyFileSync(staged, join(appPath, "Contents", "embedded.provisionprofile"));
+    sign(entitlements);
+    return true;
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 const rustSigningConfigurations = new WeakMap();
 
 const RUST_BINARY_NAMES = ["moshi-daemon", "elo-core", "elo", "elo-uplink"];
@@ -162,13 +232,19 @@ function configureRustDaemonSigning(macOptions) {
     let signingOptions = options;
     const dir = captureDir(options.app);
     const capture = existsSync(dir);
-    if (capture || binaries.length > 0) {
+    const addon = keychainAddonPath(options.app);
+    const hasAddon = existsSync(addon);
+    if (capture || binaries.length > 0 || hasAddon) {
       if (!options.identity) throw new Error("Missing signing identity for packaged binaries");
       for (const binary of binaries) {
         signRustDaemon(binary, options.identity, options.keychain);
       }
       if (capture) signCapture(dir, options.identity, options.keychain);
       const signedSet = new Set(binaries);
+      if (hasAddon) {
+        signKeychainAddon(addon, options.identity, options.keychain);
+        signedSet.add(addon);
+      }
       const ignore = options.ignore;
       signingOptions = { ...options, ignore: (file) => signedSet.has(file)
         || (capture && (resolve(file) === dir || resolve(file).startsWith(dir + sep)))
@@ -209,7 +285,12 @@ module.exports = async function afterSignMacApp(context) {
   const appPath = join(context.appOutDir, appName);
   const resourcesPath = join(appPath, "Contents", "Resources");
 
-  if (shouldAdHocSign(context)) return verifyCapture(captureDir(appPath), true);
+  const addon = keychainAddonPath(appPath);
+  if (!isMachOBinary(addon)) throw new Error("Missing Apple Keychain addon");
+  if (shouldAdHocSign(context)) {
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", addon], { stdio: "pipe" });
+    return verifyCapture(captureDir(appPath), true);
+  }
 
   const updateConfigPath = join(resourcesPath, "app-update.yml");
   if (!existsSync(updateConfigPath)) {
@@ -239,6 +320,10 @@ module.exports = async function afterSignMacApp(context) {
   }
 
   let reSigned = false;
+  if (resolveSigningAuthority(addon) !== authority || !hasHardenedDeveloperIdSignature(addon)) {
+    signKeychainAddon(addon, authority);
+    reSigned = true;
+  }
   for (const rustBinary of rustBinaryPaths(appPath)) {
     if (!existsSync(rustBinary)) {
       if (basename(rustBinary) === "elo-uplink") throw new Error(`Missing signed elo-uplink: ${rustBinary}`);
@@ -323,21 +408,11 @@ module.exports = async function afterSignMacApp(context) {
   execFileSync("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", daemonAppPath], {
     stdio: "inherit",
   });
-  if (reSigned) {
-    const mainEntitlements = join(context.packager.projectDir, "build", "entitlements.mac.plist");
-    execFileSync(
-      "/usr/bin/codesign",
-      [
-        "--force",
-        "--options", "runtime",
-        "--timestamp",
-        "--entitlements", mainEntitlements,
-        "--sign", authority,
-        appPath,
-      ],
-      { stdio: "inherit" },
-    );
-  }
+  // resolveSigningAuthority has verified the signed bundle's TeamIdentifier.
+  reSigned = signMainBundle({
+    appPath, projectDir: context.packager.projectDir, authority, team: expectedTeam(), reSigned,
+    profile: process.env.MAC_PROVISIONING_PROFILE,
+  });
 
   execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], {
     stdio: "inherit",
@@ -372,6 +447,9 @@ module.exports.verifyRustDaemonSignature = verifyRustDaemonSignature;
 module.exports.hasTimestampedDeveloperId = hasTimestampedDeveloperId;
 module.exports.configureRustDaemonSigning = configureRustDaemonSigning;
 
+module.exports.mergeProfileEntitlements = mergeProfileEntitlements;
+module.exports.signMainBundle = signMainBundle;
+module.exports.signKeychainAddon = signKeychainAddon;
 module.exports.verifyCapture = verifyCapture;
 module.exports.matchesTeam = matchesTeam;
 

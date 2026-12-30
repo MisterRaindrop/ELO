@@ -135,9 +135,14 @@ describe("preload bridge", () => {
       on(channel: string, listener: () => void): void;
     };
     const channels = [tailscaleChannels.discover, ...Object.values(uplinkChannels)];
-    expect(new Set(channels).size).toBe(25);
+    expect(new Set(channels).size).toBe(30);
     expect(channels).toEqual(expect.arrayContaining([
       "uplink:roster:get-status", "uplink:roster:init-owner", "uplink:roster:ack-recovery-kit",
+      "uplink:roster:export-recovery-kit",
+      "uplink:roster:apple-keychain-status",
+      "uplink:roster:save-recovery-kit-to-apple-keychain",
+      "uplink:roster:recover-owner-from-apple-keychain",
+      "uplink:roster:delete-recovery-kit-from-apple-keychain",
       "uplink:roster:sync", "uplink:roster:revoke-device", "uplink:roster:recover-owner",
       "uplink:pair:create-session", "uplink:pair:poll-session", "uplink:pair:cancel-session",
       "uplink:pair:accept-uri", "uplink:host:attach-direct-address",

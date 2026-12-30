@@ -19,6 +19,7 @@ import {
 } from "../../shared/uplink/contracts";
 import { compareSemver, normalizeReleaseVersion } from "../agent-cli-update/agent-cli-update-registry";
 import type { KeychainService, SshAskpassService } from "../hosts";
+import { AppleICloudKeychain } from "../hosts/apple-icloud-keychain";
 import { HostBindingRegistry, targetSignature } from "../hosts/host-binding";
 import { desktopId, wireId, HostUplinkStore, type HostUplinkStoreFile, type StoredHostBinding } from "../hosts/host-uplink-store";
 import { removeUplinkKnownHosts, syntheticAddress, writeVerifiedKnownHosts } from "../hosts/known-hosts-writer";
@@ -45,6 +46,7 @@ interface UplinkOptions {
   hostsChanged(): Promise<void>;
   knownHostsPath?: string;
   isLocalHost(host: HostRecord): boolean;
+  appleKeychain?: AppleICloudKeychain;
   keychain: Pick<KeychainService, "getSecret" | "setSecret">;
   askpass: Pick<SshAskpassService, "acquireForHost">;
   sshPath: string;
@@ -1540,7 +1542,7 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
   }) : undefined;
 
   registerUplinkIpc<HostRecord>({
-    roster,
+    roster, appleKeychain: options.appleKeychain ?? new AppleICloudKeychain({ packaged: app.isPackaged && !testing }),
     ipcMain, store, isTrustedSender: options.isTrustedSender, getHost: options.getHost, isLocalHost: options.isLocalHost,
     async registerSpace(config, key) {
       const current = await store.getSpace();

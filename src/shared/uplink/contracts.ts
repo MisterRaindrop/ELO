@@ -293,6 +293,25 @@ export interface UplinkOwnerStatus {
   relayCapabilities: string[];
 }
 
+export type UplinkSavedRecoveryKitSummary = Pick<UplinkRecoveryKitBundle,
+  "spaceId" | "relayUrl" | "rootEpoch" | "ownerPubDigest" | "fingerprint" | "createdAt">;
+
+export interface UplinkAppleKeychainStatus {
+  available: boolean;
+  reason?: "unsupported-platform" | "addon-unavailable" | "missing-entitlement" | "keychain-error";
+  savedKits: UplinkSavedRecoveryKitSummary[];
+}
+
+export interface UplinkSaveRecoveryKitResult {
+  ownerStatus: UplinkOwnerStatus;
+  keychainStatus: UplinkAppleKeychainStatus;
+}
+
+export interface UplinkRecoverOwnerFromAppleKeychainInput {
+  spaceId: string;
+  spaceKey?: string;
+}
+
 export interface UplinkInitOwnerResult {
   ownerStatus: UplinkOwnerStatus;
   recoveryKit: UplinkRecoveryKitBundle;

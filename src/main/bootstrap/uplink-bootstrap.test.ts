@@ -16,6 +16,7 @@ import type {
 } from "../../shared/uplink/contracts";
 import { parseOobDevicePairingUri } from "../../shared/uplink/pairing-uri";
 import { computeUpAttestationMac, type UpTicket } from "../hosts/pending-up-tickets";
+import { AppleICloudKeychain } from "../hosts/apple-icloud-keychain";
 import { HostBindingRegistry } from "../hosts/host-binding";
 import { HostStore } from "../hosts/host-store";
 import { HostUplinkStore } from "../hosts/host-uplink-store";
@@ -156,7 +157,9 @@ afterEach(async () => {
   clean.clear();
 });
 
-async function install({ missing = false, testRoot }: { missing?: boolean; testRoot?: string } = {}) {
+async function install({ missing = false, testRoot, appleKeychain }: {
+  missing?: boolean; testRoot?: string; appleKeychain?: AppleICloudKeychain;
+} = {}) {
   if (!missing) {
     await mkdir(dirname(binary), { recursive: true });
     await writeFile(binary, "", { mode: 0o700 });
@@ -164,7 +167,7 @@ async function install({ missing = false, testRoot }: { missing?: boolean; testR
   clean.add(`/tmp/elo-uplink-${process.getuid?.() ?? "user"}-${digest(JSON.stringify([directory, profile])).slice(0, 20)}`);
   const hosts = new HostStore(join(directory, "hosts.json"));
   const subsystem = await installUplinkSubsystem({
-    dataDirectory: directory, testRoot, runtimeProfile: { userDataDirectoryName: profile },
+    dataDirectory: directory, testRoot, appleKeychain, runtimeProfile: { userDataDirectoryName: profile },
     ipcMain: mock.ipcMain, isTrustedSender: (source) => source === event, keychain, askpass, sshPath: "/test/ssh",
     getHost: async (id) => id === host.id ? host : hosts.get(id), isLocalHost: (h) => h.id === "local",
     saveHost: (h) => hosts.save(h), removeHost: (id) => hosts.remove(id), hostsChanged: vi.fn(),
@@ -697,8 +700,8 @@ const remoteKey = "ssh-ed25519 " + Buffer.concat([
   Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 13),
 ]).toString("base64");
 
-async function setupUp(capabilities = relayCapabilities) {
-  const subsystem = await install();
+async function setupUp(capabilities = relayCapabilities, appleKeychain?: AppleICloudKeychain) {
+  const subsystem = await install({ appleKeychain });
   await subsystem.store.saveSpace(space);
   const { calls, inspection } = await mockSshHost("x64");
   const root = dirname(dirname(binary));
@@ -832,7 +835,9 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
     try {
       await install();
       const input = { relayUrl: "https://127.0.0.1", spaceId: space.spaceId };
-      await expect(invoke(ch.testSpace, { ...input, fingerprint: "0".repeat(64) })).resolves.toMatchObject({ ok: false });
+      await expect(invoke(ch.testSpace, { ...input, fingerprint: "0".repeat(64) })).resolves.toMatchObject({
+        ok: false, error: "Relay TLS fingerprint mismatch",
+      });
       await expect(invoke(ch.testSpace, { ...input, fingerprint: pin })).resolves.toMatchObject({
         ok: true, uplinkV: 2, capabilities: relayCapabilities,
       });
@@ -1040,8 +1045,8 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
 });
 
 describe.skipIf(process.platform !== "darwin")("Phase 1.5B Main wiring", () => {
-  async function setupRoster() {
-    const setup = await setupUp([...relayCapabilities, "roster_v1", "oob_pair_v1"]);
+  async function setupRoster(appleKeychain?: AppleICloudKeychain) {
+    const setup = await setupUp([...relayCapabilities, "roster_v1", "oob_pair_v1"], appleKeychain);
     const fallback = mock.fetch.getMockImplementation()!;
     const signed: UplinkSignedDeviceRoster[] = [];
     let owner: Record<string, unknown> = { anchored: false };
@@ -1049,6 +1054,10 @@ describe.skipIf(process.platform !== "darwin")("Phase 1.5B Main wiring", () => {
     let pair: Record<string, unknown> = { found: false };
     mock.fetch.mockImplementation(async (url: string, init: RequestInit) => {
       const path = new URL(url).pathname;
+      if (path === "/api/v2/clients/enroll") {
+        expect(init.headers).toMatchObject({ Authorization: "Bearer new-mac-only" });
+        return Response.json({ space_id: "team", client_id: "other", client_token: "other-secret" });
+      }
       if (!path.startsWith("/api/v2/space/") && ![
         "/api/v2/client-enroll-tokens", "/api/v2/pairing/" + digest(token), "/api/v2/clients/enroll-with-token",
         "/api/v2/clients/other", "/api/v2/hosts",
@@ -1060,6 +1069,11 @@ describe.skipIf(process.platform !== "darwin")("Phase 1.5B Main wiring", () => {
         return Response.json({ ...owner, space_id: "team", client_id: "other", client_token: "other-secret" });
       }
       expect(init.headers).toMatchObject({ Authorization: "Bearer " + (directory.endsWith("secondary") ? "other-secret" : "client-secret") });
+      if (path.endsWith("/recover-owner")) {
+        const previous_owner_client_id = owner.owner_client_id;
+        owner = { ...owner, owner_client_id: "other" };
+        return Response.json({ ...owner, previous_owner_client_id });
+      }
       if (path.endsWith("/owner-anchor")) {
         owner = { ...body, anchored: true, owner_client_id: space.clientId };
         return Response.json(owner);
@@ -1085,6 +1099,48 @@ describe.skipIf(process.platform !== "darwin")("Phase 1.5B Main wiring", () => {
     });
     return { ...setup, signed };
   }
+
+  it("backs up and restores the owner through Main on a fresh Mac with no renderer or relay exposure", async () => {
+    const synced = new Map<string, { account: string; label: string; valueUtf8: string }>();
+    const appleKeychain = new AppleICloudKeychain({ backend: {
+      probe: () => ({ available: true }),
+      saveItem: (account, label, valueUtf8) => { synced.set(account, { account, label, valueUtf8 }); },
+      listItems: () => [...synced.values()],
+      deleteItem: (account) => synced.delete(account),
+    } });
+    const { subsystem, signed } = await setupRoster(appleKeychain);
+    const { recoveryKit } = await invoke(ch.rosterInitOwner) as UplinkInitOwnerResult;
+    const saved = await invoke(ch.rosterSaveRecoveryKitToAppleKeychain);
+    expect(saved).toMatchObject({
+      ownerStatus: { recoveryKitAcknowledged: true },
+      keychainStatus: { available: true, savedKits: [{ spaceId: "team", ownerPubDigest: recoveryKit.ownerPubDigest }] },
+    });
+    subsystem.dispose();
+    credentials.clear();
+    directory = join(mock.root, "secondary");
+    await install({ appleKeychain });
+    const status = await invoke(ch.rosterAppleKeychainStatus);
+    const restored = await invoke(ch.rosterRecoverOwnerFromAppleKeychain, { spaceId: "team", spaceKey: "new-mac-only" });
+    expect(restored).toMatchObject({
+      removedPreviousOwnerClientId: "mac", ownerStatus: { isPrimaryOwner: true, ownerPub: recoveryKit.ownerPub },
+    });
+    expect(signed.at(-1)?.roster.devices.map((device) => device.client_id)).toEqual(["other"]);
+    expect(JSON.stringify([saved, status, restored, mock.fetch.mock.calls])).not.toContain(recoveryKit.code);
+    expect(await invoke(ch.rosterExportRecoveryKit)).toMatchObject({ code: recoveryKit.code });
+    expect(await invoke(ch.rosterDeleteRecoveryKitFromAppleKeychain, { spaceId: "team" })).toBe(true);
+    expect(await invoke(ch.rosterAppleKeychainStatus)).toEqual({ available: true, savedKits: [] });
+  });
+
+  it("re-exports the real owner kit and leaves it unacknowledged when dev Keychain access is unavailable", async () => {
+    await setupRoster();
+    const { recoveryKit } = await invoke(ch.rosterInitOwner) as UplinkInitOwnerResult;
+    expect(await invoke(ch.rosterExportRecoveryKit)).toEqual({ ...recoveryKit, createdAt: expect.any(String) });
+    expect(await invoke(ch.rosterAppleKeychainStatus)).toEqual({
+      available: false, reason: "missing-entitlement", savedKits: [],
+    });
+    await expect(invoke(ch.rosterSaveRecoveryKitToAppleKeychain)).rejects.toThrow("Apple Keychain operation failed");
+    expect(await invoke(ch.rosterGetStatus)).toMatchObject({ recoveryKitAcknowledged: false });
+  });
 
   it("anchors conventional SSH enrollment and removes only its roster entry on global decommission", async () => {
     const { signed, inspection, calls, subsystem } = await setupRoster();

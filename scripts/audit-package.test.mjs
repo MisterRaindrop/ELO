@@ -215,6 +215,24 @@ it("audits packed, unpacked and remote files and reports source-map sizes", asyn
   assert.equal(result.components.get("remote-daemon tar").mapBytes, 2);
 });
 
+it("scans the Keychain addon and allows a regular provisioning profile only in Contents", async () => {
+  const addon = "mac-icloud-keychain/elo-icloud-keychain.node";
+  const { app, resourcesPath } = await fixture({ resources: { [addon]: "native binary" } });
+  const profile = join(app, "Contents", "embedded.provisionprofile");
+  await writeFile(profile, "fixture");
+  const result = await audit.auditApp(app);
+  assert.deepEqual([...result.findings], []);
+  assert.equal(result.components.get("Resources/mac-icloud-keychain").files, 1);
+  assert.equal(result.components.get("Contents").files, 1);
+  await writeFile(join(resourcesPath, addon), "ghp_" + "x".repeat(36));
+  await writeFile(join(resourcesPath, "mac-icloud-keychain", "extra.node"), "unexpected");
+  await writeFile(join(resourcesPath, "other.provisionprofile"), "fixture");
+  const findings = [...(await audit.auditApp(app)).findings].join("\n");
+  assert.match(findings, /elo-icloud-keychain.node.*GitHub token/u);
+  assert.match(findings, /extra.node.*unexpected Apple Keychain resource/u);
+  assert.match(findings, /other.provisionprofile.*outside the app bundle signing location/u);
+});
+
 it("rejects banned paths and contents in each package component without exposing secrets", async () => {
   const token = "ghp_" + "x".repeat(36);
   const unpackedToken = "glpat-" + "y".repeat(20);

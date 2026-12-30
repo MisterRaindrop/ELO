@@ -3,13 +3,16 @@ import { type Language, ipcChannels } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type {
   UplinkAcceptOobPairingResult,
+  UplinkAppleKeychainStatus,
   UplinkDeviceRevocationReport,
   UplinkDeviceType,
   UplinkInitOwnerResult,
   UplinkMobileScope,
   UplinkOobPairingSession,
   UplinkOwnerStatus,
+  UplinkRecoverOwnerFromAppleKeychainInput,
   UplinkRecoverOwnerResult,
+  UplinkSaveRecoveryKitResult,
   UplinkRecoveryKitBundle,
 } from "../../../shared/uplink/contracts";
 import { parseOobDevicePairingUri } from "../../../shared/uplink/pairing-uri";
@@ -42,6 +45,27 @@ function stepLabel(status: string, en: boolean): string {
   }
 }
 
+function keychainHint(reason: UplinkAppleKeychainStatus["reason"], en: boolean) {
+  switch (reason) {
+    case "missing-entitlement":
+      return en
+        ? "Apple Keychain needs a signed Mac build with a provisioning profile. You can still copy and save the full Recovery Kit."
+        : "当前构建缺少钥匙串权限。请使用包含 Mac Provisioning Profile 的签名版，或复制完整 Recovery Kit 手动保存。";
+    case "unsupported-platform":
+      return en
+        ? "Apple Keychain is available on macOS. Copy the full Recovery Kit to save it manually."
+        : "仅 macOS 支持苹果钥匙串。请复制完整 Recovery Kit 手动保存。";
+    case "addon-unavailable":
+      return en
+        ? "This build can’t load Apple Keychain support. Copy the full Recovery Kit to save it manually."
+        : "当前构建无法加载苹果钥匙串组件。请复制完整 Recovery Kit 手动保存。";
+    default:
+      return en
+        ? "Apple Keychain is unavailable. Unlock your Mac and try again, or copy the full Recovery Kit."
+        : "苹果钥匙串暂时不可用。请解锁 Mac 后重试，或复制完整 Recovery Kit 手动保存。";
+  }
+}
+
 export function UplinkDevicesModal({
   open,
   language,
@@ -59,6 +83,7 @@ export function UplinkDevicesModal({
   const [tab, setTab] = useState<"devices" | "join" | "recover">("devices");
   const [status, setStatus] = useState<UplinkOwnerStatus>();
   const [recoveryKit, setRecoveryKit] = useState<UplinkRecoveryKitBundle>();
+  const [keychainStatus, setKeychainStatus] = useState<UplinkAppleKeychainStatus>();
   const [migrationNote, setMigrationNote] = useState<string>();
   const [pairDeviceType, setPairDeviceType] = useState<UplinkDeviceType>("ios");
   const [pairDeviceName, setPairDeviceName] = useState("");
@@ -96,6 +121,19 @@ export function UplinkDevicesModal({
       if (copyTimer.current) clearTimeout(copyTimer.current);
     };
   }, [open, loadStatus]);
+
+  useEffect(() => {
+    if (!open || tab !== "devices") setRecoveryKit(undefined);
+    if (!open) setRecoveryCode("");
+    setKeychainStatus(undefined);
+    if (!open || (tab !== "recover" && !recoveryKit)) return;
+    let active = true;
+    void invoke<UplinkAppleKeychainStatus>(uplinkChannels.rosterAppleKeychainStatus).then(
+      (result) => { if (active) setKeychainStatus(result); },
+      () => { if (active) setKeychainStatus({ available: false, reason: "keychain-error", savedKits: [] }); },
+    );
+    return () => { active = false; };
+  }, [open, tab, recoveryKit, invoke]);
 
   useEffect(() => {
     if (!open || !session) return;
@@ -179,6 +217,33 @@ export function UplinkDevicesModal({
             : `已将 ${res.migratedHostIds.length} 台已有主机迁移为 Owner 签名 DeviceRoster 管理。`,
         );
       }
+    } catch (caught) {
+      setError(cleanError(caught));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleExportRecoveryKit = async (): Promise<void> => {
+    setBusy("export-kit");
+    setError(undefined);
+    setMigrationNote(undefined);
+    try {
+      setRecoveryKit(await invoke<UplinkRecoveryKitBundle>(uplinkChannels.rosterExportRecoveryKit));
+    } catch (caught) {
+      setError(cleanError(caught));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleSaveToKeychain = async (): Promise<void> => {
+    setBusy("save-kit");
+    setError(undefined);
+    try {
+      const saved = await invoke<UplinkSaveRecoveryKitResult>(uplinkChannels.rosterSaveRecoveryKitToAppleKeychain);
+      setStatus(saved.ownerStatus);
+      setKeychainStatus(saved.keychainStatus);
     } catch (caught) {
       setError(cleanError(caught));
     } finally {
@@ -287,13 +352,13 @@ export function UplinkDevicesModal({
     }
   };
 
-  const handleRecoverOwner = async (): Promise<void> => {
+  const handleRecoverOwner = async (saved?: UplinkRecoverOwnerFromAppleKeychainInput): Promise<void> => {
     setBusy("recover-owner");
     setError(undefined);
     try {
-      const res = await invoke<UplinkRecoverOwnerResult>(uplinkChannels.rosterRecoverOwner, {
-        recoveryCode: recoveryCode.trim(),
-      });
+      const res = saved
+        ? await invoke<UplinkRecoverOwnerResult>(uplinkChannels.rosterRecoverOwnerFromAppleKeychain, saved)
+        : await invoke<UplinkRecoverOwnerResult>(uplinkChannels.rosterRecoverOwner, { recoveryCode: recoveryCode.trim() });
       setStatus(res.ownerStatus);
       setRecoveryCode("");
       setTab("devices");
@@ -322,6 +387,10 @@ export function UplinkDevicesModal({
     return false;
   })();
   const recoveryCodeInvalid = Boolean(recoveryCodeTrimmed) && !recoveryCodeValid;
+  const savedToKeychain = recoveryKit && keychainStatus?.available && keychainStatus.savedKits.some((kit) =>
+    kit.spaceId === recoveryKit.spaceId && kit.relayUrl === recoveryKit.relayUrl &&
+    kit.rootEpoch === recoveryKit.rootEpoch && kit.ownerPubDigest === recoveryKit.ownerPubDigest &&
+    kit.fingerprint?.toLowerCase() === recoveryKit.fingerprint?.toLowerCase());
   const needsOwnerInit = Boolean(status && (!status.anchored || (status.isPrimaryOwner && status.rosterVersion === 0)));
   const relaySupportsRoster =
     !status?.relayCapabilities?.length ||
@@ -413,7 +482,7 @@ export function UplinkDevicesModal({
                           : "多设备初始化在发布 DeviceRoster v1 前中断。点击下方按钮续接完成并获取 Recovery Kit。")
                       : (en
                           ? "Single-Mac setups do not need an Owner key. Initialize multi-device management when you are ready to pair a 2nd Mac or iPhone."
-                          : "单台 Mac 使用无需初始化 Owner 根密钥。准备好接入第 2 台 Mac 或 iPhone 时，再点击下方按钮初始化并备份一次性 Recovery Kit。")}
+                          : "单台 Mac 使用无需初始化 Owner 根密钥。准备好接入第 2 台 Mac 或 iPhone 时，再点击下方按钮初始化并备份 Recovery Kit。")}
                   </p>
                   <div className="uplink-actions">
                     <button
@@ -432,13 +501,21 @@ export function UplinkDevicesModal({
                 </section>
               ) : null}
 
-              {recoveryKit ? (
-                <section className="uplink-subcard" aria-label={en ? "Recovery Kit" : "一次性恢复密钥"}>
-                  <strong className="uplink-subcard__title">{en ? "Save Your Recovery Kit (Shown Once)" : "请立即保存 Recovery Kit（仅展示一次）"}</strong>
+              {recoveryKit && status?.isPrimaryOwner ? (
+                <section className="uplink-subcard" aria-label="Recovery Kit">
+                  <div className="uplink-subcard__head">
+                    <strong className="uplink-subcard__title">Recovery Kit · {recoveryKit.spaceId}</strong>
+                    {savedToKeychain ? (
+                      <span className="settings-chip settings-chip--ok">{en ? "Saved to Apple Keychain" : "已保存到苹果钥匙串"}</span>
+                    ) : null}
+                    <button type="button" className="button-secondary" onClick={() => setRecoveryKit(undefined)}>
+                      {en ? "Hide" : "隐藏"}
+                    </button>
+                  </div>
                   <p className="uplink-callout--warn">
                     {en
-                      ? "Store this Recovery Kit offline (e.g., password manager). Copy the full JSON bundle if you want 1-paste recovery on a brand-new Mac."
-                      : "请离线保存到密码管理器。建议复制完整 Recovery Kit（包含空间与中继元数据），以便在全新 Mac 上一键接管主控权。"}
+                      ? "Keep this code private. The full Recovery Kit includes the Space and relay details needed on a new Mac."
+                      : "请勿分享恢复码。完整 Recovery Kit 包含在新 Mac 上接管所需的空间和中继信息。"}
                   </p>
                   <pre className="uplink-code-block" data-testid="recovery-kit-code">
                     {recoveryKit.code}
@@ -456,12 +533,32 @@ export function UplinkDevicesModal({
                     <button
                       type="button"
                       className="button-primary"
-                      disabled={Boolean(busy)}
-                      onClick={() => void handleAckRecoveryKit()}
+                      disabled={Boolean(busy) || !keychainStatus?.available || savedToKeychain}
+                      onClick={() => void handleSaveToKeychain()}
                     >
-                      {en ? "I have saved this Recovery Kit" : "我已妥善保存 Recovery Kit"}
+                      {busy === "save-kit" ? (en ? "Saving…" : "保存中…")
+                        : (en ? "Save to Apple iCloud Keychain" : "保存到苹果 iCloud 钥匙串")}
                     </button>
+                    {!status.recoveryKitAcknowledged ? (
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={Boolean(busy)}
+                        onClick={() => void handleAckRecoveryKit()}
+                      >
+                        {en ? "I have saved this Recovery Kit" : "我已妥善保存 Recovery Kit"}
+                      </button>
+                    ) : null}
                   </div>
+                  {savedToKeychain ? (
+                    <p className="uplink-callout--ok" role="status">
+                      {en
+                        ? "To sync this kit to your other Macs with end-to-end encryption, turn on Sync this Mac in System Settings → Apple Account → iCloud → Passwords & Keychain."
+                        : "在「系统设置 → Apple 账户 → iCloud → 密码与钥匙串」中开启「同步此 Mac」，即可通过端到端加密同步到其他 Mac。"}
+                    </p>
+                  ) : keychainStatus && !keychainStatus.available ? (
+                    <p className="uplink-subcard__hint">{keychainHint(keychainStatus.reason, en)}</p>
+                  ) : null}
                 </section>
               ) : null}
 
@@ -483,6 +580,16 @@ export function UplinkDevicesModal({
                           : (en ? "Secondary (read-only)" : "附属设备（仅同步）")}
                       </span>
                     </div>
+                    {status.isPrimaryOwner && !recoveryKit ? (
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={Boolean(busy)}
+                        onClick={() => void handleExportRecoveryKit()}
+                      >
+                        {en ? "View / Backup Recovery Kit" : "查看 / 备份 Recovery Kit"}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="button-secondary"
@@ -749,6 +856,53 @@ export function UplinkDevicesModal({
                     : `已接入空间 ${joinResult.space.spaceId}，同步了 ${joinResult.syncedHostIds.length} 台主机。`}
                 </p>
               ) : null}
+            </section>
+          ) : null}
+
+          {tab === "recover" && keychainStatus?.available && keychainStatus.savedKits.length > 0 ? (
+            <section className="uplink-subcard" aria-label={en ? "Apple iCloud Keychain" : "苹果 iCloud 钥匙串"}>
+              <strong className="uplink-subcard__title">{en ? "Apple iCloud Keychain" : "苹果 iCloud 钥匙串"}</strong>
+              <ul className="uplink-device-list">
+                {keychainStatus.savedKits.map((kit) => {
+                  const host = new URL(kit.relayUrl).host;
+                  return (
+                    <li className="uplink-device-row uplink-kit-row" key={kit.spaceId}>
+                      <div className="uplink-device-row__info">
+                        <strong>{kit.spaceId}</strong>
+                        <span className="uplink-device-row__meta">{host}</span>
+                        <span className="uplink-device-row__meta">
+                          {en ? "Owner epoch" : "Owner 代次"} {kit.rootEpoch} · {kit.ownerPubDigest}
+                        </span>
+                      </div>
+                      <form className="uplink-actions" onSubmit={async (event) => {
+                        event.preventDefault();
+                        if (busy) return;
+                        const form = event.currentTarget;
+                        const confirmed = await confirmAction({
+                          message: en
+                            ? `Make this Mac Primary Owner of ${kit.spaceId} on ${host} and revoke the previous Owner device?`
+                            : `确认接管 ${host} 上的空间「${kit.spaceId}」并移除原主控设备？`,
+                          danger: true,
+                        });
+                        if (!confirmed || !form.isConnected) return;
+                        const spaceKey = String(new FormData(form).get("spaceKey") ?? "").trim();
+                        await handleRecoverOwner({ spaceId: kit.spaceId, ...(spaceKey && { spaceKey }) });
+                      }}>
+                        <details>
+                          <summary>{en ? "New Mac? Enter Space key" : "新 Mac？填写空间密钥"}</summary>
+                          <label className="uplink-field">
+                            <span>{en ? "Space key (only for enrollment)" : "空间密钥（仅首次注册需要）"}</span>
+                            <input type="password" name="spaceKey" autoComplete="off" />
+                          </label>
+                        </details>
+                        <button type="submit" className="button-primary" disabled={Boolean(busy)}>
+                          {en ? "Recover from Apple Keychain" : "从苹果钥匙串校验并接管"}
+                        </button>
+                      </form>
+                    </li>
+                  );
+                })}
+              </ul>
             </section>
           ) : null}
 
