@@ -94,7 +94,7 @@
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
-    "@xterm/addon-serialize": "^0.13.0",
+    "@xterm/addon-serialize": "^0.14.0",
     "@xterm/addon-serialize-daemon": "npm:@xterm/addon-serialize@0.15.0-beta.330",
     "@xterm/headless": "^5.5.0",
     "@xterm/headless-daemon": "npm:@xterm/headless@6.1.0-beta.334",
