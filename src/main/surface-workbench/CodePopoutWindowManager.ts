@@ -134,11 +134,12 @@ export class CodePopoutWindowManager {
       minWidth: Math.min(MIN_POPUP_WIDTH, bounds.width),
       minHeight: Math.min(380, bounds.height),
       show: false,
-      backgroundColor: payload.colorScheme === "light" ? "#ffffff" : "#1b1b1d",
+      backgroundColor: payload.colorScheme === "light" ? "#ffffff" : "#111114",
       title: payload.workspacePath
         ? `Code · ${payload.workspacePath.split("/").pop() || payload.workspacePath}`
         : "ELO · Code",
       titleBarStyle: "hiddenInset",
+      ...(process.platform === "darwin" ? { trafficLightPosition: { x: 12, y: 12 } } : {}),
       webPreferences: {
         preload: join(__dirname, "../preload/index.cjs"),
         additionalArguments: [

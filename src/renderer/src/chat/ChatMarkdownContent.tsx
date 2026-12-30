@@ -21,6 +21,7 @@ export interface ChatMarkdownContentProps {
 }
 
 const MCP_APP_FENCE_RE = /^ {0,3}(`{3,})[ \t]*mcp-app[ \t]*\r?\n([\s\S]*?)^ {0,3}\1[ \t]*(?:\r?\n|$)/gmu;
+const NO_VERIFIED_TOOLS: readonly string[] = [];
 
 function parseJsonObject(raw: string): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
@@ -99,14 +100,11 @@ export const ChatMarkdownContent = memo(function ChatMarkdownContent({
   language,
   mcpAppHandlers,
 }: ChatMarkdownContentProps): React.JSX.Element {
-  const segments = useMemo<CombinedSegment[] | null>(() => {
-    // Both card syntaxes require a backtick fence. Most streaming updates are plain prose.
-    if (!content.includes("```")) return null;
+  const segments = useMemo<CombinedSegment[]>(() => {
+    // Keep the same keyed markdown child when the first card fence closes.
+    if (!content.includes("```")) return [{ kind: "markdown", content }];
     const mcpSplit = splitMcpAppSegments(content);
-    if (!mcpSplit) {
-      const parts = extractVisualReplySegments(content);
-      return parts.some((part) => part.kind === "visual") ? parts : null;
-    }
+    if (!mcpSplit) return extractVisualReplySegments(content);
     if (!hasVisualReplyBlock(content)) return mcpSplit;
     const combined: CombinedSegment[] = [];
     for (const part of mcpSplit) {
@@ -118,10 +116,6 @@ export const ChatMarkdownContent = memo(function ChatMarkdownContent({
     }
     return combined;
   }, [content]);
-
-  if (!segments) {
-    return <>{renderMarkdown(content, "md-0")}</>;
-  }
 
   return (
     <div className="chat-markdown-content">
@@ -136,7 +130,7 @@ export const ChatMarkdownContent = memo(function ChatMarkdownContent({
               key={segment.key}
               descriptor={segment.descriptor}
               language={language}
-              verifiedReadOnlyTools={mcpAppHandlers?.verifiedReadOnlyTools ?? []}
+              verifiedReadOnlyTools={mcpAppHandlers?.verifiedReadOnlyTools ?? NO_VERIFIED_TOOLS}
               onCallTool={mcpAppHandlers?.onCallTool}
               onPostMessage={mcpAppHandlers?.onPostMessage}
               onOpenLink={mcpAppHandlers?.onOpenLink}
@@ -144,7 +138,7 @@ export const ChatMarkdownContent = memo(function ChatMarkdownContent({
             />
           );
         }
-        if (!segment.content.trim()) {
+        if (segments.length > 1 && !segment.content.trim()) {
           return null;
         }
         const key = `md-${index}`;

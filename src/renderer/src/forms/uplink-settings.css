@@ -281,7 +281,7 @@
 .dialog-card .uplink-field input:focus,
 .dialog-card .uplink-field select:focus,
 .dialog-card .uplink-field textarea:focus {
-  border-color: var(--mac-accent);
+  border-color: var(--mac-focus-color);
   box-shadow: var(--mac-focus-ring);
 }
 

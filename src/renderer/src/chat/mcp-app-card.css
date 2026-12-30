@@ -122,7 +122,7 @@
 .mcp-app-modal__close:focus-visible,
 .mcp-app-card__approval-btn:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring, 0 0 0 3px rgba(48, 209, 88, 0.32));
+  box-shadow: var(--mac-focus-ring);
 }
 
 /* Inline fail-closed approval banner */
@@ -220,7 +220,7 @@
 
 .mcp-app-card__approval-btn:disabled {
   opacity: 0.55;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .mcp-app-card__approval-btn--deny {
@@ -269,7 +269,7 @@
 }
 
 .mcp-app-card__placeholder--error {
-  color: var(--mac-red, #ff453a);
+  color: var(--mac-danger, #ff6961);
 }
 
 /* Fullscreen modal */
@@ -292,7 +292,7 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--mac-separator-strong, rgba(255, 255, 255, 0.14));
+  border: 0;
   border-radius: var(--mac-radius-xl, 14px);
   background: var(--mac-window, #1b1b1d);
   color: var(--mac-text, rgba(255, 255, 255, 0.92));
@@ -333,6 +333,12 @@
   height: 100%;
   border: 0;
   background: transparent;
+}
+
+@media (forced-colors: active) {
+  .mcp-app-modal {
+    border: 1px solid CanvasText;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

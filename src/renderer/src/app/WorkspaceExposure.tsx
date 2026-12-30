@@ -93,6 +93,12 @@ export function WorkspaceExposure({
     };
   }, []);
   useEffect(() => {
+    document.documentElement.dataset.windowFocused = windowFocused ? "true" : "false";
+    return () => {
+      delete document.documentElement.dataset.windowFocused;
+    };
+  }, [windowFocused]);
+  useEffect(() => {
     window.moshi?.send(ipcChannels.terminalFront, {
       connectionIds: frontConnectionKey ? frontConnectionKey.split("\0") : [],
       focused: windowFocused, visible: windowVisible,

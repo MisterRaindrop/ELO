@@ -45,7 +45,8 @@ describe("WorkspaceTitlebar", () => {
     );
     const bar = container.querySelector("header.workspace__titlebar--v6")!;
     expect(Array.from(bar.querySelectorAll(".workspace-breadcrumb > span"), (part) => part.textContent))
-      .toEqual(["vm-2", "/", "api", "/", "⎇ feature/ui", "/", "Build", "+84 / -19"]);
+      .toEqual(["vm-2", "/", "api", "/", "feature/ui", "/", "Build", "+84−19"]);
+    expect(bar.querySelector(".workspace-breadcrumb__branch svg")).not.toBeNull();
     expect(container.querySelector(".workspace__tabs, [role=tablist]")).toBeNull();
     // Collapsed state keeps only ⋮ More actions, quick flip, and right surface toggle.
     expect(screen.getAllByRole("button")).toHaveLength(3);
@@ -53,7 +54,7 @@ describe("WorkspaceTitlebar", () => {
     rerender(<WorkspaceTitlebar {...props} diffStats={{ added: 0, removed: 0 }} />);
     expect(bar.querySelector(".workspace-breadcrumb__diff")).toBeNull();
     rerender(<WorkspaceTitlebar {...props} diffStats={{ added: 0, removed: 3 }} />);
-    expect(screen.getByText("+0 / -3")).toBeTruthy();
+    expect(bar.querySelector(".workspace-breadcrumb__diff")?.textContent).toBe("+0−3");
   });
 
   it("prefers the active chat, falls back to the selected session and handles missing paths", () => {
@@ -107,7 +108,7 @@ describe("WorkspaceTitlebar", () => {
     const { rerender } = render(<WorkspaceTitlebar {...props} surfaceViewMode="chat" />);
     const flip = screen.getByRole("button", { name: "切到终端" });
     expect(flip.title).toBe("切到终端 (⇧⌘J)");
-    expect(flip.querySelector('svg[width="15"] polyline')).not.toBeNull();
+    expect(flip.querySelector('svg[width="15"] path')).not.toBeNull();
     expect(screen.queryByRole("button", { name: "切回对话" })).toBeNull();
     expect(screen.queryByText(/^(对话|>_ 终端)$/)).toBeNull();
     fireEvent.click(flip);

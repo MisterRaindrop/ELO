@@ -107,19 +107,43 @@
   cursor: default;
 }
 
-/* Dual-Mode Pill: sleek Claude Desktop segmented capsule [ 💭 | </> ] */
+/* Dual-Mode Pill: sleek Claude Desktop segmented capsule [ 💭 | </> ] with sliding thumb.
+   Outer R=8px, padding=2px, inner thumb R=6px (strictly concentric; inset hairline avoids
+   shifting the inner geometry). */
 .mode-switch-pill {
-  display: inline-flex;
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, 1fr);
   align-items: center;
   padding: 2px;
+  border: 0;
   border-radius: 8px;
   background: var(--elo-elevated, var(--mac-control));
-  border: 1px solid var(--elo-border, var(--mac-separator));
+  box-shadow: inset 0 0 0 1px var(--elo-border, var(--mac-separator));
   -webkit-app-region: no-drag;
+}
+
+.mode-switch-pill__indicator {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 6px;
+  background: var(--elo-pill-active-bg, var(--mac-card));
+  box-shadow: var(--elo-pill-active-shadow);
+  pointer-events: none;
+  transform: translateX(0);
+  transition: transform 180ms cubic-bezier(.25, .9, .30, 1);
+}
+
+.mode-switch-pill[data-mode="work"] > .mode-switch-pill__indicator {
+  transform: translateX(100%);
 }
 
 .mode-switch-pill__btn {
   position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -131,14 +155,14 @@
   background: transparent;
   color: var(--elo-muted, var(--mac-tertiary));
   cursor: pointer;
-  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  transition: color 140ms var(--ease-out);
 }
 
 @container (max-width: 234px) {
   .session-hub__titlebar { gap: 2px; }
   .session-hub__history-btn { width: 21px; }
   .mode-switch-pill__btn { padding-inline: 5px; }
-  .mode-switch-pill__badge { position: absolute; right: 1px; top: 1px; }
+  .mode-switch-pill__badge { right: 1px; top: 1px; }
 }
 
 .mode-switch-pill__btn:hover {
@@ -146,17 +170,34 @@
 }
 
 .mode-switch-pill__btn--active {
-  background: var(--elo-pill-active-bg, var(--mac-card));
   color: var(--elo-fg, var(--mac-text));
-  box-shadow: var(--elo-pill-active-shadow);
 }
 
 .mode-switch-pill__badge {
+  position: absolute;
+  top: 2px;
+  right: 3px;
   width: 6px;
   height: 6px;
   border-radius: 999px;
   background: var(--elo-orange, var(--mac-orange));
-  flex: 0 0 auto;
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .mode-switch-pill {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-switch-pill__indicator {
+    transition: none;
+  }
+}
+
+:root[data-reduce-effects="true"] .mode-switch-pill__indicator {
+  transition: none;
 }
 
 /* Official ELO brand row displayed cleanly above New Task (Work) and New Chat (Chat) */
@@ -200,7 +241,7 @@
   color: var(--elo-fg, var(--mac-text));
   font: inherit;
   font-size: 13.5px;
-  font-weight: 450;
+  font-weight: 500;
   letter-spacing: -0.005em;
   display: flex;
   align-items: center;
@@ -208,25 +249,37 @@
   gap: 8px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
-.sidebar-nav-item:hover {
+.sidebar-nav-item:hover:not(.sidebar-nav-item--active) {
   background: var(--elo-hover, var(--sidebar-hover));
   color: var(--elo-fg, var(--mac-text));
+  transition: background-color 150ms cubic-bezier(.30, .10, .30, 1), color 150ms cubic-bezier(.30, .10, .30, 1);
+}
+
+.sidebar-nav-item:is(:active, :focus-visible, .sidebar-nav-item--active) {
+  transition-duration: 0ms;
 }
 
 .sidebar-nav-item--primary {
   color: var(--elo-fg, var(--mac-text));
   font-weight: 500;
+  box-shadow: inset 0 0 0 1px var(--elo-border);
 }
 
 .sidebar-nav-item--active,
 .sidebar-nav-item--active:hover {
   background: var(--elo-active, var(--sidebar-active));
   color: var(--elo-fg, var(--mac-text));
-  font-weight: 550;
+  font-weight: 500;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-nav-item { transition: none; }
+}
+
+:root[data-reduce-effects="true"] .sidebar-nav-item { transition: none; }
 
 .sidebar-nav-item__left {
   display: flex;
@@ -340,8 +393,8 @@
 }
 
 .sidebar-bots-subview__title:focus-visible {
-  outline: 2px solid var(--mac-accent, #30d158);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 .sidebar-bots-subview__title > span:first-of-type {
@@ -452,8 +505,8 @@
 }
 
 .sidebar-autopilot-item:focus-visible {
-  outline: 2px solid var(--mac-accent, #30d158);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 .sidebar-autopilot-item__dot {
@@ -552,12 +605,13 @@
   background: var(--elo-orange, var(--sidebar-waiting));
 }
 
-/* Workspace [+] quick-create popover menu */
+/* Workspace [+] quick-create popover menu (concentric: R=12px, pad=5px, item R=7px) */
 .workspace-add-menu {
   position: fixed;
   z-index: 120;
   min-width: 214px;
-  padding: 6px;
+  padding: 5px;
+  border: 0;
   border-radius: 12px;
   background: var(--elo-menu, var(--mac-menu));
   box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
@@ -574,7 +628,7 @@
   height: 34px;
   padding: 0 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   background: transparent;
   color: var(--elo-fg, var(--mac-text));
   font: inherit;
@@ -804,6 +858,18 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-bottom: 12px;
+  scrollbar-color: color-mix(in srgb, var(--elo-fg, var(--mac-text)) 24%, transparent) transparent;
+  mask-image:
+    linear-gradient(to bottom, transparent, #000 12px, #000 calc(100% - 12px), transparent),
+    linear-gradient(#000, #000);
+  mask-position: 0 0, 100% 0;
+  mask-repeat: no-repeat;
+  mask-size: 100% 100%, 6px 100%;
+}
+
+:root[data-performance-mode="true"] .session-hub__projects,
+:root[data-reduce-effects="true"] .session-hub__projects {
+  mask-image: none;
 }
 
 .session-hub__projects::-webkit-scrollbar,
@@ -815,6 +881,11 @@
 .session-hub__list::-webkit-scrollbar-thumb {
   background: rgba(128, 128, 128, 0.24);
   border-radius: 999px;
+}
+
+.session-hub__projects::-webkit-scrollbar-thumb:hover,
+.session-hub__list::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.42);
 }
 
 .session-hub__list [data-glide-target],
@@ -1087,7 +1158,7 @@
   padding: 0 6px;
   border: 0;
   border-radius: 5px;
-  outline: 2px solid var(--mac-accent);
+  outline: 2px solid var(--mac-focus-color);
   color: var(--mac-text);
   background: var(--mac-window);
   font: inherit;
@@ -1555,14 +1626,6 @@
   height: 100%;
 }
 
-.agent-glyph__img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  border-radius: 3px;
-  display: block;
-}
-
 .agent-glyph--md {
   width: 18px;
   height: 18px;
@@ -1701,7 +1764,7 @@
   box-shadow: inset 2px 0 0 var(--mac-accent);
 }
 
-/* Menus and popovers */
+/* Menus and popovers (concentric: R=12px, pad=5px, item R=7px) */
 .sidebar-menu {
   position: absolute;
   z-index: 40;
@@ -1709,7 +1772,8 @@
   min-width: 220px;
   gap: 1px;
   padding: 5px;
-  border-radius: 11px;
+  border: 0;
+  border-radius: 12px;
   color: var(--mac-text);
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-popover);
@@ -1801,7 +1865,7 @@
 .sidebar-menu__sub > button:disabled {
   color: var(--mac-tertiary);
   opacity: 0.55;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .sidebar-menu > button kbd {
@@ -1914,7 +1978,7 @@
 
 .sidebar-field input:focus,
 .sidebar-field select:focus {
-  box-shadow: inset 0 0 0 1px var(--mac-accent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .sidebar-field__error {

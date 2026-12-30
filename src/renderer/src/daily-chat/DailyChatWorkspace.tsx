@@ -10,7 +10,11 @@ import {
 } from "../../../shared/daily-chat";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
+import { SendIcon } from "../bot/workspace/workspace-icons";
 import { ChatView, ComposerTools, type ChatViewProps } from "../chat/ChatView";
+import { confirmAction } from "../components/ConfirmSheet";
+import { ImageLightbox } from "../components/ImageLightbox";
+import { useImageFileDrop } from "../components/use-image-file-drop";
 import { ComposerIdleScene } from "../composer-idle-scene";
 import { SnapShotCaptureChip } from "../chat/SnapShotCaptureChip";
 import { chatDraft } from "../chat/chat-draft";
@@ -18,6 +22,7 @@ import type { ChatImage } from "../chat/chat-feed";
 import { fitStructuredChatImage } from "../chat/structured-chat-feed";
 import type { SettingsPage } from "../forms/settings-catalog";
 import { InlineTextEdit } from "../InlineTextEdit";
+import { reducedMotion } from "../motion";
 import { MenuItem, PermissionIcon } from "../session/new-session-menu";
 import { ChevronIcon, CloseIcon, MoreIcon } from "../shell/icons";
 import { createDailyChatFeed } from "./daily-chat-feed";
@@ -28,6 +33,60 @@ import "./daily-chat.css";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
+const FIRST_SEND_HANDOFF_TTL_MS = 1500;
+const FIRST_SEND_HANDOFF_PENDING_MS = 120;
+const FIRST_SEND_HANDOFF_DURATION_MS = 190;
+const FIRST_SEND_HANDOFF_EASING = "cubic-bezier(0.23, 1, 0.32, 1)";
+const FIRST_SEND_HANDOFF_MIN_DELTA_PX = 4;
+
+interface FirstSendHandoff {
+  chatId: string;
+  fromBottom: number;
+  capturedAt: number;
+}
+
+let pendingFirstSendHandoff: FirstSendHandoff | null = null;
+
+function clearFirstSendHandoff(): void {
+  pendingFirstSendHandoff = null;
+}
+
+function handoffMotionAllowed(): boolean {
+  return !reducedMotion() && document.documentElement.dataset.reduceEffects !== "true";
+}
+
+function isValidFirstSendHandoff(record: FirstSendHandoff | null, chatId: string): record is FirstSendHandoff {
+  if (!record || record.chatId !== chatId) return false;
+  if (!handoffMotionAllowed()) return false;
+  return Date.now() - record.capturedAt <= FIRST_SEND_HANDOFF_TTL_MS;
+}
+
+function captureFirstSendHandoff(chatId: string, composer: HTMLElement | null): void {
+  if (!composer || !composer.isConnected || !handoffMotionAllowed()) {
+    clearFirstSendHandoff();
+    return;
+  }
+  const { bottom } = composer.getBoundingClientRect();
+  if (!Number.isFinite(bottom)) {
+    clearFirstSendHandoff();
+    return;
+  }
+  pendingFirstSendHandoff = {
+    chatId,
+    fromBottom: bottom,
+    capturedAt: Date.now(),
+  };
+}
+
+function consumeFirstSendHandoff(chatId: string): FirstSendHandoff | null {
+  const record = pendingFirstSendHandoff;
+  pendingFirstSendHandoff = null;
+  return isValidFirstSendHandoff(record, chatId) ? record : null;
+}
+
+export function resetDailyChatHandoffForTests(): void {
+  clearFirstSendHandoff();
+}
 
 const copy = {
   "zh-CN": {
@@ -43,8 +102,9 @@ const copy = {
     },
     apiChat: "API 对话", sendTitle: "发送（⏎）",
     send: "发送", sending: "发送中…", newline: "⏎ 发送 · ⇧⏎ 换行", dismiss: "忽略中断回合",
-    removeImage: "移除图片", image: "图片", imageFailed: "无法读取图片", imageLarge: "每张图片最多 20 MB",
+    removeImage: "移除图片", previewImage: "预览图片", image: "图片", imageFailed: "无法读取图片", imageLarge: "每张图片最多 20 MB",
     imageLimit: `一次最多 ${MAX_ATTACHED_IMAGES} 张图片`, imagesUnsupported: "当前模型不支持图片，请移除图片或选择其他模型。",
+    dropImages: "松开即可添加图片", imageUnsupportedType: "仅支持 PNG、JPEG、GIF 或 WebP 图片",
   },
   en: {
     newChat: "New chat", welcome: "What would you like to chat about?", message: "Write a message", rename: "Rename",
@@ -59,8 +119,9 @@ const copy = {
     },
     apiChat: "API chat", sendTitle: "Send (⏎)",
     send: "Send", sending: "Sending…", newline: "⏎ send · ⇧⏎ new line", dismiss: "Dismiss interrupted turn",
-    removeImage: "Remove image", image: "Image", imageFailed: "Could not read the image", imageLarge: "Each image must be 20 MB or smaller",
+    removeImage: "Remove image", previewImage: "Preview image", image: "Image", imageFailed: "Could not read the image", imageLarge: "Each image must be 20 MB or smaller",
     imageLimit: `Attach up to ${MAX_ATTACHED_IMAGES} images`, imagesUnsupported: "Choose a model that supports images or remove the attachments.",
+    dropImages: "Drop images to attach", imageUnsupportedType: "Only PNG, JPEG, GIF, or WebP images are supported",
   },
 };
 
@@ -154,19 +215,30 @@ function readImage(file: File, fallbackName: string, errorMessage: string): Prom
   });
 }
 
-function DraftImage({ file, name, remove, disabled, onRemove }: {
-  file: File; name: string; remove: string; disabled: boolean; onRemove(): void;
+function DraftImage({ url, name, previewLabel, remove, disabled, onPreview, onRemove }: {
+  url: string; name: string; previewLabel: string; remove: string; disabled: boolean; onPreview(): void; onRemove(): void;
 }): React.JSX.Element {
-  const [url, setUrl] = useState("");
-  useEffect(() => {
-    const preview = URL.createObjectURL(file);
-    setUrl(preview);
-    return () => URL.revokeObjectURL(preview);
-  }, [file]);
   return (
     <span className="daily-chat-draft__image">
-      {url ? <img src={url} alt={name} /> : null}
-      <button type="button" aria-label={`${remove} · ${name}`} title={remove} disabled={disabled} onClick={onRemove}><CloseIcon size={12} /></button>
+      <button
+        type="button"
+        className="daily-chat-draft__image-preview"
+        aria-label={`${previewLabel} · ${name}`}
+        title={previewLabel}
+        onClick={onPreview}
+      >
+        {url ? <img src={url} alt={name} /> : null}
+      </button>
+      <button
+        type="button"
+        className="daily-chat-draft__image-remove"
+        aria-label={`${remove} · ${name}`}
+        title={remove}
+        disabled={disabled}
+        onClick={onRemove}
+      >
+        <CloseIcon size={12} />
+      </button>
     </span>
   );
 }
@@ -205,6 +277,9 @@ function Draft({
 }: DraftProps): React.JSX.Element {
   const t = copy[language];
   const { drafts, defaults, models, modelsLoading, modelsError, loadModels, createAndSend, updateDefaults } = dailyChats;
+  const composerRef = useRef<HTMLFormElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [initialDraft] = useState<DailyChatDraft>(() => ({
     draftText: "", images: [], modelId: defaults.modelId, effort: defaults.effort, permission: "read-only", sending: false,
@@ -212,6 +287,53 @@ function Draft({
   const getDraft = (): ComposerDraft => drafts.get(draftId) ?? initialDraft;
   const draft = useSyncExternalStore(drafts.subscribe, getDraft);
   const [toolError, setToolError] = useState("");
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const previewUrlsRef = useRef(new Map<string, { file: File; url: string }>());
+
+  const imagePreviews = useMemo(() => {
+    const cache = previewUrlsRef.current;
+    return draft.images.map(({ id, file }) => {
+      const existing = cache.get(id);
+      if (existing && existing.file === file) {
+        return { id, file, name: file.name || t.image, url: existing.url };
+      }
+      if (existing?.url && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(existing.url);
+      }
+      const url = typeof URL.createObjectURL === "function" ? URL.createObjectURL(file) : "";
+      cache.set(id, { file, url });
+      return { id, file, name: file.name || t.image, url };
+    });
+  }, [draft.images, t.image]);
+
+  useEffect(() => {
+    const activeIds = new Set(draft.images.map((item) => item.id));
+    for (const [id, entry] of previewUrlsRef.current) {
+      if (!activeIds.has(id)) {
+        if (entry.url && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(entry.url);
+        previewUrlsRef.current.delete(id);
+      }
+    }
+  }, [draft.images]);
+
+  useEffect(() => () => {
+    for (const entry of previewUrlsRef.current.values()) {
+      if (entry.url && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(entry.url);
+    }
+    previewUrlsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    clearFirstSendHandoff();
+  }, [draftId]);
+
+  useEffect(() => {
+    if (!visible) clearFirstSendHandoff();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible || imagePreviews.length === 0) setPreviewIndex(null);
+  }, [visible, imagePreviews.length]);
 
   useLayoutEffect(() => {
     if (!drafts.get(draftId)) drafts.set(draftId, initialDraft);
@@ -244,6 +366,11 @@ function Draft({
     if (added.length) update({ images: [...images, ...added] });
     textarea.current?.focus({ preventScroll: true });
   };
+  const imageDrop = useImageFileDrop({
+    disabled: draft.sending || !visible,
+    onDropImages: attach,
+    onUnsupported: () => setToolError(t.imageUnsupportedType),
+  });
   const selectModel = (selected: DailyChatModelOption, preferred: ReasoningEffort): void => {
     const next = { modelId: selected.id, effort: effortFor(selected, preferred) };
     update(next);
@@ -270,8 +397,14 @@ function Draft({
         ...(images.length ? { images } : {}),
       });
     } catch (reason) {
+      clearFirstSendHandoff();
       drafts.set(draftId, { ...current, sending: false, clientMessageId, error: dailyChatError(reason) });
       return;
+    }
+    if (visibleRef.current && composerRef.current?.isConnected) {
+      captureFirstSendHandoff(result.chat.id, composerRef.current);
+    } else {
+      clearFirstSendHandoff();
     }
     drafts.set(draftId);
     onDraftSent(draftId, result);
@@ -283,7 +416,16 @@ function Draft({
       <div className="new-session__page daily-chat-draft">
         <div className="daily-chat-draft__content">
           <h2 className="new-session__heading">{t.welcome}</h2>
-          <form className="new-session__composer daily-chat-draft__composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+          <form
+            ref={composerRef}
+            className="new-session__composer daily-chat-draft__composer"
+            data-drop={imageDrop.dragging ? "true" : undefined}
+            onDragEnter={imageDrop.onDragEnter}
+            onDragOver={imageDrop.onDragOver}
+            onDragLeave={imageDrop.onDragLeave}
+            onDrop={imageDrop.onDrop}
+            onSubmit={(event) => { event.preventDefault(); void send(); }}
+          >
             {draft.snapshots?.length ? (
               <div className="chat-composer__snapshots">
                 {draft.snapshots.map((snapshot) => (
@@ -292,13 +434,27 @@ function Draft({
                 ))}
               </div>
             ) : null}
-            {draft.images.length ? (
+            {imagePreviews.length ? (
               <div className="daily-chat-draft__images">
-                {draft.images.map(({ id, file }) => (
-                  <DraftImage key={id} file={file} name={file.name || t.image} remove={t.removeImage} disabled={draft.sending}
-                    onRemove={() => { setToolError(""); update({ images: draft.images.filter((image) => image.id !== id) }); }} />
+                {imagePreviews.map(({ id, name, url }, index) => (
+                  <DraftImage key={id} url={url} name={name} previewLabel={t.previewImage} remove={t.removeImage} disabled={draft.sending}
+                    onPreview={() => setPreviewIndex(index)}
+                    onRemove={() => {
+                      setPreviewIndex(null);
+                      setToolError("");
+                      update({ images: draft.images.filter((image) => image.id !== id) });
+                    }} />
                 ))}
               </div>
+            ) : null}
+            {visible && previewIndex !== null && imagePreviews.length > 0 ? (
+              <ImageLightbox
+                images={imagePreviews.map((image) => ({ src: image.url, name: image.name, alt: image.name }))}
+                index={previewIndex}
+                language={language}
+                onIndexChange={setPreviewIndex}
+                onClose={() => setPreviewIndex(null)}
+              />
             ) : null}
             <textarea ref={textarea} aria-label={t.message} placeholder={model ? t.firstMessage(dailyChatModelLabel(model, language)) : t.message}
               rows={3} value={draft.draftText}
@@ -336,15 +492,17 @@ function Draft({
                 onEffort={(next) => { if (model) selectModel(model, next); }} />
               <button type="submit" className="new-session__send" disabled={!canSend}
                 aria-label={t.send} title={t.sendTitle} aria-busy={draft.sending}>
-                {draft.sending ? <span className="new-session__spinner" aria-hidden="true" /> : (
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
-                )}
+                {draft.sending ? <span className="new-session__spinner" aria-hidden="true" /> : <SendIcon />}
               </button>
               <span className="daily-chat-draft__send-status" role="status">{draft.sending ? t.sending : ""}</span>
             </div>
             {draft.error || toolError || imagesUnsupported ? (
               <p className="daily-chat__error" role="alert">{draft.error || toolError || t.imagesUnsupported}</p>
+            ) : null}
+            {imageDrop.dragging ? (
+              <div className="daily-chat-draft__drop-overlay" aria-hidden="true">
+                <span>{t.dropImages}</span>
+              </div>
             ) : null}
             <ComposerIdleScene
               eligible={
@@ -353,6 +511,7 @@ function Draft({
                 && !draft.draftText.trim()
                 && draft.images.length === 0
                 && !(draft.snapshots?.length)
+                && !imageDrop.dragging
               }
             />
           </form>
@@ -406,6 +565,64 @@ function Conversation({
   const [dismissing, setDismissing] = useState(false);
   const [error, setError] = useState("");
   const title = useRef<HTMLButtonElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const consumedForChatRef = useRef<{ chatId: string; handoff: FirstSendHandoff | null } | null>(null);
+  const handoffAnimationRef = useRef<Animation | null>(null);
+  const [handoffPending, setHandoffPending] = useState<boolean>(
+    () => visible && isValidFirstSendHandoff(pendingFirstSendHandoff, summary.id),
+  );
+
+  useLayoutEffect(() => {
+    if (consumedForChatRef.current?.chatId !== summary.id) {
+      const handoff = visibleRef.current
+        ? consumeFirstSendHandoff(summary.id)
+        : (clearFirstSendHandoff(), null);
+      consumedForChatRef.current = { chatId: summary.id, handoff };
+    }
+    const handoff = consumedForChatRef.current.handoff;
+    if (!visibleRef.current || !handoff || !handoffMotionAllowed()) {
+      setHandoffPending(false);
+      return;
+    }
+    setHandoffPending(true);
+    const composer = sectionRef.current?.querySelector<HTMLElement>(".chat-composer");
+    let animation: Animation | null = null;
+    if (composer) {
+      const nextRect = composer.getBoundingClientRect();
+      const deltaY = handoff.fromBottom - nextRect.bottom;
+      if (Math.abs(deltaY) > FIRST_SEND_HANDOFF_MIN_DELTA_PX && typeof composer.animate === "function") {
+        animation = composer.animate(
+          [{ transform: `translateY(${deltaY}px)` }, { transform: "translateY(0)" }],
+          { duration: FIRST_SEND_HANDOFF_DURATION_MS, easing: FIRST_SEND_HANDOFF_EASING },
+        );
+        handoffAnimationRef.current = animation;
+      }
+    }
+    return () => {
+      animation?.cancel?.();
+      if (handoffAnimationRef.current === animation) handoffAnimationRef.current = null;
+    };
+  }, [summary.id]);
+
+  useEffect(() => {
+    if (!visible) {
+      handoffAnimationRef.current?.cancel?.();
+      handoffAnimationRef.current = null;
+      setHandoffPending(false);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!handoffPending) return;
+    if (error || !visible) {
+      setHandoffPending(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setHandoffPending(false), FIRST_SEND_HANDOFF_PENDING_MS);
+    return () => window.clearTimeout(timer);
+  }, [handoffPending, error, visible]);
 
   useEffect(() => {
     if (visible) void loadModels().catch(() => {});
@@ -419,6 +636,9 @@ function Conversation({
     return feed.subscribe((snapshot) => {
       setWorking(snapshot.status === "working");
       setDismissible(Boolean(snapshot.recovery && !snapshot.recovery.continueAt));
+      if (snapshot.events.length > 0 || snapshot.status === "unavailable" || snapshot.status === "stopped" || Boolean(snapshot.reason)) {
+        setHandoffPending(false);
+      }
     });
   }, [feed, visible]);
 
@@ -456,13 +676,22 @@ function Conversation({
   };
 
   return (
-    <section className="daily-chat" hidden={!visible} style={chatWidthStyle(appearance)}>
+    <section
+      ref={sectionRef}
+      className="daily-chat"
+      data-handoff-pending={handoffPending ? "true" : undefined}
+      hidden={!visible}
+      style={chatWidthStyle(appearance)}
+    >
       <Header sidebarToggle={sidebarToggle} action={visible ? (
         <ConversationMenu language={language} pinned={summary.pinned}
           onPromote={() => onPromote ? onPromote(summary.id) : setPromoteOpen(true)}
           onRename={() => setRenaming(true)} onPin={() => void run(() => pin(summary.id, !summary.pinned))}
           onRemove={() => {
-            if (window.confirm(t.confirmRemove(summary.title))) void run(() => remove(summary.id));
+            void confirmAction({ message: t.confirmRemove(summary.title), confirmLabel: t.remove, danger: true })
+              .then((confirmed) => {
+                if (confirmed) void run(() => remove(summary.id));
+              });
           }} />
       ) : null}>
         {renaming ? (
@@ -540,6 +769,7 @@ function ConversationMenu({ language, pinned, onPromote, onRename, onPin, onRemo
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event): void => {
+      if (event.type === "scroll" && event.target instanceof HTMLElement && event.target.dataset.eloAutoPin === "true") return;
       if (event.target instanceof Node && (menu.current?.contains(event.target) || opener.current?.contains(event.target))) return;
       setOpen(false);
     };

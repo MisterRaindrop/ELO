@@ -40,6 +40,8 @@ function ArtifactRevision({ artifact, language, canProceed, busy, onOpenFile, on
   const embedded = artifact.kind === "html" && Boolean(inlineContent);
   const action = zh ? "继续" : "Proceed";
 
+  const canShortcut = Boolean(!approved && reviewable && onProceed && !busy && submission !== "sending");
+
   async function proceed() {
     if (!onProceed || busy || submission === "sending" || approved) return;
     setSubmission("sending");
@@ -52,7 +54,29 @@ function ArtifactRevision({ artifact, language, canProceed, busy, onOpenFile, on
   }
 
   return (
-    <article className={`chat-artifact${embedded ? " chat-artifact--embed" : ""}`}>
+    <article
+      className={`chat-artifact${embedded ? " chat-artifact--embed" : ""}`}
+      tabIndex={canShortcut ? -1 : undefined}
+      onKeyDown={(event) => {
+        if (
+          !canShortcut
+          || event.defaultPrevented
+          || event.key !== "Enter"
+          || !(event.metaKey || event.ctrlKey)
+          || event.altKey
+          || event.shiftKey
+          || event.nativeEvent.isComposing
+          || event.keyCode === 229
+        ) {
+          return;
+        }
+        const target = event.target instanceof HTMLElement ? event.target : null;
+        if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) void proceed();
+      }}
+    >
       {(!embedded || file) && (
         <header>
           <svg {...lineIcon}><path d={artifact.kind === "html" ? codePath : documentPath} /></svg>

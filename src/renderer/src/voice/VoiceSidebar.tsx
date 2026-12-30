@@ -3,6 +3,7 @@ import type { Language } from "../../../shared/contracts";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeLanguage, localeTag } from "../locale";
+import { confirmAction } from "../components/ConfirmSheet";
 import { voiceSettingsText } from "./voice-settings-copy";
 
 import {
@@ -2645,7 +2646,13 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
               ) : null}
               <div className="local-voice-speaker-actions">
                 <button type="button" disabled={speakerBusy || loading || !call || !speakerStatus?.available} onClick={() => void (speakerStatus?.enrolling ? controlSpeaker("cancel") : beginSpeakerEnrollment())}>{speakerStatus?.enrolling ? t("取消录制", "Cancel recording") : speakerStatus?.enrolled ? t("重新录制", "Re-record") : t("录制我的声纹", "Record my voiceprint")}</button>
-                {speakerStatus?.enrolled && !speakerStatus.enrolling ? <button type="button" disabled={speakerBusy} onClick={() => { if (window.confirm(t("删除本机保存的声纹？删除后需要重新录制。", "Delete your locally saved voiceprint? You will need to record it again."))) void controlSpeaker("delete"); }}>{t("删除声纹", "Delete voiceprint")}</button> : null}
+                {speakerStatus?.enrolled && !speakerStatus.enrolling ? <button type="button" disabled={speakerBusy} onClick={() => {
+                  void (async () => {
+                    if (await confirmAction({ message: t("删除本机保存的声纹？删除后需要重新录制。", "Delete your locally saved voiceprint? You will need to record it again."), danger: true })) {
+                      await controlSpeaker("delete");
+                    }
+                  })();
+                }}>{t("删除声纹", "Delete voiceprint")}</button> : null}
               </div>
               {!speakerStatus?.enrolled && speakerStatus?.available && !liveKit.connected ? <p>{t("仅保存本地声纹特征，不保存录音。", "Only voiceprint features are saved locally; audio recordings are not stored.")}</p> : null}
               {liveKit.connected && !canCaptureSpeaker && !speakerStatus?.enrolling ? <p>{t("录制前请切回语音输入并打开麦克风。", "Switch back to voice input and unmute your microphone before recording.")}</p> : null}

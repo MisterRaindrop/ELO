@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { sessionSearchChannels, type SessionSearchSource } from "../../../shared/session-search";
+import { confirmAction } from "../components/ConfirmSheet";
 import { indexStatusText, sourceName } from "../search/session-search-model";
 import "../search/session-search.css";
 
@@ -144,10 +145,10 @@ export function SessionSearchSettingsPage({ language, invoke = bridgeInvoke, onO
   };
   const toggle = (source: SessionSearchSource): Promise<void> =>
     act(() => invoke(sessionSearchChannels.setEnabled, { source: source.key, enabled: !source.enabled }));
-  const clear = (source: SessionSearchSource): void => {
+  const clear = async (source: SessionSearchSource): Promise<void> => {
     const name = sourceName(source, language);
-    if (!window.confirm(t.confirm(name, source.enabled))) return;
-    void act(() => invoke(sessionSearchChannels.clear, { source: source.key }), source.enabled ? t.clearedAndOff(name) : t.cleared(name), (message) => message);
+    if (!(await confirmAction({ message: t.confirm(name, source.enabled), danger: true }))) return;
+    await act(() => invoke(sessionSearchChannels.clear, { source: source.key }), source.enabled ? t.clearedAndOff(name) : t.cleared(name), (message) => message);
   };
 
   const local = sources?.find((source) => source.local);
@@ -218,7 +219,7 @@ export function SessionSearchSettingsPage({ language, invoke = bridgeInvoke, onO
                   <strong>{sourceName(source, language)}</strong>
                   <small>{source.enabled ? t.clearOn : t.clearOff}</small>
                 </span>
-                <button type="button" className="settings-button" disabled={busy || !source.reachable} onClick={() => clear(source)}>
+                <button type="button" className="settings-button" disabled={busy || !source.reachable} onClick={() => void clear(source)}>
                   {source.reachable ? (source.enabled ? t.turnOffAndClear : t.clear) : t.unreachable}
                 </button>
               </div>

@@ -125,16 +125,35 @@
   background: color-mix(in srgb, #16a34a 18%, transparent);
 }
 
-.sidebar-worktree--dragging > .sidebar-folder__row {
+.sidebar-worktree > .sidebar-folder__row {
+  position: relative;
+}
+
+.sidebar-worktree--dragging > .sidebar-folder__row,
+.sidebar-worktree[data-dragging="true"] > .sidebar-folder__row,
+.sidebar-worktree > .sidebar-folder__row[data-dragging="true"] {
   opacity: 0.45;
 }
 
-.sidebar-worktree--drag-before > .sidebar-folder__row {
-  box-shadow: inset 0 2px 0 var(--mac-accent);
+.sidebar-worktree--drag-before > .sidebar-folder__row::before,
+.sidebar-worktree--drag-after > .sidebar-folder__row::after {
+  position: absolute;
+  z-index: 5;
+  right: 4px;
+  left: 4px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--mac-accent);
+  pointer-events: none;
+  content: "";
 }
 
-.sidebar-worktree--drag-after > .sidebar-folder__row {
-  box-shadow: inset 0 -2px 0 var(--mac-accent);
+.sidebar-worktree--drag-before > .sidebar-folder__row::before {
+  top: -1px;
+}
+
+.sidebar-worktree--drag-after > .sidebar-folder__row::after {
+  bottom: -1px;
 }
 
 /* Nested parent-child worktree hierarchy */

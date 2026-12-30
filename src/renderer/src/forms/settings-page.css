@@ -132,7 +132,7 @@
 }
 
 .settings-screen__search:focus-within {
-  box-shadow: inset 0 0 0 1px var(--mac-accent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .settings-screen__search input {
@@ -429,7 +429,7 @@
 }
 
 .settings-screen :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea):focus {
-  border-color: color-mix(in srgb, var(--mac-accent) 70%, transparent);
+  border-color: var(--mac-focus-color);
   box-shadow: var(--mac-focus-ring);
 }
 
@@ -610,6 +610,7 @@
 }
 
 .settings-segmented {
+  position: relative;
   display: inline-grid;
   justify-self: start;
   grid-auto-columns: minmax(0, 1fr);
@@ -619,7 +620,36 @@
   background: var(--mac-control-hover);
 }
 
+.settings-segmented[data-sliding="true"] {
+  isolation: isolate;
+}
+
+.orca-segments__indicator {
+  position: absolute;
+  z-index: 0;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc((100% - 4px) / var(--seg-count, 1));
+  border-radius: var(--settings-radius-sm);
+  background: var(--settings-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--settings-ring);
+  pointer-events: none;
+  transform: translateX(calc(var(--seg-index, 0) * 100%));
+  transition: none;
+}
+
+.settings-segmented[data-moved="true"] > .orca-segments__indicator {
+  transition: transform 165ms var(--ease-out);
+}
+
+.composer-idle-themes .settings-segmented > .orca-segments__indicator {
+  display: none;
+}
+
 .settings-segmented button {
+  position: relative;
+  z-index: 1;
   display: flex;
   height: 26px;
   align-items: center;
@@ -633,12 +663,18 @@
   font-weight: 550;
   white-space: nowrap;
   cursor: default;
+  transition: color 140ms var(--ease-out);
 }
 
 .settings-segmented button.active {
   color: var(--mac-text);
   background: var(--settings-card);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--settings-ring);
+}
+
+.settings-segmented:where([data-sliding="true"]) > button.active {
+  background: transparent;
+  box-shadow: none;
 }
 
 .settings-segmented button:focus-visible {
@@ -974,7 +1010,7 @@
 }
 
 .settings-filter:focus-within {
-  box-shadow: inset 0 0 0 1px var(--mac-accent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .settings-screen .settings-filter input {
@@ -1301,7 +1337,7 @@
 
 .host-editor__keeper:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 1.5px var(--mac-accent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1.5px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .host-editor__keeper > i {
@@ -1552,6 +1588,16 @@
   .settings-menu {
     animation: none;
   }
+
+  .settings-segmented[data-moved="true"] > .orca-segments__indicator,
+  .settings-segmented button {
+    transition: none;
+  }
+}
+
+:root[data-reduce-effects="true"] .settings-segmented[data-moved="true"] > .orca-segments__indicator,
+:root[data-reduce-effects="true"] .settings-segmented button {
+  transition: none;
 }
 
 .phone-project-allowlist {

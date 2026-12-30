@@ -4004,12 +4004,12 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     fireEvent.click(await findSidebarSession("alpha"));
     const second = await screen.findByText("connection-session-b");
     const crumb = document.querySelector(".workspace-breadcrumb")!;
-    await waitFor(() => expect(crumb.textContent).toBe("server/alpha/⎇ main"));
+    await waitFor(() => expect(crumb.textContent).toBe("server/alpha/main"));
     fireEvent.keyDown(window, { key: ";", code: "Semicolon", metaKey: true });
     const floating = within(await screen.findByRole("dialog", { name: "Chat" }));
     expect(floating.getByText("alpha · ⎇ main")).toBeTruthy();
     fireEvent.mouseDown(second);
-    expect(crumb.textContent).toBe("server/beta/⎇ fix");
+    expect(crumb.textContent).toBe("server/beta/fix");
     expect(floating.getByText("beta · ⎇ fix")).toBeTruthy();
     expect(sidebarSession("alpha").getAttribute("aria-current")).toBe("true");
     const input = floating.getByRole("textbox");
@@ -4046,7 +4046,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     const chatBox = within(await screen.findByRole("region", { name: "聊天" })).getByRole("textbox");
     const bar = document.querySelector<HTMLElement>(".workspace .workspace__titlebar")!;
     const crumb = bar.querySelector(".workspace-breadcrumb")!;
-    await waitFor(() => expect(crumb.textContent).toBe("server/alpha/⎇ feature/ui"));
+    await waitFor(() => expect(crumb.textContent).toBe("server/alpha/feature/ui"));
     const flip = within(bar).getByRole("button", { name: "切到终端" });
     expect(flip.textContent).toBe("");
     expect(flip.querySelector("svg")).toBeTruthy();
@@ -4641,7 +4641,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
         const nativePane = (await screen.findByText("connection-native")).closest("section")!;
         const cloudPane = (await screen.findByText("connection-cloud-codex")).closest("section")!;
         const crumb = document.querySelector(".workspace-breadcrumb")!;
-        await waitFor(() => expect(crumb.textContent).toContain("⎇ local-only"));
+        await waitFor(() => expect(crumb.textContent).toContain("local-only"));
         expect(within(nativePane).getByRole("button", { name: "在聊天里继续" })).toBeTruthy();
         expect(within(cloudPane).queryByRole("button", { name: "在聊天里继续" })).toBeNull();
         expect(within(cloudPane).getByText("Codex 云端")).toBeTruthy();
@@ -4760,7 +4760,6 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
         const linked = `${directory}-linked`;
         const native = { ...codex, id: "native", remoteSessionId: "native-pty", displayName: "Local", cloud: undefined };
         const remote = { ...agy, cwd: linked };
-        const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
         const invoke = stubBridge((channel) => {
           if (channel === worktreeChannels.overview) return {
             ...overview, directories: { ...overview.directories, [linked]: { repo: directory, worktree: linked } },
@@ -4786,7 +4785,10 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
         };
         mainMenu();
         fireEvent.click(screen.getByRole("menuitem", { name: "从 ELO 中移除项目" }));
-        expect(confirm).toHaveBeenCalledWith(expect.stringContaining("只会关闭本机终端连接，不会停止远端云任务"));
+        const sheet = await screen.findByRole("alertdialog");
+        expect(within(sheet).getByText(/只会关闭本机终端连接，不会停止远端云任务/)).toBeTruthy();
+        fireEvent.click(within(sheet).getByRole("button", { name: "取消" }));
+        await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
         expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, expect.anything());
         mainMenu();
         fireEvent.click(screen.getByRole("menuitem", { name: "休眠" }));
@@ -5481,7 +5483,6 @@ describe("App activity: session notifications and the Dock badge", () => {
     const invoke = bridge.invoke.getMockImplementation()!;
     let finishOpen!: (value: { connectionId: string }) => void;
     let finishRemove!: (value: AppSnapshot) => void;
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     bridge.invoke.mockImplementation(async (channel, payload) => {
       if (channel === ipcChannels.terminalOpen && (payload as { sessionId: string }).sessionId === "session-b") {
         return new Promise<{ connectionId: string }>((resolve) => { finishOpen = resolve; });
@@ -5499,6 +5500,8 @@ describe("App activity: session notifications and the Dock badge", () => {
     await waitFor(() => expect(finishOpen).toBeDefined());
     await openHostEditor();
     fireEvent.click(screen.getByRole("button", { name: "删除主机" }));
+    const deleteSheet = await screen.findByRole("alertdialog");
+    fireEvent.click(within(deleteSheet).getByRole("button", { name: /删除|确认/ }));
     await waitFor(() => expect(bridge.invoke).toHaveBeenCalledWith(ipcChannels.hostRemove, { hostId: "host-1" }));
 
     expect(bridge.invoke).toHaveBeenCalledWith(ipcChannels.terminalClose, { connectionId: "connection-session-a" });
@@ -6422,7 +6425,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     });
 
     render(<App />);
-    await sidebar().findByText(`⎇ ${BRANCH}`);
+    await sidebar().findByText(BRANCH);
     fireEvent.click(await findSidebarSession("ELO task"));
     await screen.findByText("connection-session-wt");
 

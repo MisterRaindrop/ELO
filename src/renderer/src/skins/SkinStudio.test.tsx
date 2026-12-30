@@ -173,7 +173,8 @@ describe("Skin studio", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Close skin studio" }));
     expect(confirm).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalled(); expect(change).not.toHaveBeenCalled();
+    await waitFor(() => expect(close).toHaveBeenCalled());
+    expect(change).not.toHaveBeenCalled();
   });
 
   it("can turn terminal skin back off without changing the selected skin or exporting the preference", async () => {
@@ -226,7 +227,7 @@ describe("Skin studio", () => {
     await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(state.apply).toHaveBeenCalledWith({ ...builtinSkins[4].tuning, id: "rose", density: 83, playing: false });
   });
-  it("cancel and compare never persist drafts; restores the opener focus", () => {
+  it("cancel and compare never persist drafts; restores the opener focus", async () => {
     const opener = document.createElement("button"); document.body.append(opener); opener.focus();
     const state = controller(), close = vi.fn();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -235,7 +236,8 @@ describe("Skin studio", () => {
     fireEvent.click(screen.getByRole("button", { name: "对比原生" }));
     fireEvent.keyDown(document, { key: "Escape" });
     expect(confirm).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce(); expect(state.apply).not.toHaveBeenCalled();
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(state.apply).not.toHaveBeenCalled();
     unmount(); expect(document.activeElement).toBe(opener); opener.remove();
   });
   it("keeps Tab inside the studio and gives composing text priority over discard", () => {

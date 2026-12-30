@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { hookChannels, type AgentHookStatus, type HostHookStatus } from "../../../shared/hook-contracts";
+import { confirmAction } from "../components/ConfirmSheet";
 import { activeLanguage } from "../locale";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -151,7 +152,11 @@ export function HostHooksPanel({
               const promptText = en
                 ? "Uninstall ELO hooks on this host? Other existing hooks will not be affected."
                 : "卸载这台主机上的 ELO 钩子？已有的其他钩子不受影响。";
-              if (window.confirm(promptText)) void run("uninstall", hookChannels.uninstall);
+              void (async () => {
+                if (await confirmAction({ message: promptText, danger: true })) {
+                  await run("uninstall", hookChannels.uninstall);
+                }
+              })();
             }}
           >{busy === "uninstall" ? (en ? "Uninstalling…" : "正在卸载…") : (en ? "Uninstall hooks" : "卸载钩子")}</button>
         ) : null}

@@ -30,6 +30,37 @@ export function markdownChildren(element: ReactElement, offset = 0): ReactNode[]
   return nodes.map((node, index) => isValidElement(node) ? cloneElement(node, { key: offset + index }) : node);
 }
 
+/**
+ * Decorate only at display time. appendFencedCode still needs the parser's native
+ * pre/code pair. Reuse decorated blocks (including nested quotes and lists) while
+ * the stream retains their original elements.
+ */
+export function createCodeBlockDecorator(wrap: (pre: ReactElement, lang: string) => ReactElement) {
+  const decorated = new WeakMap<ReactElement, ReactElement>();
+  function decorate(node: ReactNode): ReactNode {
+    if (Array.isArray(node)) {
+      const children = node.map(decorate);
+      return children.some((child, i) => child !== node[i]) ? children : node;
+    }
+    if (!isValidElement<{ children?: ReactNode }>(node)) return node;
+    const cached = decorated.get(node);
+    if (cached) return cached;
+    const child = node.props.children;
+    let result: ReactElement = node;
+    if (node.type === "pre") {
+      const className = isValidElement<{ className?: string }>(child) ? child.props.className : "";
+      const lang = /(?:^|\s)language-(\S+)/u.exec(className ?? "")?.[1] ?? "";
+      result = wrap(node, lang);
+    } else {
+      const children = decorate(child);
+      if (children !== child) result = cloneElement(node, {}, children);
+    }
+    decorated.set(node, result);
+    return result;
+  }
+  return decorate;
+}
+
 function hasReferences(node: RootContent): boolean {
   return node.type === "definition" || node.type === "footnoteDefinition" || node.type === "footnoteReference"
     || ("children" in node && node.children.some(hasReferences));

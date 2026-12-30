@@ -190,7 +190,7 @@
 
 .app-update-status--downloaded,
 button.app-update-status--downloaded:hover:not(:disabled) {
-  color: var(--mac-green-text, light-dark(#267445, #66b384));
+  color: var(--mac-accent-text);
 }
 
 .app-update-status--error,

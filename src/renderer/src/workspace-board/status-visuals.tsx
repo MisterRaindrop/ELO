@@ -105,7 +105,7 @@ export function WorkspaceStatusIcon({
       return (
         <svg {...base}>
           <circle cx="12" cy="12" r="9" fill="currentColor" stroke="none" />
-          <path d="m8.8 12.3 2.2 2.2 4.4-4.6" stroke="#18181b" strokeWidth="2.2" />
+          <path d="m8.8 12.3 2.2 2.2 4.4-4.6" stroke="var(--elo-bg, #18181b)" strokeWidth="2.2" />
         </svg>
       );
     case "circle-progress":
@@ -121,9 +121,9 @@ export function WorkspaceStatusIcon({
       return (
         <svg {...base}>
           <circle cx="12" cy="12" r="9" />
-          <circle cx="8.5" cy="12" r="0.8" fill="currentColor" />
-          <circle cx="12" cy="12" r="0.8" fill="currentColor" />
-          <circle cx="15.5" cy="12" r="0.8" fill="currentColor" />
+          <circle cx="8.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
         </svg>
       );
     case "git-pull-request":

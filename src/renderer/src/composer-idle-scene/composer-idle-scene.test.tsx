@@ -802,6 +802,8 @@ describe("ComposerIdleScene component", () => {
   });
 
   afterEach(() => {
+    delete document.documentElement.dataset.reduceEffects;
+    delete document.documentElement.dataset.performanceMode;
     cleanup();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -970,6 +972,37 @@ describe("ComposerIdleScene component", () => {
     );
     expect(screen.queryByTestId("composer-idle-scene")).toBeNull();
   });
+
+  it.each(["reduceEffects", "performanceMode"] as const)(
+    "immediately disables ComposerIdleScene and cancels RAF when data-%s is enabled",
+    async (attr) => {
+      const cancel = vi.spyOn(window, "cancelAnimationFrame");
+      vi.spyOn(window, "requestAnimationFrame").mockReturnValue(77);
+      render(
+        <div className="composer-host">
+          <textarea aria-label="Message" />
+          <ComposerIdleScene eligible idleDelayMs={1} />
+        </div>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.getByTestId("composer-idle-scene")).toHaveAttribute("data-active", "true");
+
+      await act(async () => {
+        document.documentElement.dataset[attr] = "true";
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId("composer-idle-scene")).toBeNull();
+      expect(cancel).toHaveBeenCalledWith(77);
+
+      await act(async () => {
+        delete document.documentElement.dataset[attr];
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("composer-idle-scene")).toBeInTheDocument();
+    },
+  );
 });
 
 describe("ComposerIdleSceneSettingsSection", () => {

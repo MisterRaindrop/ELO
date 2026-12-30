@@ -49,12 +49,25 @@ button.chat-process__summary:is(:hover, :focus-visible) {
 }
 
 .chat-process__arrow {
-  font-size: 1.25em;
+  display: inline-grid;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  place-items: center;
   line-height: 1;
 }
 
 [aria-expanded="true"] > .chat-process__arrow {
   transform: rotate(90deg);
+}
+
+.chat-process__meta {
+  color: var(--chat-fainter);
+  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
+  font-size: 0.88em;
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
 }
 
 .chat-process__items {
@@ -72,6 +85,9 @@ button.chat-process__summary:is(:hover, :focus-visible) {
 
 @media (prefers-reduced-motion: no-preference) {
   .chat-process__arrow { transition: transform 140ms ease; }
+  :root:not([data-reduce-effects="true"]) .chat-process__items {
+    animation: chat-process-reveal 160ms var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+  }
   .is-running .chat-process__label {
     background: linear-gradient(105deg, var(--chat-faint) 36%, var(--chat-text) 50%, var(--chat-faint) 64%) 100% 0 / 300% 100%;
     background-clip: text;
@@ -80,6 +96,37 @@ button.chat-process__summary:is(:hover, :focus-visible) {
   }
 }
 
+@keyframes chat-process-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
 @keyframes chat-process-sweep {
   to { background-position: 0 0; }
+}
+
+:root[data-reduce-effects="true"] .is-running .chat-process__label {
+  animation: none;
+  background: none;
+  color: inherit;
+}
+
+:root[data-reduce-effects="true"] .chat-process__arrow {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-running .chat-process__label {
+    animation: none;
+    background: none;
+    color: inherit;
+  }
+  .chat-process__arrow {
+    transition: none;
+  }
+  .chat-process__items {
+    animation: none;
+  }
 }

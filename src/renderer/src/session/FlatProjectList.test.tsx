@@ -11,7 +11,7 @@ import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeEntry } from "../../../shared/worktrees";
 import { SessionRuntimeContext, SessionRuntimeStore } from "../app/session-runtime";
 import { FolderIcon } from "../shell/icons";
-import { FlatProjectList } from "./FlatProjectList";
+import { FlatProjectList, truncateBranchMiddle } from "./FlatProjectList";
 import { formatCompactRelativeTime } from "./compact-time";
 import { buildFlatProjectGroups, type FlatProjectGroup } from "./flat-project-groups";
 import { deriveFolders } from "./folders";
@@ -82,7 +82,7 @@ function props() {
   };
 }
 
-const row = (title: string) => screen.getByText(title).closest("button")!;
+const row = (title: string) => screen.getByText(title, { selector: ".flat-project-row__title" }).closest("button")!;
 const stylesheet = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 
 function runtimeGroups(count: number): FlatProjectGroup[] {
@@ -203,7 +203,8 @@ describe("FlatProjectList", () => {
     expect(container.querySelectorAll(".flat-project-group__host")).toHaveLength(0);
     rerender(<FlatProjectList {...input} selectedSessionId="run" showHost />);
     expect([...container.querySelectorAll(".flat-project-group__host")].map((node) => node.textContent))
-      .toEqual(["☁ test-245", "☁ test-169", "· local"]);
+      .toEqual(["test-245", "test-169", "· local"]);
+    expect([...container.querySelectorAll(".flat-project-group__host")].slice(0, 2).every((node) => Boolean(node.querySelector("svg")))).toBe(true);
     const build = row("Build");
     expect(build).toHaveClass("flat-project-row--active");
     expect(build).toHaveAttribute("aria-current", "true");
@@ -211,10 +212,13 @@ describe("FlatProjectList", () => {
     expect(row("review").parentElement).toBe(build.parentElement);
     for (const button of container.querySelectorAll(".flat-project-row")) {
       expect(button.firstElementChild).toHaveClass("flat-project-row__title");
-      expect(button.querySelector("svg, img, .agent-glyph")).toBeNull();
+      expect(button.querySelector("img, .agent-glyph")).toBeNull();
+      expect(button.querySelectorAll(":scope > svg")).toHaveLength(0);
       expect(button.querySelectorAll(".elo-status-dot").length).toBeLessThanOrEqual(1);
     }
-    expect(within(build).getByText("⎇ feature")).toHaveClass("flat-project-row__branch");
+    const buildBranch = build.querySelector(".flat-project-row__branch")!;
+    expect(buildBranch).toHaveTextContent("feature");
+    expect(buildBranch.querySelector("svg")).toBeInTheDocument();
     expect(within(build).getByLabelText("Working")).toHaveClass("elo-status-dot--working");
     expect(within(row("Check plan")).getByLabelText("Waiting")).toHaveClass("elo-status-dot--waiting");
     expect(within(row("Tests")).getByLabelText("Unread")).toHaveClass("elo-status-dot--unread");
@@ -247,7 +251,7 @@ describe("FlatProjectList", () => {
     const { rerender } = render(<FlatProjectList {...props()} machines={machines} />);
     expect(hosts()).toEqual([]);
     rerender(<FlatProjectList {...props()} machines={machines} showHost />);
-    expect(hosts()).toEqual(["☁ test-245", "☁ test-169"]);
+    expect(hosts()).toEqual(["test-245", "test-169"]);
     const toggle = screen.getByRole("button", { name: "cloudberry · local" });
     expect(toggle.textContent).toBe("cloudberry");
     expect(within(toggle.parentElement!).getByRole("button", { name: "New session here · cloudberry · local" })).toBeInTheDocument();
@@ -256,7 +260,7 @@ describe("FlatProjectList", () => {
     rerender(<FlatProjectList {...props()} groups={[]} folders={filed(local)} showHost />);
     expect(hosts()).toEqual([]);
     rerender(<FlatProjectList {...props()} groups={[]} folders={filed(active)} showHost />);
-    expect(hosts()).toEqual(["☁ test-245", "☁ test-169", "· local"]);
+    expect(hosts()).toEqual(["test-245", "test-169", "· local"]);
   });
 
   it("spells out only states worth a look, and keeps the time and optional worktree badge beside them", () => {
@@ -278,8 +282,8 @@ describe("FlatProjectList", () => {
       expect(row(`${state} row`).title).toContain(`is ${state}`);
     }
     rerender(list(false));
-    expect(meta("idle")).toEqual(["⎇ feature", "3h"]);
-    expect(meta("failed")).toEqual(["⎇ feature", "is failed", "3h"]);
+    expect(meta("idle")).toEqual(["feature", "3h"]);
+    expect(meta("failed")).toEqual(["feature", "is failed", "3h"]);
   });
 
   it("lines a project's label, sessions and overflow up on one edge", () => {
@@ -339,6 +343,7 @@ describe("FlatProjectList", () => {
     fireEvent.mouseEnter(header);
     const add = within(header).getByRole("button", { name: /New session here/ });
     expect(add).toHaveClass("flat-project-group__add");
+    expect(add).toHaveAttribute("title", "New session here · cloudberry");
     fireEvent.click(add);
     fireEvent.click(row("Build"));
     fireEvent.click(row("Check plan"));
@@ -565,5 +570,22 @@ describe("FlatProjectList", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("middle-truncates long branch names while keeping the full branch name in the tooltip", () => {
+    expect(truncateBranchMiddle("feature/short")).toBe("feature/short");
+    const longBranch = "codex/fix-sidebar-hover-ELO-9421";
+    const truncated = truncateBranchMiddle(longBranch);
+    expect(truncated.length).toBeLessThanOrEqual(22);
+    expect(truncated).toContain("…");
+    expect(truncated.startsWith("codex/")).toBe(true);
+    expect(truncated.endsWith("ELO-9421")).toBe(true);
+
+    const [project] = runtimeGroups(1);
+    const items = [{ ...project.items[0]!, branch: longBranch }];
+    render(<FlatProjectList {...props()} groups={[{ ...project, items }]} />);
+    const branchEl = row("quiet-0").querySelector(".flat-project-row__branch")!;
+    expect(branchEl).toHaveTextContent(truncated);
+    expect(branchEl).toHaveAttribute("title", expect.stringContaining(longBranch));
   });
 });

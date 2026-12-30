@@ -15,6 +15,8 @@ const panel = readFileSync(new URL("./session/session-hub.css", import.meta.url)
 const bot = readFileSync(new URL("./bot/bot-workspace.css", import.meta.url), "utf8");
 const autopilot = readFileSync(new URL("./autopilot/autopilot.css", import.meta.url), "utf8");
 const board = readFileSync(new URL("./workspace-board/WorkspaceBoard.css", import.meta.url), "utf8");
+const settingsPage = readFileSync(new URL("./forms/settings-page.css", import.meta.url), "utf8");
+const dialogs = readFileSync(new URL("./forms/dialogs.css", import.meta.url), "utf8");
 
 function rule(selector: string, source = styles): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -125,8 +127,8 @@ describe("App workspace containment styles", () => {
     expect(missing(rule(".chat-composer", chat), "border: 0;", "border-radius: 20px;", "box-shadow: var(--chat-composer-shadow);",
       "transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);")).toEqual([]);
     expect(rule(".chat-composer:focus-within", chat)).toContain("box-shadow: var(--chat-composer-shadow-focus);");
-    expect(missing(rule(".chat-view", chat), "0 20px 44px -12px rgb(0 0 0 / 0.375)", "0 3px 10px -2px rgb(0 0 0 / 0.275)", "--chat-composer-fill: #15151a;",
-      "0 0 0 1px rgb(255 255 255 / 0.075)", "0 0 0 4px #0d0d11", "0 0 0 5px rgb(255 255 255 / 0.065)")).toEqual([]);
+    expect(missing(rule(".chat-view", chat), "0 20px 44px -12px rgb(0 0 0 / 0.24)", "0 3px 10px -2px rgb(0 0 0 / 0.275)", "--chat-composer-fill: #15151a;",
+      "0 0 0 1px rgb(255 255 255 / 0.06)", "0 0 0 4px #0d0d11", "0 0 0 5px rgb(255 255 255 / 0.065)")).toEqual([]);
     // Light, a skin and 匹配终端外观 each bring their own glass; none may inherit the dark one.
     const glass = ["--chat-bubble-fill:", "--chat-bubble-shadow:", "--chat-float-fill:", "--chat-composer-fill:", "--chat-composer-shadow:", "--chat-composer-shadow-focus:"];
     expect(missing(rule('[data-theme="light"] .chat-view', chat), ...glass)).toEqual([]);
@@ -157,9 +159,9 @@ describe("App workspace containment styles", () => {
     expect(missing(rule(".chat-turn-rail__track", turnRail), "opacity: 0.55;", "transition: opacity 300ms ease;")).toEqual([]);
     expect(rule(".chat-turn-rail:is(:hover, :focus-within) .chat-turn-rail__track", turnRail)).toContain("opacity: 1;");
     expect(rule(".chat-turn-rail__track button", turnRail)).toContain("height: 12px;");
-    expect(missing(rule(".chat-turn-rail__track button::before", turnRail), "width: 6px;", "height: 6px;", "border-radius: 999px;", "200ms cubic-bezier(0.16, 1, 0.3, 1)")).toEqual([]);
-    expect(missing(rule(".chat-turn-rail__track button[aria-current]::before", turnRail), "background: var(--chat-text);", "scale: 1;", "box-shadow: none;")).toEqual([]);
-    expect(rule(".chat-turn-rail__track button:is(:hover, :focus-visible)::before", turnRail)).toContain("scale: 1.25;");
+    expect(missing(rule(".chat-turn-rail__track button::before", turnRail), "width: 4px;", "height: 4px;", "border-radius: 999px;", "200ms cubic-bezier(0.16, 1, 0.3, 1)")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track button[aria-current]::before", turnRail), "width: 6px;", "height: 6px;", "background: var(--chat-text);", "scale: 1;", "box-shadow: none;")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track button:is(:hover, :focus-visible)::before", turnRail), "width: 6px;", "height: 6px;")).toEqual([]);
     expect(missing(rule(".chat-turn-rail__preview", turnRail), "left: calc(100% + 10px);", "border-radius: 16px;", "border: 0;")).toEqual([]);
   });
 
@@ -167,7 +169,7 @@ describe("App workspace containment styles", () => {
     const light = rule('\n[data-theme="light"]');
     expect(missing(rule(":root"), "--mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);", "--mac-link: #7aa2ff;")).toEqual([]);
     expect(missing(light, "--mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);", "--mac-link: #3e63d8;")).toEqual([]);
-    for (const sheet of [styles, shell, chat, turnRail]) {
+    for (const sheet of [styles, shell, chat, turnRail, panel, board, settingsPage, dialogs]) {
       const green = [...sheet.matchAll(/([^{}]*:focus[^{}]*)\{([^}]*)}/g)].filter(([, , body]) => body!.includes("--mac-accent"));
       expect(green.map(([, selector]) => selector!.trim())).toEqual([]);
     }
@@ -251,5 +253,14 @@ describe("App workspace containment styles", () => {
     expect(fixedRows).toContain("background: transparent;");
     expect(fixedRows).not.toContain("--elo-sidebar");
     expect(panel).not.toContain(".sidebar-workspace-links");
+  });
+
+  it("sets a quiet root scrollbar baseline and macOS-scoped chrome cursor policy", () => {
+    const root = rule(":root");
+    expect(root).toContain("scrollbar-width: thin;");
+    expect(root).toContain("scrollbar-color: color-mix(in srgb, var(--mac-text) 20%, transparent) transparent;");
+    expect(styles).toContain(':root[data-platform="mac"] :is(');
+    expect(styles).toContain('.session-hub button:not([draggable="true"])');
+    expect(rule(':root[data-platform="mac"] a[href]')).toContain("cursor: pointer;");
   });
 });

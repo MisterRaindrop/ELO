@@ -10,6 +10,7 @@ import type { BotAutomationRow } from "../../../../shared/bot-views";
 import type { HostSnapshot, Language } from "../../../../shared/contracts";
 import { coreHostId, executionChannels } from "../../../../shared/execution-contracts";
 import type { RepoRuleRecord } from "../../../../shared/repo-rules";
+import { confirmAction } from "../../components/ConfirmSheet";
 import { activeLanguage } from "../../locale";
 import { requestBotItem } from "../items/use-bot-items-panel";
 import { BotActivityPanel, type BotActivityActions } from "./BotActivityPanel";
@@ -94,8 +95,10 @@ export function useBotSidePanel({ client, language, conversation, members, hosts
       if (!openBotWorkerSession(worker, onOpenSession)) onOpenConversation(chatId);
     },
     stopWorker: (worker) => {
-      if (!window.confirm(t.stopConfirm)) return;
-      void client.invoke(executionChannels.cancel, worker.key).catch(() => undefined);
+      void (async () => {
+        if (!(await confirmAction({ message: t.stopConfirm, danger: true }))) return;
+        void client.invoke(executionChannels.cancel, worker.key).catch(() => undefined);
+      })();
     },
     hostName: (hostId) => (hostId === coreHostId ? undefined : hosts.find((host) => host.host.id === hostId)?.host.displayName ?? hostId),
   }), [client, hosts, onOpenConversation, onOpenSession, t]);

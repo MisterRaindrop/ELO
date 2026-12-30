@@ -1,6 +1,6 @@
 // Orca-inspired reusable settings controls shared across Terminal, Appearance, and Chat pages.
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import "./orca-settings-controls.css";
 
 export function SettingsGroupCard({
@@ -105,8 +105,44 @@ export function SettingsSegmented<T extends string>({
   disabled?: boolean;
   onChange(value: T): void;
 }): React.JSX.Element {
+  const groupRef = useRef<HTMLDivElement>(null);
+  const activeIndex = options.findIndex((option) => option.value === value);
+  const [wrapped, setWrapped] = useState(false);
+  const [lastIndex, setLastIndex] = useState(activeIndex);
+  const [moved, setMoved] = useState(false);
+
+  if (activeIndex !== lastIndex) {
+    setLastIndex(activeIndex);
+    if (lastIndex >= 0 && activeIndex >= 0 && !moved) {
+      setMoved(true);
+    }
+  }
+
+  useLayoutEffect(() => {
+    const el = groupRef.current;
+    if (!el) return;
+    const style = window.getComputedStyle(el);
+    const isWrapped = Boolean(el.closest(".composer-idle-themes"))
+      || (style.display.includes("flex") && style.flexWrap !== "nowrap" && style.flexWrap !== "");
+    setWrapped(isWrapped);
+  }, [options.length]);
+
+  const sliding = !wrapped && activeIndex >= 0 && options.length > 0;
+  const indicatorStyle = sliding
+    ? ({ "--seg-count": options.length, "--seg-index": activeIndex } as CSSProperties)
+    : undefined;
+
   return (
-    <div className="settings-segmented" role="radiogroup" aria-label={ariaLabel}>
+    <div
+      ref={groupRef}
+      className="settings-segmented"
+      role="radiogroup"
+      aria-label={ariaLabel}
+      data-sliding={sliding ? "true" : undefined}
+      data-moved={sliding && moved ? "true" : undefined}
+      style={indicatorStyle}
+    >
+      {sliding ? <span className="orca-segments__indicator" aria-hidden="true" /> : null}
       {options.map((option) => (
         <button
           key={option.value}

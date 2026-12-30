@@ -276,7 +276,7 @@ describe("SessionHub worktrees", () => {
     const SESSION_KEY = sessionBoardKey("host-1", "s-wt");
     drag(row("s-wt"), [SESSION_DRAG_TYPE, TASK_DRAG_MIME]);
     expect(stored.workspaceBoardKeys).toEqual([SESSION_KEY]);
-    drag(within(row("s-wt")).getByText(`⎇ ${BRANCH}`), [WORKTREE_DRAG_MIME]);
+    drag(within(row("s-wt")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" }).closest<HTMLElement>(".flat-project-row__branch")!, [WORKTREE_DRAG_MIME]);
     expect(stored.workspaceBoardKeys).toEqual([SESSION_KEY, WT_KEY]);
     expect(within(lane).getByText(BRANCH)).toBeVisible();
     drag(row("review"), [WORKTREE_DRAG_MIME]);
@@ -296,7 +296,7 @@ describe("SessionHub worktrees", () => {
       expect(rowTitles(group)).toEqual([`build-${hostName}`, BRANCH]);
       const empty = row(BRANCH, group);
       expect(empty).toHaveAttribute("data-worktree-key", worktreeKey(hostId, WT));
-      expect(within(empty).getByText(`⎇ ${BRANCH}`)).toHaveClass("flat-project-row__branch");
+      expect(within(empty).getByText(BRANCH, { selector: ".flat-project-row__branch-text" }).closest(".flat-project-row__branch")).toHaveClass("flat-project-row__branch");
       expect(empty.querySelector(".elo-status-dot")).toBeNull();
       const add = within(group).getByRole("button", { name: `在这里新建会话 · app ☁ ${hostName}` });
       expect(add).toHaveTextContent("+");
@@ -358,8 +358,9 @@ describe("SessionHub worktrees", () => {
       const button = row(title, group);
       expect(button.parentElement).toBe(items);
       expect(button.firstElementChild).toHaveClass("flat-project-row__title");
-      expect(button.querySelector("svg, img, .agent-glyph")).toBeNull();
-      expect(within(button).getByText(`⎇ ${branch}`)).toHaveClass("flat-project-row__branch");
+      expect(button.querySelector("img, .agent-glyph")).toBeNull();
+      expect(button.querySelector(":scope > svg")).toBeNull();
+      expect(within(button).getByText(branch, { selector: ".flat-project-row__branch-text" }).closest(".flat-project-row__branch")).toHaveClass("flat-project-row__branch");
       expect(button.querySelectorAll(".elo-status-dot")).toHaveLength(status === "idle" ? 0 : 1);
       if (label) expect(within(button).getByRole("img", { name: label })).toHaveClass(`elo-status-dot--${status}`);
     }
@@ -540,11 +541,11 @@ describe("SessionHub worktrees", () => {
   it("drops cached worktrees and polls again when the same host ID points to a different SSH address", async () => {
     const machine = host([session("s-main", REPO)]);
     const { rerender } = render(hub({ worktreeState: undefined, hosts: [machine] }));
-    await screen.findByText(BRANCH);
+    await screen.findByText(BRANCH, { selector: ".flat-project-row__branch-text" });
     invoke.mockImplementation(async (channel) => channel === worktreeChannels.overview
       ? { hostId: machine.host.id, directories: {}, repos: [], checkedAt: 2 } : undefined);
     rerender(hub({ worktreeState: undefined, hosts: [{ ...machine, host: { ...machine.host, address: "10.0.0.6" } }] }));
-    expect(screen.queryByText(BRANCH)).toBeNull();
+    expect(screen.queryByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeNull();
     await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === worktreeChannels.overview)).toHaveLength(2));
   });
 
@@ -600,8 +601,8 @@ describe("SessionHub worktrees", () => {
     const { rerender } = render(hub(props, sessions));
     expect(document.querySelectorAll(".flat-project-group")).toHaveLength(1);
     expect(rowTitles(projectGroup())).toEqual(["main-src", "main-docs", "wt-pkg", "review-pkg"]);
-    expect(within(row("wt-pkg")).getByText(`⎇ ${BRANCH}`)).toBeInTheDocument();
-    expect(within(row("review-pkg")).getByText("⎇ review")).toBeInTheDocument();
+    expect(within(row("wt-pkg")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeInTheDocument();
+    expect(within(row("review-pkg")).getByText("review", { selector: ".flat-project-row__branch-text" })).toBeInTheDocument();
 
     const toggle = screen.getByRole("button", { name: "app ☁ dev" });
     fireEvent.click(toggle);
@@ -613,7 +614,7 @@ describe("SessionHub worktrees", () => {
     fireEvent.click(toggle);
     rerender(hub(props, updated));
     expect(rowTitles()).toEqual(["main-src", "main-docs", "main-lib", "wt-pkg", "review-pkg"]);
-    expect(within(projectGroup()).getAllByText("⎇ main")).toHaveLength(3);
+    expect(within(projectGroup()).getAllByText("main", { selector: ".flat-project-row__branch-text" })).toHaveLength(3);
     fireEvent.click(menuItem(openSubmenu(openSessionWorktree("wt-pkg"), "打开于"), "在此目录新建会话"));
     expect(onNewSession).toHaveBeenCalledWith({ hostId: "host-1", directory: WT, fromWorktree: true });
     fireEvent.click(menuItem(openSessionWorktree("wt-pkg"), "删除工作树"));
@@ -624,7 +625,7 @@ describe("SessionHub worktrees", () => {
 
   it("merges checkout directories into one repo group when its host returns the overview", async () => {
     render(hub({ worktreeState: undefined }));
-    await screen.findByText(`⎇ ${BRANCH}`);
+    await screen.findByText(BRANCH, { selector: ".flat-project-row__branch-text" });
     expect(invoke).toHaveBeenCalledWith(worktreeChannels.overview, { hostId: "host-1", directories: [WT, REPO].sort(), shown: [] });
     expect(document.querySelectorAll(".flat-project-group")).toHaveLength(1);
     expect(rowTitles(projectGroup())).toEqual(["s-wt", "s-main"]);
@@ -709,7 +710,7 @@ describe("SessionHub worktrees", () => {
   it("confirms a delete with what would be lost, ends the sessions in it, and says when git kept the branch", async () => {
     const props = { worktreeState: undefined };
     const { rerender } = render(hub(props));
-    await screen.findByText(`⎇ ${BRANCH}`);
+    await screen.findByText(BRANCH, { selector: ".flat-project-row__branch-text" });
     fireEvent.click(menuItem(openSessionWorktree(), "删除工作树"));
     const dialog = await screen.findByRole("dialog", { name: "删除 worktree「moshi/1a2b3c4d」？" });
     rerender(hub({ ...props, sidebarVisible: false }));
@@ -807,7 +808,7 @@ describe("SessionHub worktrees", () => {
     const answer = { ...overview, repos: [{ path: REPO, worktrees: [overview.repos[0].worktrees[0]] }] };
     render(hub({ worktreeState: overviewState(answer) }, [session("s-main", REPO)]));
     expect(rowTitles(projectGroup())).toEqual(["s-main"]);
-    expect(within(row("s-main")).getByText("⎇ main")).toBeInTheDocument();
+    expect(within(row("s-main")).getByText("main", { selector: ".flat-project-row__branch-text" })).toBeInTheDocument();
   });
 
   it("offers repository settings and starts at the checkout when only its main subdirectory has sessions", () => {
@@ -1048,7 +1049,7 @@ describe("SessionHub worktrees", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     expect(stored.worktreeDetails?.[WT_KEY]).toEqual({ title: "支付重构", notes: "等待联调" });
     rerender(hub({ onHandToBot }));
-    expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeInTheDocument();
+    expect(within(row("s-wt")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeInTheDocument();
     fireEvent.click(menuItem(openSessionWorktree("s-wt", "支付重构"), "交给 Bot…"));
     expect(onHandToBot).toHaveBeenCalledWith({ label: "支付重构", sessions: [expect.objectContaining({ id: "s-wt" })] });
     fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除会话和工作树"));
@@ -1395,8 +1396,8 @@ describe("sidebar view settings", () => {
     stored.sidebarViewSettings = { groupBy: "status", hideMainCheckout: true };
     rerender(hub());
     expect(row("s-main").parentElement).toHaveTextContent("In review");
-    expect(row("s-main")).not.toHaveTextContent("⎇ main");
-    expect(row("s-wt")).toHaveTextContent(`⎇ ${BRANCH}`);
+    expect(within(row("s-main")).queryByText("main", { selector: ".flat-project-row__branch-text" })).toBeNull();
+    expect(within(row("s-wt")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeVisible();
     stored.sidebarViewSettings = { groupBy: "none" };
     rerender(hub());
     expect(rowTitles()).toEqual(["s-wt", "s-main"]);
@@ -1413,22 +1414,22 @@ describe("sidebar view settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "隐藏默认分支" }));
     rerender(hub(props));
     expect(stored.sidebarViewSettings).toEqual({ hideMainCheckout: true });
-    expect(within(row("Main chat")).queryByText("⎇ main")).toBeNull();
+    expect(within(row("Main chat")).queryByText("main", { selector: ".flat-project-row__branch-text" })).toBeNull();
     expect(row("s-main").querySelector(".flat-project-row__main")).toBeNull();
     expect(within(row("s-main")).getByLabelText("有未提交的改动")).toBeVisible();
-    expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeVisible();
+    expect(within(row("s-wt")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeVisible();
     expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
     const showWorktrees = screen.getByRole("switch", { name: "显示 Worktree" });
     expect(showWorktrees).toBeChecked();
     fireEvent.click(showWorktrees);
     rerender(hub(props));
     expect(stored.sidebarViewSettings).toEqual({ hideMainCheckout: true, hideWorktrees: true });
-    expect(within(row("s-wt")).queryByText(`⎇ ${BRANCH}`)).toBeNull();
+    expect(within(row("s-wt")).queryByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeNull();
     expect(within(row("s-main")).queryByLabelText("有未提交的改动")).toBeNull();
     expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
     fireEvent.click(showWorktrees);
     rerender(hub(props));
-    expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeVisible();
+    expect(within(row("s-wt")).getByText(BRANCH, { selector: ".flat-project-row__branch-text" })).toBeVisible();
     fireEvent.click(screen.getByRole("switch", { name: "隐藏休眠项" }));
     rerender(hub(props));
     expect(rowTitles(projectGroup())).toEqual(["Main chat", "s-main"]);

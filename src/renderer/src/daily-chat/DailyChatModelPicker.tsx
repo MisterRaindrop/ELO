@@ -92,9 +92,9 @@ function ProviderMark({ provider }: { provider: Provider }): React.JSX.Element {
   return (
     <span className="new-session__mark" data-provider={provider} aria-hidden="true">
       {provider === "openai" ? <OpenAIBrandIcon size={14} /> : provider === "deepseek" ? (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M3 12.5c1.5-2.8 5.2-3.8 8.9-1.6 2 1.2 4.5 1.5 6.3-.4V6.8c1.2 0 2.2.6 2.8 1.6 1-.1 2 .4 2.3 1.3-2.4.6-2.6 2.7-3.5 4.6-1.2 2.6-4 4.2-7.8 4.2-4.7 0-8.3-2.4-9-6Z" />
-          <path d="M7.3 13.3h.1m8.8 4.4c-1.6-1-2.3-2.3-2.3-3.3" />
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.86 11.87c1.35-2.52 4.68-3.42 8.02-1.44 1.8 1.08 4.05 1.35 5.66-.36V6.74c1.09 0 1.98.54 2.53 1.44.9-.09 1.8.36 2.07 1.17-2.16.54-2.35 2.43-3.15 4.14-1.08 2.34-3.6 3.78-7.02 3.78-4.23 0-7.48-2.16-8.11-5.4Z" />
+          <path d="M6.74 12.59h.1M14.75 16.55c-1.44-.9-2.07-2.07-2.07-2.97" />
         </svg>
       ) : <PlugIcon size={14} />}
     </span>

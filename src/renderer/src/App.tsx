@@ -10,6 +10,7 @@ import { cloudSessionCloseNote, sessionDeleteWarning } from "./session/SessionDe
 import { useFocusScope } from "./focus-scope";
 import { coreHostId } from "../../shared/execution-contracts";
 import { HoverTooltip } from "./components/HoverTooltip";
+import { alertAction, confirmAction } from "./components/ConfirmSheet";
 import { SecretRequestCard } from "./components/SecretRequestCard";
 import { CoreReconnectBanner } from "./terminal/CoreReconnectBanner";
 import { prepareReviewPaste, recordReviewPaste, refreshReviewReceipts } from "./workbench/review-delivery";
@@ -107,6 +108,46 @@ function RuntimeWorkspaceBoard(props: Omit<ComponentProps<typeof LazyWorkspaceBo
   const runtime = useRuntimeHosts(props.hosts, props.open);
   const { titlesById } = useSessionTitles(props.open);
   return <LazyWorkspaceBoard {...props} hosts={runtime.hosts} unreadCompletedSessionIds={runtime.unread} sessionTitlesById={titlesById} />;
+}
+
+const SIDEBAR_FLIP_DURATION_MS = 220;
+const SIDEBAR_FLIP_SELECTOR = ".chat-view__column, .chat-view__dock";
+const SIDEBAR_FLIP_CONTAINER_SELECTOR = ".workspace__content";
+const SIDEBAR_FLIP_PANE_SELECTOR = ".workspace, .daily-chat-workspace, .bot-workspace, .plugin-workspace, .tasks-page";
+
+interface SidebarFlipSnapshotEntry {
+  element: HTMLElement;
+  container: HTMLElement;
+  relCenter: number;
+  width: number;
+}
+
+interface SidebarFlipPlanEntry {
+  element: HTMLElement;
+  container: HTMLElement;
+  beforeRelCenter: number;
+  targetRelCenter: number;
+}
+
+function snapshotSidebarFlip(layout: HTMLElement | null): SidebarFlipSnapshotEntry[] {
+  if (!layout) return [];
+  const entries: SidebarFlipSnapshotEntry[] = [];
+  for (const element of layout.querySelectorAll<HTMLElement>(SIDEBAR_FLIP_SELECTOR)) {
+    if (element.closest("[hidden]") || element.getClientRects().length === 0) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const container = element.closest<HTMLElement>(SIDEBAR_FLIP_CONTAINER_SELECTOR)
+      ?? element.closest<HTMLElement>(SIDEBAR_FLIP_PANE_SELECTOR);
+    if (!container) continue;
+    const containerRect = container.getBoundingClientRect();
+    entries.push({
+      element,
+      container,
+      relCenter: (rect.left + rect.width / 2) - containerRect.left,
+      width: rect.width,
+    });
+  }
+  return entries;
 }
 
 function WorkspacePageFrame({ label, sidebarToggle, closeLabel, closeTestId, onClose, children }: {
@@ -838,6 +879,19 @@ const AppWorkspace = memo(function AppWorkspace({
   const restoreSidebarToggleFocus = useRef(false);
   const sidebarResizeCapture = useRef<{ element: HTMLDivElement; pointerId: number }>(null);
   const sidebarPendingWidth = useRef<number | null>(null);
+  const sidebarMotionSeqRef = useRef(0);
+  const sidebarFlipSnapshotRef = useRef<SidebarFlipSnapshotEntry[]>([]);
+  const pendingSidebarFlipRef = useRef<{ seq: number; entries: SidebarFlipPlanEntry[] } | null>(null);
+  const activeSidebarFlipRef = useRef<Map<HTMLElement, string>>(new Map());
+  const cleanupSidebarFlip = useCallback((): void => {
+    if (activeSidebarFlipRef.current.size === 0) return;
+    for (const [element, prevTransition] of activeSidebarFlipRef.current) {
+      if (prevTransition) element.style.transition = prevTransition;
+      else element.style.removeProperty("transition");
+      element.style.removeProperty("translate");
+    }
+    activeSidebarFlipRef.current.clear();
+  }, []);
   const applySidebarWidth = (width: number): void => {
     const layout = layoutRef.current;
     layout?.style.setProperty("--sidebar-panel-width", `${width}px`);
@@ -868,6 +922,7 @@ const AppWorkspace = memo(function AppWorkspace({
     } else if (focused === sidebarToggleRef.current) {
       restoreSidebarToggleFocus.current = true;
     }
+    sidebarFlipSnapshotRef.current = snapshotSidebarFlip(layoutRef.current);
     setSidebarOpen(!sidebarOpen);
     persistSidebarOpen(!sidebarOpen);
   }, [sidebarOpen, stopSidebarResize]);
@@ -1591,6 +1646,17 @@ const AppWorkspace = memo(function AppWorkspace({
     };
   }, []);
 
+  const lastWindowAppearanceRef = useRef<{
+    preference: DisplaySettings["appearance"];
+    colorScheme: "light" | "dark";
+    opaqueWindow: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.platform =
+      typeof navigator !== "undefined" && navigator.platform.startsWith("Mac") ? "mac" : "other";
+  }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = colorScheme;
     document.documentElement.style.colorScheme = colorScheme;
@@ -1602,12 +1668,35 @@ const AppWorkspace = memo(function AppWorkspace({
     } else {
       delete document.documentElement.dataset.editorTheme;
     }
+    const opaqueWindow = Boolean(displaySettings.performanceMode || displaySettings.reduceVisualEffects);
+    const prev = lastWindowAppearanceRef.current;
+    if (
+      prev &&
+      prev.preference === displaySettings.appearance &&
+      prev.colorScheme === colorScheme &&
+      prev.opaqueWindow === opaqueWindow
+    ) {
+      return;
+    }
+    lastWindowAppearanceRef.current = {
+      preference: displaySettings.appearance,
+      colorScheme,
+      opaqueWindow,
+    };
     void invoke(ipcChannels.windowAppearanceSet, {
       preference: displaySettings.appearance,
       colorScheme,
-      opaqueWindow: displaySettings.performanceMode,
+      opaqueWindow,
     }).catch(() => undefined);
-  }, [colorScheme, displaySettings.appearance, displaySettings.performanceMode, displaySettings.editorThemeDark, displaySettings.editorThemeLight, invoke]);
+  }, [
+    colorScheme,
+    displaySettings.appearance,
+    displaySettings.performanceMode,
+    displaySettings.reduceVisualEffects,
+    displaySettings.editorThemeDark,
+    displaySettings.editorThemeLight,
+    invoke,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -2663,7 +2752,13 @@ const AppWorkspace = memo(function AppWorkspace({
           ? `从 ELO 中移除项目「${project.name}」？这会结束该项目下的活跃会话，但不会删除磁盘上的任何文件。`
           : `Remove project "${project.name}" from ELO? Active sessions in this project will be stopped, but no files on disk will be deleted.`;
         const hasCloudSession = targetSessions.some((session) => sessionCapabilities(session).isCloud);
-        if (!window.confirm(hasCloudSession ? `${message}\n\n${cloudSessionCloseNote(language)}` : message)) return;
+        const confirmed = await confirmAction({
+          title: zh ? `移除项目「${project.name}」` : `Remove project "${project.name}"`,
+          message: hasCloudSession ? `${message}\n\n${cloudSessionCloseNote(language)}` : message,
+          confirmLabel: zh ? "移除" : "Remove",
+          danger: true,
+        });
+        if (!confirmed) return;
         await stopWorktreeResources(targetSessions, runningChats);
       }
       changeSidebarProjects(hideProject(sidebarProjectsRef.current, project.hostId, project.repo, worktreePaths));
@@ -2783,11 +2878,14 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const deleteHost = useCallback(
     async (host: HostRecord): Promise<void> => {
-      const confirmed = window.confirm(
-        language === "zh-CN"
+      const confirmed = await confirmAction({
+        title: language === "zh-CN" ? "删除主机" : "Delete host",
+        message: language === "zh-CN"
           ? "从 ELO 删除此主机？只删除配置、连接入口和已保存凭据，不会影响服务器或远端 tmux。"
           : "Delete this host from ELO? This only removes settings, connection shortcuts, and saved credentials. The server and remote tmux sessions are unaffected.",
-      );
+        confirmLabel: language === "zh-CN" ? "删除" : "Delete",
+        danger: true,
+      });
       if (!confirmed) return;
 
       const hostSessionIds = new Set(
@@ -3392,7 +3490,7 @@ const AppWorkspace = memo(function AppWorkspace({
         ? "关联的 Session 尚未连接。"
         : "The linked Session is not connected.");
     }
-    if (!takeoverGuard.confirmWrite(sessionId)) {
+    if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
       throw new Error(language === "zh-CN"
         ? "Bot 正在推进这个会话，已取消发送。"
         : "A Bot is driving this Session; sending was cancelled.");
@@ -3491,15 +3589,109 @@ const AppWorkspace = memo(function AppWorkspace({
   useLayoutEffect(() => {
     if (reduced) {
       sidebarShownBefore.current = sidebarShown;
+      sidebarMotionSeqRef.current += 1;
+      sidebarFlipSnapshotRef.current = [];
+      pendingSidebarFlipRef.current = null;
+      cleanupSidebarFlip();
       setSidebarMotion(undefined);
       return;
     }
     if (sidebarShownBefore.current === sidebarShown) return;
     sidebarShownBefore.current = sidebarShown;
-    setSidebarMotion(sidebarShown ? "showing" : "hiding");
-    const settled = window.setTimeout(() => setSidebarMotion(undefined), SIDEBAR_MOTION_MS);
-    return () => window.clearTimeout(settled);
-  }, [reduced, sidebarShown]);
+    const seq = ++sidebarMotionSeqRef.current;
+    const direction: "showing" | "hiding" = sidebarShown ? "showing" : "hiding";
+
+    // Clear any in-flight FLIP translate before reading the new resting layout.
+    cleanupSidebarFlip();
+    const beforeEntries = sidebarFlipSnapshotRef.current;
+    sidebarFlipSnapshotRef.current = [];
+    const planEntries: SidebarFlipPlanEntry[] = [];
+    for (const before of beforeEntries) {
+      const { element, container } = before;
+      if (!element.isConnected || !container.isConnected || element.closest("[hidden]")) continue;
+      const targetRect = element.getBoundingClientRect();
+      if (targetRect.width <= 0 || targetRect.height <= 0) continue;
+      // Skip FLIP when column width changes significantly (causes text re-wrap).
+      if (Math.abs(targetRect.width - before.width) > 4) continue;
+      const targetContainerRect = container.getBoundingClientRect();
+      planEntries.push({
+        element,
+        container,
+        beforeRelCenter: before.relCenter,
+        targetRelCenter: (targetRect.left + targetRect.width / 2) - targetContainerRect.left,
+      });
+    }
+    pendingSidebarFlipRef.current = planEntries.length > 0 ? { seq, entries: planEntries } : null;
+
+    setSidebarMotion(direction);
+    const finish = (): void => {
+      if (sidebarMotionSeqRef.current !== seq) return;
+      setSidebarMotion(undefined);
+    };
+    const settled = window.setTimeout(finish, SIDEBAR_MOTION_MS);
+    const shell = sidebarShellRef.current;
+    const startedAt = performance.now();
+    let seenStart = false;
+    const onTransitionStart = (event: TransitionEvent): void => {
+      if (event.target === shell && event.propertyName === "transform" && sidebarMotionSeqRef.current === seq) {
+        seenStart = true;
+      }
+    };
+    const onTransitionEnd = (event: TransitionEvent): void => {
+      if (event.target === shell && event.propertyName === "transform" && sidebarMotionSeqRef.current === seq) {
+        if (!seenStart && event.elapsedTime > 0 && performance.now() - startedAt < 50) return;
+        finish();
+      }
+    };
+    shell?.addEventListener("transitionstart", onTransitionStart);
+    shell?.addEventListener("transitionend", onTransitionEnd);
+    return () => {
+      window.clearTimeout(settled);
+      shell?.removeEventListener("transitionstart", onTransitionStart);
+      shell?.removeEventListener("transitionend", onTransitionEnd);
+    };
+  }, [cleanupSidebarFlip, reduced, sidebarShown]);
+
+  useLayoutEffect(() => {
+    if (!sidebarMotion) {
+      pendingSidebarFlipRef.current = null;
+      cleanupSidebarFlip();
+      return;
+    }
+    const plan = pendingSidebarFlipRef.current;
+    pendingSidebarFlipRef.current = null;
+    if (!plan || plan.seq !== sidebarMotionSeqRef.current) return;
+
+    const started: Array<{ element: HTMLElement; toX: number }> = [];
+    for (const entry of plan.entries) {
+      const { element, container, beforeRelCenter, targetRelCenter } = entry;
+      if (!element.isConnected || !container.isConnected) continue;
+      const animRect = element.getBoundingClientRect();
+      if (animRect.width <= 0) continue;
+      const animContainerRect = container.getBoundingClientRect();
+      const animLayoutRelCenter = (animRect.left + animRect.width / 2) - animContainerRect.left;
+      const fromX = beforeRelCenter - animLayoutRelCenter;
+      const toX = targetRelCenter - animLayoutRelCenter;
+      if (Math.abs(toX - fromX) < 0.5 && Math.abs(toX) < 0.5) continue;
+      if (!activeSidebarFlipRef.current.has(element)) {
+        activeSidebarFlipRef.current.set(element, element.style.transition);
+      }
+      element.style.transition = "none";
+      element.style.translate = `${fromX}px 0`;
+      started.push({ element, toX });
+    }
+    if (started.length === 0) return;
+    void layoutRef.current?.offsetWidth;
+    for (const { element, toX } of started) {
+      element.style.transition = `translate ${SIDEBAR_FLIP_DURATION_MS}ms var(--ease-out)`;
+      element.style.translate = `${toX}px 0`;
+    }
+  }, [cleanupSidebarFlip, sidebarMotion]);
+
+  useEffect(() => () => {
+    pendingSidebarFlipRef.current = null;
+    cleanupSidebarFlip();
+  }, [cleanupSidebarFlip]);
 
   // A page in the main area instead of the terminals: 对话搜索 or a plugin panel.
   const pageShown = searchPage.open || Boolean(activePluginEntry);
@@ -3578,7 +3770,7 @@ const AppWorkspace = memo(function AppWorkspace({
     if (!connectionId) {
       throw new Error(zh ? "关联的 Session 尚未连接。" : "The linked Session is not connected.");
     }
-    if (!takeoverGuard.confirmWrite(sessionId)) {
+    if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
       throw new Error(zh ? "Bot 正在推进这个会话，已取消发送。" : "A Bot is driving this Session; sending was cancelled.");
     }
     let finalPrompt = payload.prompt;
@@ -3985,7 +4177,7 @@ const AppWorkspace = memo(function AppWorkspace({
       aria-controls="hub-sidebar"
       onClick={toggleSidebar}
     >
-      <PanelLeftIcon size={17} />
+      <PanelLeftIcon size={16} open={false} />
     </button>
   ) : undefined;
   const alternateHeaderControls = sidebarToggle;
@@ -4215,11 +4407,12 @@ const AppWorkspace = memo(function AppWorkspace({
       if (fallbackStartup) {
         void invoke(ipcChannels.clipboardWriteText, { text: fallbackStartup }).catch(() => undefined);
       }
-      window.alert(
-        language === "zh-CN"
+      void alertAction({
+        title: language === "zh-CN" ? "未找到可用主机" : "No host found",
+        message: language === "zh-CN"
           ? `未找到可用的本机/目标主机连接（请先在左侧添加 localhost 主机）。${fallbackStartup ? `\n\n已将启动命令复制到剪贴板：\n${fallbackStartup}` : ""}`
           : `No matching host found (add a localhost host first).${fallbackStartup ? `\n\nStartup command copied to clipboard:\n${fallbackStartup}` : ""}`,
-      );
+      });
     }
   }, [displayHosts, invoke, language, openHostShell]);
 
@@ -4270,12 +4463,18 @@ const AppWorkspace = memo(function AppWorkspace({
     }
   };
 
-  const workspaceStyle = useMemo((): CSSProperties => ({
-    ...(hasSkin ? skinVariables(activeSkin, skinController.library.settings, colorScheme === "light") : {}),
-    "--rail-width": `${RAIL_WIDTH}px`,
-    "--sidebar-panel-width": `${renderedPanelWidth}px`,
-    "--sidebar-width": `${RAIL_WIDTH + renderedPanelWidth}px`,
-  } as CSSProperties), [activeSkin, colorScheme, hasSkin, renderedPanelWidth, skinController.library.settings]);
+  const workspaceStyle = useMemo((): CSSProperties => {
+    const zoomFactor = displaySettings.uiZoomPercent / 100;
+    return {
+      ...(hasSkin ? skinVariables(activeSkin, skinController.library.settings, colorScheme === "light") : {}),
+      "--rail-width": `${RAIL_WIDTH}px`,
+      "--sidebar-panel-width": `${renderedPanelWidth}px`,
+      "--sidebar-width": `${RAIL_WIDTH + renderedPanelWidth}px`,
+      ...(displaySettings.uiZoomPercent !== 100 && zoomFactor > 0
+        ? { "--traffic-light-inset": `${Math.max(84, Math.ceil((66 + 10) / zoomFactor + 12))}px` }
+        : {}),
+    } as CSSProperties;
+  }, [activeSkin, colorScheme, displaySettings.uiZoomPercent, hasSkin, renderedPanelWidth, skinController.library.settings]);
 
   // An empty host list before the first snapshot must not invalidate a saved draft's target.
   const awaitingDraftHost = loading && !displayHosts.length && newSessionDraft.getSnapshot().hostId;
@@ -4372,9 +4571,6 @@ const AppWorkspace = memo(function AppWorkspace({
         ref={sidebarShellRef}
         id="hub-sidebar"
         className="hub-sidebar-shell"
-        onTransitionEnd={(event) => {
-          if (event.target === event.currentTarget && event.propertyName === "transform") setSidebarMotion(undefined);
-        }}
         aria-hidden={!sidebarShown}
         inert={!sidebarShown}
       >
@@ -4695,7 +4891,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     ? "关联的 Session 尚未连接。"
                     : "The linked Session is not connected.");
                 }
-                if (!takeoverGuard.confirmWrite(sessionId)) {
+                if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
                   throw new Error(language === "zh-CN"
                     ? "Bot 正在推进这个会话，已取消发送。"
                     : "A Bot is driving this Session; sending was cancelled.");

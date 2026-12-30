@@ -251,6 +251,9 @@ export function FloatingChatWindow({
   const [selection, setSelection] = useState(defaults);
   const [thread, setThread] = useState(freshThread);
   const [snapshot, setSnapshot] = useState<ChatSnapshot>();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasShownRef = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const stopAfterSend = useRef(new Set<string>());
   const bindingOverride = useRef<DailyChatTargetBinding>(undefined);
@@ -284,6 +287,35 @@ export function FloatingChatWindow({
     }));
   }, [prefillRequest]);
   const shown = visible && Boolean(bounds);
+  useLayoutEffect(() => {
+    if (shown && !wasShownRef.current) {
+      wasShownRef.current = true;
+      const active = document.activeElement;
+      previousFocusRef.current = active instanceof HTMLElement && !dialogRef.current?.contains(active)
+        ? active
+        : null;
+    } else if (!shown && wasShownRef.current) {
+      wasShownRef.current = false;
+      const target = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (!suppressed && target?.isConnected) {
+        const active = document.activeElement;
+        if (!active || active === document.body) {
+          target.focus({ preventScroll: true });
+        }
+      }
+    }
+  }, [shown, suppressed]);
+  useLayoutEffect(() => () => {
+    const target = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (wasShownRef.current && target?.isConnected) {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, []);
   useLayoutEffect(() => {
     if (!shown) return;
     const el = input.current;
@@ -365,7 +397,7 @@ export function FloatingChatWindow({
   const status = thread.stopping ? t.stopping : thread.sending ? t.sending
     : snapshot?.prompt ? t.reply : snapshot?.status === "waiting" ? t.waiting : t.working;
   return createPortal(
-    <div className={className} role="dialog" aria-modal="false" aria-label="Chat" style={bounds}
+    <div ref={dialogRef} className={className} role="dialog" aria-modal="false" aria-label="Chat" data-no-swipe-navigation="" style={bounds}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
         event.preventDefault();

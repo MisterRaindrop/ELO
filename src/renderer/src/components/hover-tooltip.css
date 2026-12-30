@@ -1,17 +1,19 @@
 .hover-tooltip {
   position: fixed;
-  z-index: 2147483647;
+  z-index: var(--z-tooltip, 200);
   pointer-events: none;
   box-sizing: border-box;
   max-width: min(260px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: hidden;
-  padding: 5px 8px;
-  border: 1px solid var(--mac-separator-strong);
-  border-radius: var(--mac-radius-xs);
-  background: var(--mac-elevated);
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--mac-menu);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   color: var(--mac-text);
-  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 0 0 1px var(--mac-separator-strong), 0 6px 18px -4px rgb(0 0 0 / 0.28);
   font: 11px/1.45 var(--mac-font);
   white-space: pre-line;
   overflow-wrap: anywhere;
@@ -19,9 +21,15 @@
 }
 
 .hub-layout[data-skin] .hover-tooltip {
-  background: var(--skin-card);
+  background: var(--elo-menu, var(--skin-card));
   color: var(--skin-text);
-  border-color: var(--skin-border);
+  box-shadow: 0 0 0 1px var(--skin-border), 0 6px 18px -4px rgb(0 0 0 / 0.28);
+}
+
+@media (forced-colors: active) {
+  .hover-tooltip {
+    border: 1px solid CanvasText;
+  }
 }
 
 @keyframes hover-tooltip-in {

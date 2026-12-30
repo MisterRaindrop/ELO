@@ -420,18 +420,35 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
   return rows;
 }
 
-/** Cache only settled history. A streaming assistant always closes the previous segment. */
+/** Artifact placement can put the streaming message in history instead of the projected tail. */
+export function findActiveStreamingAssistantId(events: readonly ChatEvent[], working: boolean): string | undefined {
+  const last = events.at(-1);
+  return working && last?.kind === "assistant" && last.text.trim() ? last.id : undefined;
+}
+
+/** Cache only settled history. Renderable assistant text closes the previous segment. */
 export function projectChatRows(events: readonly ChatEvent[], options: ProjectionOptions = {}): { history: readonly ChatRow[]; tail?: Exclude<ChatRow, ArtifactChatRow> } {
   const last = events.at(-1);
   const { status, activeTurn } = options;
-  if (!last || (last.kind === "user" && last.text.trim())) {
-    const active = status === "working" || status === "waiting";
-    if (active && (last ? !activeTurn?.userEventId || activeTurn.userEventId === last.id : status === "working" && activeTurn)) {
+  if (status === "working" || status === "waiting") {
+    // Empty initial deltas must leave the user placeholder or live process in place.
+    let index = events.length - 1;
+    let preceding = last;
+    while (preceding?.kind === "assistant" && !preceding.text.trim()) preceding = events[--index];
+    let placeholderId: string | undefined;
+    if (!preceding && status === "working") {
+      placeholderId = activeTurn?.id;
+    } else if (preceding?.kind === "user" && preceding.text.trim()
+      && (!activeTurn?.userEventId || activeTurn.userEventId === preceding.id)) {
+      placeholderId = preceding.id;
+    }
+    if (placeholderId !== undefined) {
       return {
         history: pairedRows(events, {}),
-        tail: projectTurnProcess(`process:${last?.id ?? activeTurn!.id}`, [], options),
+        tail: projectTurnProcess(`process:${placeholderId}`, [], options),
       };
     }
+    if (preceding !== last) return { history: pairedRows(events, options) };
   }
   // An artifact-bearing tail may replace a card anywhere in settled history.
   if (last?.kind === "assistant" && last.artifacts?.length) {

@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
 import { URL as FileURL } from "node:url";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   DailyChatCreateAndSendResponse, DailyChatModelOption, DailyChatModelsResponse, DailyChatPromotedTarget,
@@ -10,7 +11,7 @@ import type {
 } from "../../../shared/daily-chat";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import { HoverTooltip } from "../components/HoverTooltip";
-import { DailyChatWorkspace } from "./DailyChatWorkspace";
+import { DailyChatWorkspace, resetDailyChatHandoffForTests } from "./DailyChatWorkspace";
 import { useDailyChats, type DailyChatClient } from "./use-daily-chats";
 
 beforeEach(() => {
@@ -21,7 +22,13 @@ beforeEach(() => {
     removeItem: (key: string) => stored.delete(key),
   });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  cleanup();
+  resetDailyChatHandoffForTests();
+  delete document.documentElement.dataset.reduceEffects;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 const native: DailyChatModelOption = {
   id: "codex-account", label: "GPT", model: "gpt", providerLabel: "Codex / GPT", providerLabelEn: "Codex / GPT", status: "ready",
@@ -836,12 +843,58 @@ describe("DailyChatWorkspace", () => {
     fireEvent.pointerDown(screen.getByRole("textbox"));
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     fireEvent.click(more);
+    (transcript as HTMLElement).dataset.eloAutoPin = "true";
+    fireEvent.scroll(transcript);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    delete (transcript as HTMLElement).dataset.eloAutoPin;
     fireEvent.scroll(transcript);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     fireEvent.click(more);
     fireEvent(window, new Event("resize"));
     expect(more).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("opens ImageLightbox on draft image click with keyboard navigation and focus restoration, and accepts dropped images", async () => {
+    mockPreviewUrls();
+    const client = mockClient();
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId="drop-lightbox" onDraftSent={() => {}} onOpenSettings={() => {}} />;
+    }
+    const { container } = render(<View />);
+    await screen.findByRole("button", { name: /Choose model · GPT/u });
+    const composer = container.querySelector<HTMLFormElement>(".daily-chat-draft__composer")!;
+    const first = new File(["a"], "alpha.png", { type: "image/png" });
+    const second = new File(["b"], "beta.png", { type: "image/png" });
+
+    const transfer = {
+      types: ["Files"],
+      items: [{ kind: "file", type: "image/png" }],
+      files: [first, second],
+      dropEffect: "none",
+    };
+    fireEvent.dragEnter(composer, { dataTransfer: transfer });
+    expect(composer).toHaveAttribute("data-drop", "true");
+    fireEvent.drop(composer, { dataTransfer: transfer });
+    expect(composer).not.toHaveAttribute("data-drop");
+
+    const previewAlpha = screen.getByRole("button", { name: "Preview image · alpha.png" });
+    previewAlpha.focus();
+    fireEvent.click(previewAlpha);
+    const dialog = screen.getByRole("dialog", { name: "Image preview" });
+    expect(within(dialog).getByText("alpha.png")).toBeInTheDocument();
+    expect(within(dialog).getByText("1 / 2")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(within(dialog).getByText("beta.png")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Home" });
+    expect(within(dialog).getByText("alpha.png")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "End" });
+    expect(within(dialog).getByText("beta.png")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Image preview" })).not.toBeInTheDocument();
+    expect(previewAlpha).toHaveFocus();
   });
 
   it("switches an existing conversation to full access without reloading its transcript", async () => {
@@ -978,5 +1031,143 @@ describe("DailyChatWorkspace", () => {
   it("clears the inner keyboard focus ring in both composers and keeps the outer focus border", () => {
     expect(styles).toMatch(/\.daily-chat \.chat-composer textarea:focus-visible,\s*\.daily-chat \.daily-chat-draft__composer > textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/u);
     expect(styles).toMatch(/\.daily-chat \.chat-composer:focus-within,\s*\.daily-chat \.new-session__composer:focus-within\s*\{\s*border-color:[^;}]+;/u);
+  });
+
+  it("glides the composer from draft to conversation, masks empty flash, and cleans up on timeout, error, and unmount", async () => {
+    expect(styles).toMatch(/\.daily-chat\[data-handoff-pending="true"\] \.chat-view__empty\s*\{\s*opacity:\s*0;\s*\}/u);
+    const cancel = vi.fn();
+    const animate = vi.fn().mockReturnValue({ cancel });
+    const originalAnimate = HTMLElement.prototype.animate;
+    Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: animate });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("daily-chat-draft__composer")) return new DOMRect(0, 220, 640, 120);
+      if (this.classList.contains("chat-composer")) return new DOMRect(0, 520, 640, 100);
+      return new DOMRect(0, 0, 0, 0);
+    });
+
+    try {
+      const client = mockClient();
+      client.snapshot.mockImplementation(() => new Promise(() => {}));
+
+      function HandoffHarness() {
+        const dailyChats = useDailyChats(client);
+        const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
+        return activeChat ? (
+          <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={activeChat} onOpenSettings={() => {}} />
+        ) : (
+          <DailyChatWorkspace
+            dailyChats={dailyChats}
+            language="zh-CN"
+            draftId="handoff-draft"
+            onDraftSent={(_, result) => setActiveChat(result.chat)}
+            onOpenSettings={() => {}}
+          />
+        );
+      }
+
+      const { container, unmount } = render(<HandoffHarness />);
+      await screen.findByRole("button", { name: /选择模型 · GPT/u });
+      fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "开启新对话" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+      await screen.findByRole("heading", { name: "已有对话" });
+      const section = container.querySelector<HTMLElement>("section.daily-chat")!;
+      expect(section).toHaveAttribute("data-handoff-pending", "true");
+      expect(animate).toHaveBeenCalledTimes(1);
+      expect(animate).toHaveBeenCalledWith(
+        [{ transform: "translateY(-280px)" }, { transform: "translateY(0)" }],
+        { duration: 190, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+      );
+
+      await waitFor(() => expect(section).not.toHaveAttribute("data-handoff-pending"), { timeout: 600 });
+      unmount();
+      expect(cancel).toHaveBeenCalledOnce();
+
+      // Immediately cancels data-handoff-pending when snapshot errors out.
+      let rejectSnapshot!: (reason: Error) => void;
+      const errClient = mockClient();
+      errClient.snapshot.mockImplementationOnce(() => new Promise((_, reject) => { rejectSnapshot = reject; }));
+      function ErrorHarness() {
+        const dailyChats = useDailyChats(errClient);
+        const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
+        return activeChat ? (
+          <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={activeChat} onOpenSettings={() => {}} />
+        ) : (
+          <DailyChatWorkspace
+            dailyChats={dailyChats}
+            language="zh-CN"
+            draftId="handoff-err"
+            onDraftSent={(_, result) => setActiveChat(result.chat)}
+            onOpenSettings={() => {}}
+          />
+        );
+      }
+      const errView = render(<ErrorHarness />);
+      await screen.findByRole("button", { name: /选择模型 · GPT/u });
+      fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "触发错误" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      await screen.findByRole("heading", { name: "已有对话" });
+      const errSection = errView.container.querySelector<HTMLElement>("section.daily-chat")!;
+      expect(errSection).toHaveAttribute("data-handoff-pending", "true");
+      await act(async () => { rejectSnapshot(new Error("快照失败")); });
+      expect(errSection).not.toHaveAttribute("data-handoff-pending");
+      expect(screen.getByText("快照失败")).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: originalAnimate });
+    }
+  });
+
+  it.each(["matchMedia", "reduceEffects"] as const)("skips the first-send handoff animation when reduced motion is enabled via %s", async (mode) => {
+    const animate = vi.fn().mockReturnValue({ cancel: vi.fn() });
+    const originalAnimate = HTMLElement.prototype.animate;
+    Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: animate });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("daily-chat-draft__composer")) return new DOMRect(0, 220, 640, 120);
+      if (this.classList.contains("chat-composer")) return new DOMRect(0, 520, 640, 100);
+      return new DOMRect(0, 0, 0, 0);
+    });
+
+    if (mode === "matchMedia") {
+      vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({
+        matches: true,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }));
+    } else {
+      document.documentElement.dataset.reduceEffects = "true";
+    }
+
+    try {
+      const client = mockClient();
+      client.snapshot.mockImplementation(() => new Promise(() => {}));
+
+      function HandoffHarness() {
+        const dailyChats = useDailyChats(client);
+        const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
+        return activeChat ? (
+          <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={activeChat} onOpenSettings={() => {}} />
+        ) : (
+          <DailyChatWorkspace
+            dailyChats={dailyChats}
+            language="zh-CN"
+            draftId={`reduced-${mode}`}
+            onDraftSent={(_, result) => setActiveChat(result.chat)}
+            onOpenSettings={() => {}}
+          />
+        );
+      }
+
+      const { container } = render(<HandoffHarness />);
+      await screen.findByRole("button", { name: /选择模型 · GPT/u });
+      fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "无动画发送" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+      await screen.findByRole("heading", { name: "已有对话" });
+      const section = container.querySelector<HTMLElement>("section.daily-chat")!;
+      expect(animate).not.toHaveBeenCalled();
+      expect(section).not.toHaveAttribute("data-handoff-pending");
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: originalAnimate });
+    }
   });
 });

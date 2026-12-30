@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,12 +25,20 @@ const electron = vi.hoisted(() => {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const listeners = new Map<string, (...args: unknown[]) => unknown>();
   const windows: Array<{ setBackgroundColor: ReturnType<typeof vi.fn> }> = [];
+  const themeUpdates = new Set<() => void>();
   return {
     handlers,
     getPath: vi.fn(),
     listeners,
     windows,
-    nativeTheme: { themeSource: "system" },
+    themeUpdates,
+    nativeTheme: {
+      themeSource: "system",
+      prefersReducedTransparency: false,
+      shouldUseDarkColors: false,
+      on: (event: string, callback: () => void) => { if (event === "updated") themeUpdates.add(callback); },
+      removeListener: (event: string, callback: () => void) => { if (event === "updated") themeUpdates.delete(callback); },
+    },
     clipboard: { writeText: vi.fn(), read: vi.fn() },
     dialog: { showSaveDialog: vi.fn(), showOpenDialog: vi.fn() },
     nativeImage: { createFromDataURL: vi.fn(() => ({ empty: false })) },
@@ -80,6 +88,9 @@ beforeEach(() => {
   electron.listeners.clear();
   electron.windows.length = 0;
   electron.nativeTheme.themeSource = "system";
+  electron.nativeTheme.prefersReducedTransparency = false;
+  electron.nativeTheme.shouldUseDarkColors = false;
+  electron.themeUpdates.clear();
   electron.dialog.showSaveDialog.mockReset();
   electron.dialog.showOpenDialog.mockReset();
   vi.clearAllMocks();
@@ -1662,13 +1673,13 @@ describe("IPC handlers", () => {
     try {
       expect(initialWindowMaterial(dir, false, "darwin").vibrancy).toBe("sidebar");
       await apply(true, "dark");
-      expect(main.setBackgroundColor).toHaveBeenLastCalledWith("#141416");
+      expect(main.setBackgroundColor).toHaveBeenLastCalledWith("#111114");
       if (process.platform === "darwin") expect(main.setVibrancy).toHaveBeenLastCalledWith(null);
-      expect(initialWindowMaterial(dir, false, "darwin")).toEqual({ backgroundColor: "#141416" });
+      expect(initialWindowMaterial(dir, false, "darwin")).toEqual({ backgroundColor: "#111114" });
       await apply(true, "light");
       expect(initialWindowMaterial(dir, true, "darwin")).toEqual({ backgroundColor: "#f5f5f7" });
       await electron.handlers.get(ipcChannels.windowAppearanceSet)?.({}, { preference: "system", colorScheme: "light", opaqueWindow: true });
-      expect(initialWindowMaterial(dir, true, "darwin")).toEqual({ backgroundColor: "#141416" });
+      expect(initialWindowMaterial(dir, true, "darwin")).toEqual({ backgroundColor: "#111114" });
       expect(initialWindowMaterial(dir, false, "win32")).toEqual({ backgroundColor: "#f5f5f7" });
       await apply(false, "light");
       expect(initialWindowMaterial(dir, true, "win32")).toEqual({});
@@ -1681,6 +1692,88 @@ describe("IPC handlers", () => {
       dispose();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("deduplicates native appearance and writes while applying genuine changes to each new window", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-window-"));
+    const path = join(dir, "performance-window.json");
+    electron.getPath.mockReturnValue(dir);
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
+    const makeWindow = () => ({ isDestroyed: () => false, setBackgroundColor: vi.fn(), setVibrancy: vi.fn() });
+    let main = makeWindow();
+    const dispose = registerIpcHandlers({ ...dependencies(), getMainWindow: () => main as unknown as Electron.BrowserWindow });
+    const apply = (extra: object = {}) => electron.handlers.get(ipcChannels.windowAppearanceSet)!({}, {
+      preference: "dark", colorScheme: "dark", opaqueWindow: true, ...extra,
+    });
+    try {
+      await Promise.all([apply(), apply()]);
+      await utimes(path, 1, 1);
+      await apply({ editorTheme: "different" });
+      expect((await stat(path)).mtimeMs).toBe(1000);
+      expect(main.setVibrancy).toHaveBeenCalledExactlyOnceWith(null);
+      expect(main.setBackgroundColor).toHaveBeenCalledExactlyOnceWith("#111114");
+      main = makeWindow();
+      await apply();
+      expect(main.setVibrancy).toHaveBeenCalledExactlyOnceWith(null);
+      expect(main.setBackgroundColor).toHaveBeenCalledExactlyOnceWith("#111114");
+      expect((await stat(path)).mtimeMs).toBe(1000);
+      await apply({ preference: "light", colorScheme: "light" });
+      expect(main.setBackgroundColor).toHaveBeenLastCalledWith("#f5f5f7");
+      expect(main.setVibrancy).toHaveBeenCalledTimes(1);
+      await apply({ preference: "system", colorScheme: "light" });
+      expect(electron.nativeTheme.themeSource).toBe("system");
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ preference: "system", colorScheme: "light", opaqueWindow: true });
+      await apply({ opaqueWindow: false });
+      expect(main.setVibrancy).toHaveBeenLastCalledWith("sidebar");
+      expect(main.setBackgroundColor).toHaveBeenLastCalledWith("#00000000");
+    } finally {
+      dispose();
+      vi.unstubAllGlobals();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves live macOS transparency and system color changes and removes the listener on disposal", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-window-"));
+    electron.getPath.mockReturnValue(dir);
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
+    const main = { isDestroyed: () => false, setBackgroundColor: vi.fn(), setVibrancy: vi.fn() };
+    const dispose = registerIpcHandlers({ ...dependencies(), getMainWindow: () => main as unknown as Electron.BrowserWindow });
+    const update = () => Promise.all([...electron.themeUpdates].map(listener => listener()));
+    const apply = (opaqueWindow: boolean) => electron.handlers.get(ipcChannels.windowAppearanceSet)!({}, {
+      preference: "system", colorScheme: "light", opaqueWindow,
+    });
+    try {
+      electron.nativeTheme.prefersReducedTransparency = true;
+      expect(initialWindowMaterial(dir, true, "darwin")).toEqual({ backgroundColor: "#111114" });
+      await apply(false);
+      expect(electron.themeUpdates.size).toBe(1);
+      expect(main.setVibrancy).toHaveBeenCalledExactlyOnceWith(null);
+      expect(main.setBackgroundColor).toHaveBeenCalledExactlyOnceWith("#f5f5f7");
+      electron.nativeTheme.shouldUseDarkColors = true;
+      await update();
+      await update();
+      await apply(false);
+      expect(main.setVibrancy).toHaveBeenCalledTimes(1);
+      expect(main.setBackgroundColor).toHaveBeenCalledTimes(2);
+      expect(main.setBackgroundColor).toHaveBeenLastCalledWith("#111114");
+      electron.nativeTheme.prefersReducedTransparency = false;
+      await update();
+      expect(main.setVibrancy).toHaveBeenLastCalledWith("sidebar");
+      expect(initialWindowMaterial(dir, true, "darwin").vibrancy).toBe("sidebar");
+      await apply(true);
+      electron.nativeTheme.prefersReducedTransparency = true;
+      await update();
+      electron.nativeTheme.prefersReducedTransparency = false;
+      await update();
+      expect(main.setVibrancy).toHaveBeenCalledTimes(3);
+      expect(main.setVibrancy).toHaveBeenLastCalledWith(null);
+    } finally {
+      dispose();
+      vi.unstubAllGlobals();
+      await rm(dir, { recursive: true, force: true });
+    }
+    expect(electron.themeUpdates.size).toBe(0);
   });
 
   it("loads and saves workbench state only for an existing matching Host", async () => {
@@ -2823,6 +2916,26 @@ describe("additional IPC flows", () => {
     for (const [input, expected] of [[74, 75], [150.9, 150], [112.6, 113], [Infinity, 100]]) {
       expect(invoke(appearanceChannels.uiZoomSet, { zoomPercent: input }, { sender })).toEqual({ zoomPercent: expected });
       expect(sender.setZoomFactor).toHaveBeenLastCalledWith(expected! / 100);
+    }
+  });
+
+  it.each(["darwin", "linux"])("aligns only the macOS main window buttons on zoom restore and changes (%s)", (platform) => {
+    const sender = { setZoomFactor: vi.fn() };
+    const main = { webContents: sender, isDestroyed: () => false, setWindowButtonPosition: vi.fn() };
+    register({ ...dependencies(), getMainWindow: () => main as unknown as Electron.BrowserWindow });
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    try {
+      for (const [zoomPercent, factor, y] of [[125, 1.25, 23], [100, 1, 17], [60, 0.75, 11], [170, 1.5, 24]]) {
+        invoke(appearanceChannels.uiZoomSet, { zoomPercent }, { sender });
+        expect(sender.setZoomFactor).toHaveBeenLastCalledWith(factor);
+        if (platform === "darwin") expect(main.setWindowButtonPosition).toHaveBeenLastCalledWith({ x: 14, y });
+        else expect(main.setWindowButtonPosition).not.toHaveBeenCalled();
+      }
+      main.setWindowButtonPosition.mockClear();
+      invoke(appearanceChannels.uiZoomSet, { zoomPercent: 110 }, { sender: { setZoomFactor: vi.fn() } });
+      expect(main.setWindowButtonPosition).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

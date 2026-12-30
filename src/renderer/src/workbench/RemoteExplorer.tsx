@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { confirmAction } from "../components/ConfirmSheet";
 import {
   BackSymbol,
   ChevronSymbol,
@@ -396,19 +397,26 @@ export function RemoteExplorer({
                 const message = entry.kind === "directory" && !entry.symbolicLink
                   ? t.confirmDeleteFolder(entry.name)
                   : t.confirmDeleteFile(entry.name);
-                if (!window.confirm(message)) return;
-                setTransferMessage({ text: `${t.deleting}: ${entry.name}` });
-                void onDeleteEntry(entry).then(() => {
-                  setSelectedEntry((current) => current?.path === entry.path ? undefined : current);
-                  setChildListings((current) => Object.fromEntries(
-                    Object.entries(current).map(([directory, listing]) => [directory, {
-                      ...listing,
-                      entries: listing.entries.filter((candidate) => candidate.path !== entry.path),
-                    }]),
-                  ));
-                  setTransferMessage({ text: `${t.deleteComplete}: ${entry.name}` });
-                }).catch((reason: unknown) => {
-                  setTransferMessage({ error: true, text: errorText(reason) });
+                void confirmAction({
+                  title: t.delete,
+                  message,
+                  confirmLabel: t.delete,
+                  danger: true,
+                }).then((confirmed) => {
+                  if (!confirmed) return;
+                  setTransferMessage({ text: `${t.deleting}: ${entry.name}` });
+                  void onDeleteEntry(entry).then(() => {
+                    setSelectedEntry((current) => current?.path === entry.path ? undefined : current);
+                    setChildListings((current) => Object.fromEntries(
+                      Object.entries(current).map(([directory, listing]) => [directory, {
+                        ...listing,
+                        entries: listing.entries.filter((candidate) => candidate.path !== entry.path),
+                      }]),
+                    ));
+                    setTransferMessage({ text: `${t.deleteComplete}: ${entry.name}` });
+                  }).catch((reason: unknown) => {
+                    setTransferMessage({ error: true, text: errorText(reason) });
+                  });
                 });
               }}
             >

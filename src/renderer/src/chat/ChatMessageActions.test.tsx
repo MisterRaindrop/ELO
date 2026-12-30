@@ -231,4 +231,51 @@ describe("ChatMessageActions", () => {
       delete (window as unknown as { moshi?: unknown }).moshi;
     }
   });
+
+  it("renders upgraded I18/I19/I20 icons and swaps only the copy SVG glyph without disturbing toolbar layout (C09)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const assistantEvent: ChatEvent = {
+      id: "a-icons",
+      kind: "assistant",
+      text: "Hello",
+      at: new Date(Date.now() - 60_000).toISOString(),
+    };
+    const { container, rerender } = render(
+      <ChatMessageActions event={assistantEvent} language="en" onForkFromHere={vi.fn()} />,
+    );
+
+    const toolbar = screen.getByRole("toolbar", { name: "Reply actions" });
+    const initialChildren = Array.from(toolbar.children);
+    expect(initialChildren).toHaveLength(3); // copy button, fork button, timestamp
+    const copyButton = screen.getByRole("button", { name: "Copy reply" });
+    const copySvg = copyButton.querySelector("svg")!;
+    expect(copySvg).toHaveAttribute("width", "14");
+    expect(copySvg).toHaveAttribute("height", "14");
+    expect(copySvg).toHaveAttribute("stroke-width", "1.34");
+    expect(copySvg.querySelector("rect")).toHaveAttribute("rx", "2");
+
+    const forkSvg = screen.getByRole("button", { name: "Fork side chat" }).querySelector("svg")!;
+    expect(forkSvg).toHaveAttribute("stroke-width", "1.34");
+    expect(forkSvg.querySelector("path")).toHaveAttribute(
+      "d",
+      "M10.6 13.45V3M8.25 5.4 10.6 3l2.35 2.4M10.6 10.9H8.5Q4.4 10.9 4.4 6.8V5.6M2.4 7.6 4.4 5.6l2 2",
+    );
+
+    await act(async () => { fireEvent.click(copyButton); });
+    expect(copyButton).toHaveAccessibleName("Copied");
+    expect(copyButton.textContent).toBe("");
+    expect(copyButton.querySelector("svg")).toBe(copySvg);
+    expect(Array.from(toolbar.children)).toEqual(initialChildren);
+    expect(container.querySelector(".chat-row-actions__time")).toBe(initialChildren[2]);
+
+    const userEvent: ChatEvent = { id: "u-icons", kind: "user", text: "Prompt" };
+    rerender(<ChatMessageActions event={userEvent} language="en" onEditFromHere={vi.fn()} />);
+    const rewindSvg = screen.getByRole("button", { name: "Undo to here" }).querySelector("svg")!;
+    expect(rewindSvg).toHaveAttribute("stroke-width", "1.36");
+    expect(rewindSvg.querySelector("path")).toHaveAttribute(
+      "d",
+      "M5.65 3.6 2.5 6.75 5.65 9.9M2.7 6.75H9.35C14.4 6.75 14.4 14.1 9.35 14.1H7.25",
+    );
+  });
 });

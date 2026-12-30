@@ -83,7 +83,14 @@ export function ReturnSymbol({ size = 14 }: { size?: number }): React.JSX.Elemen
 }
 
 export function BranchSymbol({ size = 15 }: { size?: number }): React.JSX.Element {
-  return <Symbol size={size}><path d="M7 4.5v15M7 19.5a2 2 0 1 0 0-.01M17 9.5a2 2 0 1 0 0-.01M7 4.5a2 2 0 1 0 0 .01" /><path d="M17 11.5c0 4-5 3.5-9.5 6.5" /></Symbol>;
+  return (
+    <Symbol size={size}>
+      <circle cx="7" cy="5.5" r="2" />
+      <circle cx="7" cy="18.5" r="2" />
+      <circle cx="17" cy="8.5" r="2" />
+      <path d="M7 7.5v9M17 10.5c0 4.2-4.6 3.6-10 6" />
+    </Symbol>
+  );
 }
 
 export function DiffSymbol({ size = 15 }: { size?: number }): React.JSX.Element {

@@ -1,4 +1,4 @@
-import { useLayoutEffect, type RefObject } from "react";
+import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 import {
   surfaceWorkbenchChannels as ch,
   type SurfaceWebSyncItem,
@@ -57,37 +57,52 @@ export function useSurfaceWebviews(
   paused = false,
   ownsWebviews = true,
 ): void {
-  const effectiveVisible = visible && !paused;
+  const wasVisible = useRef(false);
+  // A revision replaces the observers, but the native host keeps its last bounds.
+  const lastPayload = useRef<string | undefined>(undefined);
+  const publish = useCallback((specs: SurfaceWebSyncItem[], force = false) => {
+    if (typeof window === "undefined" || !window.moshi?.invoke) return;
+    const serialized = specs.length ? JSON.stringify(specs) : "[]";
+    if (!force && serialized === lastPayload.current) return;
+    lastPayload.current = serialized;
+    void window.moshi.invoke(ch.webSync, specs).catch(() => {
+      if (lastPayload.current === serialized) lastPayload.current = undefined;
+    });
+  }, []);
 
   useLayoutEffect(() => {
-    if (!ownsWebviews) return;
-    return () => {
-      if (typeof window !== "undefined" && window.moshi?.invoke) {
-        void window.moshi.invoke(ch.webSync, []).catch(() => undefined);
-      }
-    };
-  }, [ownsWebviews]);
+    if (!ownsWebviews) {
+      // Another scope controls the window-wide host until we take it back.
+      lastPayload.current = undefined;
+      return;
+    }
+    return () => publish([]);
+  }, [ownsWebviews, publish]);
 
   useLayoutEffect(() => {
+    // A view switch needs an explicit clear even if a drag already paused the guest.
+    const becameHidden = wasVisible.current && !visible;
+    wasVisible.current = ownsWebviews && visible;
     // Cached, inactive panels must never hide the active scope's guests.
     if (!ownsWebviews) return;
     if (typeof window === "undefined" || !window.moshi?.invoke) return;
 
     const panel = root.current;
-    if (!effectiveVisible || !panel) {
-      void window.moshi.invoke(ch.webSync, []).catch(() => undefined);
+    if (!visible || paused || !panel) {
+      publish([], becameHidden);
       return;
     }
 
     const webSlots = panel.querySelectorAll<HTMLElement>("[data-surface-web-id]");
     if (webSlots.length === 0) {
-      void window.moshi.invoke(ch.webSync, []).catch(() => undefined);
+      publish([]);
       return;
     }
 
     const highChurnContent = ".xterm, .monaco-editor, .chat-messages, .bot-messages";
-    let frame = 0;
-    let lastPayload = "";
+    let frame: number | undefined;
+    const layout = panel.closest<HTMLElement>(".hub-layout");
+    const moving = () => layout?.hasAttribute("data-sidebar-motion") || layout?.classList.contains("hub-layout--resizing");
 
     const covered = (): boolean => {
       const modalOpen = [...document.querySelectorAll<HTMLElement>("[aria-modal='true']")].some(
@@ -97,17 +112,12 @@ export function useSurfaceWebviews(
       return modalOpen || floatingOpen;
     };
     const sync = (): void => {
-      frame = 0;
-      const specs: SurfaceWebSyncItem[] = covered() ? [] : collectSurfaceWebSyncSpecs(panel);
-
-      const serialized = JSON.stringify(specs);
-      if (serialized === lastPayload) return;
-      lastPayload = serialized;
-      void window.moshi.invoke(ch.webSync, specs).catch(() => undefined);
+      frame = undefined;
+      publish(moving() || covered() ? [] : collectSurfaceWebSyncSpecs(panel));
     };
 
     const schedule = (): void => {
-      if (!frame) frame = requestAnimationFrame(sync);
+      if (!moving()) frame ??= requestAnimationFrame(sync);
     };
 
     const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
@@ -140,10 +150,12 @@ export function useSurfaceWebviews(
         break;
       }
       if (!relevant) return;
-      // A modal/floating panel must hide native guests before the next paint.
-      if (covered()) {
-        if (frame) cancelAnimationFrame(frame);
-        sync();
+      // Hide guests before paint. Removing the motion marker on either settlement
+      // or cancellation schedules a single read of the final slot geometry.
+      if (moving() || covered()) {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        frame = undefined;
+        publish([]);
       } else schedule();
     });
     mutationObserver.observe(document.body, {
@@ -156,6 +168,7 @@ export function useSurfaceWebviews(
         "inert",
         "aria-hidden",
         "aria-modal",
+        "data-sidebar-motion",
       ],
     });
 
@@ -167,7 +180,7 @@ export function useSurfaceWebviews(
       panelObserver.disconnect();
       mutationObserver.disconnect();
       window.removeEventListener("resize", schedule);
-      if (frame) cancelAnimationFrame(frame);
+      if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [root, effectiveVisible, revision, ownsWebviews]);
+  }, [root, visible, paused, revision, ownsWebviews, publish]);
 }

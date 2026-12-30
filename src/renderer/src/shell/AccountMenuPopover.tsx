@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import type { SettingsPage } from "../forms/settings-catalog";
 import {
-  BotCompanionIcon, CalendarClockIcon, CommandIcon, FloatingOrbIcon, GearIcon, KeyboardIcon, LogOutIcon, PaperPlaneIcon, SmileCircleIcon, UserCircleIcon,
+  CalendarClockIcon, CommandIcon, FloatingChatIcon, FloatingOrbIcon, GearIcon, KeyboardIcon, LogOutIcon, PaperPlaneIcon, SmileCircleIcon, UserCircleIcon,
 } from "./icons";
 
 export interface AccountMenuPopoverProps {
@@ -118,7 +118,20 @@ export function AccountMenuPopover({
         if (event.key === "Tab") {
           triggerRef.current?.focus({ preventScroll: true });
           onClose();
+          return;
         }
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+        const navItems = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+          '.account-popover__header:not(:disabled), [role="menuitem"]:not(:disabled)',
+        )];
+        if (!navItems.length) return;
+        event.preventDefault();
+        const current = navItems.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "Home" ? 0
+          : event.key === "End" ? navItems.length - 1
+            : event.key === "ArrowDown" ? (current + 1) % navItems.length
+              : current <= 0 ? navItems.length - 1 : current - 1;
+        navItems[next]?.focus({ preventScroll: true });
       }}
     >
       <button
@@ -142,8 +155,11 @@ export function AccountMenuPopover({
       </button>
       <hr className="account-popover__sep" />
       <div className="account-popover__group">
-        {item(<BotCompanionIcon size={16} />, zh ? "浮动 Chat 窗口" : "Floating Chat window", onOpenFloatingChat,
-          <kbd className="account-popover__shortcut">⌥Space</kbd>)}
+        {item(<FloatingChatIcon size={16} />, zh ? "浮动 Chat 窗口" : "Floating Chat window", onOpenFloatingChat,
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <kbd className="account-popover__shortcut">⌘;</kbd>
+            <kbd className="account-popover__shortcut">⌥Space</kbd>
+          </span>)}
         {onToggleVoiceCompanionOrb && item(
           <FloatingOrbIcon size={16} />,
           zh ? (voiceOrbActive ? "隐藏桌面悬浮语音球" : "桌面悬浮语音球") : (voiceOrbActive ? "Hide floating voice orb" : "Floating voice orb"),

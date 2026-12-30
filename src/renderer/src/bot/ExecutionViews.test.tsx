@@ -7,7 +7,7 @@ import type { BotScheduleRecord } from "../../../shared/bot-contracts";
 import { localeTag } from "../locale";
 import { RichText, RuntimeCenterDialog, ScheduleDialog } from "./ExecutionViews";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const execution = (state: ExecutionRecord["state"]): ExecutionRecord => ({
   id: "run", botId: "b1", conversationId: "c1", hostId: "h1", target: "pxf", sessionId: "s1",
@@ -19,6 +19,41 @@ const schedule = (overrides: Partial<BotScheduleRecord> = {}): BotScheduleRecord
   timeZone: "Asia/Shanghai", weekdaysOnly: true, enabled: true, retryLimit: 3, retryInitialMinutes: 1, retryMaxMinutes: 30,
   misfirePolicy: "run_once", misfireGraceMinutes: 60, notifyOnFailure: true, lastExecutionIds: [],
   nextRunAt: "2026-10-26T01:00:00.000Z", createdAt: "", updatedAt: "", ...overrides,
+});
+
+describe("RichText code blocks", () => {
+  it("copies only the current code, preserves indentation and resets the checkmark after 1.2s", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const prefix = "```c++\n  int value = ";
+    const { container, rerender } = render(<RichText streaming text={prefix} />);
+    const button = container.querySelector<HTMLButtonElement>(".bot-code__bar button.bot-code__copy")!;
+    expect(button.type).toBe("button");
+    expect(button.closest(".bot-code")).toHaveAttribute("data-lang", "c++");
+    expect(button.querySelector("svg rect")).toBeInTheDocument();
+    const label = button.getAttribute("aria-label");
+    rerender(<RichText streaming text={prefix + "3;  \n\n"} />);
+    await act(async () => { fireEvent.click(button); });
+    expect(writeText).toHaveBeenCalledWith("  int value = 3;  \n");
+    expect(button.getAttribute("aria-label")).not.toBe(label);
+    expect(button.querySelector("svg rect")).toBeNull();
+    act(() => vi.advanceTimersByTime(1199));
+    expect(button.getAttribute("aria-label")).not.toBe(label);
+    act(() => vi.advanceTimersByTime(1));
+    expect(button.getAttribute("aria-label")).toBe(label);
+    expect(button.querySelector("svg rect")).toBeInTheDocument();
+  });
+
+  it("decorates nested unlabelled fences while leaving inline code alone", () => {
+    const { container } = render(<RichText text={"`inline`\n\n> ```\n> example\n> ```"} />);
+    expect(container.querySelectorAll(".bot-code")).toHaveLength(1);
+    const block = container.querySelector("blockquote .bot-code")!;
+    expect(block).not.toHaveAttribute("data-lang");
+    expect(block.querySelector(".bot-code__lang")).toBeNull();
+    expect(block.querySelector("pre code")).toHaveTextContent("example");
+    expect(container.querySelector("p > code")).toHaveTextContent("inline");
+  });
 });
 
 describe("RichText GFM autolinks", () => {

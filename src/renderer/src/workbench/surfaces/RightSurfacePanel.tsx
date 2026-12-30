@@ -446,7 +446,8 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
   return <>{[...scopes.current].map(([scope, cached]) => {
     const active = scope === key;
     const visible = active && props.visible !== false;
-    return <div key={scope} hidden={!active} style={{ display: active ? "contents" : "none" }}>
+    const isOpenAndVisible = active && Boolean(cached.open);
+    return <div key={scope} hidden={!active} data-surface-panel-open={isOpenAndVisible ? "true" : undefined} style={{ display: active ? "contents" : "none" }}>
       <ScopedRightSurfacePanel
         {...cached}
         scopeKey={scope}
@@ -512,20 +513,19 @@ function ScopedRightSurfacePanel({
   const t = copy[language];
   const panelRef = useRef<HTMLElement | null>(null);
   const dockMenuRef = useRef<HTMLDivElement | null>(null);
-  const resizeDragRef = useRef<{
-    pointerId: number;
-    axis: "horizontal" | "vertical";
+  const resizeDragRef = useRef<({
     edge: SurfaceDockEdge;
-    startX: number;
-    startY: number;
     startSize: number;
-  } | null>(null);
-  const floatResizeRef = useRef<{
-    pointerId: number;
+  } | {
     handle: "right" | "bottom" | "corner";
+    startRect: FloatingRect;
+  }) & {
+    pointerId: number;
     startX: number;
     startY: number;
-    startRect: FloatingRect;
+    x: number;
+    y: number;
+    frame?: number;
   } | null>(null);
   const dockDragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -767,54 +767,87 @@ function ScopedRightSurfacePanel({
     }
   }, [commitDockMode, dockMode]);
 
-  const startFloatResize = useCallback((
-    handle: "right" | "bottom" | "corner",
-    event: React.PointerEvent<HTMLDivElement>,
-  ): void => {
+  useLayoutEffect(() => () => {
+    const drag = resizeDragRef.current;
+    if (!drag) return;
+    if (drag.frame !== undefined) cancelAnimationFrame(drag.frame);
+    resizeDragRef.current = null;
+    setResizing(false);
+  }, [open, visible, dockMode, codePoppedOut]);
+
+  function startResize(event: React.PointerEvent<HTMLDivElement>, handle?: "right" | "bottom" | "corner") {
+    if (resizeDragRef.current || event.button !== 0 || (!handle && dockMode === "floating")) return;
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    floatResizeRef.current = {
-      pointerId: event.pointerId,
-      handle,
-      startX: event.clientX,
-      startY: event.clientY,
-      startRect: { ...floatRectRef.current },
-    };
+    const { pointerId, clientX: x, clientY: y } = event;
+    const start = { pointerId, startX: x, startY: y, x, y };
+    if (handle) {
+      resizeDragRef.current = { ...start, handle, startRect: floatRectRef.current };
+    } else if (dockMode !== "floating") {
+      resizeDragRef.current = { ...start, edge: dockMode, startSize: isHorizontalDock ? height : width };
+    }
     setResizing(true);
-  }, []);
+  }
 
-  const moveFloatResize = useCallback((event: React.PointerEvent<HTMLDivElement>): void => {
-    const drag = floatResizeRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    const maxW = Math.max(MIN_FLOAT_WIDTH, window.innerWidth - drag.startRect.x - 12);
-    const maxH = Math.max(MIN_FLOAT_HEIGHT, window.innerHeight - drag.startRect.y - 12);
-    const nextWidth = drag.handle === "bottom"
-      ? drag.startRect.width
-      : Math.min(maxW, Math.max(MIN_FLOAT_WIDTH, Math.round(drag.startRect.width + dx)));
-    const nextHeight = drag.handle === "right"
-      ? drag.startRect.height
-      : Math.min(maxH, Math.max(MIN_FLOAT_HEIGHT, Math.round(drag.startRect.height + dy)));
-    const nextRect: FloatingRect = {
-      ...drag.startRect,
-      width: nextWidth,
-      height: nextHeight,
+  function applyResize() {
+    const drag = resizeDragRef.current;
+    if (!drag) return;
+    drag.frame = undefined;
+    const dx = drag.x - drag.startX;
+    const dy = drag.y - drag.startY;
+    if ("edge" in drag) {
+      if (drag.edge === "top" || drag.edge === "bottom") {
+        const next = drag.startSize + (drag.edge === "bottom" ? -dy : dy);
+        setHeight(Math.max(220, Math.min(Math.max(280, window.innerHeight - 160), next)));
+      } else {
+        const next = Math.max(minWidth, Math.min(maxWidth, drag.startSize + (drag.edge === "right" ? -dx : dx)));
+        if (next !== width) setDesiredWidth(next);
+      }
+      return;
+    }
+    const { startRect, handle } = drag;
+    const maxW = Math.max(MIN_FLOAT_WIDTH, window.innerWidth - startRect.x - 12);
+    const maxH = Math.max(MIN_FLOAT_HEIGHT, window.innerHeight - startRect.y - 12);
+    const nextRect = {
+      ...startRect,
+      width: handle === "bottom" ? startRect.width : Math.min(maxW, Math.max(MIN_FLOAT_WIDTH, Math.round(startRect.width + dx))),
+      height: handle === "right" ? startRect.height : Math.min(maxH, Math.max(MIN_FLOAT_HEIGHT, Math.round(startRect.height + dy))),
     };
     floatRectRef.current = nextRect;
     setFloatRect(nextRect);
-  }, []);
+  }
 
-  const endFloatResize = useCallback((event: React.PointerEvent<HTMLDivElement>): void => {
-    const drag = floatResizeRef.current;
+  function moveResize(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = resizeDragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    floatResizeRef.current = null;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    drag.frame ??= requestAnimationFrame(applyResize);
+  }
+
+  function endResize(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.frame !== undefined) cancelAnimationFrame(drag.frame);
+    // Cancellation and capture loss may carry no coordinates. Keep the last queued move then.
+    if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+      && (event.type === "pointerup" || event.clientX || event.clientY)) {
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+    }
+    applyResize();
+    resizeDragRef.current = null;
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     setResizing(false);
-  }, []);
+  }
+
+  const resizeHandlers = {
+    onPointerMove: moveResize, onPointerUp: endResize, onPointerCancel: endResize, onLostPointerCapture: endResize,
+  };
+
   const [tabs, setTabs] = useState<SurfaceTabItem[]>([
     { id: "launcher-init", kind: "launcher", title: t.openSurface },
   ]);
@@ -1309,7 +1342,7 @@ function ScopedRightSurfacePanel({
   // Sync native Electron WebContentsView bounds with active DOM slot
   const activeTabIsHtmlPreview = Boolean(activeTab && browserPreviews.current.has(activeTab.id));
   const webviewPaused = resizing || draggingDock || Boolean(dockMenuPos);
-  const syncRevision = [
+  const syncRevision = webviewPaused ? "paused" : [
     activeTab?.id ?? "",
     activeTab?.targetUrl ?? "",
     activeTab?.profileId ?? DEFAULT_BROWSER_PROFILE_ID,
@@ -1322,7 +1355,6 @@ function ScopedRightSurfacePanel({
       : dockMode === "top" || dockMode === "bottom"
         ? `h:${height}`
         : `w:${width}`,
-    webviewPaused ? "paused" : "live",
     maximized ? "max" : "norm",
     open ? "open" : "closed",
   ].join(":");
@@ -1356,10 +1388,10 @@ function ScopedRightSurfacePanel({
   }, [isCollapsed, ownsWebviews, dockMode]);
 
   useLayoutEffect(() => {
-    if (isCollapsed || !visible) return;
+    if (isCollapsed || !visible || resizing) return;
     panelRef.current?.querySelector(".right-surface-tab--active")
       ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [activeTab?.id, isCollapsed, visible, width, maximized, dockMode]);
+  }, [activeTab?.id, isCollapsed, visible, width, maximized, dockMode, resizing]);
 
   const activePoppedOut = Boolean(activeTab && poppedOutIds[activeTab.id]);
   const isFloating = dockMode === "floating";
@@ -1458,51 +1490,8 @@ function ScopedRightSurfacePanel({
               : maxWidth
           }
           aria-valuenow={isHorizontalDock ? height : width}
-          onPointerDown={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            event.currentTarget.setPointerCapture?.(event.pointerId);
-            resizeDragRef.current = {
-              pointerId: event.pointerId,
-              axis: isHorizontalDock ? "horizontal" : "vertical",
-              edge: dockMode,
-              startX: event.clientX,
-              startY: event.clientY,
-              startSize: isHorizontalDock ? height : width,
-            };
-            setResizing(true);
-          }}
-          onPointerMove={(event) => {
-            const drag = resizeDragRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
-            if (drag.axis === "horizontal") {
-              const delta = drag.edge === "bottom" ? drag.startY - event.clientY : event.clientY - drag.startY;
-              const maxHeight = Math.max(280, window.innerHeight - 160);
-              setHeight(Math.max(220, Math.min(maxHeight, drag.startSize + delta)));
-            } else {
-              const delta = drag.edge === "right" ? drag.startX - event.clientX : event.clientX - drag.startX;
-              const next = Math.max(minWidth, Math.min(maxWidth, drag.startSize + delta));
-              if (next !== width) setDesiredWidth(next);
-            }
-          }}
-          onPointerUp={(event) => {
-            const drag = resizeDragRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
-            resizeDragRef.current = null;
-            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-              event.currentTarget.releasePointerCapture(event.pointerId);
-            }
-            setResizing(false);
-          }}
-          onPointerCancel={(event) => {
-            const drag = resizeDragRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
-            resizeDragRef.current = null;
-            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-              event.currentTarget.releasePointerCapture(event.pointerId);
-            }
-            setResizing(false);
-          }}
+          onPointerDown={(event) => startResize(event)}
+          {...resizeHandlers}
         />
       ) : null}
 
@@ -1988,26 +1977,20 @@ function ScopedRightSurfacePanel({
             <div
               className="right-surface-float-resize right-surface-float-resize--right"
               aria-hidden="true"
-              onPointerDown={(event) => startFloatResize("right", event)}
-              onPointerMove={moveFloatResize}
-              onPointerUp={endFloatResize}
-              onPointerCancel={endFloatResize}
+              onPointerDown={(event) => startResize(event, "right")}
+              {...resizeHandlers}
             />
             <div
               className="right-surface-float-resize right-surface-float-resize--bottom"
               aria-hidden="true"
-              onPointerDown={(event) => startFloatResize("bottom", event)}
-              onPointerMove={moveFloatResize}
-              onPointerUp={endFloatResize}
-              onPointerCancel={endFloatResize}
+              onPointerDown={(event) => startResize(event, "bottom")}
+              {...resizeHandlers}
             />
             <div
               className="right-surface-float-resize right-surface-float-resize--corner"
               aria-hidden="true"
-              onPointerDown={(event) => startFloatResize("corner", event)}
-              onPointerMove={moveFloatResize}
-              onPointerUp={endFloatResize}
-              onPointerCancel={endFloatResize}
+              onPointerDown={(event) => startResize(event, "corner")}
+              {...resizeHandlers}
             />
           </>
         ) : null}

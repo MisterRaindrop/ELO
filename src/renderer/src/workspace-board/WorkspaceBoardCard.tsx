@@ -391,6 +391,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
       data-workspace-board-card-selected={isSelected ? "true" : "false"}
       data-workspace-board-card-kind={item.itemKind}
       data-workspace-board-pointer-draggable="true"
+      data-no-swipe-navigation={removeFromBoard ? "" : undefined}
       onPointerDownCapture={dismissHover}
       onDragStartCapture={dismissHover}
       onClickCapture={dismissHover}

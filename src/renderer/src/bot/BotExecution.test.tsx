@@ -995,8 +995,10 @@ describe("lead dialog", () => {
 describe("RichText", () => {
   it("handles language tags with symbols and leaves an inline fence as text", () => {
     render(<RichText text={"看：\n```c++\nint x;\n```\n然后 ```python 没有结束"} />);
-    expect(screen.getByText("int x;").closest("pre")).toBeTruthy();
-    expect(screen.queryByText("c++")).toBeNull();
+    const pre = screen.getByText("int x;").closest("pre");
+    expect(pre).toBeTruthy();
+    expect(pre?.textContent).not.toContain("c++");
+    expect(screen.getByText("c++").className).toBe("bot-code__lang");
     expect(screen.getByText(/```python 没有结束/)).toBeTruthy();
   });
 

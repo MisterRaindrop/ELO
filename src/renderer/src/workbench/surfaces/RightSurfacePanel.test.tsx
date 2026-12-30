@@ -46,6 +46,22 @@ function pointer(target: Window | HTMLElement, type: string, clientX: number, cl
   fireEvent(target, Object.assign(new MouseEvent(type, { bubbles: true, clientX, clientY, screenX, screenY: clientY }), { pointerId: 1 }));
 }
 
+function animationFrames() {
+  const pending = new Map<number, FrameRequestCallback>();
+  let next = 0;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    pending.set(++next, callback);
+    return next;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => pending.delete(id));
+  const flush = () => act(() => {
+    const callbacks = [...pending.values()];
+    pending.clear();
+    for (const callback of callbacks) callback(0);
+  });
+  return { pending, flush };
+}
+
 function dragFixture(dockMode: RightSurfacePanelProps["dockMode"]) {
   const bridge = mockCodePopout();
   vi.stubGlobal("innerWidth", 420);
@@ -452,6 +468,42 @@ it("isolates scope tabs and address drafts, restores native IDs, and disposes re
   expect(screen.queryByRole("tab")).toBeNull();
 });
 
+it("clears the shared host once per visible-to-hidden transition even when the panel was already empty", async () => {
+  const { invoke } = mockCodePopout();
+  const panel = (visible: boolean, dockMode: "right" | "left" = "right") =>
+    <RightSurfacePanel {...props} scopeKey="session:a" visible={visible} dockMode={dockMode} />;
+  const view = render(panel(true));
+  const syncs = () => invoke.mock.calls.filter(([channel]) => channel === ch.webSync).map(([, payload]) => payload);
+  expect(syncs()).toEqual([[]]);
+  invoke.mockClear();
+
+  view.rerender(panel(false));
+  expect(syncs()).toEqual([[]]);
+  view.rerender(panel(false, "left"));
+  view.rerender(panel(true));
+  pointer(screen.getByRole("separator"), "pointerdown", 300);
+  expect(syncs()).toEqual([[]]);
+  view.rerender(panel(false));
+  expect(syncs()).toEqual([[], []]);
+  view.unmount();
+  await act(async () => {});
+  expect(syncs()).toEqual([[], []]);
+});
+
+it("clears the host once when the cached composer takes over from an empty session panel", async () => {
+  const { invoke } = mockCodePopout();
+  const composer = <RightSurfacePanel {...props} open={false} visible={false} />;
+  const view = render(composer);
+  view.rerender(<RightSurfacePanel {...props} scopeKey="session:a" />);
+  invoke.mockClear();
+
+  view.rerender(composer);
+  view.rerender(<RightSurfacePanel {...props} open={false} visible={false} dockMode="left" />);
+  view.unmount();
+  await act(async () => {});
+  expect(invoke.mock.calls.filter(([channel]) => channel === ch.webSync)).toEqual([[ch.webSync, []]]);
+});
+
 it.each(["covered", "closed"])("immediately hides native webviews when %s and restores the same guest", async (state) => {
   const rect = new DOMRect(10, 20, 500, 400);
   const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
@@ -601,6 +653,114 @@ it("shows one localized launcher and opens the local workspace without requiring
   expect(screen.queryByRole("button", { name: "打开工作台视图" })).toBeNull();
   expect(screen.getAllByText("打开工作台视图")).toHaveLength(1);
   await act(async () => {});
+});
+
+it.each(["pointerup", "pointercancel", "lostpointercapture"])("coalesces splitter moves and flushes the last width on %s", async (end) => {
+  const { invoke } = mockCodePopout();
+  const { pending, flush } = animationFrames();
+  const report = vi.fn();
+  const view = render(<RightSurfacePanel {...props} dockMode="right" onOutwardStateChange={report} />);
+  const separator = screen.getByRole("separator");
+  const panel = screen.getByRole("complementary");
+  const syncs = () => invoke.mock.calls.filter(([channel]) => channel === ch.webSync);
+  expect(syncs()).toHaveLength(1);
+  pointer(separator, "pointerdown", 300);
+  report.mockClear();
+  pointer(separator, "pointermove", 310);
+  pointer(separator, "pointermove", 340);
+  expect(panel.style.width).toBe("560px");
+  expect(pending.size).toBe(1);
+  flush();
+  expect(panel.style.width).toBe("520px");
+  expect(report).not.toHaveBeenCalled();
+  pointer(separator, "pointermove", 360);
+  pointer(separator, end, end === "pointerup" ? 380 : 0, 0);
+  const expected = end === "pointerup" ? 480 : 500;
+  expect(pending.size).toBe(0);
+  expect(separator).toHaveAttribute("aria-valuenow", String(expected));
+  expect(report).toHaveBeenCalledExactlyOnceWith({ expanded: true, panelWidth: expected });
+  expect(separator).not.toHaveClass("right-surface-resizer--dragging");
+  view.unmount();
+  await act(async () => {});
+  expect(syncs()).toHaveLength(1);
+});
+
+it("flushes dock height and floating corner changes and cancels outstanding frames when hidden", async () => {
+  mockCodePopout();
+  const { pending, flush } = animationFrames();
+  const view = render(<RightSurfacePanel {...props} dockMode="bottom" />);
+  const separator = screen.getByRole("separator");
+  const panel = screen.getByRole("complementary");
+  pointer(separator, "pointerdown", 0, 200);
+  pointer(separator, "pointermove", 0, 180);
+  expect(panel.style.height).toBe("340px");
+  pointer(separator, "pointerup", 0, 150);
+  expect(panel.style.height).toBe("390px");
+  view.rerender(<RightSurfacePanel {...props} dockMode="floating" />);
+  const corner = panel.querySelector<HTMLElement>(".right-surface-float-resize--corner")!;
+  const width = parseInt(panel.style.width, 10);
+  const height = parseInt(panel.style.height, 10);
+  pointer(corner, "pointerdown", 200, 200);
+  pointer(corner, "pointermove", 180, 160);
+  pointer(corner, "pointermove", 155, 150);
+  expect(pending.size).toBe(1);
+  flush();
+  expect(panel.style.width).toBe(`${width - 45}px`);
+  expect(panel.style.height).toBe(`${height - 50}px`);
+  pointer(corner, "pointermove", 140, 130);
+  pointer(corner, "lostpointercapture", 0, 0);
+  expect(panel.style.width).toBe(`${width - 60}px`);
+  expect(panel.style.height).toBe(`${height - 70}px`);
+  pointer(corner, "pointerdown", 100);
+  pointer(corner, "pointermove", 95);
+  view.rerender(<RightSurfacePanel {...props} dockMode="floating" visible={false} />);
+  expect(pending.size).toBe(0);
+  await act(async () => {});
+});
+
+it("pauses a native guest once per panel drag or sidebar motion, then syncs only its final bounds", async () => {
+  let rect = new DOMRect(10, 20, 500, 400);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => rect);
+  vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(() => [rect] as unknown as DOMRectList);
+  const invoke = vi.fn(async (channel: string, request?: { url?: string }) => {
+    if (channel === ch.tunnelResolve) return { originalUrl: request!.url, targetUrl: request!.url, tunneled: false, hostId: "a" };
+    if (channel === ch.codePopoutState) return { open: false };
+  });
+  vi.stubGlobal("moshi", { invoke });
+  const { flush } = animationFrames();
+  const syncs = () => invoke.mock.calls.filter(([channel]) => channel === ch.webSync).map(([, payload]) => payload);
+  const view = render(<div className="hub-layout">
+    <RightSurfacePanel {...props} dockMode="right" intent={{ nonce: 1, kind: "browser", url: "https://example.com/a" }} />
+  </div>);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.webSync, [expect.objectContaining({ url: "https://example.com/a" })]));
+  const layout = view.container.firstElementChild as HTMLElement;
+  const separator = screen.getByRole("separator");
+  invoke.mockClear();
+  pointer(separator, "pointerdown", 300);
+  for (let i = 1; i <= 5; i++) {
+    pointer(separator, "pointermove", 300 + i * 10);
+    flush();
+  }
+  expect(syncs()).toEqual([[]]);
+  rect = new DOMRect(60, 20, 450, 400);
+  pointer(separator, "pointerup", 350);
+  expect(syncs()).toEqual([[], [expect.objectContaining({ bounds: { x: 60, y: 20, width: 450, height: 400 } })]]);
+  invoke.mockClear();
+  for (const direction of ["hiding", "showing"]) {
+    await act(async () => { layout.dataset.sidebarMotion = direction; });
+    for (let i = 1; i <= 5; i++) {
+      rect = new DOMRect(i * 20, 20, 450, 400);
+      fireEvent.resize(window);
+      flush();
+    }
+    expect(syncs()).toEqual([[]]);
+  }
+  await act(async () => { delete layout.dataset.sidebarMotion; });
+  fireEvent.resize(window);
+  flush();
+  fireEvent.resize(window);
+  flush();
+  expect(syncs()).toEqual([[], [expect.objectContaining({ bounds: { x: 100, y: 20, width: 450, height: 400 } })]]);
 });
 
 it.each(["right", "left"] as const)("clamps the %s dock to the actual workbench and restores its desired width", async (dockMode) => {

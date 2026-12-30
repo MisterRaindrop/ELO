@@ -2469,12 +2469,15 @@ export function NewSessionPage({
                   </button>
                 </div>
               </div>
+              <ComposerIdleScene
+                eligible={visible && !busy && !hasFirstMessage && panel == null && !createProjectOpen && !cloudDialog && !isDraggingFiles}
+              />
             </div>
             <div className="fast-composer-footer">
               <div className="fast-composer-footer__left" style={cloudTarget ? { flexWrap: "nowrap", maxWidth: "100%" } : undefined}>
                 <div className="new-session__anchor" data-ns-menu="host" style={cloudTarget ? { flexShrink: 0 } : undefined}>
                   <button {...triggerProps("host")} className="fast-composer-trigger fast-composer-trigger--footer" title={t.connectTo}>
-                    {cloudTarget ? <CloudIcon /> : isLocalTarget ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
+                    {cloudTarget ? <CloudIcon size={14} /> : isLocalTarget ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
                     <span className="new-session__path">{targetLabel}</span>
                     {!cloudTarget && entry && entry.runtimeState !== "online" ? (
                       <span className={`new-session__dot new-session__dot--${entry.runtimeState}`} title={statusLabel(entry)} />
@@ -2505,7 +2508,7 @@ export function NewSessionPage({
                   </span>
                 ) : null}
               </div>
-              {cloudStatus ?? <ComposerIdleScene eligible={visible && !busy && !hasFirstMessage && panel === null} />}
+              {cloudStatus}
             </div>
           </form>
           {/* Commit and model pickers have their own forms. Keep their submits separate. */}

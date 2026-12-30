@@ -155,7 +155,8 @@
 }
 
 .wb-search__input:focus {
-  border-color: var(--mac-accent);
+  border-color: var(--mac-focus-color);
+  box-shadow: var(--mac-focus-ring);
 }
 
 .wb-search__trailing {
@@ -385,7 +386,7 @@
   max-height: min(76vh, 560px);
   overflow-y: auto;
   padding: 10px;
-  border: 1px solid var(--mac-separator);
+  border: 0;
   border-radius: 10px;
   background: var(--mac-elevated, var(--mac-panel));
   box-shadow: var(--mac-shadow-sheet, 0 12px 32px rgba(0, 0, 0, 0.36));
@@ -559,8 +560,8 @@
 }
 
 .wb-switch-row input[type="checkbox"]:focus-visible {
-  outline: 2px solid var(--mac-blue);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 .wb-depth-subpills {
@@ -685,7 +686,8 @@
 }
 
 .wb-status-editor-input:focus {
-  border-color: var(--mac-accent);
+  border-color: var(--mac-focus-color);
+  box-shadow: var(--mac-focus-ring);
 }
 
 .wb-status-editor-action {
@@ -889,7 +891,7 @@
 .wb-lane__resize:hover::after,
 .wb-lane__resize:focus-visible::after,
 .wb-lane__resize--active::after {
-  background: var(--mac-accent);
+  background: color-mix(in srgb, var(--mac-text) 32%, transparent);
 }
 
 .wb-lane__header {
@@ -1085,6 +1087,10 @@
   border-radius: 7px;
   background: inherit;
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wb-card--swiping .wb-card__surface,
+.wb-card--swipe-revealed .wb-card__surface {
   will-change: transform;
 }
 
@@ -1135,8 +1141,8 @@
 .wb-card__trigger:focus-visible,
 .wb-card__remove-btn:focus-visible,
 .wb-subrow:focus-visible {
-  outline: 2px solid var(--mac-accent);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 .wb-card:hover {
@@ -1387,7 +1393,7 @@
   gap: 5px;
   overflow: hidden;
   padding: 10px 12px;
-  border: 1px solid var(--mac-separator);
+  border: 0;
   border-radius: 8px;
   background: var(--mac-elevated, var(--mac-panel));
   box-shadow: var(--mac-shadow-sheet, 0 12px 32px rgba(0, 0, 0, 0.24));
@@ -1396,6 +1402,13 @@
   line-height: 1.45;
   overflow-wrap: anywhere;
   pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .wb-popover,
+  .wb-hover-summary {
+    border: 1px solid CanvasText;
+  }
 }
 
 .wb-hover-summary__title {
