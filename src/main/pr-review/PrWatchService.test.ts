@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppSnapshot } from "../../shared/contracts";
 import type { PrReviewEvent } from "../../shared/pr-review";
 import type { ForgeSnapshot } from "../connectors/forge-snapshot";
+import { CodexCloudInputBlockedError } from "../sessions/codex-cloud-auto-reconnect";
 import { PrWatchService, buildPrWatchAgentPrompt, type PrWatchPollReading } from "./index";
 
 const tempDirs: string[] = [];
@@ -221,6 +222,71 @@ describe("PrWatchService", () => {
     });
     expect(reloaded.get(watch.id)?.stoppedReason).toBe("merged");
     expect(emitted.some((e) => e.type === "pr-watch-updated")).toBe(true);
+  });
+
+  it.each(["fill", "auto-send"] as const)("skips %s before notifying a renderer or writing to a reconnecting terminal", async (mode) => {
+    let snapshot = makeBaseSnapshot();
+    const guardTerminalAction = vi.fn(async () => { throw new CodexCloudInputBlockedError("reconnecting"); });
+    const terminal = { panes: vi.fn(), resolveTarget: vi.fn(), sendText: vi.fn(), pasteText: vi.fn() };
+    const onEvent = vi.fn();
+    const svc = new PrWatchService({
+      dataDirectory: makeTempDir(),
+      readSnapshot: async () => ({ snapshot, headSha: "sha-1" }),
+      getAppSnapshot: makeAppSnapshot,
+      terminal, guardTerminalAction, onEvent,
+    });
+    const watch = await svc.upsert({
+      hostId: "host-1", repositoryPath: "/repo", forge: "github", prUrl: snapshot.ref, sessionId: "sess-1", mode,
+    });
+    await svc.pollWatch(watch.id);
+    snapshot = makeBaseSnapshot({ failures: [{ key: "sha-1:build:1", name: "build" }] });
+    const result = await svc.pollWatch(watch.id);
+    expect(result?.events.at(-1)?.dispatched).toBe("skipped-busy");
+    expect(result?.autoRunsUsed).toBe(0);
+    if (mode === "fill") {
+      expect(guardTerminalAction).toHaveBeenCalledExactlyOnceWith("sess-1", expect.any(Function));
+    } else {
+      expect(guardTerminalAction).toHaveBeenCalledExactlyOnceWith("sess-1", expect.any(Function), { submitted: expect.any(Function) });
+    }
+    expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "pr-watch-fill-prompt" }));
+    expect(terminal.panes).not.toHaveBeenCalled();
+    expect(terminal.pasteText).not.toHaveBeenCalled();
+    expect(terminal.sendText).not.toHaveBeenCalled();
+    await svc.flush();
+  });
+
+  it.each([
+    { mode: "fill", outcome: "sent", dispatched: "filled", submitted: false },
+    { mode: "auto-send", outcome: "sent", dispatched: "auto-sent", submitted: true },
+    { mode: "auto-send", outcome: "copy_mode", dispatched: "skipped-busy", submitted: false },
+  ] as const)("reports submitted=$submitted for terminal $mode returning $outcome", async ({ mode, outcome, dispatched, submitted }) => {
+    let snapshot = makeBaseSnapshot();
+    const checked = vi.fn();
+    const svc = new PrWatchService({
+      dataDirectory: makeTempDir(),
+      readSnapshot: async () => ({ snapshot, headSha: "sha-1" }),
+      getAppSnapshot: makeAppSnapshot,
+      terminal: {
+        panes: vi.fn().mockResolvedValue([]),
+        resolveTarget: vi.fn().mockReturnValue({ paneId: "pane-1", state: "idle", seq: 7 }),
+        sendText: async () => outcome,
+        pasteText: async () => outcome,
+      },
+      guardTerminalAction: async (id, write, options) => {
+        const result = await write();
+        checked(id, options?.submitted?.(result) === true);
+        return result;
+      },
+    });
+    const watch = await svc.upsert({
+      hostId: "host-1", repositoryPath: "/repo", forge: "github", prUrl: snapshot.ref, sessionId: "sess-1", mode,
+    });
+    await svc.pollWatch(watch.id);
+    snapshot = makeBaseSnapshot({ failures: [{ key: "sha-1:build:1", name: "build" }] });
+    const result = await svc.pollWatch(watch.id);
+    expect(result?.events.at(-1)?.dispatched).toBe(dispatched);
+    expect(checked).toHaveBeenCalledExactlyOnceWith("sess-1", submitted);
+    await svc.flush();
   });
 
   it("enforces idle-only, expectSeq, cooldown, and maxAutoRuns budget for auto-send on terminal sessions", async () => {

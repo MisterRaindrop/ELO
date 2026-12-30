@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
+import { capturePane } from "../../daemon/terminal/capture-pane";
 import type { HostRecord, SessionRecord } from "../../shared/contracts";
 import type { DaemonEvent, ProcessInfo, TerminalInfo } from "../../daemon/protocol/daemon-protocol";
 import { DaemonConnectionError } from "../daemon/daemon-client";
@@ -53,6 +55,7 @@ const nestedSubagent: SessionSubagent = {
 
 class FakeDaemon implements DaemonBackendClient {
   readonly listeners = new Set<(event: DaemonEvent) => void>();
+  notify = vi.fn(() => true);
   onEvent = (listener: (event: DaemonEvent) => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   emit(event: DaemonEvent): void { for (const listener of this.listeners) listener(event); }
   terminals: ManagedTerminal[] = [];
@@ -382,6 +385,84 @@ describe("DaemonBackend terminals", () => {
     expect(() => backend.stateKey("%1")).toThrow();
   });
 
+  it.each(["/opt/bin/codex", "codex-custom"])("guards EOF for %s and discards cached process facts and an in-flight pane read", async (expectedCommand) => {
+    const target = terminal();
+    daemon.terminals = [target];
+    daemon.processInfo.foreground = expectedCommand;
+    expect((await backend.panes(local))[0].currentCommand).toBe(expectedCommand);
+    let finish!: (terminals: ManagedTerminal[]) => void;
+    daemon.listTerminals.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const pending = backend.panes(local);
+    daemon.request = vi.fn().mockResolvedValueOnce({ result: "sent", options: {} }).mockImplementation(daemon.request);
+
+    await expect(backend.sendEof(local, target.id, expectedCommand)).resolves.toBe("sent");
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("guardedWrite", {
+      id: target.id,
+      expect: { foreground: "agent", foregroundCommand: expectedCommand },
+      steps: [{ literal: "\x04" }],
+    });
+    daemon.processInfo.foreground = "zsh";
+    const fresh = backend.panes(local);
+    finish([target]);
+    expect(fresh).not.toBe(pending);
+    expect((await fresh)[0].currentCommand).toBe("zsh");
+    await pending;
+  });
+
+  it("skips EOF when the owning daemon cannot check the exact foreground command", async () => {
+    const supportsGuardedForegroundCommand = vi.fn(() => false);
+    Object.assign(daemon, { supportsGuardedForegroundCommand });
+    const id = terminal().id;
+    await expect(backend.sendEof(local, id, "codex")).resolves.toBe("busy");
+    expect(supportsGuardedForegroundCommand).toHaveBeenCalledExactlyOnceWith(id);
+    expect(daemon.request).not.toHaveBeenCalled();
+  });
+
+  it.each(["shell", "not_agent", "busy", "gone"])("reports busy when the daemon refuses EOF with %s", async (result) => {
+    daemon.request = vi.fn().mockResolvedValue({ result });
+    await expect(backend.sendEof(local, terminal().id, "codex")).resolves.toBe("busy");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it("validates the target and command before EOF and rejects an unexpected acknowledgement", async () => {
+    daemon.request = vi.fn().mockResolvedValue({ result: "stale" });
+    await expect(backend.sendEof(local, "%1", "codex")).rejects.toThrow("Invalid daemon terminal id");
+    for (const command of ["", "  ", "codex\n", "co\x00dex"]) {
+      await expect(backend.sendEof(local, terminal().id, command)).rejects.toThrow("Invalid expected command");
+    }
+    expect(daemon.request).not.toHaveBeenCalled();
+    await expect(backend.sendEof(local, terminal().id, "codex")).rejects.toThrow("发送退出信号失败");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { written: true },
+    { written: true, accepted: true, flushed: true },
+  ])("requires an acknowledged Ctrl+C for the specified daemon terminal (%j)", async (reply) => {
+    daemon.request = vi.fn().mockResolvedValue(reply);
+    await expect(backend.sendCancel(local, "d0123456789")).resolves.toBe("sent");
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("write", { id: "d0123456789", data: "\x03", waitForWrite: true });
+  });
+
+  it.each([
+    { written: false },
+    { written: true, accepted: false },
+    { written: true, flushed: false },
+    undefined,
+  ])("rejects an unconfirmed daemon cancel (%j)", async (reply) => {
+    daemon.request = vi.fn().mockResolvedValue(reply);
+    await expect(backend.sendCancel(local, "d0123456789")).rejects.toThrow("Terminal cancel was not confirmed");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it("validates the terminal ID before cancelling and propagates write failures without retrying", async () => {
+    daemon.request = vi.fn().mockRejectedValue(new Error("daemon disconnected"));
+    await expect(backend.sendCancel(local, "%1")).rejects.toThrow("Invalid daemon terminal id");
+    expect(daemon.request).not.toHaveBeenCalled();
+    await expect(backend.sendCancel(local, "d0123456789")).rejects.toThrow("daemon disconnected");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
   it("captures like tmux capture-pane -J with the line counts each reader uses", async () => {
     daemon.terminals = [terminal()];
     expect(await backend.capture(local, "d0123456789", { escapes: true })).toBe("capture:d0123456789:60:true");
@@ -389,6 +470,43 @@ describe("DaemonBackend terminals", () => {
     expect(await backend.captureHistory(local, "work")).toBe("capture:d0123456789:20000:false");
     expect(await backend.captureRecent(local, "work", 5_000)).toBe("capture:d0123456789:2000:false");
     expect(await backend.captureContext(local, "work")).toBe("capture:d0123456789:200:false");
+  });
+
+  it.each([
+    ["first row\x1b[3;1Hthird row", "first row\n\nthird row\n"],
+    ["overwrite this text\rreplacement\x1b[K", "replacement\n\n\n"],
+    ["row1\x1b[2B\x1b[1Grow3", "row1\n\nrow3\n"],
+    ["\x1b[32m$ codex --cloud\x1b[0m\r\n", "$ codex --cloud\n\n\n"],
+    ["", ""],
+  ])("renders the saved normal screen as captured rows for %j", async (scrollbackAnsi, expected) => {
+    daemon.request = vi.fn().mockResolvedValue({
+      modes: { alternateScreen: true }, cols: 80, rows: 3, scrollbackAnsi, snapshotAnsi: "active screen",
+    });
+    expect(await backend.captureNormalScreen(local, "d0123456789")).toBe(expected);
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("snapshot", { id: "d0123456789", scrollbackRows: 40 });
+  });
+
+  it("matches the live capture after restoring a serialized normal screen with limited history", async () => {
+    const source = new HeadlessEmulator({ cols: 20, rows: 3 });
+    try {
+      await source.write("old\r\nretained\r\nfirst row\r\n\r\n$ codex --cloud");
+      await source.write("\x1b[?1049h\x1b[Hactive screen");
+      const snapshot = source.getSnapshot({ scrollbackRows: 1 });
+      await source.write("\x1b[?1049l");
+      daemon.request = vi.fn().mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce({ text: capturePane(source.xterm, { historyLines: 1 }) });
+      const normal = await backend.captureNormalScreen(local, "d0123456789", { lines: 1 });
+      expect(normal).toBe("retained\nfirst row\n\n$ codex --cloud\n");
+      expect(normal).toBe(await backend.capture(local, "d0123456789", { lines: 1 }));
+      expect(daemon.request).toHaveBeenNthCalledWith(1, "snapshot", { id: "d0123456789", scrollbackRows: 1 });
+    } finally {
+      source.dispose();
+    }
+  });
+
+  it("returns no separate normal screen in inline mode", async () => {
+    daemon.request = vi.fn().mockResolvedValue({ modes: { alternateScreen: false }, scrollbackAnsi: "inline history" });
+    expect(await backend.captureNormalScreen(local, "d0123456789")).toBeUndefined();
   });
 
   it("knows Codex's full-screen transcript and the project directory", async () => {
@@ -412,6 +530,13 @@ describe("DaemonBackend terminals", () => {
     await expect(backend.restoreBorder()).resolves.toBeUndefined();
     expect(await backend.setClientSize(local, "no-such-view", true)).toBe(false);
     expect(() => backend.attachCommand()).toThrow("不经 ssh");
+  });
+
+  it("checks pending input only for valid daemon pane IDs without a daemon round trip", () => {
+    expect(backend.hasPendingInput(local, "d0123456789")).toBe(false);
+    expect(() => backend.hasPendingInput(local, "%1")).toThrow("Invalid daemon terminal id");
+    expect(daemon.request).not.toHaveBeenCalled();
+    expect(daemon.notify).not.toHaveBeenCalled();
   });
 
   it("passes a supervisor's expected daemon generation through every checked input", async () => {

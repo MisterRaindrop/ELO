@@ -8,6 +8,7 @@ import type { AgentTerminal } from "../executions/AgentTerminal";
 import type { BotSupervisor } from "../executions/BotSupervisor";
 import type { ExecutionStore, StoredExecution } from "../executions/ExecutionStore";
 import { MobileApprovals } from "../mobile/mobile-approvals";
+import { CodexCloudInputBlockedError, type GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import { sessionBackendId, sessionTarget } from "../sessions/session-backend";
 import type { BoardStageStore } from "../tasks/BoardStageStore";
 import { taskEditRevision, TaskNotFoundError, type TaskStore } from "../tasks/TaskStore";
@@ -30,6 +31,7 @@ export interface MoshiActionAdapterOptions {
   executions: Pick<ExecutionStore, "get" | "active" | "events">;
   supervisor: Pick<BotSupervisor, "submitUserMessage" | "validateUserMessage" | "onUserMessage" | "replying">;
   terminal: Pick<AgentTerminal, "panes" | "resolveTarget" | "sendText">;
+  guardTerminalAction?: GuardTerminalAction;
   /** Look up current membership and permission for the exact target from the main process. */
   canAccessTarget: TargetAccess;
   /** The approval bridge rechecks the authenticated actor synchronously at the write boundary. */
@@ -58,6 +60,7 @@ function sessionBinding(host: HostRecord, session: SessionRecord) {
 
 export function createMoshiActionAdapters(options: MoshiActionAdapterOptions) {
   const { tasks, stages, terminal, bots, executions, supervisor } = options;
+  const guardInput: GuardTerminalAction = options.guardTerminalAction ?? ((_id, send) => send());
   const now = options.now ?? Date.now;
 
   function permitted(intent: ActionIntent, sessionId: string): boolean {
@@ -137,14 +140,17 @@ export function createMoshiActionAdapters(options: MoshiActionAdapterOptions) {
           busy, ...(busy && { queueHint: "此终端正在工作或等待授权，请在空闲后重新发起。" }),
           async dispatch(proposal, guard) {
             if (proposal.action !== "send_to_session" || busy) throw new ActionBrokerError("execution_rejected");
-            // panes() can yield to snapshot updates. Recheck the app's binding before the backend's guarded write.
-            const current = options.snapshot().hosts.flatMap(({ host, sessions }) => sessions
-              .filter((session) => session.id === id).map((session) => sessionBinding(host, session)));
-            if (current.length !== 1 || hash(current[0]) !== hash(binding)) throw new ActionBrokerError("target_changed");
-            guard();
-            const sent = await terminal.sendText(host, pane.paneId, proposal.params.text, pane.seq, {
-              mark: pane.agent === "codex", ...(pane.daemon && { identity: { lineageId: pane.daemon.lineageId, generation: pane.daemon.generation } }),
-            });
+            const { text } = proposal.params;
+            const sent = await guardInput(id, () => {
+              // Recheck binding and approval at delivery.
+              const current = options.snapshot().hosts.flatMap(({ host, sessions }) => sessions
+                .filter((session) => session.id === id).map((session) => sessionBinding(host, session)));
+              if (current.length !== 1 || hash(current[0]) !== hash(binding)) throw new ActionBrokerError("target_changed");
+              guard();
+              return terminal.sendText(host, pane.paneId, text, pane.seq, {
+                mark: pane.agent === "codex", ...(pane.daemon && { identity: { lineageId: pane.daemon.lineageId, generation: pane.daemon.generation } }),
+              });
+            }, { submitted: (result) => result === "sent" });
             if (sent !== "sent") throw new ActionBrokerError(sent === "copy_mode" ? "execution_rejected" : "target_changed");
             return id;
           },
@@ -241,6 +247,7 @@ export function createMoshiActionAdapters(options: MoshiActionAdapterOptions) {
         }
         return { status: "executed", resultRef: await target.dispatch(proposal, guard) };
       } catch (error) {
+        if (error instanceof CodexCloudInputBlockedError) return { status: "rejected", reason: "execution_rejected" };
         if (error instanceof ActionBrokerError && (error.code === "target_changed"
           || error.code === "permission_revoked" || error.code === "execution_rejected")) return { status: "rejected", reason: error.code };
         return { status: "unknown" };

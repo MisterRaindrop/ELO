@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { hooklessTakeoverReason, hooklessTerminalAgent, keysForChoice, parseChoiceMenu } from "./AgentTerminal";
+import { hooklessTakeoverReason, hooklessTerminalAgent, keysForChoice, parseChoiceMenu, pendingInput } from "./AgentTerminal";
+
+describe("pendingInput", () => {
+  it("ignores a placeholder only while all visible text stays dim or grey", () => {
+    expect(pendingInput("› \x1b[1;2mAsk \x1b[0;90mCodex\x1b[0m")).toBeUndefined();
+    expect(pendingInput("› \x1b[2mHint\x1b[22m draft")).toBe("Hint draft");
+    expect(pendingInput("❯ \x1b[38;5;245mHint\x1b[39m draft")).toBe("Hint draft");
+  });
+
+  it("keeps colour parameters separate from dim and grey attributes", () => {
+    expect(pendingInput("> \x1b[38;2;90;20;30mdraft\x1b[0m")).toBe("draft");
+    expect(pendingInput("› \x1b[48;5;2mdraft\x1b[0m")).toBe("draft");
+  });
+});
 
 describe("Agent terminal choice menus", () => {
   it("parses a numbered single-choice prompt and navigates from the highlighted row", () => {

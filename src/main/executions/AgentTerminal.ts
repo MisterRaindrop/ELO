@@ -82,6 +82,46 @@ export interface AgentTerminal {
 
 const SGR = /\u001b\[[0-9;]*m/gu;
 
+/** Every visible run must be dim or grey. A reset can reveal a draft after a hint. */
+function placeholderOnly(value: string): boolean {
+  let dim = false;
+  let grey = false;
+  let offset = 0;
+  for (const match of value.matchAll(SGR)) {
+    if (!dim && !grey && value.slice(offset, match.index).trim()) return false;
+    offset = match.index + match[0].length;
+    const codes = match[0].slice(2, -1).split(";").map(Number);
+    for (let i = 0; i < codes.length; i++) {
+      const code = codes[i];
+      if (code === 0) {
+        dim = false;
+        grey = false;
+      } else if (code === 2 || code === 22) {
+        dim = code === 2;
+      } else if (code === 38 || code === 48 || code === 58) {
+        // Consume the colour parameters together. The 2 in an RGB colour isn't dim.
+        const mode = codes[++i];
+        if (mode !== 2 && mode !== 5) return false;
+        if (code === 38) grey = mode === 5 && codes[i + 1] >= 240 && codes[i + 1] <= 249;
+        i += mode === 2 ? 3 : 1;
+        if (i >= codes.length) return false;
+      } else if ((code >= 30 && code <= 39) || (code >= 90 && code <= 97)) {
+        grey = code === 90;
+      }
+    }
+  }
+  return dim || grey || !value.slice(offset).trim();
+}
+
+/** An empty input is positive evidence of an empty composer. A missing glyph returns undefined. */
+export function parseComposerLine(raw: string): { spaced: boolean; input: string } | undefined {
+  const marker = /^(?:\s|\u001b\[[0-9;]*m)*[›❯>]/u.exec(raw);
+  if (!marker) return;
+  const afterGlyph = raw.slice(marker[0].length);
+  const plain = afterGlyph.replace(SGR, "").replace(/\u00a0/gu, " ");
+  return { spaced: /^\s/u.test(plain), input: placeholderOnly(afterGlyph) ? "" : plain.trim() };
+}
+
 /**
  * Returns text typed into the Agent's input box but not submitted yet, or
  * undefined when the box is empty or only shows a (dimmed) placeholder.
@@ -90,18 +130,9 @@ const SGR = /\u001b\[[0-9;]*m/gu;
 export function pendingInput(screenWithEscapes: string): string | undefined {
   const lines = screenWithEscapes.split("\n");
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const raw = lines[index];
-    const plain = raw.replace(SGR, "");
-    const match = /^\s*(?:›|❯|>)[\s ]/u.exec(plain);
-    if (!match) continue;
-    const glyphAt = raw.search(/›|❯|>/u);
-    const afterGlyph = raw.slice(glyphAt + 1);
-    const text = afterGlyph.replace(SGR, "").replace(/ /gu, " ").trim();
-    if (!text) return undefined;
-    // Placeholders are drawn dim (SGR 2) or in grey before any visible text.
-    const leading = /^[\s ]*((?:\u001b\[[0-9;]*m[\s ]*)*)/u.exec(afterGlyph)?.[1] ?? "";
-    if (/\u001b\[(?:[0-9;]*;)?(?:2|90)(?:;[0-9;]*)?m/u.test(leading) || /\u001b\[38;5;24[0-9]m/u.test(leading)) return undefined;
-    return text;
+    // Keep the screen-wide check conservative when an unspaced glyph follows a draft.
+    const composer = parseComposerLine(lines[index]);
+    if (composer?.spaced) return composer.input || undefined;
   }
   return undefined;
 }

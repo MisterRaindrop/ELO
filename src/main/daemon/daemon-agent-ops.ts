@@ -31,7 +31,8 @@ import { DaemonManager } from "./daemon-manager";
 export { daemonStateKey } from "../../daemon/agent/hook-files";
 
 /** What the operations need of the daemon manager, which routes each request by terminal id. */
-export type DaemonOpsClient = Pick<DaemonManager, "request" | "findByOption">;
+export type DaemonOpsClient = Pick<DaemonManager, "request" | "findByOption"> &
+  Partial<Pick<DaemonManager, "supportsGuardedForegroundCommand">>;
 
 /** tmux sendText: Enter this long after the paste, so the Agent sees the paste end first. */
 export const SUBMIT_DELAY_MS = 400;
@@ -74,6 +75,24 @@ export async function guardedPaste(client: DaemonOpsClient, terminalId: string, 
   if (reply.result === "sent") return "sent";
   if (reply.result === "not_agent") return "not_agent";
   throw new Error("填入会话失败");
+}
+
+/** Send Ctrl+D only while the agent observed by the reconnect probe still owns the foreground. */
+export async function sendEof(client: DaemonOpsClient, terminalId: string, expectedCommand: string): Promise<TypeCommandResult> {
+  if (!expectedCommand.trim() || /\p{Cc}/u.test(expectedCommand)) throw new Error("Invalid expected command");
+  // Older daemons silently ignore unknown guarded-write expectations.
+  if (client.supportsGuardedForegroundCommand && !client.supportsGuardedForegroundCommand(terminalId)) return "busy";
+  const reply = await guarded(client, terminalId, {
+    foreground: "agent", foregroundCommand: expectedCommand,
+  }, [{ literal: "\x04" }]);
+  switch (reply.result) {
+    case "sent": return "sent";
+    case "shell":
+    case "not_agent":
+    case "busy":
+    case "gone": return "busy";
+    default: throw new Error("发送退出信号失败");
+  }
 }
 
 /**

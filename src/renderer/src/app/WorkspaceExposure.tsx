@@ -48,6 +48,7 @@ export function WorkspaceRightSurface(props: RightSurfacePanelProps) {
 
 interface WorkspaceExposureProps {
   frontConnectionKey: string;
+  focusedConnectionId?: string;
   frontTerminalIds: ReadonlySet<string>;
   focusedTerminalSessionId?: string;
   focusedSessionChatShown: boolean;
@@ -71,7 +72,7 @@ interface WorkspaceExposureProps {
 
 /** Focus, window visibility and floating overlays drive IPC and read receipts without rendering the workspace. */
 export function WorkspaceExposure({
-  frontConnectionKey, frontTerminalIds, focusedTerminalSessionId, focusedSessionChatShown, activeChatId,
+  frontConnectionKey, focusedConnectionId, frontTerminalIds, focusedTerminalSessionId, focusedSessionChatShown, activeChatId,
   visibleTerminalRef, acknowledgeSessionCompletion, botMode, page, newSession, dialogsOpen, sessions,
   terminalNotes, foundDirectories, mutedPaths, agentSessionNotify, language, dailyReadId, unreadDailyChatSeq, markDailyChatRead,
 }: WorkspaceExposureProps) {
@@ -92,6 +93,7 @@ export function WorkspaceExposure({
       document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
+  const shown = terminalAreaVisible({ windowFocused, windowVisible, botMode, page, newSession, dialogs: [dialogsOpen, paletteOpen, covered] });
   useEffect(() => {
     document.documentElement.dataset.windowFocused = windowFocused ? "true" : "false";
     return () => {
@@ -101,11 +103,11 @@ export function WorkspaceExposure({
   useEffect(() => {
     window.moshi?.send(ipcChannels.terminalFront, {
       connectionIds: frontConnectionKey ? frontConnectionKey.split("\0") : [],
+      focusedConnectionId: shown ? (focusedConnectionId ?? null) : null,
       focused: windowFocused, visible: windowVisible,
     });
-  }, [frontConnectionKey, windowFocused, windowVisible]);
+  }, [frontConnectionKey, focusedConnectionId, shown, windowFocused, windowVisible]);
 
-  const shown = terminalAreaVisible({ windowFocused, windowVisible, botMode, page, newSession, dialogs: [dialogsOpen, paletteOpen, covered] });
   useLayoutEffect(() => {
     visibleTerminalRef.current = shown && !activeChatId && !focusedSessionChatShown ? focusedTerminalSessionId : undefined;
   }, [shown, activeChatId, focusedSessionChatShown, focusedTerminalSessionId, visibleTerminalRef]);

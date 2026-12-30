@@ -78,7 +78,7 @@ export class MobileRuntime {
   private pairingWindow?: BrowserWindow;
   private pairingExpires?: ReturnType<typeof setTimeout>;
   private currentLanguage: Language;
-  constructor(private options: Pick<MobileServerOptions, "snapshot" | "workspaceSourceVersion" | "resolveProject" | "commands" | "terminal" | "terminalActivity" | "files" | "terminalDiscussion" | "terminalDiscussionOnce" | "voiceLibrary" | "previews" | "notifications" | "simulators" | "checkpoints" | "subscribeEvents"> & {
+  constructor(private options: Pick<MobileServerOptions, "snapshot" | "workspaceSourceVersion" | "resolveProject" | "commands" | "terminal" | "terminalInput" | "terminalActivity" | "files" | "terminalDiscussion" | "terminalDiscussionOnce" | "voiceLibrary" | "previews" | "notifications" | "simulators" | "checkpoints" | "subscribeEvents"> & {
     dataDirectory: string; secrets?: MobileSecretStore; tailscaleAddress?: () => string | undefined; lanAddress?: () => string | undefined; port?: number; language?: Language;
   }) {
     this.secrets = options.secrets ?? memoryMobileSecrets();

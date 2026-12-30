@@ -13,6 +13,7 @@ import {
   type HostWorkbenchState,
   type SessionRecord,
   type SidebarProjectsState,
+  type TerminalErrorEvent,
   type TerminalShellEvent,
   type TerminalChunk,
 } from "../../shared/contracts";
@@ -436,6 +437,45 @@ describe("App terminal workspaces", () => {
     // output received meanwhile are not discarded.
     expect(screen.getByText("connection-session-a")).toBe(terminal);
     expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalOpen)).toHaveLength(1);
+  });
+
+  it("shows blocked input as a status and reserves connection retry for transport errors", async () => {
+    const connectionId = "terminal-notices";
+    let report!: (event: TerminalErrorEvent) => void;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === ipcChannels.snapshotGet) return { ...snapshot, language: "en" };
+      if (channel === ipcChannels.terminalOpen) return { connectionId, transport: "mosh" };
+    });
+    Object.defineProperty(window, "moshi", { configurable: true, value: {
+      invoke, send: vi.fn(), onSnapshotChanged: () => () => undefined,
+      onTerminalData: () => () => undefined, onTerminalExit: () => () => undefined, onTerminalShellEvent: () => () => undefined,
+      onTerminalError: (listener: typeof report) => { report = listener; return () => undefined; },
+    } });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const terminal = await screen.findByText(connectionId);
+    const notice = (message: string) => act(() => report({ connectionId, kind: "input-blocked", message }));
+    notice("Input was not sent");
+    expect(screen.getByText("Input was not sent").parentElement?.getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
+    expect(terminal.parentElement?.getAttribute("data-reconnect-paused")).toBe("false");
+    notice("");
+    expect(screen.queryByText("Input was not sent")).toBeNull();
+    expect(screen.getByText(connectionId)).toBe(terminal);
+
+    notice("Input blocked again");
+    act(() => report({ connectionId, message: "Transport failed" }));
+    expect(screen.queryByText("Input blocked again")).toBeNull();
+    notice("");
+    expect(screen.getByText("Transport failed")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+    act(() => report({ connectionId, kind: "transport", message: "" }));
+    expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
+
+    notice("Blocked until exit");
+    expect(screen.getByText("Blocked until exit")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "test-exit" }));
+    expect(screen.queryByText("Blocked until exit")).toBeNull();
   });
 
   it("pauses retries after a local PTY failure and offers an explicit retry", async () => {

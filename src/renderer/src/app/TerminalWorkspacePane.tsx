@@ -54,6 +54,7 @@ export interface TerminalWorkspacePaneProps {
   setConnectionIds: (update: (current: Record<string, string>) => Record<string, string>) => void;
   terminalErrors: Record<string, string>;
   setTerminalErrors: Dispatch<SetStateAction<Record<string, string>>>;
+  terminalNotices?: Readonly<Record<string, string>>;
   terminalNotes: TerminalNotes;
   foundDirectories: Record<string, string>;
   switching: ReadonlySet<string>;
@@ -160,6 +161,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         const connectionId = connectionIds[session.id] ?? null;
         const paneHost = hostsById.get(session.hostId);
         const error = terminalErrors[session.id];
+        const notice = props.terminalNotices?.[session.id];
         const reconnectPaused = gone || (!!error && !isTransientTerminalError(error));
         const paneName = sessionNames.get(session.id) ?? session.remoteSessionId;
         const paneDirectory = sessionDirectory(session, terminalNotes, foundDirectories);
@@ -305,6 +307,8 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                   {language === "zh-CN" ? "重试连接" : "Retry connection"}
                 </button>
               </div>
+            ) : notice ? (
+              <div className="terminal-error" role="status"><span>{notice}</span></div>
             ) : null}
             {takeoverGuard.takeover(session.id) ? (
               <TakeoverBanner

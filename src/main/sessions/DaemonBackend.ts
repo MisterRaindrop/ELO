@@ -11,7 +11,9 @@ import type { PaneAgentState, PaneHookState } from "../../shared/hook-contracts"
 import { isLocalHost, type LocalHostFields } from "../../shared/session-keeper";
 import { mergeSessionSubagents } from "../../shared/subagent-roster";
 import { currentLocalUser } from "../local-user";
+import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
 import type { DaemonEvent, NotedLaunch, ProcessInfo, TerminalInfo } from "../../daemon/protocol/daemon-protocol";
+import { capturePane } from "../../daemon/terminal/capture-pane";
 import * as agentOps from "../daemon/daemon-agent-ops";
 import type { DaemonOpsClient } from "../daemon/daemon-agent-ops";
 import type { ManagedTerminal } from "../daemon/daemon-manager";
@@ -479,23 +481,57 @@ export class DaemonBackend implements SessionBackend {
     throw new Error("后台进程会话不经 ssh 连接");
   }
 
+  private viewSizing(host: HostRecord) {
+    // Attached views share the host's DaemonManager, which also handles resize notifications.
+    return daemonViewSizing(this.clientFor(host) as DaemonBackendClient & Pick<DaemonPtyClient, "notify">);
+  }
+
   /**
    * A desktop view (connection `clientKey`) claims or gives up sizing its daemon terminal, as a
    * tmux client does (TmuxClientSizing); DaemonViewSizing applies it. False while the view is not
    * open (yet).
    */
   async setClientSize(host: HostRecord, clientKey: string, claim: boolean): Promise<boolean> {
-    return daemonViewSizing(this.clientFor(host) as unknown as DaemonPtyClient).claim(clientKey, claim);
+    return this.viewSizing(host).claim(clientKey, claim);
   }
 
   async forgetClient(host: HostRecord, clientKey: string): Promise<void> {
-    daemonViewSizing(this.clientFor(host) as unknown as DaemonPtyClient).forget(clientKey);
+    this.viewSizing(host).forget(clientKey);
+  }
+
+  hasPendingInput(host: HostRecord, paneId: string): boolean {
+    return this.viewSizing(host).hasPendingInput(this.requireId(paneId));
   }
 
   // ------------------------------------------------------------------ screen and history
 
   async capture(host: HostRecord, paneId: string, options: { escapes?: boolean; lines?: number } = {}): Promise<string> {
     return this.captureText(host, this.requireId(paneId), options.lines ?? 60, options.escapes);
+  }
+
+  async captureNormalScreen(host: HostRecord, paneId: string, options: { lines?: number } = {}): Promise<string | null | undefined> {
+    const historyLines = options.lines ?? 40;
+    const snapshot = await this.clientFor(host).request("snapshot", {
+      id: this.requireId(paneId),
+      scrollbackRows: historyLines,
+    });
+    if (!snapshot.modes?.alternateScreen) return;
+    if (!snapshot.scrollbackAnsi) return "";
+
+    // Replay cursor movement and erases so the saved rows match the daemon's live capture after exit.
+    const cols = Number.isFinite(snapshot.cols) ? Math.trunc(snapshot.cols) : DEFAULT_COLUMNS;
+    const rows = Number.isFinite(snapshot.rows) ? Math.trunc(snapshot.rows) : DEFAULT_ROWS;
+    const emulator = new HeadlessEmulator({
+      cols: Math.max(1, Math.min(cols, 1_000)),
+      rows: Math.max(1, Math.min(rows, 500)),
+      scrollback: Math.max(historyLines, 100),
+    });
+    try {
+      await emulator.write(snapshot.scrollbackAnsi);
+      return capturePane(emulator.xterm, { historyLines });
+    } finally {
+      emulator.dispose();
+    }
   }
 
   async captureHistory(host: HostRecord, target: string): Promise<string> {
@@ -557,15 +593,33 @@ export class DaemonBackend implements SessionBackend {
     return agentOps.guardedPaste(this.clientFor(host), this.requireId(paneId), text);
   }
 
+  async sendEof(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult> {
+    const id = this.requireId(paneId);
+    const result = await agentOps.sendEof(this.clientFor(host), id, expectedCommand);
+    if (result === "sent") this.invalidateForeground(host, id);
+    return result;
+  }
+
+  async sendCancel(host: HostRecord, paneId: string): Promise<"sent" | "copy_mode"> {
+    const id = this.requireId(paneId);
+    const reply = await this.clientFor(host).request("write", { id, data: "\x03", waitForWrite: true });
+    if (reply?.written !== true || reply.accepted === false || reply.flushed === false) {
+      throw new Error("Terminal cancel was not confirmed");
+    }
+    return "sent";
+  }
+
   async typeCommand(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult> {
     const id = this.requireId(paneId);
     const result = await agentOps.typeCommand(this.clientFor(host), id, command, launch);
-    if (result === "sent") {
-      // A list or process probe already in flight may still report the pre-launch shell.
-      this.forgetProcess(`${host.id}\0${id}`);
-      this.paneReads.delete(host.id);
-    }
+    if (result === "sent") this.invalidateForeground(host, id);
     return result;
+  }
+
+  // A list or process probe already in flight may still report the foreground before EOF or launch.
+  private invalidateForeground(host: HostRecord, id: string): void {
+    this.forgetProcess(`${host.id}\0${id}`);
+    this.paneReads.delete(host.id);
   }
 
   async getForegroundCommand(terminalId: string, options?: { fresh?: boolean; host?: HostRecord }): Promise<string | undefined> {

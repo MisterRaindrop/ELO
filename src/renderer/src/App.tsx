@@ -347,6 +347,14 @@ import {
 
 export { bracketedPaste };
 
+function updateTerminalMessage(current: Record<string, string>, sessionId: string, message?: string): Record<string, string> {
+  if (message) return current[sessionId] === message ? current : { ...current, [sessionId]: message };
+  if (!(sessionId in current)) return current;
+  const next = { ...current };
+  delete next[sessionId];
+  return next;
+}
+
 function cloudImagePasteNotice(language: Language): string {
   return language === "zh-CN"
     ? "云端沙箱无法读取本机图片路径，图片未粘贴。"
@@ -660,6 +668,7 @@ const AppWorkspace = memo(function AppWorkspace({
     });
   }, []);
   const [terminalErrors, setTerminalErrors] = useState<Record<string, string>>({});
+  const [terminalNotices, setTerminalNotices] = useState<Record<string, string>>({});
   // Keep an unsent first message with its terminal, even if a newer composer is open.
   // It must never go through the automatic terminal startup queue.
   const [launchWarnings, setLaunchWarnings] = useState<Record<string, { title: string; detail: string; prompt?: string }>>({});
@@ -1155,6 +1164,7 @@ const AppWorkspace = memo(function AppWorkspace({
       return next;
     });
     clearTerminalNotes(sessionId);
+    setTerminalNotices((current) => updateTerminalMessage(current, sessionId));
     if (storedCatalogRef.current.byId.has(sessionId)) activityTracker.disconnected(sessionId);
     else {
       activityTracker.remove(sessionId);
@@ -1615,7 +1625,9 @@ const AppWorkspace = memo(function AppWorkspace({
       if (!event.connectionId) return;
       const sessionId = sessionIdByConnectionIdRef.current.get(event.connectionId);
       if (!sessionId || connectionIdsRef.current[sessionId] !== event.connectionId) return;
-      setTerminalErrors((current) => ({ ...current, [sessionId]: event.message }));
+      const inputBlocked = event.kind === "input-blocked";
+      setTerminalNotices((current) => updateTerminalMessage(current, sessionId, inputBlocked ? event.message : undefined));
+      if (!inputBlocked) setTerminalErrors((current) => updateTerminalMessage(current, sessionId, event.message));
     });
   }, []);
 
@@ -3003,6 +3015,9 @@ const AppWorkspace = memo(function AppWorkspace({
     : !frontLayout ? frontTerminalSessionId
       : frontLayout.expandedLeafId ?? leafIds(frontLayout.root).join("\0");
   const frontTerminalIds = useMemo(() => new Set(frontTerminalKey ? frontTerminalKey.split("\0") : []), [frontTerminalKey]);
+  const focusedConnectionId = frontTerminalSessionId && focusedTerminalSessionId && frontTerminalIds.has(focusedTerminalSessionId)
+    ? connectionIds[focusedTerminalSessionId]
+    : undefined;
   // A tmux session open elsewhere too (another Moshi, another terminal) takes the size of the
   // terminals shown here while this window is on screen, and they take it back when it is focused
   // again (TmuxClientSizing); hidden or minimized, the window leaves it to the others.
@@ -4531,6 +4546,7 @@ const AppWorkspace = memo(function AppWorkspace({
     <SessionRuntimeContext.Provider value={runtime}>
     <WorkspaceExposure
       frontConnectionKey={frontConnectionKey}
+      focusedConnectionId={focusedConnectionId}
       frontTerminalIds={frontTerminalIds}
       focusedTerminalSessionId={focusedTerminalSessionId}
       focusedSessionChatShown={false}
@@ -5007,6 +5023,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     setConnectionIds={setConnectionIds}
                     terminalErrors={terminalErrors}
                     setTerminalErrors={setTerminalErrors}
+                    terminalNotices={terminalNotices}
                     terminalNotes={terminalNotes}
                     foundDirectories={foundDirectories}
                     switching={switching}
