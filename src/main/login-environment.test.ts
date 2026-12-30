@@ -106,7 +106,7 @@ describe("quota environments", () => {
     const [claude, codex] = await Promise.all((["claude", "codex", "antigravity", "cursor", "opencode"] as const)
       .map((provider) => resolveQuotaFetchContext(provider, accounts, defaults)));
     expect(defaults.get).toHaveBeenCalledOnce();
-    expect(accounts.getActiveAccountId.mock.calls).toEqual([["claude"], ["codex"], ["opencode"]]);
+    expect(accounts.getActiveAccountId.mock.calls).toEqual([["claude"], ["codex"], ["antigravity"], ["opencode"]]);
     expect(accounts.resolveLaunchEnv).toHaveBeenCalledTimes(5);
     expect(accounts.resolveLaunchEnv).toHaveBeenCalledWith("claude", "system");
     expect(claude).toMatchObject({

@@ -1,6 +1,6 @@
 // 设置 › AI 提供商账户: Orca-style vertical SettingsGroup layout for AI provider accounts
-// (1. Claude, 2. Codex, 3. Gemini, 4. OpenCode, 5. Devin) plus consolidated Bot Core direct
-// Model API providers (6. Model API providers).
+// (1. Claude, 2. Codex, 3. Antigravity, 4. OpenCode, 5. Devin) plus consolidated Bot Core direct
+// Model API providers.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Language } from "../../../shared/contracts";
 import {
@@ -69,7 +69,7 @@ const copy = {
     opencodeUsagePolling: "OpenCode Go 用量轮询",
     opencodeUsagePollingHint: "开启后将读取本机 OpenCode 凭据并定期查询 OpenCode Go 用量配额。",
     quotaPollingTitle: "第三方用量轮询",
-    quotaPollingDesc: "默认关闭以保护本机凭据隐私；仅在您明确开启后，ELO 才会读取对应工具的本机认证数据或调用其 CLI 查询用量配额。",
+    quotaPollingDesc: "默认关闭以保护本机凭据隐私；仅在您明确开启后，ELO 才会读取对应工具的本机认证数据查询用量配额。",
     cursorUsagePolling: "Cursor 用量轮询",
     cursorUsagePollingHint: "开启后将读取本机 Cursor 认证数据并定期查询 Cursor 用量配额。",
     antigravityUsagePolling: "Antigravity 用量轮询",
@@ -88,9 +88,7 @@ const copy = {
     codexDesc: "可选。ELO 默认使用本机系统 Codex 登录；添加受管账户将通过隔离的 CODEX_HOME 保留各自在本机的登录状态。",
     codexSystemDesc: "使用当前设备默认 Codex 登录",
     codexEmpty: "当前设备没有受管理的 Codex 账户，ELO 将使用该环境的系统默认 Codex 登录，直到您在此处添加一个",
-    geminiDesc: "ELO 可使用系统默认 Gemini CLI 登录，仅当需要在多个 Google 账户间快速切换时再添加受管账户。",
-    geminiSystemDesc: "使用当前设备默认 Gemini 登录",
-    geminiEmpty: "当前设备没有受管理的 Gemini 账户，ELO 将使用该环境的系统默认 Gemini 登录，直到您在此处添加一个",
+    antigravityDesc: "ELO 默认使用本机系统 Antigravity CLI（agy）登录；在本机终端中运行以下命令登录或切换账号，直接 SSH 连接使用远端主机各自的凭据。",
     cliProviderDesc: "在本机终端中运行此命令以添加或登录账户，选择适用于本机上新启动的代理，直接 SSH 连接使用远端主机各自的凭据",
     cliSystemDesc: (label: string) => `使用当前设备默认 ${label} 登录`,
     apiProvidersTitle: "模型 API 提供商",
@@ -137,7 +135,7 @@ const copy = {
     opencodeUsagePolling: "OpenCode Go usage polling",
     opencodeUsagePollingHint: "Opt in to read local OpenCode credentials and periodically check OpenCode Go usage quota.",
     quotaPollingTitle: "External quota polling",
-    quotaPollingDesc: "Off by default to keep local credentials private. ELO only reads another tool's local auth data or runs its CLI for quota checks when you opt in below.",
+    quotaPollingDesc: "Off by default to keep local credentials private. ELO only reads another tool's local auth data for quota checks when you opt in below.",
     cursorUsagePolling: "Cursor usage polling",
     cursorUsagePollingHint: "Opt in to read local Cursor auth data and periodically check Cursor usage quota.",
     antigravityUsagePolling: "Antigravity usage polling",
@@ -156,9 +154,7 @@ const copy = {
     codexDesc: "Optional. ELO uses this device's system Codex login by default; managed accounts keep isolated CODEX_HOME login contexts on this device.",
     codexSystemDesc: "Uses this device's default Codex login",
     codexEmpty: "No managed Codex accounts on this device. ELO will use this environment's system default Codex login until you add one here.",
-    geminiDesc: "ELO can use your system default Gemini CLI login; add managed accounts only when you want to switch quickly between multiple Google accounts.",
-    geminiSystemDesc: "Uses this device's default Gemini login",
-    geminiEmpty: "No managed Gemini accounts on this device. ELO will use this environment's system default Gemini login until you add one here.",
+    antigravityDesc: "ELO uses this device's system Antigravity CLI (agy) login by default. Run this command in your local terminal to sign in or switch accounts; direct SSH connections use the remote host's own credentials.",
     cliProviderDesc: "Run this command in your local terminal to add or sign in to an account. Selections apply to newly started local agents; direct SSH connections use the remote host's own credentials.",
     cliSystemDesc: (label: string) => `Uses this device's default ${label} login`,
     apiProvidersTitle: "Model API providers",
@@ -598,7 +594,7 @@ export function ProviderAccountsSettingsPage({
   };
 
   const renderManagedProviderGroup = (
-    provider: "claude" | "codex" | "gemini",
+    provider: "claude" | "codex",
     description: string,
     systemDesc: string,
     emptyHint: string,
@@ -766,7 +762,11 @@ export function ProviderAccountsSettingsPage({
     );
   };
 
-  const renderCliProviderGroup = (provider: "opencode" | "devin", extraRows?: ReactNode): React.JSX.Element => {
+  const renderCliProviderGroup = (
+    provider: "antigravity" | "opencode" | "devin",
+    extraRows?: ReactNode,
+    description?: string,
+  ): React.JSX.Element => {
     const spec = providerAccountSpec(provider);
     const state = getProviderState(provider);
     const isBusy = isKeyBusy(provider);
@@ -783,7 +783,7 @@ export function ProviderAccountsSettingsPage({
             <AgentGlyph agent={provider} size="sm" />
             <span>{spec.label}</span>
           </h3>
-          <p className="provider-accounts__group-desc">{t.cliProviderDesc}</p>
+          <p className="provider-accounts__group-desc">{description ?? t.cliProviderDesc}</p>
         </header>
 
         <div className="provider-accounts__card">
@@ -895,23 +895,6 @@ export function ProviderAccountsSettingsPage({
             disabled={savingPrefs}
             onChange={(event) =>
               void handleUpdatePreferences({ cursorUsagePolling: event.target.checked }, "quotaPolling")
-            }
-          />
-        </label>
-        <label className="provider-accounts__divider-row provider-accounts__switch-row">
-          <span className="provider-accounts__pref-copy">
-            <strong>{t.antigravityUsagePolling}</strong>
-            <small>{t.antigravityUsagePollingHint}</small>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            className="provider-accounts__switch"
-            aria-label={t.antigravityUsagePolling}
-            checked={snapshot?.preferences.antigravityUsagePolling === true}
-            disabled={savingPrefs}
-            onChange={(event) =>
-              void handleUpdatePreferences({ antigravityUsagePolling: event.target.checked }, "quotaPolling")
             }
           />
         </label>
@@ -1053,8 +1036,28 @@ export function ProviderAccountsSettingsPage({
         </label>,
       )}
 
-      {/* 3. Gemini */}
-      {renderManagedProviderGroup("gemini", t.geminiDesc, t.geminiSystemDesc, t.geminiEmpty)}
+      {/* 3. Antigravity */}
+      {renderCliProviderGroup(
+        "antigravity",
+        <label className="provider-accounts__divider-row provider-accounts__switch-row">
+          <span className="provider-accounts__pref-copy">
+            <strong>{t.antigravityUsagePolling}</strong>
+            <small>{t.antigravityUsagePollingHint}</small>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="provider-accounts__switch"
+            aria-label={t.antigravityUsagePolling}
+            checked={snapshot.preferences.antigravityUsagePolling === true}
+            disabled={savingPrefs}
+            onChange={(event) =>
+              void handleUpdatePreferences({ antigravityUsagePolling: event.target.checked }, "antigravity")
+            }
+          />
+        </label>,
+        t.antigravityDesc,
+      )}
 
       {/* 4. OpenCode */}
       {renderCliProviderGroup(
@@ -1081,7 +1084,7 @@ export function ProviderAccountsSettingsPage({
       {/* 5. Devin */}
       {renderCliProviderGroup("devin")}
 
-      {/* 6. 第三方用量轮询 (Cursor / Antigravity) */}
+      {/* 6. 第三方用量轮询 (Cursor) */}
       {renderQuotaPollingGroup()}
 
       {/* 7. 模型 API 提供商 */}

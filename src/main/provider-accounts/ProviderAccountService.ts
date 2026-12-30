@@ -86,10 +86,13 @@ interface ProbeCacheEntry {
 }
 
 export function providerAuthFileCandidates(
-  provider: "opencode" | "devin", env: NodeJS.ProcessEnv, platform = process.platform,
+  provider: "opencode" | "devin" | "antigravity", env: NodeJS.ProcessEnv, platform = process.platform,
 ): string[] {
   const paths = platform === "win32" ? path.win32 : path.posix;
   const home = desktopUserHome(env, platform);
+  if (provider === "antigravity") {
+    return [paths.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")];
+  }
   const config = desktopConfigDirectories(env, platform);
   if (provider === "opencode") {
     const xdgData = env.XDG_DATA_HOME?.trim();
@@ -176,6 +179,27 @@ async function hasValidJsonAuthFile(filePath: string): Promise<boolean> {
   const parsed = await readJsonPlainObject(filePath);
   if (!parsed) return false;
   return hasNonEmptyCredentialEntry(parsed);
+}
+
+async function hasValidAntigravityAuthFile(filePath: string): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(filePath, "utf8");
+  } catch {
+    return false;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+    return isPlainObject(parsed) && hasNonEmptyCredentialEntry(parsed);
+  }
+  return true;
 }
 
 async function hasValidGeminiOAuthCreds(filePath: string): Promise<boolean> {
@@ -836,6 +860,8 @@ export class ProviderAccountService {
         return this.probeClaudeAuth(profilePath);
       case "codex":
         return this.probeCodexAuth(profilePath);
+      case "antigravity":
+        return this.probeAntigravityAuth(profilePath);
       case "gemini":
         return this.probeGeminiAuth(profilePath);
       case "opencode":
@@ -894,6 +920,19 @@ export class ProviderAccountService {
     const effectiveHome = desktopUserHome(resolvedEnv, this.platform);
     const codexHome = resolvedEnv.CODEX_HOME?.trim() || path.join(effectiveHome, ".codex");
     return readCodexAuthInfo(codexHome);
+  }
+
+  private async probeAntigravityAuth(profilePath: string | undefined): Promise<AuthProbeResult> {
+    if (profilePath) {
+      return { authenticated: false };
+    }
+    const resolvedEnv = this.envProvider ? await this.envProvider() : process.env;
+    for (const candidate of providerAuthFileCandidates("antigravity", resolvedEnv, this.platform)) {
+      if (await hasValidAntigravityAuthFile(candidate)) {
+        return { authenticated: true };
+      }
+    }
+    return { authenticated: false };
   }
 
   private async probeGeminiAuth(profilePath: string | undefined): Promise<AuthProbeResult> {

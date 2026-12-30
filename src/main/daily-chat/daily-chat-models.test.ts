@@ -18,7 +18,7 @@ const checkedAt = "2026-12-04T10:00:00.000Z";
 
 function snapshot(): ProviderAccountsSnapshot {
   const system = (provider: AccountProviderId): ProviderAccountState => ({ provider, activeAccountId: "system", systemAuthenticated: false, accounts: [] });
-  const providers = { claude: system("claude"), codex: system("codex"), gemini: system("gemini"), opencode: system("opencode"), devin: system("devin") };
+  const providers = { claude: system("claude"), codex: system("codex"), antigravity: system("antigravity"), gemini: system("gemini"), opencode: system("opencode"), devin: system("devin") };
   providers.codex = {
     provider: "codex", activeAccountId: "team", systemAuthenticated: true,
     accounts: [
