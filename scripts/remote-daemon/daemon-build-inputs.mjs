@@ -107,8 +107,13 @@ export function normalizeRemoteDaemonManifest(manifest) {
 }
 
 function nodePackageInputs(read) {
-  const { version, dependencies, devDependencies, overrides } = JSON.parse(read("package.json"));
-  return { "package.json": { version, dependencies, devDependencies, overrides } };
+  // Vite emits a fixed module marker. Keep the app version in the manifest and
+  // install ID while preserving the binary and archive clock across version bumps.
+  const { dependencies, devDependencies, overrides } = JSON.parse(read("package.json"));
+  const lock = JSON.parse(read("package-lock.json"));
+  delete lock.version;
+  if (lock.packages?.[""]) delete lock.packages[""].version;
+  return { "package.json": { dependencies, devDependencies, overrides }, "package-lock.json": lock };
 }
 
 function rustWorkspaceInputs(read) {
@@ -148,7 +153,7 @@ export function daemonBuildInputs(root, engine = "node") {
     for (const directory of ["src/daemon", "src/shared",
       "node_modules/@xterm/headless-daemon", "node_modules/@xterm/addon-serialize-daemon"]) walk(directory, production);
     // daemon-control-client imports the pipe bridge into the moshi-pane bundle.
-    for (const file of ["src/main/daemon/windows-daemon-host.ts", "vite.daemon.config.ts", "package-lock.json",
+    for (const file of ["src/main/daemon/windows-daemon-host.ts", "vite.daemon.config.ts",
       "scripts/remote-daemon/build-in-container.sh", "scripts/remote-daemon/node-runtime-pin.json"]) add(file);
   }
   const inputs = paths.map((file) => [file, sha256(readFileSync(join(root, file)))]);

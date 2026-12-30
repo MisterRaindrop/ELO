@@ -76,9 +76,20 @@ case "${RELEASE_TYPE:-}" in
   *) echo "Unknown release type: ${RELEASE_TYPE:-<missing>}" >&2; exit 1 ;;
 esac
 
+if [[ "${ELO_INSTALL_AFTER_VERIFY:-0}" == 1 ]]; then
+  bash scripts/install-macos.sh
+fi
+
 checksum_tmp="$(mktemp release/.SHA256SUMS.XXXXXX)"
 trap 'rm -f "$checksum_tmp"' EXIT
-(cd release && shasum -a 256 "${asset_names[@]}") > "$checksum_tmp"
+(
+  cd release
+  if [[ -x /sbin/sha256sum ]]; then
+    /sbin/sha256sum "${asset_names[@]}"
+  else
+    shasum -a 256 "${asset_names[@]}"
+  fi
+) > "$checksum_tmp"
 mv -f "$checksum_tmp" release/SHA256SUMS.txt
 assets+=(release/SHA256SUMS.txt)
 
@@ -118,19 +129,32 @@ fi
 title_args=(--title "ELO $RELEASE_TAG")
 notes_args=(--notes-file "$notes")
 
-if [[ -z "$matches" ]]; then
-  # gh creates one release, attaches all assets, then publishes it unless
-  # --draft=true. The updater never sees a half-uploaded new version.
-  gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$target_repo" \
-    "--draft=$draft" "--prerelease=$prerelease" "${tag_args[@]}" "${title_args[@]}" "${notes_args[@]}"
-  exit 0
-fi
-
 read -r existing_draft existing_prerelease <<< "$matches"
-if [[ "$existing_draft" == true ]]; then
-  gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$target_repo" --clobber
-  gh release edit "$RELEASE_TAG" --repo "$target_repo" "--draft=$draft" "--prerelease=$prerelease" \
-    "${tag_args[@]}" "${title_args[@]}" "${notes_args[@]}"
+if [[ -z "$matches" || "$existing_draft" == true ]]; then
+  if [[ -z "$matches" ]]; then
+    gh release create "$RELEASE_TAG" --repo "$target_repo" --draft=true "--prerelease=$prerelease" \
+      "${tag_args[@]}" "${title_args[@]}" "${notes_args[@]}"
+  fi
+
+  # Bash 3.2 lacks wait -n. Drain every upload so a retry cannot race a previous writer.
+  pids=()
+  for asset in "${assets[@]}"; do
+    gh release upload "$RELEASE_TAG" "$asset" --repo "$target_repo" --clobber &
+    pids+=("$!")
+  done
+  failed=0
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[$i]}"; then
+      echo "Upload failed for ${assets[$i]}. Leaving $RELEASE_TAG in draft." >&2
+      failed=1
+    fi
+  done
+  if [[ "$failed" == 1 ]]; then exit 1; fi
+
+  if [[ "$draft" == false ]]; then
+    gh release edit "$RELEASE_TAG" --repo "$target_repo" --draft=false "--prerelease=$prerelease" \
+      "${tag_args[@]}" "${title_args[@]}" "${notes_args[@]}"
+  fi
   exit 0
 fi
 

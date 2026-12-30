@@ -33,13 +33,35 @@ shift 2
 exec /sbin/sha256sum "$@"
 `, { mode: 0o755 });
   }
+  writeFileSync(join(tools, "security"), "#!/bin/sh\necho 'Developer ID Application: fixture'\n", { mode: 0o755 });
+  writeFileSync(join(tools, "caffeinate"), '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(tools, "npx"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(tools, "npm"), `#!/bin/sh
+case "$2" in
+  build:rust-binaries) mkdir "$ELO_DARWIN_PREBUILT_DIR" ;;
+  build:remote-daemon) test -d "$ELO_DARWIN_PREBUILT_DIR" ;;
+esac
+`, { mode: 0o755 });
   writeFileSync(join(tools, "git"), "#!/bin/sh\nprintf '%s\\n' fixture-commit\n", { mode: 0o755 });
   writeFileSync(join(tools, "gh"), `#!/bin/bash
 case "$*" in
   "api --paginate "*) printf '%s' "$STUB_RELEASES" ;;
   "api "*/git/matching-refs/*) printf '%s' "$STUB_TAG" ;;
   "release view "*) printf '%s' "$STUB_UPLOADED" ;;
-  "release upload "*) printf '%s\\n' "$*" >> "$STUB_LOG"; exit "$STUB_UPLOAD_STATUS" ;;
+  "release upload "*)
+    printf '%s\\n' "$*" >> "$STUB_LOG"
+    if [[ "$STUB_BARRIER" == 1 ]]; then
+      # No upload can finish until all six have started.
+      touch "$STUB_LOG.start.\${4##*/}"
+      for i in {1..200}; do
+        started=("$STUB_LOG".start.*)
+        [[ "\${#started[@]}" == 6 ]] && break
+        sleep 0.02
+      done
+      [[ "\${#started[@]}" == 6 ]] || exit 2
+    fi
+    [[ "$4" != "$STUB_FAIL_ASSET" ]]
+    ;;
   "release create "*|"release edit "*)
     printf '%s\\n' "$*" >> "$STUB_LOG"
     while [[ "$#" -gt 0 && "$1" != --notes-file ]]; do shift; done
@@ -54,27 +76,39 @@ afterAll(() => rmSync(tools, { recursive: true, force: true }));
 function createFixture({ onTestFinished }) {
   const root = mkdtempSync(join(tmpdir(), "moshi-publish-test-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  for (const dir of ["scripts", "docs/releases", "release/mac-arm64/ELO.app"]) {
+  for (const dir of ["scripts/remote-daemon", "scripts/uplink", "node_modules/electron/dist", "docs/releases", "release/mac-arm64/ELO.app"]) {
     mkdirSync(join(root, dir), { recursive: true });
   }
-  for (const script of ["publish-mac-release.sh", "check-commit-msg.mjs"]) {
+  for (const script of ["publish-mac-release.sh", "check-commit-msg.mjs", "release-mac.sh", "oneclick-release-mac.sh"]) {
     copyFileSync(new URL(script, import.meta.url), join(root, "scripts", script));
   }
-  writeFileSync(join(root, "package.json"), JSON.stringify({ build: { publish: { owner: "example", repo: "moshi" } } }));
+  for (const script of ["prepare-local-voice-runtime.cjs", "remote-daemon/check-remote-daemon.mjs", "uplink/check-uplink.mjs"]) {
+    writeFileSync(join(root, "scripts", script), "");
+  }
+  writeFileSync(join(root, "scripts/uplink/build-uplink.mjs"), `
+    import { statSync } from "node:fs";
+    if (!statSync(process.env.ELO_DARWIN_PREBUILT_DIR).isDirectory()) process.exit(1);
+  `);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ version: "1.2.3", build: { publish: { owner: "example", repo: "moshi" } } }));
   writeFileSync(join(root, versionNotes), "# Version 1.2.3\n\n- Fix the updater.\n");
   for (const asset of assets) writeFileSync(join(root, "release", asset), `fixture: ${asset}\n`);
   writeFileSync(join(root, "scripts/audit-package.cjs"), `
 require("node:fs").appendFileSync(process.env.STUB_VERIFY_LOG, "audit-package\\n");
 if (process.env.STUB_VERIFY_FAILURE === "audit-package") process.exitCode = 1;
 `);
+  writeFileSync(join(root, "scripts/install-macos.sh"), `
+[[ ! -e "$STUB_LOG" ]] || exit 1
+echo install >> "$STUB_VERIFY_LOG"
+exit "$STUB_INSTALL_STATUS"
+`);
   return { root, publish: (env, args) => publish(root, env, args) };
 }
 
-async function publish(root, env = {}, args = []) {
+async function publish(root, env = {}, args = [], script = "scripts/publish-mac-release.sh") {
   const log = join(root, "calls");
   const verifyLog = join(root, "verify");
   const result = await new Promise((resolve, reject) => {
-    execFile("bash", ["scripts/publish-mac-release.sh", ...args], {
+    execFile("bash", [script, ...args], {
       cwd: root,
       encoding: "utf8",
       env: {
@@ -88,7 +122,10 @@ async function publish(root, env = {}, args = []) {
         STUB_TAG: "commit\tfixture-commit",
         STUB_RELEASES: "",
         STUB_UPLOADED: allAssets.join("\n"),
-        STUB_UPLOAD_STATUS: "0",
+        STUB_BARRIER: "0",
+        STUB_FAIL_ASSET: "",
+        STUB_INSTALL_STATUS: "0",
+        ELO_INSTALL_AFTER_VERIFY: "0",
         STUB_LOG: log,
         STUB_VERIFY_LOG: verifyLog,
         STUB_VERIFY_FAILURE: "",
@@ -107,38 +144,86 @@ async function publish(root, env = {}, args = []) {
 // Each case launches bash and several Node processes. Parallel macOS runs can
 // spend more than five seconds starting them before the assertions execute.
 describe.concurrent("macOS release publishing", process.platform === "darwin" ? { timeout: 30_000 } : {}, () => {
-  it.for([
-    ["release", "--draft=false --prerelease=false"],
-    ["prerelease", "--draft=false --prerelease=true"],
-    ["draft", "--draft=true --prerelease=false"],
-  ])("creates one %s with all updater assets", async ([type, flags], context) => {
+  const uploads = allAssets.map((name) => `release upload v1.2.3 release/${name} --repo example/moshi --clobber`).sort();
+
+  it.for(["release", "prerelease", "draft"])("creates an empty draft and uploads assets concurrently for %s", async (type, context) => {
     const { publish } = createFixture(context);
-    const result = await publish({ RELEASE_TYPE: type });
+    const result = await publish({ RELEASE_TYPE: type, STUB_BARRIER: "1" });
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]).toContain(`release create v1.2.3 ${allAssets.map((asset) => `release/${asset}`).join(" ")}`);
-    expect(result.calls[0]).toContain(flags);
-    expect(result.calls[0]).toContain(`--notes-file ${versionNotes}`);
+    const [create, ...rest] = result.calls;
+    expect(create).toMatch(/^release create v1\.2\.3 --repo example\/moshi --draft=true /u);
+    expect(create).not.toContain("release/ELO-");
+    expect(create).toContain(`--prerelease=${type === "prerelease"}`);
+    expect(create).toContain(`--notes-file ${versionNotes}`);
+    if (type !== "draft") {
+      const edit = rest.pop();
+      expect(edit).toMatch(/^release edit v1\.2\.3 /u);
+      expect(edit).toContain(`--draft=false --prerelease=${type === "prerelease"}`);
+      expect(edit).toContain(`--notes-file ${versionNotes}`);
+    }
+    expect(rest.sort()).toEqual(uploads);
     expect(result.verification).toEqual(["codesign", "xcrun", "spctl", "audit-package"]);
+  });
+
+  it.for(["local", "never", "draft", "prerelease", "always"])("oneclick --install verifies once before installing in %s mode", async (mode, context) => {
+    const { root } = createFixture(context);
+    const direct = mode === "never";
+    const script = direct ? "scripts/release-mac.sh" : "scripts/oneclick-release-mac.sh";
+    const args = direct ? [mode, "--install"] : ["--skip-bump", "--keep-proxy", "--mode", mode, "--install"];
+    const result = await publish(root, {
+      HOME: root, GH_TOKEN: "fixture", APPLE_API_KEY: "fixture", APPLE_API_KEY_ID: "fixture", APPLE_API_ISSUER: "fixture",
+    }, args, script);
+    expect(result.status, result.stderr).toBe(0);
+    const gates = mode === "local" ? ["codesign", "audit-package"] : ["codesign", "xcrun", "spctl", "audit-package"];
+    expect(result.verification).toEqual([...gates, "install"]);
+    if (mode === "local" || mode === "never") expect(result.calls).toEqual([]);
+    else {
+      expect(result.calls[0]).toContain("--draft=true");
+      expect(result.calls.filter((call) => call.startsWith("release upload ")).sort()).toEqual(uploads);
+      if (mode !== "draft") expect(result.calls.at(-1)).toContain(`--draft=false --prerelease=${mode === "prerelease"}`);
+    }
   });
 
   it("uploads to an existing draft before making it visible", async (context) => {
     const { publish } = createFixture(context);
-    const result = await publish({ STUB_RELEASES: "true\tfalse" });
+    const result = await publish({ STUB_RELEASES: "true\tfalse", STUB_BARRIER: "1" });
     expect(result.status).toBe(0);
-    expect(result.calls.map((call) => call.split(" ").slice(0, 2).join(" "))).toEqual(["release upload", "release edit"]);
-    expect(result.calls[0]).toContain("release/SHA256SUMS.txt");
-    expect(result.calls[1]).toContain("--draft=false");
-    expect(result.calls[1]).toContain(`--notes-file ${versionNotes}`);
+    expect(result.calls.slice(0, -1).sort()).toEqual(uploads);
+    expect(result.calls.at(-1)).toContain("--draft=false");
+    expect(result.calls.at(-1)).toContain(`--notes-file ${versionNotes}`);
   });
 
-  it("leaves the draft unpublished if an upload fails", async (context) => {
+  it.for(["", "true\tfalse"])("keeps a draft unpublished if just one upload fails (%s)", async (releases, context) => {
     const { publish } = createFixture(context);
-    const result = await publish({ STUB_RELEASES: "true\tfalse", STUB_UPLOAD_STATUS: "1" });
+    const result = await publish({ STUB_RELEASES: releases, STUB_FAIL_ASSET: `release/${assets[1]}` });
     expect(result.status).toBe(1);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]).toMatch(/^release upload /u);
+    expect(result.stderr).toContain(assets[1]);
+    if (!releases) expect(result.calls.shift()).toContain("--draft=true");
+    expect(result.calls.sort()).toEqual(uploads);
+  });
+
+  it("installs after all gates and before attempting publication", async (context) => {
+    const { publish } = createFixture(context);
+    const result = await publish({ ELO_INSTALL_AFTER_VERIFY: "1" });
+    expect(result.status).toBe(0);
+    expect(result.verification).toEqual(["codesign", "xcrun", "spctl", "audit-package", "install"]);
+    expect(result.calls.at(-1)).toContain("--draft=false");
+  });
+
+  it("stops publication if the requested installation fails", async (context) => {
+    const { publish } = createFixture(context);
+    const result = await publish({ ELO_INSTALL_AFTER_VERIFY: "1", STUB_INSTALL_STATUS: "1" });
+    expect(result.status).toBe(1);
+    expect(result.verification.at(-1)).toBe("install");
+    expect(result.calls).toEqual([]);
+  });
+
+  it("does not re-upload or edit a completed release", async (context) => {
+    const { publish } = createFixture(context);
+    const result = await publish({ STUB_RELEASES: "false\tfalse" });
+    expect(result.status).toBe(0);
+    expect(result.calls).toEqual([]);
   });
 
   it.for([
@@ -207,7 +292,7 @@ describe.concurrent("macOS release publishing", process.platform === "darwin" ? 
 
   it.for(["codesign", "xcrun", "spctl", "audit-package"])("blocks upload when %s fails", async (command, context) => {
     const { root, publish } = createFixture(context);
-    const result = await publish({ STUB_VERIFY_FAILURE: command });
+    const result = await publish({ STUB_VERIFY_FAILURE: command, ELO_INSTALL_AFTER_VERIFY: "1" });
     expect(result.status).toBe(1);
     expect(result.verification.at(-1)).toBe(command);
     expect(result.calls).toEqual([]);

@@ -86,7 +86,7 @@ function byId(a, b) {
 
 // Cargo shortens an edge to "name" or "name version" when unambiguous.
 // Resolve first, then hash full IDs so adding a second version elsewhere is a no-op.
-export function daemonLockClosure(text) {
+export function daemonLockClosure(text, root = "moshi-daemon") {
   const lock = cargoToml(text, "Cargo.lock");
   if (![3, 4].includes(lock.version)) {
     throw new Error(`Unsupported Cargo.lock version ${lock.version ?? "(missing)"} (expected 3 or 4)`);
@@ -115,8 +115,8 @@ export function daemonLockClosure(text) {
     }
     return matches[0];
   }
-  const roots = packages.get("moshi-daemon")?.filter((pkg) => !pkg.source) ?? [];
-  if (roots.length !== 1) throw new Error("Expected one local moshi-daemon package in Cargo.lock");
+  const roots = packages.get(root)?.filter((pkg) => !pkg.source) ?? [];
+  if (roots.length !== 1) throw new Error(`Expected one local ${root} package in Cargo.lock`);
   const reachable = new Set(roots);
   const entries = [];
   for (const pkg of reachable) {
@@ -135,13 +135,13 @@ const select = (object, include) => Object.fromEntries(Object.entries(object ?? 
 // Only workspace values inherited by a local member of the closure can affect
 // --package moshi-daemon. In particular, dependencies shared by *other* members
 // may have the same name as a direct, non-inherited daemon dependency.
-export function daemonCargoInputs(read) {
-  const lock = daemonLockClosure(read("Cargo.lock"));
+export function daemonCargoInputs(read, root = "moshi-daemon") {
+  const lock = daemonLockClosure(read("Cargo.lock"), root);
   const manifest = cargoToml(read("Cargo.toml"), "Cargo.toml");
   const workspace = manifest.workspace;
   if (!workspace) throw new Error("Missing [workspace] in Cargo.toml");
   const directories = [];
-  const paths = new Map([["moshi-daemon", "crates/moshi-daemon"]]);
+  const paths = new Map([[root, `crates/${root}`]]);
   const dependencies = new Set();
   const fields = new Set();
   let lints = false;

@@ -32,6 +32,7 @@ jobs:
       go: ${{ steps.paths.outputs.go }}
       python: ${{ steps.paths.outputs.python }}
       js: ${{ steps.paths.outputs.js }}
+      changed_files: ${{ steps.paths.outputs.changed_files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,33 +45,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           RELEASE_TESTS_ONLY: ${{ inputs.release_tests_only }}
-        run: |
-          files="$RUNNER_TEMP/changed-paths"
-          all=true
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$RELEASE_TESTS_ONLY" != true && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
-            # Match both sides of moves, including paths with embedded newlines.
-            if git diff --name-only --no-renames -z "$PR_BASE...$PR_HEAD" -- > "$files"; then
-              all=false
-            else
-              echo "::warning::Cannot diff PR commits. Running all checks."
-            fi
-          fi
-
-          changed() {
-            if [[ "$all" == true ]] || grep -zE "$2" "$files" > /dev/null; then
-              echo "$1=true"
-            elif [[ $? == 1 ]]; then
-              echo "$1=false"
-            else
-              echo "$1=true"
-            fi
-          }
-          {
-            changed rust '^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|scripts/ci/|scripts/uplink/|scripts/remote-daemon/|\.github/workflows/ci\.yml)'
-            changed go '^(services/moshi-relay/|\.github/workflows/ci\.yml)'
-            changed python '^(services/(qwen-voice|livekit-voice)/|\.github/workflows/ci\.yml)'
-            changed js '^(src/|scripts/|tests/|plugins/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github/workflows/ci\.yml)'
-          } >> "$GITHUB_OUTPUT"
+        run: node scripts/ci/detect-changed-scopes.mjs
 
   lint-and-security:
     permissions:
@@ -247,19 +222,12 @@ jobs:
 
       - name: Check full workspace compilation and test macOS-specific crates in parallel
         if: needs.changes.outputs.rust == 'true' && matrix.os == 'macos-15'
+        env:
+          CHANGED_FILES: ${{ needs.changes.outputs.changed_files }}
+          RELEASE_TESTS_ONLY: ${{ inputs.release_tests_only }}
         run: |
-          # Ubuntu tests all 20 crates; macOS verifies full-workspace compilation plus every crate with macOS cfg/runtime code in parallel.
           cargo check --locked --workspace
-          node scripts/ci/run-rust-tests-parallel.mjs --jobs 3 --test-threads 4 --lib --tests --bins \
-            -p moshi-daemon \
-            -p elo-uplink \
-            -p elo-cli \
-            -p elo-core-infra \
-            -p elo-core-net \
-            -p elo-core-runtime \
-            -p elo-mobile \
-            -p elo-agent-hub \
-            -p elo-voice-control
+          node scripts/ci/select-macos-rust-crates.mjs
 
   linux-musl-checks:
     needs: changes
@@ -501,7 +469,7 @@ jobs:
           run_parallel \
             "typecheck" "npm run typecheck" \
             "build-app" "npm run build:app" \
-            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/run-rust-tests-parallel.test.mjs"
+            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/*.test.mjs"
 
       - name: Typecheck and run macOS suites in parallel
         if: needs.changes.outputs.js == 'true' && matrix.os == 'macos-15'

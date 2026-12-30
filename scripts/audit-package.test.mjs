@@ -7,12 +7,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, it, vi } from "vitest";
+import { vi } from "vitest";
 
 import audit from "./audit-package.cjs";
 import afterPack from "./after-pack.cjs";
 import afterSign from "./after-sign.cjs";
 import { assertNoDeveloperPaths } from "./build-windows-rust-daemon.mjs";
+
+// Run the same parameterized package gates with Vitest and the standalone Node build tests.
+const { afterEach, describe, it: test } = process.env.VITEST ? await import("vitest") : await import("node:test");
+const it = process.env.VITEST ? test : Object.assign((...args) => test(...args), {
+  skipIf: (skip) => skip ? test.skip : test,
+  each: (rows) => (name, run) => rows.forEach((row, index) => {
+    const args = Array.isArray(row) ? row : [row];
+    test(`${name.replace(/%[si]/u, () => String(args[0]))} [${index}]`, () => run(...args));
+  }),
+});
 
 const require = createRequire(import.meta.url);
 const fromBuilder = createRequire(require.resolve("app-builder-lib"));
@@ -33,6 +43,13 @@ async function put(root, path, content) {
   await writeFile(file, content);
   return file;
 }
+
+it("uses the macOS LZFSE disk image format for the signed updater", () => {
+  const { build } = require("../package.json");
+  assert.equal(build.mac.minimumSystemVersion, "13.0");
+  assert.equal(build.dmg.format, "ULFO");
+  assert.ok(build.mac.target.some(({ target }) => target === "dmg"));
+});
 
 describe("packaged Electron fuses", () => {
   it.each([
@@ -509,7 +526,8 @@ describe("packaged dependency probe", () => {
 
   it("resolves production dependencies from an empty cwd with no inherited NODE_PATH", async () => {
     const fixture = await probeFixture();
-    vi.stubEnv("NODE_PATH", join(fixture.root, "node_modules"));
+    const previous = process.env.NODE_PATH;
+    process.env.NODE_PATH = join(fixture.root, "node_modules");
     try {
       verifyPackagedDependencies(fixture, (file, args, options) => {
         assert.equal(options.env.NODE_PATH, undefined);
@@ -517,7 +535,8 @@ describe("packaged dependency probe", () => {
         return execFileSync(file, args, options);
       });
     } finally {
-      vi.unstubAllEnvs();
+      if (previous === undefined) delete process.env.NODE_PATH;
+      else process.env.NODE_PATH = previous;
     }
   });
 
