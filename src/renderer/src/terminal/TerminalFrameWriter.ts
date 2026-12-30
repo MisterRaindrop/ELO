@@ -46,7 +46,12 @@ export class TerminalFrameWriter {
       if (this.queue[this.head]?.replay) return 2;
       return pane === "focused" ? 0 : 1;
     },
-    submit: (limit: number): number => this.submit(Math.min(limit, this.limit)),
+    submit: (limit: number): number => {
+      // onResult can enqueue a packet and request a frame just before the
+      // parse callback takes that packet. Recheck ownership at dispatch.
+      if (this.pending.size || this.head === this.queue.length) return 0;
+      return this.submit(Math.min(limit, this.limit));
+    },
   };
   private lastWrite = -Infinity;
   private limit = 16 * 1024;
@@ -57,7 +62,13 @@ export class TerminalFrameWriter {
     private readonly write: (text: string, parsed: () => void, replay: boolean) => void,
     private readonly ack: (connectionId: string, chars: number, epoch: number) => void,
     private readonly priority: () => TerminalPanePriority = () => "focused",
+    private readonly accelerateLive: () => boolean = () => false,
   ) {}
+
+  /** Read from onResult. A flush can leave writes in xterm after the queue empties. */
+  get hasMoreQueued(): boolean {
+    return this.head < this.queue.length || this.pending.size > 0;
+  }
 
   enqueue(chunk: TerminalChunk, replay?: Replay, onResult?: (parsed: boolean) => void): void {
     const credit = replay && chunk.ack ? { returned: 0, lastAt: performance.now() } : undefined;
@@ -162,14 +173,18 @@ export class TerminalFrameWriter {
           partial.onResult = undefined;
         }
       }
-      // A reset has no intermediate frame to display. Feed the same snapshot
-      // from xterm's parse callback so its time-sliced WriteBuffer can yield
-      // on its own budget. Keep one slice in flight and never recurse on a
-      // synchronous callback, cross a packet boundary or accelerate live data.
-      if (parsed && paced && !submitting && partial === first && first.replay && !first.failed
-        && !this.disposed && !this.pending.size && this.queue[this.head] === first && this.priority() !== "background") {
-        this.submit(replaySlice);
-        return;
+      // xterm's asynchronous WriteBuffer yields on its own time budget. Keep
+      // one slice in flight and never recurse on a synchronous parse. A held
+      // live redraw may span packets, but a replay ends at its own boundary.
+      if (parsed && paced && !submitting && !first.failed && !this.disposed && !this.pending.size) {
+        const next = this.queue[this.head];
+        const keepParsing = first.replay
+          ? partial === first && next === first
+          : next && !next.replay && this.accelerateLive() && document.visibilityState !== "hidden";
+        if (keepParsing && this.priority() !== "background") {
+          this.submit(replaySlice);
+          return;
+        }
       }
       if (paced && !first.replay && length >= this.limit / 2) {
         const elapsed = performance.now() - start;

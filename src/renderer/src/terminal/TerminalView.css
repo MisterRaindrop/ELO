@@ -478,6 +478,11 @@
   box-sizing: border-box;
 }
 
+/* Keep the pane background, live scrollbar measurements and textarea focus during mirror replay. */
+.terminal-view--restoring .xterm {
+  opacity: 0;
+}
+
 .terminal-view .xterm .xterm-helpers {
   right: 0;
   left: 0;

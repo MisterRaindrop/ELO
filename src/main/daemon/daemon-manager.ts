@@ -40,7 +40,7 @@ import {
   type TerminalInfo,
 } from "../../daemon/protocol/daemon-protocol";
 import { snapshotText } from "../terminal/daemon-pty";
-import { screenAttachmentObserver, staleHistoryPage, type AuthorityScreen, type ScreenAttachment } from "../terminal/terminal-screen-source";
+import { screenAttachmentObserver, staleHistoryPage, type AuthorityScreen, type OutputPauseState, type ScreenAttachment } from "../terminal/terminal-screen-source";
 import { waitWithSignal } from "../wait-with-signal";
 import { DaemonClient, DaemonConnectionError, DaemonRequestError, callDaemonListener, type DaemonClientOptions, type DaemonRequestOptions } from "./daemon-client";
 import { removeDeadDaemonLeftovers } from "./daemon-leftovers";
@@ -210,7 +210,8 @@ type Subscription = {
   id: string;
   connected: Connected;
   views: Map<string, View>;
-  outputPaused?: boolean;
+  lastStreamSeq?: bigint;
+  outputPause?: { paused: boolean; view?: View };
   off: () => void;
 };
 
@@ -505,6 +506,8 @@ export class DaemonManager {
     let settleMarker!: View["settleMarker"];
     const waitMarker = new Promise<AttachedMarker | undefined>((resolve) => { settleMarker = resolve; });
     const view: View = { handlers, held: [], heldChars: 0, settleMarker, atCut: options.atCut, gapped: false };
+    // Another attach (including a viewport cut) can resume the shared stream.
+    if (subscription.outputPause) subscription.outputPause.view = undefined;
     subscription.views.set(viewId, view);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -538,12 +541,12 @@ export class DaemonManager {
         if (subscription.views.get(viewId) === view) this.goLive(view);
       });
       // A successful attach also resumes the shared stream at the cut.
-      subscription.outputPaused = false;
+      subscription.outputPause = undefined;
       const setOutputPaused = client.daemon?.capabilities?.includes("terminal.pause-output.v1")
         ? (paused: boolean) => {
           if (subscription.views.get(viewId) !== view) return;
           view.paused = paused;
-          this.updateOutputPause(subscription);
+          return this.updateOutputPause(subscription, view);
         } : undefined;
       return { ...attached, barrier, setOutputPaused, detach: () => this.releaseView(subscription, viewId) };
     } catch (error) {
@@ -621,9 +624,18 @@ export class DaemonManager {
     if (current && current.connected === connected) return current;
     const subscription: Subscription = { key, id, connected, views: new Map(), off: () => undefined };
     const offEvents = connected.client.onSessionEvent(id, (event) => {
+      // Includes ordered barriers and controls, even when a parked view skips
+      // delivery below. An event racing either RPC invalidates the comparison.
+      subscription.lastStreamSeq = event.streamSeq;
+      if (subscription.outputPause?.view) subscription.outputPause.view = undefined;
       if (event.event === "attached") {
         const view = subscription.views.get(event.attachmentId);
         if (view && !view.marker) {
+          // NDJSON carries a sequence only on the marker. The first
+          // unsequenced event after it makes the received position unknown.
+          if (event.streamSeq === undefined && Number.isSafeInteger(event.snapshotSeq)) {
+            subscription.lastStreamSeq = BigInt(event.snapshotSeq!);
+          }
           view.marker = event;
           // On this stream all pre-cut bytes have now reached the existing views.
           view.held = [];
@@ -687,25 +699,41 @@ export class DaemonManager {
     for (const event of gap === -1 ? events : events.slice(gap)) deliver(view, event);
   }
 
-  private updateOutputPause(subscription: Subscription): void {
+  private async updateOutputPause(subscription: Subscription, view?: View): Promise<OutputPauseState | undefined> {
     const { client } = subscription.connected;
     if (!client.connected || !client.daemon?.capabilities?.includes("terminal.pause-output.v1")) return;
     // A phone, another desktop, or an in-progress cut still needs this stream.
     const paused = [...subscription.views.values()].every((view) => view.paused);
-    if (paused === Boolean(subscription.outputPaused)) return;
-    subscription.outputPaused = paused;
-    const payload = { id: subscription.id, pauseOutput: paused };
-    void client.request("detach", payload).catch(() => {
-      // A reconnect gets a new subscription. A surviving one can retry on its next transition.
-      if (subscription.outputPaused === paused) subscription.outputPaused = !paused;
-    });
+    const previous = subscription.outputPause;
+    if (paused === Boolean(previous?.paused)) return;
+    const change = {
+      paused,
+      view: subscription.views.size === 1 && (paused || previous?.view === view) ? view : undefined,
+    };
+    subscription.outputPause = change;
+    const received = subscription.lastStreamSeq;
+    try {
+      const payload = { id: subscription.id, pauseOutput: paused };
+      const reply = await client.request("detach", payload);
+      if (subscription.outputPause !== change || !change.view || change.view.ended || change.view.gapped ||
+          change.view.held?.length || this.subscriptions.get(subscription.key) !== subscription ||
+          reply?.detached !== false || !Number.isSafeInteger(reply.streamSeq)) return;
+      // The control reply can overtake PTY data, and pause clears unsent data
+      // from the daemon queue. Equal RPC replies alone cannot cover that gap.
+      if (paused && (typeof received !== "bigint" || Number(received) !== reply.streamSeq)) return;
+      return reply;
+    } catch {
+      // A failed pause may have taken effect. Always send the matching resume,
+      // and never let a late failure undo a newer transition or attach.
+      if (subscription.outputPause === change) subscription.outputPause = { paused: true };
+    }
   }
 
   /** Ends one view; the daemon subscription goes with the terminal's last view. */
   private async releaseView(subscription: Subscription, viewId: string): Promise<void> {
     if (!subscription.views.delete(viewId)) return;
     if (subscription.views.size > 0) {
-      this.updateOutputPause(subscription);
+      void this.updateOutputPause(subscription);
       return;
     }
     subscription.off();

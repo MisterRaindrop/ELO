@@ -23,6 +23,7 @@ import { attachImeTrace } from "./ime-trace";
 import { ScreenHistory } from "./ScreenHistory";
 import { AlternateScreenCapture } from "./AlternateScreenCapture";
 import { captureScrollIntent, restoreScrollIntent, type ScrollIntent } from "./scroll-intent";
+import { LiveRedrawGuard } from "./live-redraw-guard";
 import { ReleasedTerminalSelection } from "./released-terminal-selection";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
 import { hasTerminalGap, TerminalRecovery, type TerminalDeliveryStatus } from "./terminal-recovery";
@@ -473,7 +474,10 @@ export function TerminalView({
   const writerRef = useRef<TerminalFrameWriter | null>(null);
   const recoveryRef = useRef<TerminalRecovery | null>(null);
   const [deliveryStatus, setDeliveryStatus] = useState<TerminalDeliveryStatus>("live");
+  // Only an existing connection on the first mount needs to hide xterm's empty grid.
+  const [restoring, setRestoring] = useState(() => !!restoreFromMirror && !!connectionId);
   const synchronizedOutputRef = useRef<SynchronizedOutputGate | null>(null);
+  const liveRedrawGuardRef = useRef<LiveRedrawGuard | null>(null);
   const resizeRef = useRef<TerminalResizeController | null>(null);
   const fitRef = useRef<{ closeOnUnmount: boolean } | null>(null);
   const snapshotTerminalRef = useRef<Terminal | null>(null);
@@ -482,6 +486,7 @@ export function TerminalView({
   const leftAtRef = useRef<IMarker | undefined>(undefined);
   const hiddenIntentRef = useRef<ScrollIntent | undefined>(undefined);
   const scrollGeneration = useRef(0);
+  const adjustingViewportRef = useRef(false);
   const connectionIdRef = useRef(connectionId);
   const currentSnapshot = layeredSnapshot?.connectionId === connectionId ? layeredSnapshot : null;
   const previousConnectionIdRef = useRef<string | null>(null);
@@ -757,6 +762,29 @@ export function TerminalView({
 
   const acknowledge = (connectionId: string, chars: number, epoch: number): void => {
     window.moshi.send(ipcChannels.terminalAck, { connectionId, chars, epoch });
+  };
+  // xterm emits the same synchronous viewport request for a saved position and
+  // for keyboard navigation. Our own corrections must leave the guard armed.
+  const adjustViewport = (move: () => void): void => {
+    adjustingViewportRef.current = true;
+    try { move(); } finally { adjustingViewportRef.current = false; }
+  };
+  const noteUserScroll = (): void => {
+    if (adjustingViewportRef.current) return;
+    scrollGeneration.current++;
+    liveRedrawGuardRef.current?.onUserScroll();
+  };
+  const syncRedrawnViewport = (terminal: Terminal, intent?: ScrollIntent): void => {
+    if (intent) adjustViewport(() => restoreScrollIntent(terminal, intent));
+    const current = terminal.buffer.active;
+    const reading = current.viewportY < current.baseY;
+    setShowLatest(reading);
+    // RIS and ED 3 both discard old markers. An activation still pending needs a new one.
+    leftAtRef.current?.dispose();
+    const pending = !activeRef.current || !!restoreActivationRef.current;
+    leftAtRef.current = pending && reading
+      ? terminal.registerMarker(current.viewportY - current.baseY - current.cursorY) : undefined;
+    hiddenIntentRef.current = pending ? captureScrollIntent(terminal) : undefined;
   };
   const focusView = (): void => {
     if (!canFocusTerminal()) return;
@@ -1136,6 +1164,10 @@ export function TerminalView({
     type XtermCoreInternals = {
       coreMouseService?: { triggerMouseEvent?: (event: unknown) => boolean };
       _selectionService?: { _enabled?: boolean; disable?: () => void };
+      viewport?: {
+        onRequestScrollLines?(listener: (event: { amount: number }) => void): { dispose(): void };
+        _ignoreNextScrollEvent?: boolean;
+      };
     };
     const xtermCore = (terminal as Terminal & { _core?: XtermCoreInternals })._core;
     const coreMouseService = xtermCore?.coreMouseService;
@@ -1223,26 +1255,48 @@ export function TerminalView({
     imeInputGuardRef.current = imeInputGuard ?? null;
     const imeCompositionLayout = attachImeCompositionLayout(terminal, container);
     terminalRef.current = terminal;
-    const writer = new TerminalFrameWriter((text, parsed, replay) => {
-      const buffer = terminal.buffer.active;
+    const liveRedrawGuard = new LiveRedrawGuard(() => {
+      if (terminalRef.current !== terminal) return;
+      const intent = captureScrollIntent(terminal);
       const generation = scrollGeneration.current;
-      const followingLatest = buffer.viewportY === buffer.baseY;
-      terminal.write(text, () => {
-        if (terminalRef.current === terminal) {
-          if (pageWheelProbeRef.current && pageWheelRouteRef.current?.observe(terminal.buffer.active.type)) {
-            askPageWheelRef.current();
+      const release = synchronizedOutputRef.current?.holdReplay();
+      return {
+        restore() {
+          if (terminalRef.current !== terminal || generation !== scrollGeneration.current) return;
+          syncRedrawnViewport(terminal, intent);
+        },
+        release() { release?.(); },
+      };
+    });
+    liveRedrawGuardRef.current = liveRedrawGuard;
+    if (activeRef.current) liveRedrawGuard.arm();
+    const writer = new TerminalFrameWriter(
+      (text, parsed, replay) => {
+        const buffer = terminal.buffer.active;
+        const generation = scrollGeneration.current;
+        const followingLatest = buffer.viewportY === buffer.baseY;
+        terminal.write(text, () => {
+          if (terminalRef.current === terminal) {
+            if (pageWheelProbeRef.current && pageWheelRouteRef.current?.observe(terminal.buffer.active.type)) {
+              askPageWheelRef.current();
+            }
+            // A replay or live redraw restores its viewport once, after the last slice.
+            if (!replay && !liveRedrawGuard.active) {
+              const current = terminal.buffer.active;
+              if (followingLatest && generation === scrollGeneration.current && current.viewportY !== current.baseY) {
+                adjustViewport(() => terminal.scrollToBottom());
+              }
+              setShowLatest(current.viewportY < current.baseY);
+            }
           }
-          const current = terminal.buffer.active;
-          // A replay restores its viewport once, after the last slice and the final grid.
-          if (!replay) {
-            if (followingLatest && generation === scrollGeneration.current && current.viewportY !== current.baseY) terminal.scrollToBottom();
-            setShowLatest(current.viewportY < current.baseY);
-          }
-        }
-        // Finishing a snapshot may restore a scroll marker above the current viewport.
-        parsed();
-      });
-    }, acknowledge, () => !activeRef.current ? "background" : takeFocusRef.current ? "focused" : "visible");
+          // Finishing a snapshot may restore a scroll marker above the current viewport.
+          parsed();
+        });
+      },
+      acknowledge,
+      () => !activeRef.current ? "background" : takeFocusRef.current ? "focused" : "visible",
+      () => liveRedrawGuard.active,
+    );
     writerRef.current = writer;
     const untrace = import.meta.env.DEV
       ? traceTerminal(terminal, () => ({ connectionId: connectionIdRef.current, pagesOnWheel: pagesOnWheel() }))
@@ -1280,7 +1334,10 @@ export function TerminalView({
           window.devicePixelRatio].join("\0");
       },
       connectionId: () => connectionIdRef.current,
-      onResize: (...args) => callbacksRef.current.onResize(...args),
+      onResize: (...args) => {
+        liveRedrawGuard.arm();
+        callbacksRef.current.onResize(...args);
+      },
       onReady: (...args) => callbacksRef.current.onReady?.(...args),
     });
     resizeRef.current = resize;
@@ -1298,7 +1355,7 @@ export function TerminalView({
       if (!preferencesRef.current.terminalScrollOnInput) return;
       // A partial replay can already be at the bottom. xterm then emits no scroll
       // event, but the user's input still supersedes the pre-reset reading anchor.
-      scrollGeneration.current++;
+      noteUserScroll();
       hiddenIntentRef.current = undefined;
       leftAtRef.current?.dispose();
       leftAtRef.current = undefined;
@@ -1559,12 +1616,21 @@ export function TerminalView({
     let lastWheelAt = -Infinity;
     const noteWheel = (event: WheelEvent): void => {
       lastWheelAt = performance.now();
-      if (event.deltaY && !event.ctrlKey && !event.metaKey && terminal.buffer.active.type === "normal") scrollGeneration.current++;
+      if (!event.deltaY || event.ctrlKey || event.metaKey || terminal.buffer.active.type !== "normal") return;
+      const interrupted = liveRedrawGuard.active;
+      noteUserScroll();
+      // The hold's final scrollTop and xterm's wheel delta can share one DOM
+      // scroll event. Let xterm consume that first user movement as well.
+      const viewport = xtermCore?.viewport;
+      if (interrupted && !synchronizedOutput?.active && viewport?._ignoreNextScrollEvent) {
+        viewport._ignoreNextScrollEvent = false;
+      }
     };
     container.addEventListener("wheel", noteWheel, { capture: true, passive: true });
     const handleScrollFrame = (): void => {
       scrollPending = false;
       scrollFrame = undefined;
+      if (liveRedrawGuard.active) return;
       const buffer = terminal.buffer.active;
       const away = buffer.viewportY < buffer.baseY;
       setShowLatest(away);
@@ -1578,13 +1644,25 @@ export function TerminalView({
         document.dispatchEvent(replay);
       }
     };
+    const scheduleScrollFrame = (): void => {
+      if (scrollPending || liveRedrawGuard.active) return;
+      scrollPending = true;
+      scrollFrame = requestAnimationFrame(handleScrollFrame);
+    };
+    // In xterm 5.5 native scrollbar drags suppress onScroll, while parsing a line
+    // emits it even if the reader hasn't moved. Viewport requests distinguish the two.
+    const viewportScroll = xtermCore?.viewport?.onRequestScrollLines?.(({ amount }) => {
+      if (!amount || adjustingViewportRef.current || terminal.buffer.active.type !== "normal") return;
+      noteUserScroll();
+      // A user can navigate after the replay but before the pane's first measured fit.
+      if (restoreActivationRef.current) syncRedrawnViewport(terminal);
+      scheduleScrollFrame();
+    });
     const scroll = terminal.onScroll(() => {
       const buffer = terminal.buffer.active;
       if (buffer.type === "alternate") screenCapture.invalidate();
-      else if (buffer.viewportY < buffer.baseY) scrollGeneration.current++;
-      if (scrollPending) return;
-      scrollPending = true;
-      scrollFrame = requestAnimationFrame(handleScrollFrame);
+      else if (!viewportScroll && buffer.viewportY < buffer.baseY) noteUserScroll();
+      scheduleScrollFrame();
     });
     const selectedCopyText = (): string | undefined => {
       const fullScreenText = fullScreenCopyText();
@@ -2249,6 +2327,8 @@ export function TerminalView({
         parkedScroll.current = { connectionId: connectionIdRef.current, intent: hidden };
       }
       writerRef.current = null;
+      liveRedrawGuardRef.current = null;
+      liveRedrawGuard.dispose();
       resize.dispose();
       writer.dispose();
       window.removeEventListener("resize", scheduleViewportRefit);
@@ -2319,6 +2399,7 @@ export function TerminalView({
       imeInputGuard?.dispose();
       imeInputGuardRef.current = null;
       imeTrace?.dispose();
+      viewportScroll?.dispose();
       scroll.dispose();
       osc8Links.dispose();
       webLinks.dispose();
@@ -2463,6 +2544,7 @@ export function TerminalView({
     setDeliveryStatus("live");
     if (!recoverySource) return;
     const recovery = new TerminalRecovery(recoverySource, subscriptionGeneration, (next) => {
+      if (next === "degraded") setRestoring(false);
       // Do not flash a warning on a normal remount. Once degraded, keep the
       // warning visible through a manual retry until xterm applies the reset.
       setDeliveryStatus((current) => next === "restoring" && current === "live" ? current : next);
@@ -2493,10 +2575,16 @@ export function TerminalView({
     const onResult = recoveryRef.current?.receive(chunk);
     const packet = hidden && chunk.ack ? { ...chunk, ack: undefined } : chunk;
     if (!chunk.reset) {
-      writer.enqueue(packet, undefined, onResult);
+      liveRedrawGuardRef.current?.inspectChunk(chunk.data);
+      writer.enqueue(packet, undefined, (parsed) => {
+        onResult?.(parsed);
+        liveRedrawGuardRef.current?.onChunkParsed(writer.hasMoreQueued);
+      });
       return;
     }
 
+    liveRedrawGuardRef.current?.onReset();
+    if (activeRef.current) liveRedrawGuardRef.current?.arm();
     const generation = ++resetGenerationRef.current;
     setLayeredSnapshot(null);
     let finishSnapshot: (() => void) | undefined;
@@ -2552,20 +2640,16 @@ export function TerminalView({
           if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
           if (parsed && intent && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
             if (parkedScroll) parkedScroll.current = undefined;
-            if (replayScrollGeneration === scrollGeneration.current) restoreScrollIntent(terminal, intent);
-            const current = terminal.buffer.active;
-            setShowLatest(current.viewportY < current.baseY);
-            // RIS replaces the buffer. A hidden view still needs a marker on the new grid.
-            leftAtRef.current?.dispose();
-            const pending = !activeRef.current || !!restoreActivationRef.current;
-            leftAtRef.current = pending && current.viewportY < current.baseY
-              ? terminal.registerMarker(current.viewportY - current.baseY - current.cursorY) : undefined;
-            hiddenIntentRef.current = pending ? captureScrollIntent(terminal) : undefined;
+            syncRedrawnViewport(terminal, replayScrollGeneration === scrollGeneration.current ? intent : undefined);
           }
           if (intent && writerRef.current === writer) restoreActivationRef.current?.();
         } finally {
           releaseReplay?.();
           releaseReplay = undefined;
+          if (writerRef.current === writer && connectionIdRef.current === chunk.connectionId) {
+            if (activeRef.current && terminalRef.current === terminal) liveRedrawGuardRef.current?.arm();
+            setRestoring(false);
+          }
         }
       },
     }, onResult);
@@ -2575,6 +2659,8 @@ export function TerminalView({
     if (!subscribeExit) return;
     return subscribeExit((exitedConnectionId, reason) => {
       if (exitedConnectionId !== connectionIdRef.current) return;
+      liveRedrawGuardRef.current?.onReset();
+      setRestoring(false);
       recoveryRef.current?.dispose();
       recoveryRef.current = null;
       setDeliveryStatus("live");
@@ -2640,15 +2726,41 @@ export function TerminalView({
       };
     }
     resizeRef.current?.sync(true);
-    terminal.scrollToBottom();
+    adjustViewport(() => terminal.scrollToBottom());
     setShowLatest(false);
     focusShownView();
   }, [closeOnUnmount, connectionId, reconnectIssue, reconnectPaused]);
 
+  // Clear the old hold before activation or subscription can arm the new connection.
+  useLayoutEffect(() => {
+    if (previousConnectionIdRef.current === connectionId) return;
+    liveRedrawGuardRef.current?.onReset();
+    // openDaemonPty may resize a stale-grid daemon PTY right before attaching, so
+    // an incoming SIGWINCH clear-scrollback redraw can arrive right after initial open.
+    if (connectionId && activeRef.current) liveRedrawGuardRef.current?.arm();
+    if (previousConnectionIdRef.current) setRestoring(false);
+  }, [connectionId]);
+
+  useEffect(() => {
+    if (!restoring) return;
+    const timer = window.setTimeout(() => setRestoring(false), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [restoring]);
+
   // A remounted view fits the pane and subscribes to output before requesting the snapshot.
   useEffect(() => {
     if (!restoreFromMirror || !connectionId) return;
-    recoveryRef.current?.restore(restoreFromMirror === "park-first");
+    const recovery = recoveryRef.current;
+    if (!recovery) {
+      setRestoring(false);
+      return;
+    }
+    try {
+      recovery.restore(restoreFromMirror === "park-first");
+    } catch {
+      // Asynchronous IPC failures already reach degraded through TerminalRecovery's retries.
+      recovery.degrade();
+    }
   }, []);
 
   // Keep the creation effect's dependencies in this effect and in the fitRef checks below.
@@ -2666,6 +2778,7 @@ export function TerminalView({
         ? terminal.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY) : undefined;
       return;
     }
+    liveRedrawGuardRef.current?.arm();
     const generation = ++activationGeneration.current;
     let observer: ResizeObserver | undefined;
     const disconnect = (): void => {
@@ -2692,9 +2805,11 @@ export function TerminalView({
       // A marker whose line fell off the top is disposed: go to the oldest line left.
       const line = marker ? (marker.isDisposed ? 0 : marker.line) : undefined;
       marker?.dispose();
-      if (line !== undefined && line < terminal.buffer.active.baseY) terminal.scrollToLine(line);
-      else if (!marker && intent?.mode === "reading") restoreScrollIntent(terminal, intent);
-      else terminal.scrollToBottom();
+      adjustViewport(() => {
+        if (line !== undefined && line < terminal.buffer.active.baseY) terminal.scrollToLine(line);
+        else if (!marker && intent?.mode === "reading") restoreScrollIntent(terminal, intent);
+        else terminal.scrollToBottom();
+      });
       // A hidden viewport can lose its DOM scrollTop even if the buffer never moved.
       terminalViewport(terminal)?.syncScrollArea(true);
       repaint(terminal);
@@ -2805,7 +2920,8 @@ export function TerminalView({
           })}
         </div>
       ) : null}
-      <div ref={containerRef} className="terminal-view" aria-label="Terminal" inert={historyOpen} />
+      <div ref={containerRef} className={restoring ? "terminal-view terminal-view--restoring" : "terminal-view"}
+        aria-label="Terminal" inert={historyOpen} />
       {deliveryStatus !== "live" ? (
         <div className="terminal-view__recovery" role="alert">
           <span>{language === "zh-CN" ? "终端画面可能不完整" : "Terminal output may be incomplete"}</span>
@@ -2978,7 +3094,7 @@ export function TerminalView({
           aria-label={language === "zh-CN" ? "滚动到最新输出" : "Scroll to latest output"}
           title={language === "zh-CN" ? "最新输出" : "Latest output"}
           onClick={() => {
-            scrollGeneration.current++;
+            noteUserScroll();
             terminalRef.current?.scrollToBottom();
             focusView();
             setShowLatest(false);

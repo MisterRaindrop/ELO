@@ -11,9 +11,11 @@ export interface TerminalScreenSource {
   readHistoryPage(request: TerminalHistoryPageRequest): TerminalHistoryPageResponse | Promise<TerminalHistoryPageResponse>;
 }
 
+export type OutputPauseState = Omit<DaemonClientRequestMap["detach"]["response"], "detached">;
+
 export type AuthorityScreen = {
-  /** Available only when the daemon can suspend output without losing exit events. */
-  setOutputPaused?(paused: boolean): void;
+  /** Only an acknowledged transition on this view's stream can certify an unchanged viewport. */
+  setOutputPaused?(paused: boolean): Promise<OutputPauseState | undefined> | void;
   captureViewport(layered: boolean, cut: () => void, scrollbackRows?: number): Promise<{
     snapshot: TerminalSnapshot;
     screen?: DaemonScreenSnapshot;

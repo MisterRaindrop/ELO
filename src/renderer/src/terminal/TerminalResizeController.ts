@@ -19,13 +19,13 @@ interface ResizeOptions {
 
 const resizeQuietPeriodMs = 120;
 
-/** Keep xterm fitting and PTY geometry updates together, after a resize settles. */
+/** Fit activations immediately, but let the PTY see only the settled layout. */
 export class TerminalResizeController {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private refreshPending = false;
   private viewportPending = false;
   private resettingViewport = false;
-  private fittedBounds?: { width: number; height: number };
+  private fittedBounds?: { width: number; height: number; observed?: boolean };
   private lastFit?: { width: number; height: number; key: string; cols: number; rows: number };
   private disposed = false;
   private replayingSnapshot = false;
@@ -43,16 +43,18 @@ export class TerminalResizeController {
     return container.clientWidth > 0 && container.clientHeight > 0;
   }
 
-  private fitIfNeeded(): void {
+  /** Return false only when the cached pane and cell measurements are still valid. */
+  private fitIfNeeded(): boolean {
     const { container, terminal } = this.options;
     const { clientWidth: width, clientHeight: height } = container;
     const key = this.options.metricsKey?.();
     const last = this.lastFit;
     if (last && width > 0 && height > 0 && last.width === width && last.height === height && last.key === key &&
-      last.cols === terminal.cols && last.rows === terminal.rows) return;
+      last.cols === terminal.cols && last.rows === terminal.rows) return false;
     this.options.fit();
     // Without a metrics provider, callers may be notifying a new font measurement.
     this.lastFit = key === undefined ? undefined : { width, height, key, cols: terminal.cols, rows: terminal.rows };
+    return true;
   }
 
   /** Fit synchronously before activation paints, preserving the quiet period for PTY reports. */
@@ -70,15 +72,19 @@ export class TerminalResizeController {
       || terminal.rows !== this.unfittedSize.rows;
   }
 
-  /** The activation layout effect already fitted this size. Only the PTY report is outstanding. */
-  reportAfterFit(width: number, height: number): void {
+  /** A local fit is ready for paint. Opening a terminal needs its grid immediately. */
+  reportAfterFit(width = this.options.container.clientWidth, height = this.options.container.clientHeight): void {
     if (this.disposed) return;
     this.fittedBounds = { width, height };
     this.armTimer();
+    if (this.options.connectionId() === null && !this.replayingSnapshot && this.canFit()) this.report(false);
   }
 
   observe(width: number, height: number): void {
-    if (this.fittedBounds?.width === width && this.fittedBounds.height === height) return;
+    if (this.fittedBounds?.width === width && this.fittedBounds.height === height) {
+      this.fittedBounds.observed = true;
+      return;
+    }
     this.schedule();
   }
 
@@ -94,12 +100,16 @@ export class TerminalResizeController {
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      if (this.fittedBounds && !this.replayingSnapshot && !this.refreshPending) {
-        this.fittedBounds = undefined;
-        if (this.canFit()) this.report(false);
-      } else {
-        this.sync();
+      const fitted = this.fittedBounds;
+      this.fittedBounds = undefined;
+      if (this.replayingSnapshot) {
+        this.fitAfterSnapshot = true;
+        return;
       }
+      if (!this.canFit()) return;
+      // Recheck late cell and scrollbar measurements without repeating an unchanged fit.
+      if (!fitted || this.refreshPending || this.lastFit) this.fitAndRefresh(false);
+      this.report(false);
     }, resizeQuietPeriodMs);
   }
 
@@ -107,11 +117,12 @@ export class TerminalResizeController {
   rendererChanged(): void {
     // A shared atlas rebuild synchronously reattaches the renderer. The outer sync owns its fit.
     if (this.disposed || this.resettingViewport) return;
-    if (this.timer === undefined || this.replayingSnapshot) {
-      this.sync(true);
+    if (this.replayingSnapshot) {
+      this.schedule();
+      this.refreshPending = true;
     } else if (this.canFit()) {
-      this.fitIfNeeded();
-      this.options.terminal.refresh(0, Math.max(0, this.options.terminal.rows - 1));
+      this.fitAndRefresh(true);
+      this.reportAfterFit();
     }
   }
 
@@ -129,12 +140,11 @@ export class TerminalResizeController {
       const fitAfterSnapshot = this.fitAfterSnapshot;
       this.fitAfterSnapshot = false;
       const canFit = this.canFit();
-      if (fitAfterSnapshot && canFit) {
+      if (canFit && (fitAfterSnapshot || this.timer !== undefined || !hasPaneSize)) {
         // Fit directly from the snapshot grid. An intermediate shrink clips alternate-screen rows.
-        this.sync();
-      } else if (!hasPaneSize && canFit) {
-        this.fitIfNeeded();
-        this.schedule();
+        this.fitAndRefresh(false);
+        if (this.timer !== undefined || !hasPaneSize) this.reportAfterFit();
+        else this.report(false);
       } else if (hasPaneSize) {
         if (terminal.cols !== paneColumns || terminal.rows !== paneRows) terminal.resize(paneColumns, paneRows);
       } else {
@@ -150,18 +160,34 @@ export class TerminalResizeController {
     else if (this.hasPaneSize()) this.options.onReady(this.options.terminal.cols, this.options.terminal.rows);
   }
 
-  /** Initial open, font changes and session activation do not need to wait. */
+  /** Effects and font measurements need a synchronous local fit, even inside a quiet period. */
   sync(refresh = false, forceReport = false): void {
     if (this.disposed) return;
     if (this.replayingSnapshot) {
       this.fitAfterSnapshot = true;
       this.refreshPending ||= refresh;
+      // Keep parsing on the source grid while a new font measurement settles.
+      if (this.timer !== undefined || this.lastFit?.key !== this.options.metricsKey?.()) this.armTimer();
+      return;
+    }
+    if (!this.canFit()) return;
+    const refitted = this.fitAndRefresh(refresh);
+    const connectionId = this.options.connectionId();
+    // An explicit connect may reuse the original grid once both the observer and
+    // a cached fit confirm it. A new measurement or changed grid still has to settle.
+    const confirmedInitialGrid = this.fittedBounds?.observed && !refitted && !this.hasPaneSize();
+    const settling = this.timer !== undefined || (refitted && this.lastReport?.connectionId === connectionId);
+    if (!forceReport && connectionId && settling && !confirmedInitialGrid) {
+      this.reportAfterFit();
       return;
     }
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
     this.fittedBounds = undefined;
-    if (!this.canFit()) return;
+    this.report(forceReport);
+  }
+
+  private fitAndRefresh(refresh: boolean): boolean {
     refresh ||= this.refreshPending;
     this.refreshPending = false;
     const { terminal } = this.options;
@@ -174,10 +200,9 @@ export class TerminalResizeController {
         this.resettingViewport = false;
       }
     }
-    this.fitIfNeeded();
+    const refitted = this.fitIfNeeded();
     if (refresh) terminal.refresh(0, Math.max(0, terminal.rows - 1));
-
-    this.report(forceReport);
+    return refitted;
   }
 
   private report(forceReport: boolean): void {
