@@ -4,6 +4,20 @@ import { checkedHookSubagentOrigin, SubagentRoster, subagentOriginFromPayload } 
 import { Session } from '../session/session'
 
 describe('native subagent origins', () => {
+  it('recognizes only distinct nonempty Antigravity conversation IDs and preserves native ID priority', () => {
+    const origin = (fields: object) => subagentOriginFromPayload('antigravity', 'PreInvocation', JSON.stringify(fields))
+    const child = { conversationId: ' child ', rootConversationId: 'root', session_id: 'session' }
+    expect(origin(child)).toEqual({ kind: 'subagent', id: 'subagent:antigravity:child' })
+    expect(origin({ ...child, conversation_id: 'native' })?.id).toBe('subagent:antigravity:native')
+    expect(origin({ ...child, subagent_id: 'sub', agent_id: 'agent' })?.id).toBe('subagent:antigravity:agent')
+    expect(origin({ ...child, subagent_id: 'sub' })?.id).toBe('subagent:antigravity:sub')
+    for (const rootConversationId of ['child', '', ' ', undefined, 42, null]) {
+      expect(origin({ ...child, rootConversationId })).toBeUndefined()
+    }
+    expect(origin({ ...child, conversationId: ' ' })).toBeUndefined()
+    expect(origin({ tool_input: child })).toBeUndefined()
+  })
+
   it('accepts only top-level identity and normalizes title and fallback fields', () => {
     expect(subagentOriginFromPayload('claude', 'PreToolUse', JSON.stringify({ agent_id: ' child ', agent_type: ' Explore\n  code ' })))
       .toEqual({ kind: 'subagent', id: 'subagent:claude:child', title: 'Explore code' })

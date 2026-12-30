@@ -18,6 +18,14 @@ function firstString(record: Record<string, unknown>, keys: string[]): string | 
   return undefined
 }
 
+/** Antigravity children can share the parent's process and have no explicit agent_id. */
+export function isSubagentPayload(record: Record<string, unknown>): boolean {
+  if (record.subagent === true || firstString(record, ['agent_id', 'subagent_id'])) return true
+  const conversation = firstString(record, ['conversationId'])
+  const root = firstString(record, ['rootConversationId'])
+  return conversation !== undefined && root !== undefined && conversation !== root
+}
+
 /** Only top-level native child identity counts; tool arguments can contain unrelated agent IDs. */
 export function subagentOriginFromPayload(agent: string, event: string, raw: string): HookSubagentOrigin | undefined {
   let record: Record<string, unknown> = {}
@@ -27,9 +35,8 @@ export function subagentOriginFromPayload(agent: string, event: string, raw: str
   } catch {
     // Event-only SubagentStart/Stop hooks still have a default identity.
   }
-  if (event !== 'SubagentStart' && event !== 'SubagentStop'
-    && !firstString(record, ['agent_id', 'subagent_id']) && record.subagent !== true) return undefined
-  const agentId = firstString(record, ['agent_id', 'subagent_id', 'conversation_id', 'session_id']) ?? 'default'
+  if (event !== 'SubagentStart' && event !== 'SubagentStop' && !isSubagentPayload(record)) return undefined
+  const agentId = firstString(record, ['agent_id', 'subagent_id', 'conversation_id', 'conversationId', 'session_id']) ?? 'default'
   const title = firstString(record, ['agent_type', 'subagent_type', 'agent_name', 'role', 'name', 'description'])
     ?.replace(/\s+/gu, ' ').slice(0, 80)
   return { kind: 'subagent', id: `subagent:${agent}:${agentId}`.slice(0, 200), ...(title ? { title } : {}) }

@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { NotedLaunch } from "../../daemon/protocol/daemon-protocol";
 import { type AgentLaunchDefault, isAgentModelId, parseCommandOverride } from "../../shared/agent-launch-defaults";
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment";
+import { isLaunchId } from "../../shared/hook-contracts";
 import {
   CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES, type CloudProvider, estimateBase64Bytes,
   isValidCloudEnvId, isValidCloudProject, isValidCloudRemoteId,
@@ -24,7 +25,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
 const EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
 // The daemon may persist this record. Never put live argv, credentials or a resumable command in it.
-export function cloudPlaceholderRecipe(agent: "codex", launchId: string): NotedLaunch {
+export function cloudPlaceholderRecipe(agent: "codex" | "antigravity", launchId: string): NotedLaunch {
   return { agent, launchId, args: [], env: {}, command: [...CLOUD_RECOVERY_COMMAND] };
 }
 
@@ -234,8 +235,8 @@ function cloudCommand(
   const { env, unset } = options.unsetEnv?.length
     ? maskEnvironment(resolved.env, [...resolved.unset, ...options.unsetEnv]) : resolved;
   const prefix = ["env", ...unset.flatMap((name) => ["-u", name])];
-  if (launchId) {
-    if (CONTROL.test(launchId)) throw new Error("无效的启动标识 / Invalid launch ID");
+  if (launchId !== undefined) {
+    if (!isLaunchId(launchId)) throw new Error("无效的启动标识 / Invalid launch ID");
     delete env.MOSHI_LAUNCH_ID;
     prefix.push("MOSHI_LAUNCH_ID=" + launchId);
   }
@@ -266,18 +267,18 @@ export function buildCodexCloudLaunch(
 }
 
 export function buildAgyCloudLaunch(
-  options: CloudCommandOptions & AgyCloudFlags & { prompt?: string },
+  options: CloudCommandOptions & AgyCloudFlags & { prompt?: string; launchId?: string },
 ): TerminalAgentLaunch & { verifyProjectBeforePrompt?: string } {
-  const { project, model, effort } = options;
+  const { project, model, effort, launchId } = options;
   const flags = agyCloudLaunchFlags({ project, model, effort });
   const prompt = options.prompt === undefined ? "" : launchPrompt(options.prompt);
   // AGY falls back to a different project on lookup failure. Keep the prompt out of argv until verified.
-  if (project && prompt) {
-    return { command: cloudCommand("agy", options, flags), afterStart: prompt.trim(), verifyProjectBeforePrompt: project };
-  }
-  // This is a flag value, so only a leading dash needs launchPrompt's protective space.
-  if (prompt) flags.push("--prompt-interactive", prompt.startsWith(" -") ? prompt : prompt.trim());
-  return { command: cloudCommand("agy", options, flags) };
+  if (!project && prompt) flags.push("--prompt-interactive", prompt.startsWith(" -") ? prompt : prompt.trim());
+  return {
+    command: cloudCommand("agy", options, flags, launchId),
+    ...(launchId ? { recipe: cloudPlaceholderRecipe("antigravity", launchId) } : {}),
+    ...(project && prompt ? { afterStart: prompt.trim(), verifyProjectBeforePrompt: project } : {}),
+  };
 }
 
 export function buildCodexCloudReconnectCommand(

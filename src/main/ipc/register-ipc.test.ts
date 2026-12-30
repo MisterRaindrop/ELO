@@ -3025,7 +3025,8 @@ describe("additional IPC flows", () => {
     expect(result).not.toHaveProperty("launchError");
     expect(values.accountEnv).toHaveBeenCalledWith("antigravity", host, "pinned");
     expect(create.mock.calls[0]![1]).toMatchObject({ name: "app-antigravity" });
-    expect(typeCommand).toHaveBeenCalledWith(host, "%3", expect.stringContaining("agy --mode auto --prompt-interactive"));
+    expect(typeCommand).toHaveBeenCalledWith(host, "%3", expect.stringContaining("agy --mode auto --prompt-interactive"),
+      expect.objectContaining({ agent: "antigravity", args: ["--mode", "auto"], launchId: expect.stringMatching(/^[0-9a-f]{16}$/u) }));
     expect(typeCommand.mock.calls[0]![2]).toContain("original request");
   });
 

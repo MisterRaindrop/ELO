@@ -21,17 +21,18 @@
  *
  * Moshi: the daemon keeps the record itself, next to the hook's files on the terminal's host
  * (~/.moshi/state/moshi-<terminal id>.resume.json), and types the resume into the restored shell;
- * only Claude Code and Codex, the Agents Moshi's hooks report. Unlike Orca, what a hook reports
+ * Antigravity uses agy --resume with the root conversation ID. What a hook reports
  * never raises the resumed Agent's privileges: a permission flag comes only from the recipe Moshi
  * recorded when it started the Agent on the user's choice (anything running in a terminal can run
  * the hook with a payload of its choosing). Every value from a hook is held to a strict shape
  * before it can reach a command line.
  */
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment"
+import { isLaunchId, isResumableAgent, type ResumableAgent } from '../../shared/hook-contracts'
+import { isSubagentPayload } from './subagent-state'
 import { posix } from 'node:path'
 
-export const RESUMABLE_AGENTS = ['claude', 'codex'] as const
-export type ResumableAgent = (typeof RESUMABLE_AGENTS)[number]
+export { RESUMABLE_AGENTS, isLaunchId, isResumableAgent, type ResumableAgent } from '../../shared/hook-contracts'
 
 /** What one hook payload says about the Agent's conversation (moshi-pane reads it from the raw payload). */
 export type AgentSessionFacts = {
@@ -43,7 +44,7 @@ export type AgentSessionFacts = {
   effort?: string
   /** SessionStart's source (startup, resume, clear, compact…). */
   source?: string
-  /** The event belongs to a subagent (the payload names an `agent_id`). */
+  /** The event belongs to a child agent or conversation. */
   subagent?: boolean
   /** SessionEnd's reason. */
   reason?: string
@@ -91,7 +92,7 @@ export type AgentResumeRecord = {
   updatedAt: number
 }
 
-// Claude Code session ids and Codex thread ids are UUIDs; nothing else is typed into a shell.
+// Session, thread and conversation ids must be UUIDs before they reach a shell.
 const SESSION_ID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 const WORD = /^[a-z_]{1,64}$/u
@@ -109,11 +110,6 @@ export const LAUNCH_ADOPTION_MS = Number.POSITIVE_INFINITY
  * its hooks inherit it, and only a hook that carries the id noted with a recipe gets the recipe.
  */
 export const LAUNCH_ID_ENV = 'MOSHI_LAUNCH_ID'
-const LAUNCH_ID = /^[0-9a-f]{16}$/u
-
-export function isLaunchId(value: unknown): value is string {
-  return typeof value === 'string' && LAUNCH_ID.test(value)
-}
 
 function hasControlCharacters(value: string): boolean {
   return /[\u0000-\u001f\u007f-\u009f]/u.test(value)
@@ -136,10 +132,6 @@ function effortLevel(value: unknown): string | undefined {
   return typeof level === 'string' && EFFORTS.has(level) ? level : undefined
 }
 
-export function isResumableAgent(value: unknown): value is ResumableAgent {
-  return value === 'claude' || value === 'codex'
-}
-
 /** The facts of a raw hook payload (JSON text); undefined when it is not a JSON object. */
 export function sessionFactsFromPayload(raw: string): AgentSessionFacts | undefined {
   let payload: unknown
@@ -153,11 +145,11 @@ export function sessionFactsFromPayload(raw: string): AgentSessionFacts | undefi
   }
   const record = payload as Record<string, unknown>
   const facts: AgentSessionFacts = {}
-  const id = sessionId(record.session_id)
+  const id = sessionId(record.session_id) ?? sessionId(record.conversationId)
   if (id) facts.sessionId = id
   if (record.transcript_path === null) facts.transcriptPath = null
   else {
-    const transcriptPath = strictAbsolutePath(record.transcript_path)
+    const transcriptPath = strictAbsolutePath(record.transcript_path) ?? strictAbsolutePath(record.transcriptPath)
     if (transcriptPath) facts.transcriptPath = transcriptPath
   }
   const cwd = strictAbsolutePath(record.cwd)
@@ -165,7 +157,7 @@ export function sessionFactsFromPayload(raw: string): AgentSessionFacts | undefi
   const effort = effortLevel(record.effort)
   if (effort) facts.effort = effort
   if (typeof record.source === 'string' && WORD.test(record.source)) facts.source = record.source
-  if ((typeof record.agent_id === 'string' && record.agent_id.trim() !== '') || record.subagent === true) facts.subagent = true
+  if (isSubagentPayload(record)) facts.subagent = true
   if (typeof record.reason === 'string' && WORD.test(record.reason)) facts.reason = record.reason
   return facts
 }
@@ -183,7 +175,7 @@ export function checkedSessionFacts(value: unknown): AgentSessionFacts | undefin
       cwd: raw.cwd,
       effort: raw.effort,
       source: raw.source,
-      agent_id: raw.subagent === true ? 'subagent' : undefined,
+      subagent: raw.subagent === true,
       reason: raw.reason
     })
   )
@@ -207,6 +199,8 @@ export function checkedLaunchRecipe(value: unknown): AgentLaunchRecipe | undefin
   if (raw.env !== undefined) {
     if (typeof raw.env !== 'object' || raw.env === null || Array.isArray(raw.env)) return undefined
     for (const [name, envValue] of Object.entries(raw.env)) {
+      // Match the Rust recipe reader. Ephemeral askpass values cannot be persisted or replayed.
+      if (/^(?:MOSHI_HUB_ASKPASS_SECRET|MOSHI_EPHEMERAL_ASKPASS_SOCK)$/iu.test(name)) continue
       if (!ENV_NAME.test(name) || typeof envValue !== 'string' || envValue.length > MAX_ARG || hasControlCharacters(envValue)) {
         return undefined
       }
@@ -293,7 +287,8 @@ export type ResumeRecordEvent = {
 export function nextResumeRecord(current: AgentResumeRecord | undefined, event: ResumeRecordEvent): AgentResumeRecord | undefined {
   const { agent, pid, now } = event
   const facts = event.facts ?? {}
-  if (pid === undefined || !Number.isInteger(pid) || pid <= 1 || facts.subagent) {
+  // No new process owns the record while the daemon waits to type its resume.
+  if (current?.claim || pid === undefined || !Number.isInteger(pid) || pid <= 1 || facts.subagent) {
     return current
   }
   // Only the owning process changes the record: an Agent started by its tools (another process,
@@ -401,7 +396,7 @@ function withoutFlag(args: readonly string[], names: readonly string[], takesVal
       if (takesValue && i + 1 < args.length && !args[i + 1].startsWith('-')) i += 1
       continue
     }
-    if (takesValue && names.some((name) => name.startsWith('--') && arg.startsWith(`${name}=`))) continue
+    if (takesValue && names.some((name) => arg.startsWith(`${name}=`))) continue
     out.push(arg)
   }
   return out
@@ -420,6 +415,12 @@ function codexRecipeArgs(args: readonly string[]): string[] {
   return withoutFlag(out, ['--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--yolo'], false)
 }
 
+/** Keep the launch policy, but never replay a selector or the original prompt. */
+function antigravityRecipeArgs(args: readonly string[]): string[] {
+  const out = withoutFlag(args, ['--resume', '-r', '--conversation', '--prompt-interactive', '--prompt', '-p'], true)
+  return withoutFlag(out, ['--continue', '-c'], false)
+}
+
 /**
  * The argv that resumes the record's conversation (environment assignments first), or undefined.
  * Flags, permission flags above all, come only from the recipe Moshi recorded; from the hook only
@@ -427,7 +428,7 @@ function codexRecipeArgs(args: readonly string[]): string[] {
  */
 export function resumeArgv(record: AgentResumeRecord, launchId?: string): string[] | undefined {
   const session = record.session
-  if (!session || !SESSION_ID.test(session.id) || record.unmatchedLaunch) return undefined
+  if (!record.running || record.launchedAt !== undefined || record.unmatchedLaunch || !session || !SESSION_ID.test(session.id)) return undefined
   const launch = record.launch
   // Cloud and required OS sandbox launches both use /usr/bin/false as a do-not-resume marker.
   if (launch && (launch.agent !== record.agent || launch.command?.[0] === '/usr/bin/false')) return undefined
@@ -443,7 +444,10 @@ export function resumeArgv(record: AgentResumeRecord, launchId?: string): string
     const flags = launch ? claudeRecipeArgs(launch.args, effort) : []
     return [...prefix, ...(launch?.command ?? ['claude']), ...flags, ...(effort ? ['--effort', effort] : []), '--resume', session.id]
   }
-  if (!session.transcriptPath) return undefined
+  if (record.agent === 'antigravity') {
+    return [...prefix, ...(launch?.command ?? ['agy']), ...antigravityRecipeArgs(launch?.args ?? []), '--resume', session.id]
+  }
+  if (record.agent !== 'codex' || !session.transcriptPath) return undefined
   return [...prefix, ...(launch?.command ?? ['codex']), ...codexRecipeArgs(launch?.args ?? []), 'resume', session.id]
 }
 
@@ -456,7 +460,7 @@ export function resumeArgv(record: AgentResumeRecord, launchId?: string): string
  * claim by another daemon is for the caller to weigh: only it can tell whether that daemon runs.
  */
 export function resumeCommand(record: AgentResumeRecord | undefined, shellCwd: string, launchId?: string, privateEnvironment = false): string | undefined {
-  if (!record || !record.running || record.launchedAt !== undefined) return undefined
+  if (!record) return undefined
   const replay = privateEnvironment && record.launch ? { ...record, launch: { ...record.launch, env: {} } } : record
   const argv = resumeArgv(replay, launchId)
   if (!argv) return undefined

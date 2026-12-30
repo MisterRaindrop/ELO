@@ -3423,6 +3423,28 @@ describe("BotSupervisor", () => {
           expect(t.notices).not.toContain("任务失败");
         });
       }
+      it.each(["agy", "antigravity", "node"])("recognizes %s only after the daemon confirms the tracked Antigravity conversation", async (currentCommand) => {
+        const t = setup();
+        const pane = t.addSession("daemon");
+        const paneId = "d0123456789";
+        const agent = "antigravity";
+        t.sessions.set("s-daemon", { ...session("daemon"), provider: "moshi" });
+        const [execution] = t.supervisor.createExecutions({ conversationId: t.conversationId, clientMessageId: "agy-task", goal: "g",
+          targets: [{ hostId: "h1", sessionId: "s-daemon" }] });
+        t.store.transition(execution.id, "running", { paneId, agent });
+        t.store.event(execution.id, "takeover", { paneId, panePid: 5000, daemonLineageId: lineageId, daemonGeneration: 0, agentSessionId: sessionId });
+        pane.state = { ...pane.state, paneId, agent: currentCommand === "node" ? agent : undefined };
+        restored(pane, { state: "pending", agent, sessionId });
+        await t.cycle();
+        expect(pane.sent).toEqual([]);
+        pane.state = { ...pane.state, currentCommand, state: "idle", event: "SessionStart", seq: 1,
+          daemon: { lineageId, generation: 1, agentSession: { agent, sessionId }, resume: { state: "resumed", agent, sessionId } } };
+        await t.cycle();
+        expect(t.store.events(execution.id).find((event) => event.kind === "daemon_rebound")?.detail)
+          .toMatchObject({ panePid: 6000, daemonGeneration: 1, agentSessionId: sessionId });
+        await t.cycle();
+        expect(pane.sent.at(-1)).toContain("汇报");
+      });
       for (const reason of ["没有恢复记录", "Agent 已退出", "恢复被拒绝", "等待 shell 提示符超时"]) {
         it(`fails through the normal notification path when resume reports: ${reason}`, async () => {
           const t = await supervised();

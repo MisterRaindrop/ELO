@@ -2575,8 +2575,13 @@ describe("mobile device permissions over the in-memory relay", () => {
     const response = await start({ hostId: "h", directory: "/project", checkout: "current", agent, model, effort: "high" });
     expect(response.status).toBe(200);
     expect(response.body.result).not.toHaveProperty("launchError");
-    expect(typeCommand).toHaveBeenCalledWith(expect.anything(), "d123", expect.stringContaining(model));
-    expect(typeCommand).not.toHaveBeenCalledWith(expect.anything(), "d123", expect.stringContaining("--effort"));
+    if (agent === "agy") {
+      expect(typeCommand).toHaveBeenCalledExactlyOnceWith(expect.anything(), "d123", expect.stringContaining(model),
+        expect.objectContaining({ agent: "antigravity", args: ["--model", model], launchId: expect.stringMatching(/^[0-9a-f]{16}$/u) }));
+    } else {
+      expect(typeCommand).toHaveBeenCalledExactlyOnceWith(expect.anything(), "d123", expect.stringContaining(model));
+    }
+    expect(typeCommand.mock.calls[0][2]).not.toContain("--effort");
   });
 
   it("starts an agent in a real worktree and records its origin and daemon target", async () => {

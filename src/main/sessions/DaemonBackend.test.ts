@@ -86,9 +86,10 @@ beforeEach(() => {
   backend = new DaemonBackend(daemon, { now: () => clock, gitRoot: async () => "/srv" });
 });
 
-it("passes daemon-owned restore identity and resume progress to supervisor panes", () => {
-  const daemon = { lineageId: "terminal-lineage", generation: 2, agentSession: { agent: "claude" as const, sessionId: "same-conversation" }, resume: { state: "resumed" as const, agent: "claude" as const, sessionId: "same-conversation" } };
-  expect(paneState(terminal({ daemon }), undefined)).toMatchObject({ daemon });
+it.each(["claude", "codex", "antigravity"] as const)("passes %s restore identity and resume progress to supervisor panes", (agent) => {
+  const agentSession = { agent, sessionId: "same-conversation" };
+  const daemon = { lineageId: "terminal-lineage", generation: 2, agentSession, resume: { state: "resumed" as const, ...agentSession } };
+  expect(paneState(terminal({ daemon, options: { "@moshi_agent": agent } }), undefined)).toMatchObject({ agent, daemon });
 });
 
 describe("DaemonBackend sessions", () => {

@@ -11,7 +11,7 @@ import type { AgentLaunchRecipe, AgentSessionFacts } from '../agent/agent-resume
 import type { ProgramStatusSnapshot } from '../../shared/program-status/state'
 import type { NestedAgentProcess, SessionSubagent } from '../../shared/subagent-roster'
 
-export type { AgentLaunchRecipe, AgentSessionFacts, NotedLaunch } from '../agent/agent-resume'
+export type { AgentLaunchRecipe, AgentSessionFacts, NotedLaunch, ResumableAgent } from '../agent/agent-resume'
 
 /**
  * Raised on any incompatible change; client and daemon must match exactly. A newer Moshi keeps

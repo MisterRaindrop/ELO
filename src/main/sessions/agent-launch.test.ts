@@ -149,6 +149,29 @@ describe("terminalAgentLaunch", () => {
     expect(words(line)).toEqual(["env", "CLAUDE_CODE_USE_BEDROCK=1", "DISABLE_AUTOUPDATER=1", "claude", "--model", "sonnet", "--add-dir", "../my lib", "hi there"]);
   });
 
+  it("binds agy to a prompt-free launch recipe with its override, private environment and masks", () => {
+    const launchId = "0a1b2c3d4e5f6a7b";
+    const launch = terminalAgentLaunch("antigravity", {
+      launchId, envInSession: true, env: { PRIVATE: "hidden", MOSHI_LAUNCH_ID: "stale" }, unsetEnv: ["AGY_ADC_AUTH"],
+      model: "gemini-4-neon", effort: "high", permission: "read-only", commandOverride: 'mise exec -- "/opt/my bin/agy"',
+      extraArgs: '--extra "two words"', prompt: "first message",
+    });
+    expect(launch.command).toBe('env -u AGY_ADC_AUTH PRIVATE="${MOSHI_AGENT_ENV_PRIVATE}" ' +
+      `env MOSHI_LAUNCH_ID=${launchId} AGY_CLI_DISABLE_AUTO_UPDATE=true mise exec -- '/opt/my bin/agy' ` +
+      "--model gemini-4-neon --effort high --mode plan --sandbox --extra 'two words' --prompt-interactive 'first message'");
+    expect(launch.recipe).toEqual({
+      agent: "antigravity", launchId, command: ["mise", "exec", "--", "/opt/my bin/agy"],
+      args: ["--model", "gemini-4-neon", "--effort", "high", "--mode", "plan", "--sandbox", "--extra", "two words"],
+      env: { PRIVATE: "hidden", AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, unset: ["AGY_ADC_AUTH"],
+    });
+    expect(terminalAgentLaunch("antigravity", { permission: "full", suppressUpdatePrompt: false })).toEqual({
+      command: "agy --dangerously-skip-permissions", recipe: { agent: "antigravity", args: ["--dangerously-skip-permissions"], env: {} },
+    });
+    for (const bad of ["", "too-short", "0123456789abcdeg", launchId + "0"]) {
+      expect(() => terminalAgentLaunch("antigravity", { launchId: bad })).toThrow("无效的启动标识");
+    }
+  });
+
   it("keeps AGY variants and fixed-budget models free of effort flags", () => {
     for (const model of ["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"]) {
       expect(terminalAgentLaunch("antigravity", { model, effort: "high", suppressUpdatePrompt: false }).command).toBe(`agy --model ${model}`);

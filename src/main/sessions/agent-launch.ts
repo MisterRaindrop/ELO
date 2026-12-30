@@ -1,6 +1,7 @@
 // The command line that starts Claude Code or Codex in a terminal at a shell: the Bot's startAgent
 // and the new-session page both type it, so the flags and their quoting live in one place. The
 // other catalog Agents (shared/agent-catalog) are launched by `terminalAgentLaunch` below.
+import { isLaunchId, isResumableAgent } from "../../shared/hook-contracts";
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment";
 import { terminalAgent, type TerminalAgentId } from "../../shared/agent-catalog";
 import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
@@ -312,7 +313,7 @@ export interface TerminalAgentLaunchOptions extends AgentLaunchOptions {
   /** Skip interactive updater prompts on startup (enabled by default). */
   suppressUpdatePrompt?: boolean;
   /**
-   * Claude Code and Codex: this launch's id (newLaunchId), put in the Agent's environment as
+   * This launch's id (newLaunchId), put in the Agent's environment as
    * MOSHI_LAUNCH_ID so that only this Agent keeps the recipe for its resume after a crash.
    */
   launchId?: string;
@@ -329,7 +330,7 @@ export interface TerminalAgentLaunch {
   /** The first message, for an Agent that takes it only once it is up (pasted into its input then). */
   afterStart?: string;
   /**
-   * Claude Code's or Codex's flags and environment without the first message, for a resume after
+   * A resumable Agent's flags and environment without the first message, for a resume after
    * a crash, with the launch's id when it has one (then the daemon keeps the recipe for it).
    */
   recipe?: AgentLaunchRecipe | NotedLaunch;
@@ -349,7 +350,10 @@ export function terminalAgentLaunch(agent: TerminalAgentId, options: TerminalAge
   if (!spec) throw new Error("不认识这个 Agent");
   const command = options.commandOverride?.trim() ? parseCommandOverride(options.commandOverride) : undefined;
   const extra = options.extraArgs?.trim() ? parseExtraArgs(options.extraArgs) : [];
-  const userEnv = Object.entries(options.env ?? {});
+  const launchId = isResumableAgent(agent) ? options.launchId : undefined;
+  if (launchId !== undefined && !isLaunchId(launchId)) throw new Error("无效的启动标识");
+  // A saved environment must not replace the ID that binds a launch to its recipe.
+  const userEnv = Object.entries(options.env ?? {}).filter(([name]) => !launchId || name !== "MOSHI_LAUNCH_ID");
   for (const [name, value] of userEnv) {
     if (!ENV_NAME.test(name) || typeof value !== "string" || /[\u0000-\u001f\u007f]/u.test(value)) throw new Error(`无效的环境变量 ${name.slice(0, 40)}`);
   }
@@ -375,66 +379,64 @@ export function terminalAgentLaunch(agent: TerminalAgentId, options: TerminalAge
       : `env ${unsetFlags} ${commandLine}`;
   };
   const visible = (commandLine: string): string => applyUnset(
-    options.envInSession ? withPrivateLaunchEnvironment(commandLine, options.env ?? {}) : commandLine,
+    options.envInSession ? withPrivateLaunchEnvironment(commandLine, Object.fromEntries(userEnv)) : commandLine,
   );
+  const flags: string[] = [];
+  let levelEnv: Array<[string, string]> = [];
   if (agent === "claude" || agent === "codex") {
-    const launchId = options.launchId !== undefined && /^[0-9a-f]{16}$/u.test(options.launchId) ? options.launchId : undefined;
-    if (options.launchId !== undefined && !launchId) throw new Error("无效的启动标识");
-    const args = [...agentLaunchFlags(agent, options, configuredArgs), ...suppressionArgs, ...extra];
-    const recipe: AgentLaunchRecipe = {
-      agent,
-      args,
-      env: Object.fromEntries([...userEnv, ...suppressionEnv]),
-      ...(unsetEnv.length ? { unset: unsetEnv } : {}),
-      ...(command ? { command } : {}),
-    };
-    // The launch's id first, so the daemon knows the Agent (and its hooks) by it.
-    const envWords = [...(launchId ? [`MOSHI_LAUNCH_ID=${launchId}`] : []), ...visibleEnv.map(([name, value]) => `${name}=${value}`)];
-    const words = [...(envWords.length ? ["env", ...envWords] : []), ...(command ?? [agent]), ...args];
-    const prompt = options.prompt === undefined ? "" : launchPrompt(options.prompt);
-    if (prompt) words.push(prompt);
-    return { command: visible(words.map(shellWord).join(" ")), recipe: launchId ? { ...recipe, launchId } : recipe };
+    flags.push(...agentLaunchFlags(agent, options, configuredArgs));
+  } else {
+    const { model, effort } = launchSelection(agent, options, configuredArgs);
+    if (model) {
+      if (!spec.modelFlag) throw new Error(`${spec.label} 不能在启动时选模型`);
+      flags.push(spec.modelFlag, model);
+    }
+    if (effort) {
+      if (!spec.effortFlag || !spec.efforts?.includes(effort)) throw new Error(`${spec.label} 不能在启动时设这个思考深度`);
+      flags.push(spec.effortFlag, effort);
+    }
+    if (options.permission !== undefined && !PERMISSIONS.includes(options.permission)) throw new Error("无效的权限模式");
+    if (options.permission && options.permission !== "default") {
+      const level = options.permission;
+      if (!spec.permissions[level]?.length && !spec.permissionEnv?.[level]) throw new Error(`${spec.label} 没有这个权限模式`);
+      flags.push(...(spec.permissions[level] ?? []));
+      // The user's own value for the same variable wins over the level's.
+      levelEnv = Object.entries(spec.permissionEnv?.[level] ?? {}).filter(([name]) => !userEnv.some(([own]) => own === name));
+    }
   }
 
-  const flags: string[] = [];
-  const { model, effort } = launchSelection(agent, options, configuredArgs);
-  if (model) {
-    if (!spec.modelFlag) throw new Error(`${spec.label} 不能在启动时选模型`);
-    flags.push(spec.modelFlag, model);
-  }
-  if (effort) {
-    if (!spec.effortFlag || !spec.efforts?.includes(effort)) throw new Error(`${spec.label} 不能在启动时设这个思考深度`);
-    flags.push(spec.effortFlag, effort);
-  }
-  if (options.permission !== undefined && !PERMISSIONS.includes(options.permission)) throw new Error("无效的权限模式");
-  let levelEnv: Array<[string, string]> = [];
-  if (options.permission && options.permission !== "default") {
-    const level = options.permission;
-    if (!spec.permissions[level]?.length && !spec.permissionEnv?.[level]) throw new Error(`${spec.label} 没有这个权限模式`);
-    flags.push(...(spec.permissions[level] ?? []));
-    // The user's own value for the same variable wins over the level's.
-    levelEnv = Object.entries(spec.permissionEnv?.[level] ?? {}).filter(([name]) => !userEnv.some(([own]) => own === name));
-  }
+  // Snapshot the recipe before adding the first message to the command.
+  const args = [...flags, ...suppressionArgs, ...extra];
+  const recipe: TerminalAgentLaunch["recipe"] = isResumableAgent(agent) ? {
+    agent,
+    args,
+    env: Object.fromEntries([...levelEnv, ...userEnv, ...suppressionEnv]),
+    ...(unsetEnv.length ? { unset: unsetEnv } : {}),
+    ...(command ? { command } : {}),
+    ...(launchId ? { launchId } : {}),
+  } : undefined;
   const pairs = [...levelEnv, ...visibleEnv];
+  if (launchId) pairs.unshift(["MOSHI_LAUNCH_ID", launchId]);
   const env = pairs.length ? ["env", ...pairs.map(([name, value]) => `${name}=${value}`)] : [];
-  const words = [...env, ...(command ?? spec.launch), ...flags, ...suppressionArgs, ...extra];
+  const words = [...env, ...(command ?? spec.launch), ...args];
   const prompt = options.prompt === undefined ? "" : launchPrompt(options.prompt);
-  if (!prompt) return { command: visible(words.map(shellWord).join(" ")) };
-  switch (spec.prompt) {
-    case "argv":
-      words.push(...(spec.promptSeparator ? [spec.promptSeparator] : []), prompt);
-      break;
-    case "flag-prompt":
-      words.push("--prompt", prompt);
-      break;
-    case "prompt-interactive":
-      words.push("--prompt-interactive", prompt);
-      break;
-    case "interactive":
-      words.push("-i", prompt);
-      break;
-    case "after-start":
-      return { command: visible(words.map(shellWord).join(" ")), afterStart: prompt.trim() };
+  if (prompt) {
+    switch (spec.prompt) {
+      case "argv":
+        words.push(...(spec.promptSeparator ? [spec.promptSeparator] : []), prompt);
+        break;
+      case "flag-prompt":
+        words.push("--prompt", prompt);
+        break;
+      case "prompt-interactive":
+        words.push("--prompt-interactive", prompt);
+        break;
+      case "interactive":
+        words.push("-i", prompt);
+        break;
+      case "after-start":
+        return { command: visible(words.map(shellWord).join(" ")), afterStart: prompt.trim() };
+    }
   }
-  return { command: visible(words.map(shellWord).join(" ")) };
+  return { command: visible(words.map(shellWord).join(" ")), ...(recipe ? { recipe } : {}) };
 }

@@ -8,6 +8,7 @@ import {
   checkedLaunchRecipe,
   checkedResumeRecord,
   checkedSessionFacts,
+  isResumableAgent,
   nextResumeRecord,
   resumeArgv,
   resumeCommand,
@@ -19,7 +20,13 @@ import {
 const CLAUDE_ID = "bd3d8348-3362-4ee0-802e-ec44cfe628a3";
 const CODEX_ID = "01a20b20-4795-7b01-ae7f-daa9a38519c5";
 const MEMORY_ID = "01a20b20-f5f7-7a90-af28-f1b719b4da93";
+const AGY_ID = "d576e891-51ed-44ea-a600-59309fcd4303";
+const AGY_CHILD = "5eb280f2-7bdb-4fb0-983a-f6e2227ee6a7";
 const CWD = "/home/dev/work";
+const agyStart = {
+  conversationId: AGY_ID, rootConversationId: AGY_ID, cwd: CWD, transcriptPath: `${CWD}/transcript_full.jsonl`,
+  hookEventName: "SessionStart", modelName: "gemini-4-neon-xhigh",
+};
 
 // Shapes of the payloads Claude Code 2.1 and Codex 0.162 sent to Moshi's hook in a daemon terminal.
 const claudeStop = JSON.stringify({
@@ -80,6 +87,22 @@ function apply(events: Array<Parameters<typeof event>[0]>, start?: AgentResumeRe
 }
 
 describe("hook payload facts", () => {
+  it("checks Antigravity's camelCase facts on both sides of the wire", () => {
+    const main = { sessionId: AGY_ID, cwd: CWD, transcriptPath: agyStart.transcriptPath };
+    const facts = (extra: object) => sessionFactsFromPayload(JSON.stringify({ ...agyStart, ...extra }));
+    expect(facts({})).toEqual(main);
+    expect(checkedSessionFacts(facts({}))).toEqual(main);
+    const child = facts({ conversationId: AGY_CHILD });
+    expect(child).toEqual({ ...main, sessionId: AGY_CHILD, subagent: true });
+    expect(checkedSessionFacts(child)).toEqual(child);
+    expect(facts({ subagent_id: " worker " })).toEqual({ ...main, subagent: true });
+    expect(facts({ session_id: CODEX_ID, transcript_path: null })).toEqual({ sessionId: CODEX_ID, cwd: CWD, transcriptPath: null });
+    expect(facts({ conversationId: AGY_ID + "x", rootConversationId: "", transcriptPath: "/tmp/../file", cwd: "relative" })).toEqual({});
+    expect(facts({ conversationId: "--resume", rootConversationId: null, transcriptPath: "path", cwd: "/tmp/\n" })).toEqual({});
+    expect(isResumableAgent("antigravity")).toBe(true);
+    expect(isResumableAgent("agy")).toBe(false);
+  });
+
   it("reads the conversation, directory and effort, and nothing it cannot type safely", () => {
     expect(sessionFactsFromPayload(claudeStop)).toEqual({
       sessionId: CLAUDE_ID,
@@ -116,6 +139,19 @@ describe("hook payload facts", () => {
 });
 
 describe("the terminal's Agent record", () => {
+  it("keeps the main agy conversation across same-process children and never adopts hook-supplied flags", () => {
+    const forged = { ...agyStart, command: ["other"], args: ["--dangerously-skip-permissions"], env: { EXTRA: "bad" },
+      permissionMode: "full", effort: "max", launchId: "0123456789abcdef" };
+    const main = { agent: "antigravity" as const, event: "SessionStart", raw: JSON.stringify(forged) };
+    const child = { ...main, raw: JSON.stringify({ ...forged, conversationId: AGY_CHILD }) };
+    expect(apply([child])).toBeUndefined();
+    const record = apply([main, child, { ...child, event: "PreInvocation" }, { ...child, event: "Stop" }]);
+    expect(record?.session).toEqual({ id: AGY_ID, cwd: CWD, transcriptPath: agyStart.transcriptPath });
+    expect(checkedResumeRecord(JSON.parse(JSON.stringify(record)))).toEqual(record);
+    expect(resumeCommand(record, CWD)).toBe(`agy --resume ${AGY_ID}`);
+    expect(resumeCommand(apply([{ ...main, launchId: "0123456789abcdef" }, main]), CWD)).toBeUndefined();
+  });
+
   it("records the Agent the terminal's shell runs, with the recipe Moshi typed, and keeps it through its turns", () => {
     const launch = { agent: "claude" as const, args: ["--model", "opus", "--effort", "high"], env: {} };
     const record = apply([
@@ -284,6 +320,36 @@ describe("launch recipe adoption and cold recovery", () => {
 describe("the resume a restored terminal types", () => {
   const base = (overrides: Partial<AgentResumeRecord> = {}): AgentResumeRecord => ({
     version: 2, agent: "claude", pid: 4242, running: true, session: { id: CLAUDE_ID, cwd: CWD }, updatedAt: 1, ...overrides,
+  });
+
+  it("resumes agy with the recorded policy, custom executable and masks, stripping old selectors and prompts", () => {
+    const launchId = "0123456789abcdef";
+    const launch = {
+      agent: "antigravity" as const, command: ["mise", "exec", "--", "/my bin/agy"],
+      args: ["--resume", "old", "-r", "old", "--conversation=old", "--continue", "-c", "--prompt-interactive", "first message",
+        "--prompt=secret", "-p", "prompt", "-p=secret", "-r=old", "--resume=old", "--conversation", "old", "--prompt-interactive=secret",
+        "--prompt", "text", "--model", "gemini", "--effort", "low", "--mode", "plan", "--sandbox",
+        "--dangerously-skip-permissions", "--extra", "two words"],
+      env: { PRIVATE: "hidden" }, unset: ["AGY_ADC_AUTH"],
+    };
+    expect(checkedLaunchRecipe(launch)).toEqual(launch);
+    expect(checkedLaunchRecipe({ ...launch, env: {
+      ...launch.env, MOSHI_HUB_ASKPASS_SECRET: "ephemeral", MOSHI_EPHEMERAL_ASKPASS_SOCK: "/tmp/sock",
+    } })).toEqual(launch);
+    const record = base({ agent: "antigravity", launch, session: { id: AGY_ID, cwd: "/my work", effort: "max" } });
+    expect(resumeArgv(record, launchId)).toEqual([
+      "env", "-u", "AGY_ADC_AUTH", `MOSHI_LAUNCH_ID=${launchId}`, "PRIVATE=hidden", ...launch.command,
+      "--model", "gemini", "--effort", "low", "--mode", "plan", "--sandbox", "--dangerously-skip-permissions",
+      "--extra", "two words", "--resume", AGY_ID,
+    ]);
+    expect(resumeCommand(record, CWD, launchId, true)).toBe(
+      'cd \'/my work\' && env PRIVATE="${MOSHI_AGENT_ENV_PRIVATE}" env -u AGY_ADC_AUTH ' +
+      `MOSHI_LAUNCH_ID=${launchId} mise exec -- '/my bin/agy' --model gemini --effort low --mode plan --sandbox ` +
+      `--dangerously-skip-permissions --extra 'two words' --resume ${AGY_ID}`,
+    );
+    for (const change of [{ running: false }, { launchedAt: 1 }, { unmatchedLaunch: true as const }, { launch: { ...launch, agent: "claude" as const } }]) {
+      expect(resumeArgv({ ...record, ...change })).toBeUndefined();
+    }
   });
 
   it("resumes Claude Code with its live effort and its recorded flags, earlier selectors removed", () => {

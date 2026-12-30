@@ -1,6 +1,6 @@
 import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
 import { privateLaunchEnvironment } from "../../shared/agent-launch-environment";
-import type { DaemonTerminalIdentity } from "../../shared/hook-contracts";
+import { isResumableAgent, type DaemonTerminalIdentity, type ResumableAgent } from "../../shared/hook-contracts";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -549,7 +549,7 @@ export class DaemonBackend implements SessionBackend {
     return agentOps.guardedSendText(this.clientFor(host), this.requireId(paneId), text, expectSeq, options);
   }
 
-  async startAgent(host: HostRecord, paneId: string, agent: "codex" | "claude", model?: string): Promise<StartAgentResult> {
+  async startAgent(host: HostRecord, paneId: string, agent: ResumableAgent, model?: string): Promise<StartAgentResult> {
     return agentOps.startAgent(this.clientFor(host), this.requireId(paneId), agent, model);
   }
 
@@ -661,7 +661,7 @@ export function paneState(terminal: TerminalInfo, info: ProcessInfo | undefined)
     currentCommand: info?.foreground ?? "",
     currentPath: absolutePath(info?.cwd) ?? absolutePath(terminal.oscCwd) ?? "",
     ...(isPaneState(state) ? { state } : {}),
-    ...(agent === "codex" || agent === "claude" || agent === "antigravity" ? { agent } : {}),
+    ...(isResumableAgent(agent) ? { agent } : {}),
     ...(options["@moshi_event"] ? { event: options["@moshi_event"] } : {}),
     seq: Number(options["@moshi_seq"]) || 0,
     ...(Number.isFinite(terminal.createdAtMs) && terminal.createdAtMs > 0 ? { createdAtMs: terminal.createdAtMs } : {}),

@@ -190,6 +190,18 @@ describe("terminal commands and non-resumable recipes", () => {
     expect(buildCodexCloudLaunch({ prompt: "\0 \t" })).toEqual({ command: [...hooks, "codex", "--cloud"].join(" ") });
   });
 
+  it.each([undefined, "project"])("registers only an inert recipe for AGY Cloud with project %s", (project) => {
+    const options = { project, prompt: "send this", envInSession: true, env: { FOO: "hidden", MOSHI_LAUNCH_ID: "stale" } };
+    const launch = buildAgyCloudLaunch({ ...options, launchId });
+    expect(launch.recipe).toEqual({ agent: "antigravity", launchId, command: [...CLOUD_RECOVERY_COMMAND], args: [], env: {} });
+    expect(launch.recipe).toEqual(cloudPlaceholderRecipe("antigravity", launchId));
+    expect(launch.command).toContain(`env -u MOSHI_PANE -u MOSHI_DAEMON -u AGY_ADC_AUTH MOSHI_LAUNCH_ID=${launchId}`);
+    expect(launch.command).toContain("agy --remote-agent");
+    expect(launch.command).not.toMatch(/hidden|stale/u);
+    expect(buildAgyCloudLaunch(options)).not.toHaveProperty("recipe");
+    expect(() => buildAgyCloudLaunch({ launchId: "invalid" })).toThrow("无效的启动标识");
+  });
+
   it("holds a named project's entire prompt outside the startup command until positive verification", () => {
     const project = "Team's space";
     const launch = buildAgyCloudLaunch({ project, prompt: "  first\tline\r\nsecret\u0007 " });
