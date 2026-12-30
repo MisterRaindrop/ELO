@@ -60,7 +60,8 @@ struct SimulatorPreviewView: View {
                         Button {
                             if let client = store.macClient {
                                 session.open(deviceID: device.id, client: client, useNative: true,
-                                             supportsDirect: supportsDirect, isDesktopMode: target == .macOS)
+                                             supportsDirect: supportsDirect, isDesktopMode: target == .macOS,
+                                             capabilities: store.capabilities)
                             }
                         } label: {
                             LiveScreenDeviceLabel(device: device)
@@ -284,7 +285,8 @@ final class SimulatorPreviewSession {
         }
     }
 
-    func open(deviceID: String, client: MacClient, useNative: Bool, supportsDirect: Bool, isDesktopMode: Bool = false) {
+    func open(deviceID: String, client: MacClient, useNative: Bool, supportsDirect: Bool, isDesktopMode: Bool = false,
+              capabilities: [String] = []) {
         guard !opening, activeStream == nil, isViewVisible, scenePhase != .background else { return }
         updateClient(client)
         clearError()
@@ -311,8 +313,11 @@ final class SimulatorPreviewSession {
                     return
                 }
                 activeStream = ActiveStream(id: id, client: client)
+                let input = SimulatorSessionInput(desktop: isDesktopMode, legacy: !capabilities.contains("mobile:simulator-rtc"))
                 if useNative && supportsDirect {
-                    let player = NativeSimulatorPlayer(client: client, simulatorID: id, isDesktopMode: isDesktopMode)
+                    let player = NativeSimulatorPlayer(client: client, simulatorID: id, isDesktopMode: isDesktopMode,
+                                                       peer: SimulatorPlayback.peer(client: client, capabilities: capabilities),
+                                                       sessionInput: input)
                     player.onFatalError = { [weak self] in self?.stop(error: $0) }
                     player.onPiPLifecycleChange = { [weak self] in self?.reconcileLifecycle() }
                     player.onPiPRestore = { [weak self] completion in
@@ -323,7 +328,7 @@ final class SimulatorPreviewSession {
                     player.start()
                 } else {
                     try await attemptBridge.startSimulator(client: client, id: id, opened: result,
-                                                           supportsDirect: supportsDirect)
+                                                           supportsDirect: supportsDirect, input: input)
                 }
                 guard openGeneration == attempt, self.client === client else {
                     attemptBridge.stop()
@@ -337,6 +342,7 @@ final class SimulatorPreviewSession {
                             _ = try await client.mobileFeature(.simulatorKeepalive, input: ["simulatorID": .string(id)])
                         } catch {
                             if !Task.isCancelled, let self, openGeneration == attempt, self.client === client {
+                                if SimulatorPlayback.canContinue(after: error, player: nativePlayer) { continue }
                                 stop(error: error.localizedDescription)
                             }
                             return
@@ -355,6 +361,13 @@ final class SimulatorPreviewSession {
 
     func switchToWebPreview() {
         guard let stream = activeStream, let player = nativePlayer, !player.keepsStreamInBackground, !player.isRestoringFromPiP else { return }
+        player.prepareWebHandoff { [weak self, weak player] in
+            guard let self, let player, self.nativePlayer === player else { return }
+            self.openWebPreview(stream: stream, player: player)
+        }
+    }
+
+    private func openWebPreview(stream: ActiveStream, player: NativeSimulatorPlayer) {
         let attempt = openGeneration
         let attemptBridge = bridge
         player.stop()
@@ -363,7 +376,7 @@ final class SimulatorPreviewSession {
         openingTask = Task { @MainActor in
             defer { if openGeneration == attempt { opening = false; openingTask = nil } }
             do {
-                try await attemptBridge.startDirectSimulator(client: stream.client, simulatorID: stream.id)
+                try await attemptBridge.startDirectSimulator(client: stream.client, simulatorID: stream.id, input: player.sessionInput)
                 if openGeneration != attempt { attemptBridge.stop() }
             } catch {
                 if openGeneration == attempt {

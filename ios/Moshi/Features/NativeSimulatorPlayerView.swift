@@ -15,8 +15,17 @@ private extension CGPoint {
 
 @Observable @MainActor
 final class NativeSimulatorPlayer: NSObject {
-    let displayLayer = AVSampleBufferDisplayLayer()
+    @ObservationIgnored private let display = SimulatorVideoDisplay()
+    var displayLayer: AVSampleBufferDisplayLayer { display.layer }
+    private(set) var transport: SimulatorTransport
+    @ObservationIgnored private var canRestartLegacyStream = false
+    private nonisolated let receivedL3 = Mutex(0)
+    let sessionInput: SimulatorSessionInput
+    private(set) var metrics: SimulatorMetrics.Snapshot?
+    @ObservationIgnored private var webHandoff: (() -> Void)?
+    @ObservationIgnored private var started = false
     let isDesktopMode: Bool
+    let usesOverlayViewport: Bool
     private(set) var videoAspect: CGFloat = 360.0 / 760.0
     var pointerMode: LiveScreenPointerMode = .direct {
         didSet {
@@ -60,7 +69,7 @@ final class NativeSimulatorPlayer: NSObject {
     @ObservationIgnored var onPiPRestore: ((@escaping @Sendable (Bool) -> Void) -> Void)?
     @ObservationIgnored private var videoTask: Task<Void, Never>?
     @ObservationIgnored private var inputTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingInput: [[String: JSONValue]] = []
+    @ObservationIgnored private var pendingInput: [SimulatorInputPacket] = []
     @ObservationIgnored private var needsFlush = false
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var pipObservation: NSKeyValueObservation?
@@ -140,12 +149,53 @@ final class NativeSimulatorPlayer: NSObject {
     // AVKit's synchronous playback queries can read this without entering the main actor.
     private nonisolated let playback = Mutex(PiPPlaybackState())
 
-    init(client: MacClient, simulatorID: String, isDesktopMode: Bool = false) {
+    init(client: MacClient, simulatorID: String, isDesktopMode: Bool = false,
+         peer: (any SimulatorVideoPeer)? = nil, sessionInput: SimulatorSessionInput? = nil,
+         usesOverlayViewport: Bool = false) {
+        self.usesOverlayViewport = usesOverlayViewport
+        self.transport = SimulatorTransport(simulatorID: simulatorID, client: client, peer: peer)
+        self.sessionInput = sessionInput ?? SimulatorSessionInput(desktop: isDesktopMode, legacy: peer == nil)
         self.client = client
         self.simulatorID = simulatorID
         self.isDesktopMode = isDesktopMode
         super.init()
-        displayLayer.videoGravity = .resizeAspect
+        transport.onChange = { [weak self] in self?.transportChanged($0) }
+        transport.onSourceFPS = { [weak self] in self?.display.metrics.reportSource(captureFPS: $0, encodeFPS: $1) }
+        transport.onAcknowledgement = { [weak self] in
+            self?.display.metrics.acknowledged(opId: $0, hostReceived: $1, hostSent: $2)
+        }
+        peer?.onVideoReceived = { [weak self] generation in
+            guard let self, transport.state.isRTC, transport.generation == generation else { return }
+            display.metrics.record(.receive)
+        }
+        peer?.onVideoDecoded = { [weak self] generation, sample in
+            guard let self, transport.state.isRTC, transport.generation == generation,
+                  let image = CMSampleBufferGetImageBuffer(sample) else { return }
+            transport.receivedFrame(generation: generation)
+            display.metrics.record(.decode)
+            guard !playback.withLock({ $0.paused }) else { return }
+            let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+            if surface.videoSize != size {
+                surface.videoSize = size
+                videoAspect = size.width / size.height
+            }
+            display.submitDecoded(sample, pip: keepsStreamInBackground)
+        }
+        display.onDisplay = { [weak self] in self?.didEnqueue($0) }
+        display.onFailure = { [weak self] in
+            guard let self else { return }
+            if transport.state == .l3 { flushDecoder() }
+            else { transport.failed(SimulatorRTCError.transportFailed) }
+        }
+        display.beforeSample = { [weak self] in
+            guard let self else { return }
+            let received = receivedL3.withLock { count in
+                defer { count = 0 }
+                return count
+            }
+            display.metrics.record(.receive, count: received)
+        }
+        display.onMetrics = { [weak self] in self?.metrics = $0 }
     }
 
     deinit {
@@ -155,7 +205,16 @@ final class NativeSimulatorPlayer: NSObject {
     }
 
     func start() {
-        guard videoTask == nil else { return }
+        guard !started else { return }
+        // Legacy callers may explicitly start a stopped inline decoder again.
+        // Never revive a failed, revoked or previously negotiated RTC transport.
+        if canRestartLegacyStream {
+            transport = SimulatorTransport(simulatorID: simulatorID, client: client, peer: nil)
+            transport.onChange = { [weak self] in self?.transportChanged($0) }
+            canRestartLegacyStream = false
+        }
+        guard transport.state != .closed else { return }
+        started = true
         let clock = CMClockGetHostTimeClock()
         var timebase: CMTimebase?
         guard CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: clock,
@@ -166,7 +225,8 @@ final class NativeSimulatorPlayer: NSObject {
             return
         }
         displayLayer.controlTimebase = timebase
-        if AVPictureInPictureController.isPictureInPictureSupported() {
+        // The chat overlay already has its own in-app PiP and zoom gestures.
+        if !usesOverlayViewport, AVPictureInPictureController.isPictureInPictureSupported() {
             let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer,
                                                                     playbackDelegate: self)
             let controller = AVPictureInPictureController(contentSource: source)
@@ -181,9 +241,49 @@ final class NativeSimulatorPlayer: NSObject {
                 }
             }
         }
+        display.start()
+        transport.start(preferredFPS: min(120, UIScreen.main.maximumFramesPerSecond))
+    }
+
+    func prepareWebHandoff(_ ready: @escaping () -> Void) {
+        guard started, transport.state != .closed else { return }
+        if transport.state == .l3 { ready(); return }
+        webHandoff = ready
+        transport.requestL3()
+    }
+
+    private func transportChanged(_ state: SimulatorTransportState) {
+        switch state {
+        case .closed:
+            stop()
+            onFatalError?(isDesktopMode ? "Mac 窗口画面已断开，请重新打开预览。" : "模拟器画面已断开，请重新打开预览。")
+        case .switching, .negotiating:
+            videoTask?.cancel()
+            videoTask = nil
+            freezeInput()
+            flushDecoder()
+        case .l1, .l2, .l3:
+            sessionInput.generation = transport.generation
+            if state == .l3 {
+                if let ready = webHandoff {
+                    webHandoff = nil
+                    ready()
+                    return
+                }
+                startL3()
+            }
+            if let release = sessionInput.release {
+                sessionInput.release = nil
+                dispatchInput(release)
+            }
+        }
+    }
+
+    private func startL3() {
+        guard videoTask == nil else { return }
         videoTask = Task.detached(priority: .userInitiated) { [weak self, client, simulatorID, isDesktopMode] in
             do {
-                let stream = try await client.openSimulatorStream(simulatorID: simulatorID, codec: "h264")
+                let stream = try await client.openSimulatorStream(simulatorID: simulatorID, codec: "h264", preservingHTTPStatus: true)
                 defer { stream.cancel() }
                 try Task.checkCancellation()
                 guard ["application/octet-stream", "video/h264"].contains(stream.contentType.lowercased()) else {
@@ -200,6 +300,7 @@ final class NativeSimulatorPlayer: NSObject {
                     for record in try parser.append(chunk) {
                         try Task.checkCancellation()
                         guard let self else { return }
+                        if !record.isConfig { self.receivedL3.withLock { $0 += 1 } }
                         do {
                             // A paused player or a decoder waiting for IDR does not need
                             // a main-actor hop or a sample buffer for each delta frame.
@@ -239,17 +340,26 @@ final class NativeSimulatorPlayer: NSObject {
                 throw MacError.disconnected
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                await self.reportStreamFailure()
+                await self.reportStreamFailure(error)
             }
         }
     }
 
     func stop() {
+        guard started else { return }
+        started = false
+        canRestartLegacyStream = transport.state == .l3 && transport.generation == 0
+        transport.onChange = nil
+        transport.close()
+        webHandoff = nil
         videoTask?.cancel()
         videoTask = nil
-        inputTask?.cancel()
-        inputTask = nil
-        pendingInput.removeAll()
+        freezeInput()
+        display.clear()
+        receivedL3.withLock { $0 = 0 }
+        metrics = nil
+        playback.withLock { $0 = PiPPlaybackState() }
+        pipController?.invalidatePlaybackState()
         pipObservation = nil
         pipController?.delegate = nil
         pipController?.stopPictureInPicture()
@@ -258,9 +368,6 @@ final class NativeSimulatorPlayer: NSObject {
         isPiPActive = false
         clearPiPStart()
         isPiPPossible = false
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-        playback.withLock { $0 = PiPPlaybackState() }
-        displayLayer.controlTimebase = nil
         needsFlush = false
         hasFrame = false
         latestDesktopFrame = nil
@@ -365,38 +472,71 @@ final class NativeSimulatorPlayer: NSObject {
         return surface.snapshot()
     }
 
+    private func freezeInput() {
+        inputTask?.cancel()
+        inputTask = nil
+        sessionInput.freeze()
+        if let last = pendingInput.last(where: { $0.kind == .end || $0.kind == .cancel }),
+           sessionInput.release == nil { sessionInput.release = last }
+        pendingInput.removeAll()
+    }
+
     @discardableResult func sendInput(_ event: [String: JSONValue]) -> Bool {
-        guard videoTask != nil else { return false }
-        let type = event["type"]?.string
-        if (type == "move" || type == "hover"), pendingInput.last?["type"]?.string == type {
-            pendingInput[pendingInput.count - 1] = event
-        } else if type == "scroll", let last = pendingInput.last, last["type"]?.string == type,
-                  last["x"] == event["x"], last["y"] == event["y"] {
-            // Accumulate motion at the same target while a slower input request is in flight.
+        guard transport.state.acceptsInput, let kind = SimulatorInputKind.validate(event, desktop: isDesktopMode) else { return false }
+        var event = event
+        let last = pendingInput.last
+        let mergeScroll = kind == .scroll && last?.kind == .scroll
+            && last?.event["x"] == event["x"] && last?.event["y"] == event["y"]
+        let replace = mergeScroll || (kind.channel == .realtime && last?.kind == kind)
+        if !replace, pendingInput.count >= (kind == .end || kind == .cancel ? 64 : 63) {
+            inputError = isDesktopMode ? "Mac 窗口操作积压，请稍后重试。" : "模拟器操作积压，请稍后重试。"
+            return false
+        }
+        if mergeScroll {
             for axis in ["dx", "dy"] {
-                let delta = (last[axis]?.number ?? 0) + (event[axis]?.number ?? 0)
-                pendingInput[pendingInput.count - 1][axis] = .number(delta)
+                let delta = (last?.event[axis]?.number ?? 0) + (event[axis]?.number ?? 0)
+                event[axis] = .number(min(4000, max(-4000, delta)))
             }
-        } else {
-            // Leave one slot for the end of an already queued gesture.
-            let limit = type == "end" ? 64 : 63
-            guard pendingInput.count < limit else {
-                inputError = isDesktopMode ? "Mac 窗口操作积压，请稍后重试。" : "模拟器操作积压，请稍后重试。"
+        }
+        guard let packet = sessionInput.sequencer.make(event) else { return false }
+        if replace { pendingInput.removeLast() }
+        return dispatchInput(packet)
+    }
+
+    @discardableResult private func dispatchInput(_ packet: SimulatorInputPacket) -> Bool {
+        if transport.state.isRTC {
+            do {
+                display.metrics.sent(opId: packet.opId)
+                try transport.send(packet, generation: sessionInput.generation)
+                inputError = nil
+                return true
+            } catch {
+                if packet.kind == .end || packet.kind == .cancel { sessionInput.release = packet }
+                transport.failed(error)
                 return false
             }
-            pendingInput.append(event)
         }
+        guard transport.state == .l3 else { return false }
+        pendingInput.append(packet)
         guard inputTask == nil else { return true }
         inputTask = Task { [weak self] in
-            while !Task.isCancelled, let self, !pendingInput.isEmpty {
-                let events = pendingInput.prefix(32).map(JSONValue.object)
-                pendingInput.removeFirst(events.count)
+            while !Task.isCancelled, let self, transport.state == .l3, !pendingInput.isEmpty {
+                let packets = Array(pendingInput.prefix(32))
+                pendingInput.removeFirst(packets.count)
+                let events = packets.map(sessionInput.payload)
+                for packet in packets { display.metrics.sent(opId: packet.opId) }
                 do {
-                    _ = try await client.mobileFeature(.simulatorInput, input: ["simulatorID": .string(simulatorID),
-                        "requestId": .string(UUID().uuidString), "events": .array(events)])
-                    if !Task.isCancelled { inputError = nil }
+                    var request: [String: JSONValue] = ["simulatorID": .string(simulatorID),
+                        "requestId": .string(UUID().uuidString), "events": .array(events)]
+                    if sessionInput.generation > 0 { request["generation"] = .number(Double(sessionInput.generation)) }
+                    _ = try await client.mobileFeature(.simulatorInput, input: .object(request))
+                    guard !Task.isCancelled else { return }
+                    for packet in packets { display.metrics.acknowledged(opId: packet.opId) }
+                    inputError = nil
                 } catch {
-                    if !Task.isCancelled { inputError = isDesktopMode ? "Mac 窗口操作未送达。" : "模拟器操作未送达。" }
+                    guard !Task.isCancelled else { return }
+                    if SimulatorRTCError.isTerminal(error) { transport.close(); return }
+                    inputError = isDesktopMode ? "Mac 窗口操作未送达。" : "模拟器操作未送达。"
                 }
             }
             if !Task.isCancelled { self?.inputTask = nil }
@@ -418,11 +558,14 @@ final class NativeSimulatorPlayer: NSObject {
 
     private func enqueue(_ sample: RenderSample, revision: Int) throws -> Bool {
         guard !Task.isCancelled, playback.withLock({ !$0.paused && revision == $0.decodeRevision }) else { return false }
+        if CMSampleBufferGetImageBuffer(sample.buffer) != nil {
+            display.metrics.record(.decode)
+            display.submitDecoded(sample.buffer, pip: keepsStreamInBackground)
+            return true
+        }
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.requiresFlushToResumeDecoding || renderer.status == .failed { throw MacError.invalidResponse }
         guard renderer.isReadyForMoreMediaData else {
-            // A decoded frame can be skipped without breaking the H.264 reference chain.
-            if isDesktopMode, CMSampleBufferGetImageBuffer(sample.buffer) != nil { return false }
             // Dropping a compressed frame invalidates subsequent deltas until the next IDR.
             playback.withLock { $0.decodeRevision += 1 }
             needsFlush = true
@@ -434,26 +577,32 @@ final class NativeSimulatorPlayer: NSObject {
             needsFlush = false
         }
         renderer.enqueue(sample.buffer)
-        if isDesktopMode { latestDesktopFrame = CMSampleBufferGetImageBuffer(sample.buffer) }
+        didEnqueue(sample.buffer)
+        return true
+    }
+
+    private func didEnqueue(_ sample: CMSampleBuffer) {
+        guard started, transport.state.acceptsInput else { return }
+        if isDesktopMode { latestDesktopFrame = CMSampleBufferGetImageBuffer(sample) }
         if !hasFrame {
             hasFrame = true
             playback.withLock { $0.hasFrame = true }
             updateAutomaticPiP()
             pipController?.invalidatePlaybackState()
         }
-        return true
     }
 
     private func flushDecoder() {
         guard !Task.isCancelled else { return }
+        display.dropPending()
         displayLayer.sampleBufferRenderer.flush()
         playback.withLock { $0.decodeRevision += 1 }
         needsFlush = false
     }
 
-    private func reportStreamFailure() {
-        guard !Task.isCancelled else { return }
-        onFatalError?(isDesktopMode ? "Mac 窗口画面已断开，请重新打开预览。" : "模拟器画面已断开，请重新打开预览。")
+    private func reportStreamFailure(_ error: any Error) {
+        guard !Task.isCancelled, transport.state == .l3 else { return }
+        transport.failed(error)
     }
 
     private func setPaused(_ value: Bool) {
@@ -636,7 +785,7 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
         var pointerMode: LiveScreenPointerMode = .direct {
             didSet {
                 guard pointerMode != oldValue else { return }
-                endDrag()
+                endDrag(cancelled: true)
                 // Drop pending taps and translations from the previous mode.
                 for gesture in gestureRecognizers ?? [] where gesture.isEnabled {
                     gesture.isEnabled = false
@@ -670,7 +819,10 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         override func willMove(toSuperview newSuperview: UIView?) {
-            if isDesktopMode, newSuperview == nil { endDrag() }
+            if newSuperview == nil {
+                endDrag(cancelled: true)
+                if let touch { send("cancel", touch); self.touch = nil }
+            }
             super.willMove(toSuperview: newSuperview)
         }
 
@@ -752,10 +904,15 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
             if let touch, touches.contains(touch) { send("end", touch); self.touch = nil }
         }
 
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touchesEnded(touches, with: event) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if let touch, touches.contains(touch) { send("cancel", touch); self.touch = nil }
+        }
 
         @discardableResult private func send(_ type: String, _ touch: UITouch) -> Bool {
-            guard let rect = videoBounds else { return false }
+            guard let rect = videoBounds else {
+                if type == "cancel" || type == "end" { return onInput?(["type": "cancel"]) ?? false }
+                return false
+            }
             let point = touch.location(in: self)
             let x = Double(min(1, max(0, (point.x - rect.minX) / rect.width)))
             let y = Double(min(1, max(0, (point.y - rect.minY) / rect.height)))
@@ -791,6 +948,7 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
             twoFingerPan.minimumNumberOfTouches = 2
             twoFingerPan.maximumNumberOfTouches = 2
             pinch.delegate = self
+            pinch.isEnabled = player?.usesOverlayViewport != true
             for gesture in [tap, doubleTap, pan, longPress, twoFingerTap, twoFingerPan, pinch] {
                 addGestureRecognizer(gesture)
             }
@@ -876,7 +1034,7 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
         @objc private func handlePointerPan(_ gesture: UIPanGestureRecognizer) {
             guard let player, let rect = videoBounds, gesture.numberOfTouches <= 1,
                   gesture.state != .cancelled, gesture.state != .failed else {
-                endDrag()
+                endDrag(cancelled: true)
                 return
             }
             let delta = gesture.translation(in: self)
@@ -886,7 +1044,7 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
                                    y: player.cursorPosition.y + delta.y / rect.height)
                 player.cursorPosition = visibleCursor(next, in: rect)
                 let now = CACurrentMediaTime()
-                if now - lastHoverTime >= 1.0 / 30 || gesture.state == .ended {
+                if now - lastHoverTime >= (player.transport.state == .l1 ? 1.0 / 120 : 1.0 / 30) || gesture.state == .ended {
                     lastHoverTime = now
                     send("hover", at: player.cursorPosition)
                 }
@@ -902,13 +1060,13 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
             } else if dragPoint == nil { return }
             player.cursorPosition = normalized(point, in: rect)
             dragPoint = player.cursorPosition
-            if gesture.state == .ended { endDrag() }
+            if gesture.state == .ended { endDrag(cancelled: false) }
             else { send("move", at: player.cursorPosition) }
         }
 
-        private func endDrag() {
+        private func endDrag(cancelled: Bool) {
             guard let dragPoint else { return }
-            send("end", at: dragPoint)
+            send(cancelled ? "cancel" : "end", at: dragPoint)
             self.dragPoint = nil
         }
 

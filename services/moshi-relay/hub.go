@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +71,7 @@ type control struct {
 
 type macState struct {
 	id       string
+	turn     turnState
 	control  *control
 	budget   *memoryBudget
 	pairs    map[string]*pair
@@ -190,7 +192,8 @@ func (h *hub) reload(cfg *config) error {
 		return errors.New("relay shutting down")
 	}
 	// Listener and memory bounds are set at startup. Proxy trust, request rate
-	// and Mac credentials can be rolled over on a running instance.
+	// and Mac/TURN credentials can be rolled over on a running instance.
+	// Keep TURN leases and rate windows for retained server IDs.
 	oldLimits, newLimits := h.cfg.Limits, cfg.Limits
 	oldLimits.IPPerMinute = newLimits.IPPerMinute
 	oldLimits.Clients = newLimits.Clients
@@ -272,10 +275,15 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.handlers.Add(1)
+	turnEnabled := h.cfg.TURN.Enabled
 	h.mu.Unlock()
 	defer h.handlers.Done()
 	if _, exists := r.Header["Origin"]; exists {
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if turnEnabled && strings.HasPrefix(r.URL.Path, "/v1/turn/") {
+		h.serveTURN(w, r)
 		return
 	}
 	if h.v2 != nil && r.URL.Path != "/ws" {

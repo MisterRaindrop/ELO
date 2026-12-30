@@ -592,7 +592,8 @@ public final class MacClient: Sendable {
         if feature == .simulatorInput, response.statusCode == 204 { return .null }
         return try JSONDecoder().decode(JSONValue.self, from: data)
     }
-    public func openSimulatorStream(simulatorID: String, codec: String = "h264") async throws -> PinnedHTTPStream {
+    public func openSimulatorStream(simulatorID: String, codec: String = "h264",
+                                    preservingHTTPStatus: Bool = false) async throws -> PinnedHTTPStream {
         guard !simulatorID.isEmpty, ["h264", "mjpeg"].contains(codec), isUplink || !credentials.token.isEmpty,
               var url = URLComponents(url: credentials.baseURL.appending(path: "/v1/simulator/stream"),
                                       resolvingAgainstBaseURL: false) else { throw MacError.invalidResponse }
@@ -600,7 +601,12 @@ public final class MacClient: Sendable {
         guard let target = url.url else { throw MacError.invalidResponse }
         var request = URLRequest(url: target, timeoutInterval: requestTimeout)
         authorizeMac(&request)
-        return try await openStream(for: request)
+        do {
+            return try await openStream(for: request)
+        } catch MacError.http(_, _, let message) where !preservingHTTPStatus {
+            // Keep the existing error contract for callers outside the player.
+            throw MacError.server(message)
+        }
     }
 
     public func openEventStream() async throws -> AsyncThrowingStream<MacPushEvent, any Error> {
@@ -917,7 +923,7 @@ public final class MacClient: Sendable {
         if acceptsNotModified, let response = response as? HTTPURLResponse, response.statusCode == 304 {
             return (data, response)
         }
-        let includeStatus = path == "/v1/terminal/open" || path == "/v1/terminal/poll"
+        let includeStatus = path == "/v1/terminal/open" || path == "/v1/terminal/poll" || path.hasPrefix("/v1/simulator/")
         return (data, try validate(response, data: data, includeStatus: includeStatus))
     }
 
@@ -941,6 +947,7 @@ public final class MacClient: Sendable {
                 return try await perform(transport, directRequest)
             } catch {
                 try Task.checkCancellation()
+                if source.path.hasPrefix("/v1/simulator/"), SimulatorRTCError.isTerminal(error) { throw error }
                 guard PinnedHTTPTransport.isNetworkFailure(error) else { throw error }
                 await dualPath.demoteDirect(endpoint: endpoint.url, transport: transport)
                 let phase = (error as? MacTransportError)?.phase
@@ -1046,5 +1053,88 @@ private actor MacPushEventReader {
                 if !line.isEmpty { return try decoder.decode(MacPushEvent.self, from: line) }
             }
         }
+    }
+}
+
+extension MacClient: SimulatorRTCSignaling {
+    public func supportsSimulatorRTC(capabilities: [String]) -> Bool {
+        !isUplink && capabilities.contains("mobile:simulator-rtc")
+    }
+
+    public func openSimulatorRTC(simulatorID: String, preferredFPS: Int = 60,
+                                 preferredCodec: SimulatorRTCCodec = .h264) async throws -> SimulatorRTCOffer {
+        guard (1...120).contains(preferredFPS) else { throw MacError.invalidResponse }
+        let data = try await simulatorSignal("open", id: simulatorID, fields: [
+            "preferredFPS": .number(Double(preferredFPS)), "preferredCodec": .string(preferredCodec.rawValue)
+        ])
+        return try decodeOffer(data, id: simulatorID, after: 0)
+    }
+
+    public func restartSimulatorRTC(simulatorID: String, generation: Int) async throws -> SimulatorRTCOffer {
+        let data = try await simulatorSignal("restart", id: simulatorID, generation: generation)
+        return try decodeOffer(data, id: simulatorID, after: generation)
+    }
+
+    public func answerSimulatorRTC(simulatorID: String, generation: Int, sdpAnswer: String) async throws {
+        guard !sdpAnswer.isEmpty else { throw MacError.invalidResponse }
+        _ = try await simulatorSignal("answer", id: simulatorID, generation: generation, fields: ["sdpAnswer": .string(sdpAnswer)])
+    }
+
+    public func sendSimulatorICE(simulatorID: String, generation: Int, candidate: SimulatorICECandidate) async throws {
+        let value = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(candidate))
+        _ = try await simulatorSignal("ice", id: simulatorID, generation: generation, fields: ["candidate": value])
+    }
+
+    public func pollSimulatorRTC(simulatorID: String, generation: Int, cursor: Int) async throws -> SimulatorRTCPoll {
+        guard cursor >= 0 else { throw MacError.invalidResponse }
+        let data = try await simulatorSignal("poll", id: simulatorID, generation: generation, fields: ["cursor": .number(Double(cursor))])
+        let poll = try Self.decodeResponse(SimulatorRTCPoll.self, from: data)
+        guard (poll.simulatorID ?? simulatorID) == simulatorID, poll.generation == generation,
+              poll.cursor >= cursor else { throw SimulatorRTCError.invalidBinding }
+        return poll
+    }
+
+    public func closeSimulatorRTC(simulatorID: String, generation: Int, fallbackToL3: Bool = false) async throws {
+        _ = try await simulatorSignal("close", id: simulatorID, generation: generation, fields: ["fallbackToL3": .bool(fallbackToL3)])
+    }
+
+    private func decodeOffer(_ data: Data, id: String, after: Int) throws -> SimulatorRTCOffer {
+        let offer = try Self.decodeResponse(SimulatorRTCOffer.self, from: data)
+        guard (offer.simulatorID ?? id) == id, offer.generation > after, !offer.sdpOffer.isEmpty else {
+            throw SimulatorRTCError.invalidBinding
+        }
+        return offer
+    }
+
+    private struct SimulatorSignalReceipt: Decodable {
+        let generation: Int
+        let ok: Bool?
+        let closed: Bool?
+        let state: SimulatorRTCPhase?
+    }
+
+    // No /events, requestId receipts or automatic replay of SDP/ICE writes.
+    private func simulatorSignal(_ operation: String, id: String, generation: Int? = nil,
+                                 fields: [String: JSONValue] = [:]) async throws -> Data {
+        guard !isUplink, !credentials.token.isEmpty, !id.isEmpty else { throw MacError.disconnected }
+        var body = fields
+        body["simulatorID"] = .string(id)
+        if let generation {
+            guard generation > 0 else { throw MacError.invalidResponse }
+            body["generation"] = .number(Double(generation))
+        }
+        let (data, _) = try await requestData("/v1/simulator/rtc/" + operation, body: .object(body),
+                                               timeout: operation == "poll" ? 35 : 5, replaySafe: false)
+        if operation == "answer" || operation == "ice" || operation == "close" {
+            let receipt = try JSONDecoder().decode(SimulatorSignalReceipt.self, from: data)
+            guard receipt.generation == generation else { throw SimulatorRTCError.invalidBinding }
+            if operation == "close" {
+                let expected: SimulatorRTCPhase = fields["fallbackToL3"] == true ? .l3 : .closed
+                guard receipt.closed == true, receipt.state == expected else { throw SimulatorRTCError.sessionClosed }
+            } else if receipt.ok != true {
+                throw SimulatorRTCError.invalidBinding
+            }
+        }
+        return data
     }
 }

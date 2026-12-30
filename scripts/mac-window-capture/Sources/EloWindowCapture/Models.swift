@@ -72,46 +72,18 @@ public struct WindowListOutput: Codable, Sendable {
     }
 }
 
-public struct StreamReadyAnnouncement: Codable, Sendable {
-    public let port: Int
-    public let path: String
-    public let kind: String
-    public let windowID: UInt32
-    public let bundleID: String
-    public let appName: String
-    public let windowTitle: String
-    public let width: Int
-    public let height: Int
-    public let supportsCDP: Bool
-
-    public init(
-        port: Int,
-        token: String,
-        target: WindowEntry
-    ) {
-        self.port = port
-        self.path = "/?token=\(token)"
-        self.kind = "macos"
-        self.windowID = target.windowID
-        self.bundleID = target.bundleID
-        self.appName = target.appName
-        self.windowTitle = target.windowTitle
-        self.width = target.width
-        self.height = target.height
-        self.supportsCDP = target.supportsCDP
-    }
-}
-
 // MARK: - Capture Profile & Live Window State
 
 public enum CaptureProfile: String, Sendable {
     case `default`
     case relay
+    case highFPS = "60fps"
 
     public var maxDimension: Int {
         switch self {
         case .default: return 1440
         case .relay: return 1080
+        case .highFPS: return 1920
         }
     }
 
@@ -119,6 +91,7 @@ public enum CaptureProfile: String, Sendable {
         switch self {
         case .default: return 30
         case .relay: return 20
+        case .highFPS: return 60
         }
     }
 
@@ -126,6 +99,7 @@ public enum CaptureProfile: String, Sendable {
         switch self {
         case .default: return 2_400_000
         case .relay: return 950_000
+        case .highFPS: return 6_000_000
         }
     }
 
@@ -133,6 +107,7 @@ public enum CaptureProfile: String, Sendable {
         switch self {
         case .default: return 0.60
         case .relay: return 0.45
+        case .highFPS: return 0.60
         }
     }
 }
@@ -185,75 +160,6 @@ public enum AVCCWireFraming {
         withUnsafeBytes(of: &heightBE) { header.append(contentsOf: $0) }
         header.append(payload)
         return header
-    }
-}
-
-// MARK: - Input Events
-
-public struct DesktopInputEvent: Codable, Sendable {
-    public let type: String?       // tap, doubleTap, rightClick, begin, move, end, hover, scroll, text, key
-    public let button: String?     // "home" (ignored gracefully on macOS)
-    public let x: Double?
-    public let y: Double?
-    public let dx: Double?
-    public let dy: Double?
-    public let text: String?
-    public let key: String?
-    public let keyCode: Int?
-    public let modifiers: [String]?
-
-    public init(
-        type: String? = nil,
-        button: String? = nil,
-        x: Double? = nil,
-        y: Double? = nil,
-        dx: Double? = nil,
-        dy: Double? = nil,
-        text: String? = nil,
-        key: String? = nil,
-        keyCode: Int? = nil,
-        modifiers: [String]? = nil
-    ) {
-        self.type = type
-        self.button = button
-        self.x = x
-        self.y = y
-        self.dx = dx
-        self.dy = dy
-        self.text = text
-        self.key = key
-        self.keyCode = keyCode
-        self.modifiers = modifiers
-    }
-}
-
-public struct DesktopInputEnvelope: Codable, Sendable {
-    public let events: [DesktopInputEvent]?
-    public let type: String?
-    public let button: String?
-    public let x: Double?
-    public let y: Double?
-    public let dx: Double?
-    public let dy: Double?
-    public let text: String?
-    public let key: String?
-    public let keyCode: Int?
-    public let modifiers: [String]?
-
-    public func resolvedEvents() -> [DesktopInputEvent] {
-        if let events, !events.isEmpty { return events }
-        return [DesktopInputEvent(
-            type: type,
-            button: button,
-            x: x,
-            y: y,
-            dx: dx,
-            dy: dy,
-            text: text,
-            key: key,
-            keyCode: keyCode,
-            modifiers: modifiers
-        )]
     }
 }
 
@@ -377,13 +283,8 @@ public struct InspectionResult: Codable, Sendable, Equatable {
 // MARK: - Shared Engine Protocols (Clean Decoupling Between Parallel Workers)
 
 public protocol CaptureStreamSink: AnyObject, Sendable {
-    var hasMJPEGClients: Bool { get }
     func didReceiveAVCCRecord(_ record: Data, isDescription: Bool, isKeyframe: Bool)
     func didReceiveJPEGFrame(_ jpeg: Data)
-}
-
-public extension CaptureStreamSink {
-    var hasMJPEGClients: Bool { true }
 }
 
 public protocol CaptureTargetProvider: AnyObject, Sendable {

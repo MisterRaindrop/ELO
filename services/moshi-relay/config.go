@@ -30,9 +30,98 @@ type config struct {
 	Servers    []serverSpec   `yaml:"servers"`
 	Uplink     uplinkSettings `yaml:"uplink"`
 	APNS       apnsSettings   `yaml:"apns"`
+	TURN       turnSettings   `yaml:"turn"`
 
 	trusted []netip.Prefix
 	secrets map[string][32]byte
+}
+
+const maxTURNTTL = 600
+
+type turnSettings struct {
+	Enabled                    bool     `yaml:"enabled"`
+	URLs                       []string `yaml:"urls"`
+	Realm                      string   `yaml:"realm"`
+	SecretPath                 string   `yaml:"secret_path"`
+	SecretEnv                  string   `yaml:"secret_env"`
+	TTLSec                     int      `yaml:"ttl_sec"`
+	MaxActiveSessionsPerServer int      `yaml:"max_active_sessions_per_server"`
+	RateLimitPerMin            int      `yaml:"rate_limit_per_min"`
+
+	secret []byte
+}
+
+var (
+	turnHost        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
+	turnHex         = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	turnPlaceholder = regexp.MustCompile(`(?i)[<>{}]|replace|change[-_ ]?me|placeholder|example|^your[-_]|^0+$|^static-auth-secret=`)
+)
+
+func validTURNURL(raw string) bool {
+	scheme, rest, ok := strings.Cut(raw, ":")
+	if !ok || (scheme != "turn" && scheme != "turns") {
+		return false
+	}
+	host, query, hasQuery := strings.Cut(rest, "?")
+	if hasQuery && query != "transport=udp" && query != "transport=tcp" {
+		return false
+	}
+	// TURN URIs have no "//". Parse only the authority, never allow
+	// userinfo, paths, arbitrary query fields or fragments in client URLs.
+	if strings.ContainsAny(host, "/@#%") || strings.HasSuffix(host, ":") {
+		return false
+	}
+	u, err := url.Parse("//" + host)
+	if err != nil || !turnHost.MatchString(u.Hostname()) && net.ParseIP(u.Hostname()) == nil {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n > 0
+	}
+	return true
+}
+
+func (t *turnSettings) validate() error {
+	t.secret = nil
+	if !t.Enabled {
+		return nil
+	}
+	if len(t.URLs) == 0 || !turnHost.MatchString(t.Realm) {
+		return errors.New("turn requires urls and a realm")
+	}
+	for _, raw := range t.URLs {
+		if !validTURNURL(raw) {
+			return errors.New("invalid TURN URL")
+		}
+	}
+	if t.TTLSec < 1 || t.RateLimitPerMin < 1 || t.MaxActiveSessionsPerServer != 1 {
+		return errors.New("turn requires positive ttl_sec and rate_limit_per_min and exactly one active session per server")
+	}
+	t.TTLSec = min(t.TTLSec, maxTURNTTL)
+	if (t.SecretPath == "") == (t.SecretEnv == "") {
+		return errors.New("turn requires exactly one of secret_path or secret_env")
+	}
+	var key []byte
+	if t.SecretPath != "" {
+		data, err := os.ReadFile(t.SecretPath)
+		if err != nil {
+			return errors.New("cannot read TURN secret file")
+		}
+		key = data
+	} else {
+		key = []byte(os.Getenv(t.SecretEnv))
+	}
+	// coturn uses the literal static-auth-secret, including hex characters.
+	// Check the encoded length without decoding the key for HMAC.
+	key = bytes.TrimSpace(key)
+	badHex := turnHex.Match(key) && (len(key) < 64 || len(key)%2 != 0)
+	if len(key) < 32 || badHex ||
+		turnPlaceholder.Match(key) || bytes.IndexFunc(key, unicode.IsSpace) >= 0 || bytes.IndexFunc(key, unicode.IsControl) >= 0 {
+		return errors.New("invalid TURN secret: use at least 32 random bytes (64 hex digits), no placeholders")
+	}
+	t.secret = key
+	return nil
 }
 
 type apnsSettings struct {
@@ -134,6 +223,7 @@ func defaultConfig() config {
 	return config{
 		ListenAddr: "0.0.0.0:8443",
 		TLS:        tlsSettings{Mode: "self-signed", CertDir: "./tls", MinVersion: "1.3"},
+		TURN:       turnSettings{TTLSec: maxTURNTTL, MaxActiveSessionsPerServer: 1, RateLimitPerMin: 10},
 		Uplink: uplinkSettings{SQLitePath: "relay.db", InstanceMetaPath: "instance.meta", MaxHosts: 256, MaxClients: 64,
 			MaxPairsHost: 64, MaxPairsClient: 64, MaxPairsSpace: 1024,
 			PairWriteSec: 20, PairWaitSec: 20, DrainSec: 15, StagingSec: 86400,
@@ -249,7 +339,7 @@ func (c *config) validate() error {
 		}
 		c.secrets[server.ID] = hash
 	}
-	return nil
+	return c.TURN.validate()
 }
 
 func parseHash(value string) (hash [32]byte, ok bool) {

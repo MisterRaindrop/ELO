@@ -59,11 +59,36 @@ import Network
         XCTAssertTrue(hub.inputs.allSatisfy { $0["simulatorID"].string == "fixture-simulator" })
         let ids = hub.inputs.compactMap { $0["requestId"].string.flatMap(UUID.init(uuidString:)) }
         XCTAssertEqual(Set(ids).count, 4)
+        XCTAssertEqual(hub.inputs.map { $0["inputSeq"].number }, [1, 2, 3, 4])
+        XCTAssertEqual(Set(hub.inputs.compactMap { $0["opId"].string }).count, 4)
+        XCTAssertEqual(Set(hub.inputs.dropFirst().compactMap { $0["gestureId"].string }).count, 1)
+    }
+
+    // AVC configuration and one 32×64 keyframe using the Hub's 16-byte envelope.
+    private let sample = "AAAAJwAAAAEAAAAgAAAAQAFCwAr/4QAXZ0LACtkImwEQAAADABAAAAMDKPEiZIABAAVoy4PLIAAAAB0AAAACAAAAIAAAAEAAAAAZZYiEBLxGKAAKi8cAASjY4AAvrSddddddeA=="
+
+    func testRevocationClearsTheNativeFrameAndRejectsFurtherInput() async throws {
+        let hub = DirectSimulatorFixture(avc: try XCTUnwrap(Data(base64Encoded: sample)))
+        let player = NativeSimulatorPlayer(client: hub.client(), simulatorID: "fixture-simulator", isDesktopMode: true)
+        defer { player.stop() }
+        player.start()
+        try await waitFor { player.hasFrame }
+        XCTAssertFalse(player.displayLayer.isHidden)
+        player.transport.failed(RelaySessionError.revoked)
+        XCTAssertEqual(player.transport.state, .closed)
+        XCTAssertTrue(player.displayLayer.isHidden)
+        XCTAssertNil(player.displayLayer.controlTimebase)
+        XCTAssertFalse(player.hasFrame)
+        XCTAssertNil(player.captureCurrentFrameImage())
+        XCTAssertFalse(player.hasActivePiP)
+        XCTAssertFalse(player.isPiPPossible)
+        XCTAssertFalse(player.hasPendingPiPStart)
+        XCTAssertFalse(player.sendInput(["type": "tap", "x": 0, "y": 1]))
+        player.start()
+        XCTAssertEqual(player.transport.state, .closed)
     }
 
     func testDirectSimulatorWebKitDecodesAChunkedAVCFrame() async throws {
-        // AVC configuration and one 32×64 keyframe using the Hub's 16-byte envelope.
-        let sample = "AAAAJwAAAAEAAAAgAAAAQAFCwAr/4QAXZ0LACtkImwEQAAADABAAAAMDKPEiZIABAAVoy4PLIAAAAB0AAAACAAAAIAAAAEAAAAAZZYiEBLxGKAAKi8cAASjY4AAvrSddddddeA=="
         let hub = DirectSimulatorFixture(avc: try XCTUnwrap(Data(base64Encoded: sample)))
         let bridge = HostPreviewBridge()
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)

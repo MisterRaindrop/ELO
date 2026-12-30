@@ -19,13 +19,21 @@ import MoshiCore
         try await start(client: client, mode: .legacy(hostID: hostID, port: port, path: initialPath, ipv6: ipv6, targetHost: targetHost))
     }
 
-    func startDirectSimulator(client: MacClient, simulatorID: String) async throws {
-        try await start(client: client, mode: .simulator(id: simulatorID))
+    func startDirectSimulator(client: MacClient, simulatorID: String, input: SimulatorSessionInput? = nil) async throws {
+        let input = input ?? SimulatorSessionInput(desktop: false, legacy: true)
+        if let release = input.release, case .object(var event) = input.payload(release) {
+            event["simulatorID"] = .string(simulatorID)
+            event["requestId"] = .string(release.opId)
+            _ = try await client.mobileFeature(.simulatorInput, input: .object(event))
+            input.release = nil
+        }
+        try await start(client: client, mode: .simulator(id: simulatorID, input: input))
     }
 
-    func startSimulator(client: MacClient, id: String, opened: JSONValue, supportsDirect: Bool) async throws {
+    func startSimulator(client: MacClient, id: String, opened: JSONValue, supportsDirect: Bool,
+                        input: SimulatorSessionInput? = nil) async throws {
         if supportsDirect {
-            try await startDirectSimulator(client: client, simulatorID: id)
+            try await startDirectSimulator(client: client, simulatorID: id, input: input)
         } else {
             guard let host = opened["hostID"].string, let number = opened["port"].number,
                   let port = Int(exactly: number), (1...65535).contains(port),

@@ -25,10 +25,27 @@ export function isNormalizedCoordinate(value: unknown): value is number {
 }
 
 const keyModifiers = new Set(["cmd", "shift", "opt", "ctrl"]);
+const inputID = /^[A-Za-z0-9._:-]{1,64}$/u;
 
 export function sanitizeDesktopInput(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { button, type, x, y, dx, dy, text, key, keyCode, modifiers } = value as Record<string, unknown>;
+  const input = value as Record<string, unknown>;
+  const event = sanitizeEvent(input);
+  if (!event) return undefined;
+  for (const name of ["opId", "gestureId"]) {
+    const id = input[name];
+    if (id === undefined) continue;
+    if (typeof id !== "string" || !inputID.test(id)) return undefined;
+    event[name] = id;
+  }
+  if (input.inputSeq !== undefined) {
+    if (typeof input.inputSeq !== "number" || !Number.isSafeInteger(input.inputSeq) || input.inputSeq < 0) return undefined;
+    event.inputSeq = input.inputSeq;
+  }
+  return event;
+}
+
+function sanitizeEvent({ button, type, x, y, dx, dy, text, key, keyCode, modifiers }: Record<string, unknown>): Record<string, unknown> | undefined {
   if (button !== undefined) return button === "home" && type === undefined ? { button } : undefined;
   if (type === "text") {
     return typeof text === "string" && text.length > 0 && text.length <= 512 ? { type, text } : undefined;
@@ -51,13 +68,14 @@ export function sanitizeDesktopInput(value: unknown): Record<string, unknown> | 
     }
     return event;
   }
+  if (type === "cancel" && x === undefined && y === undefined) return { type };
   if (!isNormalizedCoordinate(x) || !isNormalizedCoordinate(y)) return undefined;
   if (type === "scroll") {
     if (typeof dx !== "number" || !Number.isFinite(dx) || Math.abs(dx) > 4000
       || typeof dy !== "number" || !Number.isFinite(dy) || Math.abs(dy) > 4000) return undefined;
     return { type, x, y, dx, dy };
   }
-  if (typeof type === "string" && ["begin", "move", "end", "tap", "doubleTap", "rightClick", "hover"].includes(type)) {
+  if (typeof type === "string" && ["begin", "move", "end", "cancel", "tap", "doubleTap", "rightClick", "hover"].includes(type)) {
     return { type, x, y };
   }
   return undefined;

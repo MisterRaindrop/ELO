@@ -7,11 +7,21 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "elo-window-capture", targets: ["EloWindowCapture"])
+        .executable(name: "elo-window-capture", targets: ["EloWindowCaptureCLI"])
+    ],
+    dependencies: [
+        .package(url: "https://github.com/stasel/WebRTC.git", exact: "159.0.0")
     ],
     targets: [
         .executableTarget(
+            name: "EloWindowCaptureCLI",
+            dependencies: ["EloWindowCapture"]
+        ),
+        .target(
             name: "EloWindowCapture",
+            dependencies: [
+                .product(name: "WebRTC", package: "WebRTC")
+            ],
             path: "Sources/EloWindowCapture",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
@@ -24,6 +34,11 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
+        ),
+        .testTarget(
+            name: "EloWindowCaptureTests",
+            dependencies: ["EloWindowCapture"],
+            resources: [.copy("DesktopInputVectors.json")]
         )
     ]
 )

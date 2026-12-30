@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { deflateSync, gunzipSync, inflateRawSync } from "node:zlib";
-import { Agent as HttpsAgent, request } from "node:https";
+import { Agent as HttpsAgent, createServer as createHttpsServer, request } from "node:https";
 import { MobileServer, type MobilePushEvent, type MobileTerminal, type MobileServerOptions } from "./mobile-server";
 import type { MobilePermissions } from "./mobile-persistence";
 import { MuxStreamSocket } from "./relay/mux-stream-socket";
@@ -17,6 +17,8 @@ import { muxPair } from "./relay/mux-test-support";
 import { mirrorScrollback, TerminalMirrors } from "../terminal/terminal-mirror";
 import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
 import { MobileSimulator } from "./mobile-simulator";
+import { candidate, description, socketpairSimulator } from "./mobile-simulator-rtc.test-support";
+import { relayTurnProvider } from "./mobile-simulator-turn";
 import { MobileNotifications, type PushRegistration } from "./mobile-notifications";
 import { mobileSnapshot, publicResult } from "./protocol";
 import { MobileSessionChat } from "./mobile-session-chat";
@@ -98,8 +100,8 @@ describe("authenticated native mobile service", () => {
     const response = await rawCall(path, body, authorization, origin ? { Origin: origin } : {});
     return { status: response.status, body: JSON.parse(response.data.toString()) };
   }
-  async function pair(): Promise<string> {
-    const link = new URL(server.createPairing());
+  async function pair(permissions?: MobilePermissions): Promise<string> {
+    const link = new URL(server.createPairing(permissions));
     const response = await call("/v1/pair", { code: link.searchParams.get("code"), name: "test iPhone" }, "");
     expect(response.status).toBe(200); return response.body.token;
   }
@@ -884,9 +886,142 @@ describe("authenticated native mobile service", () => {
   });
   it("advertises direct simulator support only when configured", async () => {
     expect((await call("/v1/snapshot")).body.capabilities).not.toContain("mobile:simulator-direct");
+    expect((await call("/v1/snapshot")).body.capabilities).not.toContain("mobile:simulator-rtc");
     expect((await call("/v1/simulator/stream?simulatorID=test")).status).toBe(404);
     serverOptions.simulators = new MobileSimulator("", "", () => "local");
     expect((await call("/v1/snapshot")).body.capabilities).toContain("mobile:simulator-direct");
+    expect((await call("/v1/snapshot")).body.capabilities).toContain("mobile:simulator-rtc");
+  });
+
+  it("pins the TURN issuer, limits credential lifetime and releases the relay slot", async () => {
+    const certificate = serverOptions.certificate!;
+    const fingerprint = createHash("sha256").update(new X509Certificate(certificate).raw).digest("hex");
+    const calls: Array<{ path?: string; authorization?: string; body: string }> = [];
+    let ttl = 300;
+    const relay = createHttpsServer({ cert: certificate, key: serverOptions.privateKey }, async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      calls.push({ path: req.url, authorization: req.headers.authorization, body });
+      if (req.method === "DELETE") { res.writeHead(204).end(); return; }
+      if (ttl === 0) { res.writeHead(404).end(); return; }
+      const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+      const ice = (label: string) => ({ urls: ["turn:relay.example:3478?transport=udp", "turns:relay.example:5349?transport=tcp"],
+        username: expiresAt + ":" + label.repeat(64), credential: label.repeat(28), extra: "internal" });
+      res.end(JSON.stringify({ mac: ice("a"), iphone: ice("b"), expiresAt }));
+    });
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    try {
+      const address = relay.address();
+      if (!address || typeof address === "string") throw Error();
+      const config = { url: "wss://127.0.0.1:" + address.port + "/ws", serverId: "mac", serverSecret: "test-credential", fingerprint };
+      const provider = relayTurnProvider(config);
+      const wrongPin = relayTurnProvider({ ...config, fingerprint: "0".repeat(64) });
+      await expect(wrongPin.issue("session", "phone")).rejects.toThrow();
+      expect(calls).toHaveLength(0);
+      const turn = await provider.issue("session", "phone");
+      expect(turn?.mac.credential).toBe("a".repeat(28));
+      expect(turn?.iphone.credential).toBe("b".repeat(28));
+      expect(turn?.iphone).not.toHaveProperty("extra");
+      expect(calls[0]).toMatchObject({ path: "/v1/turn/credentials", authorization: "Bearer test-credential" });
+      expect(JSON.parse(calls[0]!.body)).toEqual({ serverId: "mac", sessionId: "session", deviceAlias: expect.stringMatching(/^[0-9a-f]{64}$/u) });
+      await provider.release("session");
+      expect(calls[1]!.path).toBe("/v1/turn/sessions/session?serverId=mac");
+      ttl = 900;
+      await expect(provider.issue("session", "phone")).rejects.toThrow();
+      ttl = 0;
+      await expect(provider.issue("session", "phone")).resolves.toBeUndefined();
+    } finally { relay.closeAllConnections(); relay.close(); }
+  });
+
+  describe.skipIf(process.platform === "win32")("private simulator RTC signalling", () => {
+    const path = "/v1/simulator/rtc/";
+    const deviceID = "win:101";
+    const mac = { urls: ["turn:relay.example:3478"], username: "mac", credential: "mac-credential" };
+    const iphone = { ...mac, username: "iphone", credential: "phone-credential" };
+    const release = vi.fn(async (_id: string) => {});
+    let simulatorID: string;
+    let simulator: MobileSimulator;
+    beforeEach(async () => {
+      release.mockClear();
+      serverOptions.simulatorTurn = { issue: async () => ({ mac, iphone }), release };
+      simulator = serverOptions.simulators = await socketpairSimulator(directory);
+      const opened = await call("/v1/simulator/open", { requestId: "preview", deviceID });
+      expect(opened).toMatchObject({ status: 200, body: { kind: "macos" } });
+      expect(opened.body).not.toHaveProperty("port");
+      expect(opened.body).not.toHaveProperty("path");
+      simulatorID = opened.body.simulatorID;
+    });
+    const rtc = (action: string, body: Record<string, unknown> = {}, auth = token) =>
+      call(path + action, { simulatorID, requestId: "same-id", ...(action === "open" ? {} : { generation: 1 }), ...body }, auth);
+
+    it("authenticates every operation, isolates owners and never broadcasts or caches signalling", async () => {
+      const other = await pair(), readonly = await pair({ accessMode: "read-only" });
+      const scoped = await pair({ allowedProjectIds: ["local:test"] });
+      for (const auth of [readonly, scoped]) {
+        expect((await call("/v1/snapshot", undefined, auth)).body.capabilities).not.toContain("mobile:simulator-rtc");
+      }
+      const events = await Promise.all([openEvents(other), openEvents(readonly)]);
+      const requests = [...server["requests"].keys()];
+      try {
+        await expect(rtc("open", { preferredFPS: 60, preferredCodec: "h264" })).resolves.toEqual({
+          status: 200, body: { simulatorID, generation: 1, sdpOffer: description(true), iceServers: [iphone] },
+        });
+        for (const action of ["open", "answer", "ice", "poll", "restart", "close"]) {
+          for (const [auth, status] of [["", 401], [readonly, 403], [scoped, 403], [other, 400]] as const) {
+            const response = await rtc(action, { cursor: 0 }, auth);
+            expect(response.status).toBe(status);
+            expect(JSON.stringify(response.body)).not.toMatch(/credential|sdpOffer|candidate:|ice-ufrag/);
+          }
+        }
+        expect((await rtc("answer", { ownerDeviceId: "foreign", sdpAnswer: description() })).status).toBe(400);
+        expect((await rtc("answer", { sdpAnswer: description() })).status).toBe(200);
+        expect((await rtc("ice", { candidate: { candidate, ufrag: "ios1" } })).status).toBe(200);
+        expect(await rtc("poll", { cursor: 0 })).toMatchObject({
+          status: 200, body: { simulatorID, generation: 1, candidates: [{ candidate, ufrag: "mac1" }], state: "L1" },
+        });
+        const input = { simulatorID, type: "cancel", inputSeq: 22, gestureId: "g-1", opId: "cancel-1" };
+        expect((await call("/v1/simulator/input", input)).status).toBe(400);
+        expect(await rtc("restart")).toMatchObject({ status: 200, body: { generation: 2, sdpOffer: description(true, 2) } });
+        expect((await rtc("poll", { cursor: 0 })).status).toBe(409);
+        expect(await rtc("close", { generation: 2, fallbackToL3: true })).toMatchObject({ status: 200, body: { state: "L3" } });
+        expect((await call("/v1/simulator/input", { ...input, generation: 1 })).status).toBe(400);
+        expect((await call("/v1/simulator/input", { ...input, generation: 2 })).status).toBe(200);
+        expect(await rtc("close", { generation: 2 })).toMatchObject({ status: 200, body: { state: "closed" } });
+        expect(release).toHaveBeenCalledWith(simulatorID);
+        expect([...server["requests"].keys()]).toEqual(requests);
+        expect(server["pendingEvents"].size).toBe(0);
+        for (const stream of events) expect(stream.frames.map((frame) => frame.type)).toEqual(["hello"]);
+      } finally { for (const stream of events) stream.response.destroy(); }
+    });
+
+    it("keeps the second peer alive on explicit revoke and closes it within a second of independent expiry", async () => {
+      const first = server.pairedDevices[0]!;
+      const other = await pair();
+      const opened = await call("/v1/simulator/open", { requestId: "other", deviceID }, other);
+      const second = opened.body.simulatorID;
+      expect((await rtc("open")).status).toBe(200);
+      expect((await rtc("open", { simulatorID: second }, other)).status).toBe(200);
+      expect((await rtc("answer", { simulatorID: second, sdpAnswer: description() }, other)).status).toBe(200);
+      expect((await rtc("poll", { simulatorID: second, cursor: 0 })).status).toBe(400);
+      await server.revokeDevice(first.id);
+      expect(release).toHaveBeenCalledWith(simulatorID);
+      expect((await rtc("poll", { simulatorID: second, cursor: 0 }, other)).status).toBe(200);
+      expect(simulator["sessions"].size).toBe(1);
+      clock = server.pairedDevices[0]!.expiresAt;
+      await vi.waitFor(() => expect(simulator["sessions"].size).toBe(0), { timeout: 1100, interval: 10 });
+      expect(release).toHaveBeenCalledWith(second);
+    });
+
+    it("refuses untrusted ICE configuration, closes on bad SDP, and cannot be revived by L3", async () => {
+      expect((await rtc("open", { iceServers: [{ urls: ["turn:outside.invalid"] }] })).status).toBe(400);
+      expect((await rtc("open")).status).toBe(200);
+      expect(await rtc("answer", { sdpAnswer: description().replace("sha-256", "sha-1") }))
+        .toMatchObject({ status: 410, body: { code: "rtc_security_error" } });
+      expect((await rtc("close", { fallbackToL3: true })).status).not.toBe(200);
+      expect((await call("/v1/simulator/input", { simulatorID, type: "cancel" })).status).not.toBe(200);
+      expect(release).toHaveBeenCalledOnce();
+    });
   });
 
   describe("direct simulator endpoints", () => {
