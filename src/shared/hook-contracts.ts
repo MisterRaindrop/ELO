@@ -54,15 +54,26 @@ export interface DaemonTerminalIdentity {
   generation: number;
 }
 
+export const RESUMABLE_AGENTS = ["claude", "codex", "antigravity"] as const;
+export type ResumableAgent = (typeof RESUMABLE_AGENTS)[number];
+
+export function isResumableAgent(value: unknown): value is ResumableAgent {
+  return RESUMABLE_AGENTS.some((agent) => agent === value);
+}
+
+export function isLaunchId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{16}$/u.test(value);
+}
+
 export interface DaemonAgentResume {
   state: "pending" | "resumed" | "failed";
-  agent?: "claude" | "codex";
+  agent?: ResumableAgent;
   sessionId?: string;
   reason?: string;
 }
 
 export interface DaemonTerminalState extends DaemonTerminalIdentity {
-  agentSession?: { agent: "claude" | "codex"; sessionId: string };
+  agentSession?: { agent: ResumableAgent; sessionId: string };
   resume?: DaemonAgentResume;
 }
 

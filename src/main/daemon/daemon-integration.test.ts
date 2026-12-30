@@ -216,6 +216,51 @@ describe.skipIf(process.platform === "win32")("daemon process with POSIX shells"
     }
   });
 
+  it("restores only the running Antigravity root through moshi-pane after SIGKILL", async () => {
+    const runtimeDir = join(root, "rt-agy");
+    const paths = daemonEndpointPaths(runtimeDir, "0.0.1");
+    const moshi = manager(runtimeDir, "0.0.1", {}, "/bin/bash", ["--agent-check-ms", "100"]);
+    await moshi.start();
+    writeFileSync(join(home, "agy"), readFileSync(resolve("tests/fixtures/agy-resume.sh")), { mode: 0o700 });
+    const sessionId = "d576e891-51ed-44ea-a600-59309fcd4303";
+    const launchId = "0123456789abcdef";
+    const launch = { agent: "antigravity" as const, args: ["--model", "test"], env: {} };
+    const command = 'export HOME="$PWD" PATH="$PWD:/usr/bin:/bin" PS1=\'\\[\\e]133;A\\a\\]agy-ready> \'; unset MOSHI_HOOK_ANY_PROCESS; exec /bin/bash --noprofile --norc -i';
+    const launches = (id: string) => readFileSync(join(home, `${id}.launches`), "utf8").trim().split("\n");
+    const state = (id: string, kind: string) => JSON.parse(readFileSync(join(home, ".moshi/state", `moshi-${id}.${kind}.json`), "utf8"));
+    for (const id of ["agy-live", "agy-exited"]) {
+      await moshi.createTerminal({ id, command, cwd: home, cols: 100, rows: 24 });
+      await until(() => moshi.request("capture", { id }), (output) => output.text.includes("agy-ready>"));
+      expect(await moshi.request("noteAgentLaunch", { id, launch, launchId })).toEqual({ noted: true });
+      await moshi.request("sendText", { id, text: `env MOSHI_LAUNCH_ID=${launchId} agy --model test --prompt-interactive first\r` });
+      await until(() => launches(id), (lines) => lines.length === 1);
+      expect(state(id, "resume")).toMatchObject({ running: true, session: { id: sessionId }, launch });
+      expect(state(id, "start").conversationId).toBe(sessionId);
+      expect(state(id, "transcript").payload.conversationId).toBe(sessionId);
+      expect(state(id, "stop").conversationId).toBe(sessionId);
+      expect((await moshi.request("info", { id })).options["@moshi_seq"]).toBe("3");
+      await until(() => readdirSync(join(paths.historyDir, id)), (files) => files.includes("output.log"));
+    }
+    await moshi.request("sendText", { id: "agy-exited", text: "exit\r" });
+    await until(() => state("agy-exited", "resume"), (record) => record.running === false);
+    const reconnected = new Promise<void>((done) => moshi.onReconnected(done));
+    const pid = Number(JSON.parse(readFileSync(paths.pidPath, "utf8")).pid);
+    process.kill(pid, "SIGKILL");
+    await until(() => processIsGone(pid), Boolean);
+    await reconnected;
+    const restored = await until(() => moshi.request("info", { id: "agy-live" }), (info) => info.daemon?.resume?.state === "resumed");
+    const identity = { agent: "antigravity", sessionId };
+    expect(restored).toMatchObject({ coldRestored: true, daemon: { agentSession: identity, resume: { ...identity, state: "resumed" } } });
+    const lines = await until(() => launches("agy-live"), (all) => all.length === 2);
+    expect(lines[1]).toMatch(new RegExp(`^[0-9a-f]{16} --model test --resume ${sessionId}$`, "u"));
+    expect(lines[1]).not.toContain(launchId);
+    expect(state("agy-live", "resume")).toMatchObject({ running: true, session: { id: sessionId }, launch });
+    expect(await moshi.request("info", { id: "agy-exited" })).toMatchObject({
+      coldRestored: true, daemon: { resume: { state: "failed", reason: "The agent has already exited." } },
+    });
+    expect(launches("agy-exited")).toHaveLength(1);
+  });
+
   it("does not resume an Agent that exited just before its daemon was killed", async () => {
     const runtimeDir = join(root, "rt-exited");
     // A shell that runs only `agent-<seconds>` (a stand-in Agent: sleep), marks its prompts and

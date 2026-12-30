@@ -60,16 +60,28 @@ fn first_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
+// Antigravity children can run in the parent's process with no agent_id.
+pub(super) fn is_subagent_payload(raw: &Value) -> bool {
+    raw["subagent"] == true
+        || first_string(raw, &["agent_id", "subagent_id"]).is_some()
+        || first_string(raw, &["conversationId"])
+            .zip(first_string(raw, &["rootConversationId"]))
+            .is_some_and(|(id, root)| id != root)
+}
+
 pub fn payload_origin(agent: &str, event: &str, raw: &Value) -> Option<Origin> {
-    if !matches!(event, "SubagentStart" | "SubagentStop")
-        && first_string(raw, &["agent_id", "subagent_id"]).is_none()
-        && raw["subagent"] != true
-    {
+    if !matches!(event, "SubagentStart" | "SubagentStop") && !is_subagent_payload(raw) {
         return None;
     }
     let child = first_string(
         raw,
-        &["agent_id", "subagent_id", "conversation_id", "session_id"],
+        &[
+            "agent_id",
+            "subagent_id",
+            "conversation_id",
+            "conversationId",
+            "session_id",
+        ],
     )
     .unwrap_or("default");
     let id = format!("subagent:{agent}:{child}")

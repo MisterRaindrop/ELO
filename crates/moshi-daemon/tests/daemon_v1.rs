@@ -890,6 +890,101 @@ fn terminal_hook_tool_is_exported_when_registry_publication_fails() {
 }
 
 #[test]
+fn antigravity_crash_restores_only_the_running_root_conversation() {
+    let root = sandbox();
+    let mut first = Daemon::start_with(root.path(), "agy-old", true, |cmd| {
+        cmd.args(["--agent-check-ms", "100"]);
+    });
+    let mut ctl = first.control("launch");
+    let home = &first.home;
+    let fixture = home.join("agy");
+    fs::write(
+        &fixture,
+        include_str!("../../../tests/fixtures/agy-resume.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let session = "d576e891-51ed-44ea-a600-59309fcd4303";
+    let launch_id = "0123456789abcdef";
+    let recipe = json!({"agent":"antigravity","args":["--model","test"],"env":{}});
+    let state = |id: &str, kind: &str| -> Value {
+        let path = home.join(format!(".moshi/state/moshi-{id}.{kind}.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let launches =
+        |id: &str| fs::read_to_string(home.join(format!("{id}.launches"))).unwrap_or_default();
+    let shell = r#"export HOME="$PWD" PATH="$PWD:/usr/bin:/bin" PS1='\[\e]133;A\a\]agy-ready> '; unset MOSHI_HOOK_ANY_PROCESS; exec /bin/bash --noprofile --norc -i"#;
+    for id in ["agy-live", "agy-exited"] {
+        ctl.ok(
+            "create",
+            json!({"id":id,"cwd":home,"command":shell,"cols":100,"rows":24}),
+        );
+        wait_for(TIMEOUT, || {
+            ctl.ok("capture", json!({"id":id}))["text"]
+                .as_str()?
+                .contains("agy-ready>")
+                .then_some(())
+        });
+        let noted = ctl.ok(
+            "noteAgentLaunch",
+            json!({"id":id,"launch":recipe,"launchId":launch_id}),
+        );
+        assert_eq!(noted["noted"], true);
+        ctl.ok("write", json!({"id":id,"data":format!("env MOSHI_LAUNCH_ID={launch_id} agy --model test --prompt-interactive first\r")}));
+        wait_for(TIMEOUT, || (!launches(id).is_empty()).then_some(()));
+        let record = state(id, "resume");
+        assert_eq!(record["running"], true);
+        assert_eq!(record["session"]["id"], session);
+        assert_eq!(record["launch"], recipe);
+        assert_eq!(state(id, "start")["conversationId"], session);
+        assert_eq!(
+            state(id, "transcript")["payload"]["conversationId"],
+            session
+        );
+        assert_eq!(state(id, "stop")["conversationId"], session);
+        assert_eq!(ctl.ok("getOptions", json!({"id":id}))["@moshi_seq"], "3");
+    }
+    ctl.ok("write", json!({"id":"agy-exited","data":"exit\r"}));
+    wait_for(TIMEOUT, || {
+        (state("agy-exited", "resume")["running"] == false).then_some(())
+    });
+    first.child.0.kill().unwrap();
+    first.child.exited();
+
+    let mut second = Daemon::start(root.path(), "agy-new", true);
+    let mut ctl = second.control("recovery");
+    let info = wait_for(TIMEOUT, || {
+        let info = ctl.ok("info", json!({"id":"agy-live"}));
+        (info["daemon"]["resume"]["state"] == "resumed"
+            && launches("agy-live").lines().count() == 2)
+            .then_some(info)
+    });
+    assert_eq!(info["coldRestored"], true);
+    assert_eq!(
+        info["daemon"]["agentSession"],
+        json!({"agent":"antigravity","sessionId":session})
+    );
+    assert_eq!(info["daemon"]["resume"]["sessionId"], session);
+    assert_eq!(state("agy-live", "resume")["launch"], recipe);
+    let log = launches("agy-live");
+    let (next_id, args) = log.lines().nth(1).unwrap().split_once(' ').unwrap();
+    assert_ne!(next_id, launch_id);
+    assert_eq!(args, format!("--model test --resume {session}"));
+    let exited = wait_for(TIMEOUT, || {
+        let info = ctl.ok("info", json!({"id":"agy-exited"}));
+        (info["daemon"]["resume"]["state"] == "failed").then_some(info)
+    });
+    assert_eq!(exited["coldRestored"], true);
+    assert_eq!(
+        exited["daemon"]["resume"]["reason"],
+        "The agent has already exited."
+    );
+    assert_eq!(launches("agy-exited").lines().count(), 1);
+    ctl.ok("shutdown", json!({"killTerminals":true}));
+    assert!(second.child.exited().success());
+}
+
+#[test]
 fn resume_revalidates_both_claims_and_needs_a_live_shell_prompt() {
     let root = sandbox();
     let moshi = root.path().join("home/.moshi");

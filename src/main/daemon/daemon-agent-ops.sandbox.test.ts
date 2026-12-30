@@ -12,6 +12,19 @@ describe("daemon launch registration", () => {
   const launchId = "0123456789abcdef";
   const cloud = { agent: "codex" as const, args: [], env: {}, command: ["/usr/bin/false", "elo-cloud-session"] };
 
+  it("checks for agy and notes its Antigravity recipe before writing the matching command", async () => {
+    const request = vi.fn().mockResolvedValueOnce({ noted: true }).mockResolvedValueOnce({ result: "sent" });
+    await expect(startAgent({ request, findByOption: vi.fn() }, "d123", "antigravity", "gemini-4-neon")).resolves.toBe("started");
+    const id = request.mock.calls[0][1].launchId;
+    expect(id).toMatch(/^[0-9a-f]{16}$/u);
+    expect(request).toHaveBeenNthCalledWith(1, "noteAgentLaunch", {
+      id: "d123", launchId: id, launch: { agent: "antigravity", args: ["--model", "gemini-4-neon"], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } },
+    });
+    const write = request.mock.calls[1][1];
+    expect(write.expect.command.name).toBe("agy");
+    expect(write.steps).toContainEqual({ literal: `env MOSHI_LAUNCH_ID=${id} AGY_CLI_DISABLE_AUTO_UPDATE=true agy --model gemini-4-neon` });
+  });
+
   it("forwards a command override and masked environment variables together", async () => {
     const request = vi.fn().mockResolvedValue({ noted: true });
     const recipe = {

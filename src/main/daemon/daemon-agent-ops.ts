@@ -8,6 +8,7 @@ import type { DaemonTerminalIdentity } from "../../shared/hook-contracts";
 import type {
   GuardedWriteExpect,
   NotedLaunch,
+  ResumableAgent,
   GuardedWriteResponse,
   GuardedWriteStep,
 } from "../../daemon/protocol/daemon-protocol";
@@ -116,18 +117,21 @@ export async function noteLaunch(client: DaemonOpsClient, terminalId: string, la
   }
 }
 
-/** Starts Codex or Claude in a terminal still at a shell, if the host has the command. */
+/** Starts an Agent in a terminal still at a shell, if the host has the command. */
 export async function startAgent(
   client: DaemonOpsClient,
   terminalId: string,
-  agent: "codex" | "claude",
+  agent: ResumableAgent,
   model?: string,
   launchOptions: { sandboxSettingsStore?: AgentSandboxSettingsStore; local?: boolean } = {},
 ): Promise<StartAgentResult> {
   const options = model ? { model } : {};
   // This launch's id in the Agent's environment: only this Agent keeps the recipe.
   const launchId = newLaunchId();
-  const command = terminalAgentLaunch(agent, { ...options, launchId }).command;
+  const { command, recipe } = terminalAgentLaunch(agent, { ...options, launchId });
+  if (!recipe) throw new Error("Missing agent launch recipe");
+  const launch = agent === "antigravity" ? { ...recipe, launchId } : { agent, args: agentLaunchFlags(agent, options), env: {}, launchId };
+  const executable = agent === "antigravity" ? "agy" : agent;
   const settings = await readAgentSandboxSettings(launchOptions.sandboxSettingsStore);
   const local = launchOptions.local ?? client instanceof DaemonManager;
   requireLocalAgentSandbox(settings, local);
@@ -137,12 +141,11 @@ export async function startAgent(
     if (!cwd || !isAbsolute(cwd)) throw new Error("Cannot determine the daemon terminal's workspace for the required OS sandbox");
     sandboxed = await prepareSandboxedTerminalLaunch(command, cwd, settings, local);
   }
-  const launch = { agent, args: agentLaunchFlags(agent, options), env: {}, launchId };
   let accepted = false;
   try {
     await noteLaunch(client, terminalId, sandboxed ? sandboxedLaunchRecipe(launch) : launch);
     const reply = await guarded(client, terminalId,
-      { foreground: "shell", command: { name: agent, path: remoteExecutablePath } },
+      { foreground: "shell", command: { name: executable, path: remoteExecutablePath } },
       // Cancel any unsubmitted shell line before starting the explicitly selected Agent.
       [{ keys: ["C-c"] }, { delayMs: START_AGENT_DELAY_MS }, { literal: sandboxed?.command ?? command }, { keys: ["Enter"] }]);
     if (reply.result === "sent") {

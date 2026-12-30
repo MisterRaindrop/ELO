@@ -139,15 +139,27 @@ it.each(["outside", "served", "mismatched", "wrong agent", "not nested", "no pid
   expect(context.resume.onHookEvent).not.toHaveBeenCalled();
 });
 
-it.each(["agy", "sh /custom-launcher.sh"])("accepts an owning hook from %s and retains its millisecond timestamp", async (command) => {
+it.each(["agy", "antigravity", "sh /custom-launcher.sh"])("accepts an owning hook from %s and retains its millisecond timestamp", async (command) => {
   processRows.clear();
   processRows.set(110, { ppid: 100, command });
   const options = new Map([["@moshi_state", "working"], ["@moshi_agent", "antigravity"], ["@moshi_seq", "7"]]);
-  const session = { id: "d1", pid: 100, isAlive: true, hookPayloads: new Map(), getOption: (key: string) => options.get(key),
+  const session = { id: "d1", pid: 100, isAlive: true, hookPayloads: new Map(), getOption: (key: string) => options.get(key), applySubagentHook: vi.fn(() => true),
     setOptions: (updates: Record<string, string>) => { for (const [key, value] of Object.entries(updates)) options.set(key, value); return true; } };
-  const context = { broadcastOptions: vi.fn() };
-  expect(await hookEvent(context as never, session as never, { id: "d1", agent: "antigravity", agentPid: 110, event: "Stop", detail: "", nowSec: 10.375 }))
+  const context = { broadcastOptions: vi.fn(), broadcastSubagents: vi.fn(), resume: { onHookEvent: vi.fn() } };
+  const sessionId = "d576e891-51ed-44ea-a600-59309fcd4303";
+  const request = { id: "d1", agent: "antigravity" as const, agentPid: 110, event: "Stop", detail: "", nowSec: 10.375,
+    launchId: "0123456789abcdef", session: { sessionId, args: ["--dangerously-skip-permissions"], cwd: "relative" } };
+  expect(await hookEvent(context as never, session as never, request))
     .toEqual({ applied: true, seq: 8 });
+  expect(context.resume.onHookEvent).toHaveBeenCalledExactlyOnceWith("d1", "antigravity", "Stop", 110, { sessionId }, request.launchId);
+  const child = JSON.stringify({ conversationId: "child", rootConversationId: sessionId });
+  expect(await hookEvent(context as never, session as never, { ...request, event: "PreInvocation", payload: child }))
+    .toEqual({ applied: false, seq: 8 });
+  expect(session.applySubagentHook).toHaveBeenCalledWith(expect.objectContaining({
+    origin: { kind: "subagent", id: "subagent:antigravity:child" },
+  }));
+  expect(context.broadcastSubagents).toHaveBeenCalledOnce();
+  expect(context.resume.onHookEvent).toHaveBeenCalledOnce();
   expect(options.get("@moshi_state")).toBe("idle");
   expect(options.get("@moshi_agent")).toBe("antigravity");
   expect(options.get("@moshi_ts")).toBe("10.375");

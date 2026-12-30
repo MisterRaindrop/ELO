@@ -1,6 +1,6 @@
 import type { Language } from "../../../shared/contracts";
 import type { ExecutionState } from "../../../shared/execution-contracts";
-import { DAEMON_AGENT_RESUME_WAIT_MS, type PaneHookState } from "../../../shared/hook-contracts";
+import { DAEMON_AGENT_RESUME_WAIT_MS, isResumableAgent, type PaneHookState, type ResumableAgent } from "../../../shared/hook-contracts";
 import { sessionBackendId, type SessionBackendId } from "../../sessions/session-backend";
 import { terminalAgent, type parseChoiceMenu } from "../AgentTerminal";
 import { contextRequest, resumeRequest } from "../BotBrain";
@@ -177,11 +177,16 @@ export function openPermission(pane: PaneHookState): number | undefined {
 }
 
 /** Which Agent a pane runs: its process when that tells, else what its hooks last reported. */
-export function agentOf(pane: PaneHookState): "codex" | "claude" | undefined {
-  return processAgent(pane.currentCommand) ?? terminalAgent(pane.agent);
+export function agentOf(pane: PaneHookState): ResumableAgent | undefined {
+  const active = processAgent(pane.currentCommand);
+  if (active) return active;
+  // A wrapper can hide agy. Require the daemon's live session to corroborate the hook option.
+  if (isResumableAgent(pane.agent) && pane.daemon?.agentSession?.agent === pane.agent) return pane.agent;
+  return terminalAgent(pane.agent);
 }
 
-export function processAgent(command: string): "codex" | "claude" | undefined {
+export function processAgent(command: string): ResumableAgent | undefined {
+  if (/(?:^|\/)(?:agy|antigravity)$/iu.test(command)) return "antigravity";
   if (/codex/iu.test(command)) return "codex";
   if (/claude/iu.test(command) || CLAUDE_NATIVE.test(command)) return "claude";
   return undefined;

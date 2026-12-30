@@ -170,13 +170,32 @@ describe("moshi-pane control connection", () => {
     expect(existsSync(`${base}.transcript.json`)).toBe(false);
   });
 
-  it("refreshes the Antigravity transcript identity on PreInvocation", async () => {
+  it("reports the Antigravity process, launch and conversation while keeping children out of the parent's files", async () => {
     hookRows.set(120, { ppid: 100, command: "agy" });
-    const payload = { conversationId: "1d35227f-1096-41f3-a511-331ef87bffd9", transcriptPath: "/work/app/transcript_full.jsonl" };
+    const sessionId = "1d35227f-1096-41f3-a511-331ef87bffd9";
+    const launchId = "0123456789abcdef";
+    const payload = { conversationId: sessionId, rootConversationId: sessionId, cwd: "/work/app", transcriptPath: "/work/app/transcript_full.jsonl" };
     const t = hookHarness(JSON.stringify(payload));
-    expect(await runHook(["antigravity", "PreInvocation", "120"], t.env)).toBe(0);
-    const path = join(hookStateDir(root), `${daemonStateKey("d1")}.transcript.json`);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ panePid: 100, agent: "antigravity", payload });
+    const env = { ...t.env, MOSHI_LAUNCH_ID: launchId };
+    expect(await runHook(["antigravity", "PreInvocation", "120"], env)).toBe(0);
+    expect(t.requests.at(-1)).toMatchObject({ type: "hookEvent", payload: {
+      agent: "antigravity", agentPid: 120, launchId, session: { sessionId, cwd: payload.cwd, transcriptPath: payload.transcriptPath },
+    } });
+    const base = join(hookStateDir(root), daemonStateKey("d1"));
+    writeFileSync(`${base}.start.json`, JSON.stringify(payload));
+    const childId = "5eb280f2-7bdb-4fb0-983a-f6e2227ee6a7";
+    const child = hookHarness(JSON.stringify({ ...payload, conversationId: childId }));
+    for (const event of ["SessionStart", "PreInvocation", "Stop"]) {
+      expect(await runHook(["antigravity", event, "120"], env)).toBe(0);
+      expect(child.requests.at(-1)).toMatchObject({ type: "hookEvent", payload: {
+        event, agentPid: 120, session: { sessionId: childId, subagent: true },
+        subagent: { kind: "subagent", id: `subagent:antigravity:${childId}` },
+      } });
+      expect(child.requests.at(-1)?.payload).not.toHaveProperty("launchId");
+    }
+    expect(JSON.parse(readFileSync(`${base}.start.json`, "utf8"))).toEqual(payload);
+    expect(JSON.parse(readFileSync(`${base}.transcript.json`, "utf8"))).toEqual({ panePid: 100, agent: "antigravity", payload });
+    expect(existsSync(`${base}.stop.json`)).toBe(false);
   });
 
   it("uses the bound terminal only when its root PID matches, and omits the app-server PID", async () => {

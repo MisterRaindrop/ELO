@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -534,10 +534,15 @@ describe("AGY Cloud project verification", () => {
     expect(record.agentType).toBe("antigravity");
     expect(record.cloud).toEqual({ provider: "agy", requestedProject: "my-project" });
     expect(record).not.toHaveProperty("accountId");
+    const recipe = backend.typeCommand.mock.calls[0][3];
+    expect(recipe).toEqual({
+      agent: "antigravity", launchId: expect.stringMatching(/^[0-9a-f]{16}$/u), args: [], env: {},
+      command: ["/usr/bin/false", "elo-cloud-session"],
+    });
     expect(backend.typeCommand).toHaveBeenCalledExactlyOnceWith(host, "%7",
-      'env -u MOSHI_PANE -u MOSHI_DAEMON -u AGY_ADC_AUTH AGY_CLI_DISABLE_AUTO_UPDATE=true ' +
+      `env -u MOSHI_PANE -u MOSHI_DAEMON -u AGY_ADC_AUTH MOSHI_LAUNCH_ID=${recipe?.launchId} AGY_CLI_DISABLE_AUTO_UPDATE=true ` +
       'HTTPS_PROXY="${MOSHI_AGENT_ENV_HTTPS_PROXY}" FOO="${MOSHI_AGENT_ENV_FOO}" ' +
-      `/opt/agy --remote-agent --settings '{"modelProvider":""}' --project my-project --model gemini-test --effort high`);
+      `/opt/agy --remote-agent --settings '{"modelProvider":""}' --project my-project --model gemini-test --effort high`, recipe);
     expect(dependencies.now?.()).toBeGreaterThan(15_000);
     expect(backend.capture).toHaveBeenCalledTimes(screens.length);
     expect(sendText).toHaveBeenCalledExactlyOnceWith(host, "%7", prompt, 0);
@@ -622,6 +627,7 @@ describe("AGY Cloud project verification", () => {
     const { dependencies, backend, sendText } = cloudFakes({ afterCommand: "agy" });
     await startNewSession(dependencies, host, start({ agent: "antigravity", cloud: { provider: "agy" }, prompt }));
     expect(backend.typeCommand.mock.calls[0][2]).toContain(`--prompt-interactive '${prompt}'`);
+    expect(backend.typeCommand.mock.calls[0][3]).toMatchObject({ agent: "antigravity", command: ["/usr/bin/false", "elo-cloud-session"] });
     expect(sendText).not.toHaveBeenCalled();
   });
 });
@@ -659,6 +665,28 @@ describe("sandboxed and custom session launches", () => {
       agent: "shell", continueChatId: "chat-id", prompt: "codex fork thread-id", directory: process.cwd(),
     }))).rejects.toThrow("No compatible OS sandbox backend");
     expect(dependencies.backends.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["direct", "agy", "antigravity", "history"])("masks sandboxed Antigravity launches for cold recovery (%s)", async (kind) => {
+    const { dependencies, backend } = fakes({ backend: "moshi" });
+    vi.mocked(probeSeatbeltAsync).mockResolvedValueOnce(true);
+    const options = { ...dependencies, ...local, sandboxSettingsStore: { get: async () => enabled },
+      ...(kind === "history" ? { shellContinuationAgent: "antigravity" as const } : {}) };
+    const input = start({ directory: process.cwd(), ...(kind === "direct" ? { agent: "antigravity" as const, prompt: "first message" }
+      : { agent: "shell" as const, prompt: `${kind === "history" ? "agy" : kind} --resume session-id`, continueChatId: kind === "history" ? undefined : "chat-id" }) });
+    let script = "";
+    backend.typeCommand.mockImplementation(async (_host, _id, line) => {
+      script = readFileSync(line.replace(/^\/bin\/sh /u, ""), "utf8");
+      return "busy"; // The launcher is discarded and its private staging directory cleaned up.
+    });
+    await expect(startNewSession(options, host, input)).resolves.toMatchObject({ launch: "busy" });
+    const [, , line, recipe] = backend.typeCommand.mock.calls[0];
+    expect(line).toMatch(/^\/bin\/sh .*\/launch\.sh$/u);
+    expect(recipe).toEqual({
+      agent: "antigravity", launchId: expect.stringMatching(/^[0-9a-f]{16}$/u), command: ["/usr/bin/false", "elo-required-os-sandbox"],
+      args: [], env: {},
+    });
+    expect(script).toContain(`MOSHI_LAUNCH_ID=${recipe?.launchId}`);
   });
 
   it.for(["cli", "acp"] as const)("launches a registered %s with the declared argv and selected private environment", async (protocol, { onTestFinished }) => {
@@ -754,7 +782,10 @@ describe("startNewSession", () => {
     expect(() => parseStartSessionInput({ hostId: host.id, agent: "antigravity", effort: "bad" })).toThrow("无效的思考深度");
     const { dependencies, backend } = fakes({ afterCommand: "agy" });
     await startNewSession(dependencies, host, start({ agent: "antigravity", model, effort: "high" }));
-    expect(backend.typeCommand).toHaveBeenCalledWith(host, "%7", `env AGY_CLI_DISABLE_AUTO_UPDATE=true agy --model ${model}`);
+    const launch = backend.typeCommand.mock.calls[0][3];
+    expect(launch).toEqual({ agent: "antigravity", launchId: expect.stringMatching(/^[0-9a-f]{16}$/u),
+      args: ["--model", model], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
+    expect(backend.typeCommand).toHaveBeenCalledWith(host, "%7", `env MOSHI_LAUNCH_ID=${launch?.launchId} AGY_CLI_DISABLE_AUTO_UPDATE=true agy --model ${model}`, launch);
   });
 
   it("makes a tmux session in the directory, adds it to the Hub and starts Claude with the first message", async () => {
@@ -1451,7 +1482,8 @@ it("allocates distinct Antigravity terminals and passes the handoff prompt to ag
     agent: "antigravity", directory: "/srv/app", continueChatId: "acp-chat", prompt: "# Handoff Compaction\nPrior work",
   }));
   expect(result).toMatchObject({ launch: "sent", session: { agentType: "antigravity", displayName: "app-antigravity-2" } });
-  expect(backend.typeCommand).toHaveBeenCalledWith(host, "d0123456789", expect.stringContaining("agy --prompt-interactive '# Handoff Compaction"));
+  expect(backend.typeCommand).toHaveBeenCalledWith(host, "d0123456789", expect.stringContaining("agy --prompt-interactive '# Handoff Compaction"),
+    { agent: "antigravity", args: [], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, launchId: expect.stringMatching(/^[0-9a-f]{16}$/u) });
 });
 
 it("rejects instead of silently falling back when a pinned continuation account env fails", async () => {

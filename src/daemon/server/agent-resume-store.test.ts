@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as pty from "node-pty";
 import { AgentResumeStore } from "./agent-resume-store";
+import { sessionFactsFromPayload } from "../agent/agent-resume";
 import { createNoopDaemonLog } from "../shared/daemon-log";
 
 const SESSION = "bd3d8348-3362-4ee0-802e-ec44cfe628a3";
@@ -143,6 +144,57 @@ describe("resuming a restored terminal", () => {
     expect(target.status(ID)).toMatchObject({ resume: { state: "pending", sessionId: SESSION } });
     target.onHookEvent(ID, "claude", "SessionStart", 7777, { sessionId: SESSION, cwd: "/home/dev", source: "resume" });
     expect(target.status(ID)).toMatchObject({ agentSession: { agent: "claude", sessionId: SESSION }, resume: { state: "resumed", sessionId: SESSION } });
+  });
+
+  it("restores agy from disk, waits for the parent hook, and stops restoring after its PID exits", async () => {
+    const first = make();
+    const launchId = "0123456789abcdef";
+    const recipe = { agent: "antigravity" as const, args: ["--mode", "plan", "--sandbox"], env: { PRIVATE: "hidden" } };
+    const facts = (conversationId: string) => sessionFactsFromPayload(JSON.stringify({
+      conversationId, rootConversationId: SESSION, cwd: "/home/dev", transcriptPath: "/home/dev/transcript_full.jsonl",
+    }));
+    const child = facts("5eb280f2-7bdb-4fb0-983a-f6e2227ee6a7");
+    first.noteLaunch(ID, recipe, launchId);
+    first.onHookEvent(ID, "antigravity", "SessionStart", 5001, facts(SESSION), launchId);
+    first.onHookEvent(ID, "antigravity", "PreInvocation", 5001, child, launchId);
+    first.onHookEvent(ID, "antigravity", "Stop", 5001, facts(SESSION), launchId);
+    expect(recordFile()).toMatchObject({ running: true, pid: 5001, session: { id: SESSION }, launch: recipe });
+    const restored = make();
+    const shell = fakeSession(ID);
+    const recovering = restored.resumeRestored(shell as never);
+    // A hook before the command reaches the shell cannot take over the claimed record.
+    restored.onHookEvent(ID, "antigravity", "SessionStart", 6000, { sessionId: "5eb280f2-7bdb-4fb0-983a-f6e2227ee6a7" });
+    expect(recordFile()).toMatchObject({ pid: 0, claim: self, session: { id: SESSION }, launch: recipe });
+    expect(await recovering).toBe("sent");
+    const nextId = /MOSHI_LAUNCH_ID=([a-f0-9]{16})/u.exec(shell.writes[0])?.[1];
+    expect(nextId).toBeDefined();
+    expect(nextId).not.toBe(launchId);
+    expect(shell.writes).toEqual(['env PRIVATE="${MOSHI_AGENT_ENV_PRIVATE}" ' +
+      `env MOSHI_LAUNCH_ID=${nextId} agy --mode plan --sandbox --resume ${SESSION}\r`]);
+    restored.onHookEvent(ID, "antigravity", "SessionStart", 5002, child, nextId);
+    const identity = { agent: "antigravity", sessionId: SESSION };
+    expect(restored.status(ID)).toEqual({ resume: { ...identity, state: "pending" } });
+    restored.onHookEvent(ID, "antigravity", "SessionStart", 5002, facts(SESSION), nextId);
+    expect(restored.status(ID)).toEqual({ agentSession: identity, resume: { ...identity, state: "resumed" } });
+    expect(recordFile()).toMatchObject({ running: true, pid: 5002, launch: recipe });
+    restored.onOutput(shell as never, ["D", "A"]);
+    expect(recordFile().running).toBe(false);
+    const next = fakeSession(ID);
+    expect(await make().resumeRestored(next as never)).toBe("none");
+    expect(next.writes).toEqual([]);
+  });
+
+  it.each(["elo-cloud-session", "elo-required-os-sandbox"])("never types a local agy for %s", async (marker) => {
+    const store = make();
+    const launchId = "0123456789abcdef";
+    const launch = { agent: "antigravity" as const, args: [], env: {}, command: ["/usr/bin/false", marker] };
+    store.noteLaunch(ID, launch, launchId);
+    store.onHookEvent(ID, "antigravity", "SessionStart", 5001, { sessionId: SESSION }, launchId);
+    store.onHookEvent(ID, "antigravity", "Stop", 5001, { sessionId: SESSION });
+    expect(recordFile()).toMatchObject({ running: true, session: { id: SESSION }, launch });
+    const shell = fakeSession(ID);
+    expect(await make().resumeRestored(shell as never)).toBe("none");
+    expect(shell.writes).toEqual([]);
   });
 
   it("reports why a restore cannot resume, including an exited Agent and a shell deadline", async () => {

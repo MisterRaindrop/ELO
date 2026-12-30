@@ -36,7 +36,7 @@ import {
 } from '../agent/agent-state'
 import { hookPayloadPath } from '../agent/hook-files'
 import { processTable, runsAgent, walkToRoot } from '../agent/hook-owner'
-import { checkedSessionFacts, sessionFactsFromPayload } from '../agent/agent-resume'
+import { checkedSessionFacts, isResumableAgent } from '../agent/agent-resume'
 import type { AgentResumeStore } from './agent-resume-store'
 import { checkedHookSubagentOrigin, subagentOriginFromPayload } from '../agent/subagent-state'
 
@@ -278,12 +278,11 @@ export async function hookEvent(
   }
   const ignored = () => ({ applied: false, seq: Number(session.getOption(SEQ)) || 0 })
   const facts = checkedSessionFacts(request.session)
-  const payloadFacts = typeof request.payload === 'string' ? sessionFactsFromPayload(request.payload) : undefined
   const envelopeOrigin = checkedHookSubagentOrigin(request.subagent)
   let origin = envelopeOrigin
     ?? subagentOriginFromPayload(request.agent, request.event, typeof request.payload === 'string' ? request.payload : '')
-  if (!origin && (facts?.subagent || payloadFacts?.subagent)) {
-    origin = { kind: 'subagent', id: `subagent:${request.agent}:${facts?.sessionId ?? payloadFacts?.sessionId ?? 'default'}`.slice(0, 200) }
+  if (!origin && facts?.subagent) {
+    origin = { kind: 'subagent', id: `subagent:${request.agent}:${facts.sessionId ?? 'default'}`.slice(0, 200) }
   }
   // A malformed child envelope must not accidentally become a parent hook.
   if (request.subagent !== undefined && !envelopeOrigin) return ignored()
@@ -325,13 +324,13 @@ export async function hookEvent(
   if (seq === undefined) {
     return { applied: false, seq: Number(session.getOption(SEQ)) || 0 }
   }
-  if (request.agent === 'claude' || request.agent === 'codex') {
+  if (isResumableAgent(request.agent)) {
     context.resume?.onHookEvent(
       session.id,
       request.agent,
       request.event,
       typeof request.agentPid === 'number' ? request.agentPid : undefined,
-      checkedSessionFacts(request.session),
+      facts,
       typeof request.launchId === 'string' ? request.launchId : undefined
     )
   }
