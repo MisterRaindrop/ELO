@@ -37,6 +37,16 @@ function startClaude(launch: Partial<ConnectionLaunch> = {}, fakeOptions: { stal
 const rows = (sink: ReturnType<typeof recordingSink>) => sink.timeline.events;
 
 describe("Claude Code structured chat", () => {
+  it("sends a host path and a vision block in the same request", async () => {
+    const { chat, fake } = startClaude();
+    const text = "<elo_attachments>\n- a.png (image): /host/a.png\n</elo_attachments>";
+    await chat.send(text, [{ name: "a.png", mimeType: "image/png", data: "AA==" }]);
+    await until(() => !!fake() && fake().users.length === 1);
+    expect(fake().users[0].message.content).toEqual([
+      { type: "text", text }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } },
+    ]);
+  });
+
   it("starts claude with stream-json, stdio permission prompts and Claude Code's own prompt and settings", async () => {
     const { fake, spawns } = startClaude({ model: "opus", effort: "high", permission: "auto" });
     await until(() => !!fake());

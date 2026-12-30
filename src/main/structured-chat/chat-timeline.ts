@@ -26,7 +26,9 @@ function clipEvent(event: ChatEvent): ChatEvent {
 }
 
 function eventChars(event: ChatEvent): number {
-  return event.text.length + (event.turnActivity ? JSON.stringify(event.turnActivity).length : 0);
+  const attachmentChars = event.attachments?.reduce((sum, file) =>
+    sum + file.id.length + file.name.length + (file.hostPath?.length ?? 0) + (file.thumbnailDataUrl?.length ?? 0), 0) ?? 0;
+  return event.text.length + attachmentChars + (event.turnActivity ? JSON.stringify(event.turnActivity).length : 0);
 }
 
 export interface TimelinePatch {

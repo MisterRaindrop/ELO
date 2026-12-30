@@ -7,12 +7,12 @@ import { searchStructuredChatFiles } from "../chat/structured-chat-feed";
 import type { ChatActions } from "./use-chat-tabs";
 
 type ChatTabProps = Pick<ChatViewProps, "feed" | "language" | "visible" | "takeFocus" | "appearance"
-  | "accountQuota" | "revealPromptRequest" | "openShareRequest"> & {
+  | "accountQuota" | "revealPromptRequest" | "openShareRequest" | "hostName" | "isRemoteHost" | "onAttachBrowserContext"> & {
   chat: StructuredChatSummary;
   actions: RefObject<ChatActions>;
 };
 
-export const ChatTab = memo(function ChatTab({ chat, actions, ...props }: ChatTabProps) {
+export const ChatTab = memo(function ChatTab({ chat, actions, hostName, isRemoteHost, onAttachBrowserContext, ...props }: ChatTabProps) {
   const { id, hostId } = chat;
   const onOpenFile = useCallback((path: string) => actions.current.openFile(hostId, path), [actions, hostId]);
   const onSearchFiles = useCallback((query: string) => searchStructuredChatFiles(id, query), [id]);
@@ -33,6 +33,10 @@ export const ChatTab = memo(function ChatTab({ chat, actions, ...props }: ChatTa
       <ChatView
         {...props}
         cwd={chat.cwd}
+        hostId={hostId}
+        hostName={hostName}
+        isRemoteHost={isRemoteHost}
+        onAttachBrowserContext={onAttachBrowserContext}
         showHeader={false}
         onOpenFile={onOpenFile}
         onSearchFiles={onSearchFiles}

@@ -3677,4 +3677,103 @@ describe("OSC 8 link routing, context menu link actions, and hover hygiene", () 
       expect(terminal.mouseDownEvents).toHaveLength(0);
     }
   });
+
+  it("inserts shell-escaped local file paths on OS file drop without auto-Enter and ignores internal session drags", () => {
+    const onInput = vi.fn();
+    Object.assign(window.moshi, {
+      getPathForFile: (file: File) => (file as File & { path?: string }).path ?? "",
+    });
+    const { container } = render(
+      <TerminalView
+        connectionId="c-local-drop"
+        language="zh-CN"
+        isRemoteHost={false}
+        subscribeData={() => () => undefined}
+        onInput={onInput}
+        onResize={vi.fn()}
+      />,
+    );
+    const shell = container.querySelector<HTMLElement>(".terminal-view-shell")!;
+
+    // Internal pane-split drag must NEVER activate drop overlay.
+    fireEvent.dragEnter(shell, { dataTransfer: { types: ["application/x-moshi-session"], files: [] } });
+    expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+
+    const fileA = new File(["a"], "My Report.pdf");
+    Object.defineProperty(fileA, "path", { value: "/Users/me/My Report.pdf" });
+    const dirB = new File([""], "Font");
+    Object.defineProperty(dirB, "path", { value: "/Users/me/Font" });
+
+    fireEvent.dragEnter(shell, { dataTransfer: { types: ["Files"], files: [fileA, dirB], dropEffect: "none" } });
+    expect(screen.getByTestId("attachment-drop-overlay")).toHaveTextContent("松开以插入文件或文件夹路径");
+    fireEvent.drop(shell, { dataTransfer: { types: ["Files"], files: [fileA, dirB] } });
+
+    expect(onInput).toHaveBeenCalledExactlyOnceWith("c-local-drop", "/Users/me/My\\ Report.pdf /Users/me/Font");
+    // Must never send newline / Enter automatically.
+    expect(onInput.mock.calls[0]![1]).not.toMatch(/[\r\n]/u);
+  });
+
+  it("uploads dropped files to remote hosts with progress tray and injects escaped remote paths without auto-Enter", async () => {
+    const onInput = vi.fn();
+    let progressCb: ((e: { jobId: string; transferredBytes: number; totalBytes: number; progress: number }) => void) | undefined;
+    let resolveStage!: (val: unknown) => void;
+    const invoke = vi.fn((channel: string, _payload?: unknown) => {
+      if (channel === "attachment:stage") {
+        return new Promise((resolve) => { resolveStage = resolve; });
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.assign(window.moshi, {
+      invoke,
+      getPathForFile: (file: File) => `/Users/me/${file.name}`,
+      onAttachmentProgress: (cb: typeof progressCb) => {
+        progressCb = cb;
+        return () => { progressCb = undefined; };
+      },
+    });
+
+    const { container } = render(
+      <TerminalView
+        connectionId="c-remote-drop"
+        pasteImageHostId="host-gpu"
+        isRemoteHost
+        hostName="gpu-box"
+        language="zh-CN"
+        subscribeData={() => () => undefined}
+        onInput={onInput}
+        onResize={vi.fn()}
+      />,
+    );
+    const shell = container.querySelector<HTMLElement>(".terminal-view-shell")!;
+    const archive = new File(["zip"], "bundle.zip");
+
+    fireEvent.dragEnter(shell, { dataTransfer: { types: ["Files"], files: [archive], dropEffect: "none" } });
+    expect(screen.getByTestId("attachment-drop-overlay")).toHaveTextContent("gpu-box");
+    fireEvent.drop(shell, { dataTransfer: { types: ["Files"], files: [archive] } });
+
+    expect(await screen.findByTestId("terminal-upload-tray")).toHaveTextContent("bundle.zip");
+    const stageCall = invoke.mock.calls.find(([ch]) => ch === "attachment:stage")!;
+    const jobId = (stageCall[1] as { jobId: string }).jobId;
+
+    act(() => {
+      progressCb?.({ jobId, transferredBytes: 60, totalBytes: 100, progress: 60 });
+    });
+    expect(screen.getByTestId("terminal-upload-tray")).toHaveTextContent("60%");
+
+    await act(async () => {
+      resolveStage({
+        jobId,
+        hostId: "host-gpu",
+        stagedPath: "/home/dev/.moshi/attachments/bundle.zip",
+        remote: true,
+        sizeBytes: 100,
+      });
+    });
+
+    await waitFor(() => expect(onInput).toHaveBeenCalledExactlyOnceWith(
+      "c-remote-drop",
+      "/home/dev/.moshi/attachments/bundle.zip",
+    ));
+    expect(screen.queryByTestId("terminal-upload-tray")).toBeNull();
+  });
 });

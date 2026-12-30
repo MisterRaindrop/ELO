@@ -244,13 +244,8 @@ describe("DailyChatWorkspace", () => {
     expect(screen.getByRole("textbox", { name: "Write a message" })).toHaveValue("second");
   });
 
-  it("offers the thread tools on the landing card and sends a picked image, a window capture and dictated text", async () => {
+  it("offers the thread tools on the landing card and sends a picked image and dictated text", async () => {
     mockPreviewUrls();
-    const captureFrontmost = vi.fn().mockResolvedValue({
-      id: "window-1", appName: "Notes", windowTitle: "Example", width: 500, height: 320,
-      imageDataUrl: "data:image/png;base64,AA==", capturedAt: 1, accessibilityText: "Captured content",
-    });
-    vi.stubGlobal("electronAPI", { windowSnapshots: { captureFrontmost } });
     const stop = vi.fn();
     vi.stubGlobal("SpeechRecognition", class {
       onresult?: (event: unknown) => void;
@@ -260,21 +255,18 @@ describe("DailyChatWorkspace", () => {
     const client = renderDraftPicker([native]);
     const plus = await screen.findByRole("button", { name: "附件与工具" });
     fireEvent.click(plus);
-    const image = screen.getByRole("button", { name: "添加图片" });
-    expect(image).toHaveAttribute("title", "也可直接粘贴图片");
-    fireEvent.keyDown(image, { key: "Escape" });
+    const fileItem = screen.getByRole("menuitem", { name: "文件" });
+    expect(screen.queryByRole("button", { name: /捕获前台窗口|窗口截图/ })).toBeNull();
+    fireEvent.keyDown(fileItem, { key: "Escape" });
     expect(plus).toHaveFocus();
     expect(plus).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(plus);
     const file = document.querySelector<HTMLInputElement>('.daily-chat-draft input[type="file"]')!;
     const pick = vi.spyOn(file, "click");
-    fireEvent.click(image);
+    fireEvent.click(screen.getByRole("menuitem", { name: "文件" }));
     expect(pick).toHaveBeenCalledOnce();
     fireEvent.change(file, { target: { files: [new File(["image"], "picked.png", { type: "image/png" })] } });
     expect(screen.getByRole("img", { name: "picked.png" })).toBeInTheDocument();
-    fireEvent.click(plus);
-    fireEvent.click(screen.getByRole("button", { name: "捕获前台窗口" }));
-    await screen.findByText("Notes");
     fireEvent.click(plus);
     fireEvent.click(screen.getByRole("button", { name: "语音听写" }));
     expect(screen.getByRole("textbox", { name: "输入消息" })).toHaveValue("听写成功");
@@ -284,7 +276,7 @@ describe("DailyChatWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
     expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
-      text: expect.stringMatching(/^听写成功\n\n### Window SnapShot[\s\S]*Captured content/u),
+      text: "听写成功",
       images: [expect.objectContaining({ name: "picked.png" })],
     });
   });

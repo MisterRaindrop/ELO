@@ -347,6 +347,28 @@ describe("preload bridge", () => {
     await loadPreload("http://127.0.0.1:5173/#/tasks", "http://127.0.0.1:5173/");
     expect(bridge.exposeInMainWorld).toHaveBeenCalledOnce();
   });
+  it("allows only attachment invokes and forwards progress without the IPC event until unsubscribed", async () => {
+    const { attachmentChannels, attachmentInvokeChannels } = await import("../shared/attachments");
+    await loadPreload("http://127.0.0.1:5173/", "http://127.0.0.1:5173/");
+    const api = bridge.exposeInMainWorld.mock.calls[0][1] as {
+      invoke(channel: string, payload?: unknown): unknown;
+      onAttachmentProgress(listener: (payload: unknown) => void): () => void;
+    };
+    for (const channel of attachmentInvokeChannels) {
+      api.invoke(channel, { jobId: "a" });
+      expect(bridge.ipcRenderer.invoke).toHaveBeenCalledWith(channel, { jobId: "a" });
+    }
+    expect(() => api.invoke(attachmentChannels.progress)).toThrow("Unsupported IPC channel");
+    expect(() => api.invoke("attachment:unknown")).toThrow("Unsupported IPC channel");
+    const listener = vi.fn();
+    const off = api.onAttachmentProgress(listener);
+    const [channel, handler] = bridge.ipcRenderer.on.mock.calls.at(-1)!;
+    expect(channel).toBe(attachmentChannels.progress);
+    (handler as (event: unknown, payload: unknown) => void)({}, { jobId: "a", progress: 20 });
+    expect(listener).toHaveBeenCalledWith({ jobId: "a", progress: 20 });
+    off();
+    expect(bridge.ipcRenderer.removeListener).toHaveBeenCalledWith(channel, handler);
+  });
   it("lets the window use the structured chat's channels and hear its patches", async () => {
     await loadPreload("http://127.0.0.1:5173/", "http://127.0.0.1:5173/");
     const api = bridge.exposeInMainWorld.mock.calls[0][1] as { invoke(channel: string, payload?: unknown): unknown; onStructuredChat(listener: (patch: unknown) => void): () => void };

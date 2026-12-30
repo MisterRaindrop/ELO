@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { ChatAttachmentPayload, MessageAttachmentSummary } from "../../shared/attachments";
+import { checkChatAttachments } from "./connection";
 import { MeasuredDatabase } from "../health/measured-database";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import type {
@@ -45,6 +47,7 @@ export interface LedgerQueueItem {
   position: number;
   text: string;
   images: ChatImage[];
+  attachments?: ChatAttachmentPayload[];
   target?: ChatTargetSelection;
   createdAt: string;
 }
@@ -173,7 +176,24 @@ CREATE TABLE chat_queue_merge_sources (
 );
 `;
 
-const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL];
+// Keep file descriptors separate from the legacy content-addressed inline image store.
+// Native transcripts only echo wire text. Match that echo within a chat to recover the original bubble.
+const SCHEMA_V5_SQL = `
+ALTER TABLE chat_queue_items ADD COLUMN attachments_json TEXT;
+CREATE TABLE chat_message_attachments (
+  chat_id TEXT NOT NULL,
+  wire_hash TEXT NOT NULL,
+  client_message_id TEXT NOT NULL,
+  summaries_json TEXT NOT NULL,
+  PRIMARY KEY (chat_id, wire_hash)
+);
+`;
+
+const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL, SCHEMA_V5_SQL];
+
+function wireHash(text: string): string {
+  return createHash("sha256").update(text.trim()).digest("hex");
+}
 
 function parseJson<T>(raw: unknown): T | undefined {
   if (typeof raw !== "string" || !raw) return undefined;
@@ -380,6 +400,7 @@ export class StructuredChatLedger {
       });
       this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ?").run(chatId);
       this.db.prepare("DELETE FROM chat_queue_merge_sources WHERE chat_id = ?").run(chatId);
+      this.db.prepare("DELETE FROM chat_message_attachments WHERE chat_id = ?").run(chatId);
     });
   }
 
@@ -599,6 +620,19 @@ export class StructuredChatLedger {
     };
   }
 
+  saveMessageAttachments(chatId: string, clientMessageId: string, wireText: string, summaries: MessageAttachmentSummary[]): void {
+    this.db.prepare(`INSERT OR REPLACE INTO chat_message_attachments (chat_id, wire_hash, client_message_id, summaries_json)
+      VALUES (?, ?, ?, ?)`).run(chatId, wireHash(wireText), clientMessageId, JSON.stringify(summaries));
+  }
+
+  messageAttachments(chatId: string, wireText: string): { text: string; attachments: MessageAttachmentSummary[] } | undefined {
+    const row = this.db.prepare(`SELECT display_text, summaries_json FROM chat_message_attachments
+      JOIN chat_submissions USING (chat_id, client_message_id) WHERE chat_id = ? AND wire_hash = ?`).get(chatId, wireHash(wireText));
+    if (!row) return undefined;
+    const attachments = parseJson<MessageAttachmentSummary[]>(row.summaries_json);
+    return attachments?.length ? { text: String(row.display_text), attachments } : undefined;
+  }
+
   // ---- Persistent Queue -------------------------------------------------------------------------
 
   private migrateQueueImages(): void {
@@ -636,18 +670,20 @@ export class StructuredChatLedger {
   loadQueue(chatId: string): { items: LedgerQueueItem[]; paused: boolean; pauseReason?: string } {
     const state = this.getState(chatId);
     const rows = this.db.prepare(
-      `SELECT chat_id, id, position, text, target_json, created_at
+      `SELECT chat_id, id, position, text, target_json, attachments_json, created_at
        FROM chat_queue_items WHERE chat_id = ? ORDER BY position ASC`,
     ).all(chatId);
     const items = new Map<string, LedgerQueueItem>();
     for (const row of rows) {
       const id = String(row.id);
       const target = parseJson<ChatTargetSelection>(row.target_json);
+      const files = checkChatAttachments(parseJson(row.attachments_json));
       items.set(id, {
         chatId, id,
         position: Number(row.position),
         text: String(row.text),
         images: [],
+        ...(files.length ? { attachments: files } : {}),
         ...(target ? { target } : {}),
         createdAt: String(row.created_at),
       });
@@ -672,9 +708,10 @@ export class StructuredChatLedger {
   enqueueItem(chatId: string, item: Omit<LedgerQueueItem, "chatId" | "position">): void {
     this.transaction(() => {
       if (this.isDeleted(chatId)) return;
-      this.db.prepare(`INSERT INTO chat_queue_items (chat_id, id, position, text, target_json, created_at)
-        SELECT ?, ?, COALESCE(MAX(position), 0) + ?, ?, ?, ? FROM chat_queue_items WHERE chat_id = ?`)
-        .run(chatId, item.id, POSITION_STEP, item.text, item.target ? JSON.stringify(item.target) : null, item.createdAt, chatId);
+      const files = item.attachments?.length ? JSON.stringify(checkChatAttachments(item.attachments)) : null;
+      this.db.prepare(`INSERT INTO chat_queue_items (chat_id, id, position, text, target_json, attachments_json, created_at)
+        SELECT ?, ?, COALESCE(MAX(position), 0) + ?, ?, ?, ?, ? FROM chat_queue_items WHERE chat_id = ?`)
+        .run(chatId, item.id, POSITION_STEP, item.text, item.target ? JSON.stringify(item.target) : null, files, item.createdAt, chatId);
       this.linkImages(chatId, item.id, item.images);
     });
   }

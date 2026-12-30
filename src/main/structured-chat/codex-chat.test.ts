@@ -317,6 +317,14 @@ describe("Codex V2 interactions", () => {
 });
 
 describe("Codex structured chat", () => {
+  it("sends a host path and a vision block in the same request", async () => {
+    const { chat, fake } = startCodex();
+    const text = "<elo_attachments>\n- a.png (image): /host/a.png\n</elo_attachments>";
+    await chat.send(text, [{ name: "a.png", mimeType: "image/png", data: "AA==" }]);
+    const frame = await fake().next((frame) => frame.method === "turn/start");
+    expect(frame.params.input).toMatchObject([{ type: "text", text }, { type: "image", url: "data:image/png;base64,AA==" }]);
+  });
+
   it("starts app-server and a thread with the new-session page's options", async () => {
     const { sink, fake } = startCodex({ model: "gpt-5.5", effort: "high", permission: "read-only" });
     await until(() => !!fake());

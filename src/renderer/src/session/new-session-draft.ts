@@ -1,7 +1,9 @@
 import { useCallback, useSyncExternalStore, type SetStateAction } from "react";
+import type { ComposerAttachment } from "../../../shared/attachments";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import { normalizeDirectory } from "../../../shared/activity-session";
 import { isValidCloudProjectId } from "../../../shared/cloud-sessions";
+import { revokeOwnedAttachmentPreview } from "../attachments/attachment-client";
 import type { NewSessionContext } from "./SessionHub";
 import type { WorktreeStart } from "./NewWorktreeOptions";
 import { isPathMuted, worktreeKey } from "./worktree-groups";
@@ -18,6 +20,7 @@ export interface PastedImage {
 export interface NewSessionDraft {
   prompt: string;
   images: PastedImage[];
+  attachments: ComposerAttachment[];
   hostId?: string;
   directory?: string;
   cloudTarget?: "Codex" | "AGY";
@@ -255,14 +258,14 @@ export function reconcileDeletedWorktreesInComposer({
 
 function blankDraft(): NewSessionDraft {
   return {
-    prompt: "", images: [], cloudTarget: undefined, cloudProjectId: undefined, cloudEnvId: undefined, cloudProject: undefined,
+    prompt: "", images: [], attachments: [], cloudTarget: undefined, cloudProjectId: undefined, cloudEnvId: undefined, cloudProject: undefined,
     checkout: "current", start: { kind: "head" }, taskName: "", branchName: "", runSetup: true,
     name: "", checkoutChosen: false, initialized: false,
   };
 }
 
 export function hasNewSessionDraft(draft: NewSessionDraft): boolean {
-  return Boolean(draft.prompt.trim() || draft.images.length || draft.name.trim() || draft.taskName.trim()
+  return Boolean(draft.prompt.trim() || draft.images.length || draft.attachments.length || draft.name.trim() || draft.taskName.trim()
     || draft.cloudTarget || draft.cloudProjectId || draft.cloudEnvId?.trim() || draft.cloudProject?.trim()
     || draft.branchName.trim() || draft.checkoutChosen || draft.start.kind !== "head" || !draft.runSetup);
 }
@@ -302,10 +305,16 @@ export function createNewSessionDraftStore(persist = false) {
     for (const image of draft.images) {
       if (!next.images.some((kept) => kept.preview === image.preview)) URL.revokeObjectURL(image.preview);
     }
+    for (const attachment of draft.attachments) {
+      if (attachment.ownsPreviewUrl && attachment.previewUrl
+        && !next.attachments.some((kept) => kept.previewUrl === attachment.previewUrl)) {
+        revokeOwnedAttachmentPreview(attachment);
+      }
+    }
     draft = next;
     if (persist) {
       try {
-        const { images: _images, context: _context, ...text } = draft;
+        const { images: _images, attachments: _attachments, context: _context, ...text } = draft;
         sessionStorage.setItem(NEW_SESSION_DRAFT_KEY, JSON.stringify(text));
       } catch { /* The in-memory draft remains available. */ }
     }
@@ -317,7 +326,11 @@ export function createNewSessionDraftStore(persist = false) {
     update,
     clear: () => update({ ...blankDraft(), hostId: draft.hostId, directory: draft.directory, context: draft.context, initialized: true }),
     /** App teardown/unload releases binary resources while retaining the saved text. */
-    dispose: () => { for (const image of draft.images) URL.revokeObjectURL(image.preview); draft = { ...draft, images: [] }; },
+    dispose: () => {
+      for (const image of draft.images) URL.revokeObjectURL(image.preview);
+      for (const attachment of draft.attachments) revokeOwnedAttachmentPreview(attachment);
+      draft = { ...draft, images: [], attachments: [] };
+    },
   };
 }
 

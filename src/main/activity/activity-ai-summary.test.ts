@@ -112,6 +112,17 @@ function requestBody(init: RequestInit | undefined) {
 }
 
 describe("ActivityAiSummaryService", () => {
+  it("strips attachment blocks from direct auto-title requests before sending the prompt", async () => {
+    const { service, fetchImpl } = fixture();
+    await service.summarize({ ...input, events: [
+      { kind: "user", text: "检查日志\n<elo_attachments>\n- private.zip (file): /private/path\n</elo_attachments>" },
+      { kind: "assistant", text: "处理完成 /home/me/.moshi/attachments/b/private.zip" },
+    ] });
+    const prompt = requestBody(fetchImpl.mock.calls[0][1]).messages[1].content;
+    expect(prompt).toContain("检查日志");
+    expect(prompt).not.toMatch(/elo_attachments|private/u);
+  });
+
   it("reads the enabled setting safely without resolving the provider", () => {
     const { service, settingsStore, apiKey } = fixture();
     expect(service.isEnabled()).toBe(true);

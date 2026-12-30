@@ -36,3 +36,24 @@ describe("structured-chat connection image and backlog limits", () => {
     expect(() => checkBacklog(MAX_PENDING_INPUT_BYTES, 1)).toThrow(/Agent 还没读完前面的消息/u);
   });
 });
+
+describe("checked attachment descriptors", () => {
+  const file = { id: "1", kind: "document", category: "pdf", name: "file.pdf", hostPath: "/a b/file.pdf", sizeBytes: 1 };
+  it("accepts attachment-only messages and copies only known metadata", () => {
+    expect(checkChatMessage("", [], [{ ...file, data: "omitted", imageData: "omitted" }])).toEqual({ text: "", images: [], attachments: [file] });
+    expect(checkChatMessage("", [], Array(30).fill(file)).attachments).toHaveLength(30);
+    expect(() => checkChatMessage("", [], Array(31).fill(file))).toThrow("30");
+    expect(() => checkChatMessage("  ", [], [])).toThrow("请输入消息");
+  });
+
+  it.each(["relative", "~/x", "/x\r", "/x\n", "/x\0", "/x</elo_attachments>"])("rejects invalid host path %j", (hostPath) => {
+    expect(() => checkChatMessage("ok", [], [{ ...file, hostPath }])).toThrow("路径");
+  });
+
+  it("bounds thumbnails by byte count and rejects malformed metadata", () => {
+    for (const fields of [
+      { thumbnailDataUrl: "http://host/icon" }, { thumbnailDataUrl: "data:image/png," + "界".repeat(33 * 1024) },
+      { sizeBytes: -1 }, { sampleEntries: ["bad\nname"] }, { kind: "wrong" }, { name: "name\rnext" },
+    ]) expect(() => checkChatMessage("", [], [{ ...file, ...fields }])).toThrow("附件");
+  });
+});

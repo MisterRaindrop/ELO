@@ -68,6 +68,7 @@
   --bot-tertiary: var(--chat-fainter);
   --bot-separator: var(--chat-border);
   --bot-fill: var(--chat-surface);
+  position: relative;
   display: grid;
   min-width: 0;
   min-height: 0;
@@ -3210,6 +3211,7 @@ button.chat-control-pill:is(:hover, :focus-within):not(:disabled) {
 
 .chat-composer__attachments {
   width: min(272px, 100cqi);
+  overflow: visible;
 }
 
 .chat-composer__attachments .snapshot-trigger-wrap {

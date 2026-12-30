@@ -4457,6 +4457,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     await findSidebarSession("alpha");
     const page = await selectComposerServer();
     fireEvent.click(within(page).getByRole("button", { name: /会话选项/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "会话选项" })).getByRole("menuitem", { name: /接入已有会话/ }));
     fireEvent.click(await screen.findByRole("button", { name: `接入 ${name}` }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionCreate, {
       hostId: "host-1", kind: backend, name, tmuxTarget: name, cwd: "/srv", ...(agentType ? { agentType } : {}),
@@ -4947,30 +4948,30 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionStart, expect.objectContaining({ hostId: "host-1", directory: "/srv/alpha" })));
   });
 
-  it("opens a clean terminal from the Fast Composer and keeps the unsent Agent task", async () => {
+  it("removes direct Start terminal from the + menu and launches shell sessions via the Agent menu", async () => {
     const host = snapshot.hosts[0]!;
-    const shell = { ...host.sessions[0]!, id: "direct-shell", provider: "shell" as const, remoteSessionId: "direct-shell" };
+    const shell = { ...host.sessions[0]!, id: "direct-shell", provider: "tmux" as const, remoteSessionId: "direct-shell" };
     const invoke = stubBridge((channel) => {
       if (channel === ipcChannels.tmuxList) return [];
-      if (channel === ipcChannels.sessionCreate) return {
-        ...snapshot, hosts: [{ ...host, sessions: [...host.sessions, shell] }], createdSessionId: shell.id,
+      if (channel === ipcChannels.sessionStart) return {
+        ...snapshot, hosts: [{ ...host, sessions: [...host.sessions, shell] }], startedSessionId: shell.id, launch: "none",
       };
     });
     render(<App />);
     await findSidebarSession("alpha");
     const page = await selectComposerServer();
     expect(page.querySelectorAll(".fast-composer-footer__left .fast-composer-trigger")).toHaveLength(3);
-    const draft = "review recent changes";
-    fireEvent.change(within(page).getByRole("textbox", { name: /第一条消息/ }), { target: { value: draft } });
     fireEvent.click(within(page).getByRole("button", { name: "会话选项" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "直接启动终端" }));
+    const optionsMenu = screen.getByRole("menu", { name: "会话选项" });
+    expect(within(optionsMenu).queryByRole("menuitem", { name: "直接启动终端" })).toBeNull();
+    expect(within(optionsMenu).getByRole("menuitem", { name: "文件" })).toHaveProperty("disabled", false);
+    expect(within(optionsMenu).getByRole("menuitem", { name: "文件夹" })).toHaveProperty("disabled", false);
+    fireEvent.click(within(page).getByRole("button", { name: "Agent、模型与思考深度" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "Agent" })).getByRole("menuitemradio", { name: /终端/ }));
+    fireEvent.click(within(page).getByRole("button", { name: "开始任务" }));
     await screen.findByText("connection-direct-shell");
     expect(screen.queryByRole("region", { name: "新建会话" })).toBeNull();
-    expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionCreate, expect.objectContaining({ hostId: host.host.id, kind: "shell" }));
-    expect(invoke).not.toHaveBeenCalledWith(ipcChannels.sessionStart, expect.anything());
-    expect(window.moshi.send).not.toHaveBeenCalledWith(ipcChannels.terminalWrite, expect.anything());
-    fireEvent.click(sidebar().getByRole("button", { name: "新建任务" }));
-    expect(await screen.findByRole("textbox", { name: /第一条消息/ })).toHaveProperty("value", draft);
+    expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionStart, expect.objectContaining({ hostId: host.host.id, agent: "shell" }));
   });
 
   it("returns to the home composer when the last terminal tab closes", async () => {

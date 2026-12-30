@@ -1,10 +1,17 @@
+import type { ChatAttachmentPayload, ComposerAttachment } from "../../../shared/attachments";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
+import { revokeOwnedAttachmentPreview } from "../attachments/attachment-client";
 import type { ChatFeed, ChatImage, ChatTargetSelection } from "./chat-feed";
 import { failedImageDelivery, failedTextDelivery, hasFailedImageDelivery, saveFailedDelivery, type FailedDelivery } from "./failed-chat-delivery";
 
 type Attachment = { source: File | ChatImage; name: string; preview: string };
-type Message = { text: string; images: Attachment[] };
+type Message = {
+  text: string;
+  images: Attachment[];
+  attachmentPayloads?: ChatAttachmentPayload[];
+};
 type DraftState = Message & {
+  attachments: ComposerAttachment[];
   sending: boolean;
   restoring?: boolean;
   failed?: Message;
@@ -16,6 +23,7 @@ const sessions = new Map<string, ChatDraft>();
 const anonymous = new WeakMap<ChatFeed, ChatDraft>();
 const storageKey = (id: string) => `moshi.chat.draft.v1:${id}`;
 const revoke = (images: Attachment[]) => images.forEach((image) => { if (image.preview) URL.revokeObjectURL(image.preview); });
+const revokeComposerAttachments = (items: readonly ComposerAttachment[]) => items.forEach((item) => revokeOwnedAttachmentPreview(item));
 
 function readAttachment({ source }: Attachment): Promise<ChatImage> {
   if ("data" in source) return Promise.resolve(source);
@@ -32,7 +40,7 @@ function readAttachment({ source }: Attachment): Promise<ChatImage> {
 
 /** Each delivery owns its attachments until acknowledged or explicitly discarded. */
 export class ChatDraft {
-  private state: DraftState = { text: "", images: [], sending: false };
+  private state: DraftState = { text: "", images: [], attachments: [], sending: false };
   private listeners = new Set<() => void>();
   private saved = true;
   private forgotten = false;
@@ -80,13 +88,23 @@ export class ChatDraft {
   setPendingTarget(pendingTarget: ChatTargetSelection | undefined): void {
     this.update({ pendingTarget }, false);
   }
+  setAttachments(updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])): void {
+    const prev = this.state.attachments;
+    const next = typeof updater === "function" ? updater(prev) : updater;
+    for (const item of prev) {
+      if (item.ownsPreviewUrl && item.previewUrl && !next.some((kept) => kept.previewUrl === item.previewUrl)) {
+        revokeOwnedAttachmentPreview(item);
+      }
+    }
+    this.update({ attachments: next }, false);
+  }
   private restoreFailure({ text, images, error }: FailedDelivery): void {
     // Retrying needs the payload, not a thumbnail URL from a previous renderer.
     this.update({ failed: { text, images: images.map((source) => ({ source, name: source.name, preview: "" })) }, error });
   }
   addImages(files: File[]): boolean {
-    const room = MAX_ATTACHED_IMAGES - this.state.images.length;
-    const added = files.slice(0, room).map((source) => ({ source, name: source.name || "image", preview: URL.createObjectURL(source) }));
+    const room = MAX_ATTACHED_IMAGES - this.state.images.length - this.state.attachments.length;
+    const added = files.slice(0, Math.max(0, room)).map((source) => ({ source, name: source.name || "image", preview: URL.createObjectURL(source) }));
     this.update({ images: [...this.state.images, ...added] });
     return files.length <= room;
   }
@@ -102,16 +120,39 @@ export class ChatDraft {
   async send(
     feed: ChatFeed,
     retry = false,
-    options?: { mode?: "queue" | "steer"; formattedText?: string; target?: ChatTargetSelection },
+    options?: {
+      mode?: "queue" | "steer";
+      formattedText?: string;
+      target?: ChatTargetSelection;
+      extraImages?: readonly ChatImage[];
+      attachments?: readonly ChatAttachmentPayload[];
+    },
   ): Promise<boolean> {
     if (this.state.restoring || this.forgotten) return false;
-    const { text, images, sending, failed, pendingTarget } = this.state;
-    const message = retry ? failed : { text, images };
+    const { text, images, attachments: draftAttachments, sending, failed, pendingTarget } = this.state;
+    const extraImages = retry ? [] : (options?.extraImages ?? []);
+    const outgoingAttachments = retry
+      ? (failed?.attachmentPayloads ?? [])
+      : (options?.attachments ? [...options.attachments] : []);
+    const extraAsAttachments: Attachment[] = extraImages.map((source) => ({ source, name: source.name, preview: "" }));
+    const message: Message | undefined = retry
+      ? failed
+      : {
+          text,
+          images: [...images, ...extraAsAttachments],
+          ...(outgoingAttachments.length ? { attachmentPayloads: outgoingAttachments } : {}),
+        };
     const outgoingText = retry ? (message?.text ?? "") : (options?.formattedText ?? text);
     const target = options?.target ?? pendingTarget;
-    if (!message || sending || (failed && !retry) || (!outgoingText.trim() && !message.images.length)) return false;
+    if (
+      !message
+      || sending
+      || (failed && !retry)
+      || (!outgoingText.trim() && !message.images.length && !outgoingAttachments.length)
+    ) return false;
+    const releasedAttachments = retry ? [] : draftAttachments;
     this.update({
-      ...(retry ? {} : { text: "", images: [], pendingTarget: undefined }),
+      ...(retry ? {} : { text: "", images: [], attachments: [], pendingTarget: undefined }),
       sending: true,
       failed: undefined,
       error: undefined,
@@ -120,26 +161,45 @@ export class ChatDraft {
     try {
       // Snapshot the Files with the text before reading them. A new draft can already accept input.
       payload = message.images.length ? await Promise.all(message.images.map(readAttachment)) : [];
-      if (this.forgotten) { revoke(message.images); return false; }
+      if (this.forgotten) {
+        revoke(message.images);
+        revokeComposerAttachments(releasedAttachments);
+        return false;
+      }
       const sendOptions = {
         ...(options?.mode ? { mode: options.mode } : {}),
         ...(target ? { target } : {}),
+        ...(outgoingAttachments.length ? { attachments: outgoingAttachments } : {}),
       };
       if (Object.keys(sendOptions).length > 0) await feed.send(outgoingText, payload, sendOptions);
       else await feed.send(outgoingText, payload);
       if (retry && this.id) await saveFailedDelivery(this.id);
       revoke(message.images);
+      revokeComposerAttachments(releasedAttachments);
       return true;
     } catch (reason) {
-      if (this.forgotten) { revoke(message.images); return false; }
+      if (this.forgotten) {
+        revoke(message.images);
+        revokeComposerAttachments(releasedAttachments);
+        return false;
+      }
       const error = reason instanceof Error ? reason.message : String(reason);
-      if (!message.images.length && !this.state.text && !this.state.images.length) {
+      if (!message.images.length && !outgoingAttachments.length && !this.state.text && !this.state.images.length && !this.state.attachments.length) {
         if (retry && this.id) void saveFailedDelivery(this.id);
         this.update({ ...message, ...(target && !this.state.pendingTarget ? { pendingTarget: target } : {}), error });
       } else {
-        const failedMessage = { text: outgoingText, images: message.images };
+        const failedMessage: Message = {
+          text: outgoingText,
+          images: message.images,
+          ...(outgoingAttachments.length ? { attachmentPayloads: outgoingAttachments } : {}),
+        };
         if (this.id) await saveFailedDelivery(this.id, { text: outgoingText, images: payload ?? message.images.map((image) => image.source), error });
-        if (this.forgotten) { revoke(message.images); return false; }
+        if (this.forgotten) {
+          revoke(message.images);
+          revokeComposerAttachments(releasedAttachments);
+          return false;
+        }
+        revokeComposerAttachments(releasedAttachments);
         this.update({ failed: failedMessage, ...(target && !this.state.pendingTarget ? { pendingTarget: target } : {}), error });
       }
       return false;
@@ -150,16 +210,18 @@ export class ChatDraft {
   }
   private releaseIfClosed(): void {
     if (this.listeners.size || this.state.sending) return;
-    if (this.id && (this.state.failed || this.state.images.length)) return;
+    if (this.id && (this.state.failed || this.state.images.length || this.state.attachments.length)) return;
     revoke(this.state.images);
-    this.state = { ...this.state, images: [] };
+    revokeComposerAttachments(this.state.attachments);
+    this.state = { ...this.state, images: [], attachments: [] };
     if (this.id && (this.saved || !this.state.text) && sessions.get(this.id) === this) sessions.delete(this.id);
   }
   forget(): void {
     this.forgotten = true;
     revoke(this.state.images);
+    revokeComposerAttachments(this.state.attachments);
     this.dismissFailure();
-    this.update({ text: "", images: [] }, false);
+    this.update({ text: "", images: [], attachments: [] }, false);
   }
 }
 
@@ -180,7 +242,7 @@ export function hasChatDraft(id: string): boolean {
   const stored = sessions.get(id);
   if (stored) {
     const snap = stored.getSnapshot();
-    if (snap.text.trim().length > 0 || snap.images.length > 0 || Boolean(snap.failed)) return true;
+    if (snap.text.trim().length > 0 || snap.images.length > 0 || snap.attachments.length > 0 || Boolean(snap.failed)) return true;
   }
   try {
     if ((window.localStorage.getItem(storageKey(id)) ?? "").trim().length > 0) return true;

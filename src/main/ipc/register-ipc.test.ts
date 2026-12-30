@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultBoardStages, ipcChannels, unclassifiedTaskStage, type AppSnapshot, type HostRecord, type SessionRecord, type TerminalChunk, type TerminalSubscription, type TmuxSessionInfo } from "../../shared/contracts";
+import { attachmentInvokeChannels } from "../../shared/attachments";
 import { handoffChannels } from "../../shared/handoff";
 import { dailyChatChannels, dailyChatInvokeChannels } from "../../shared/daily-chat";
 import { sshConfigChannels } from "../../shared/ssh-config";
@@ -930,6 +931,20 @@ describe("IPC handlers", () => {
     await editing;
     expect(save).toHaveBeenCalledOnce();
     expect(syncHost).toHaveBeenCalledOnce();
+  });
+
+  it("limits file and clipboard access to the main frame and never registers attachment commands on mobile", () => {
+    const values = dependencies();
+    values.commandRegistry = new Map();
+    values.attachments = { readClipboard: vi.fn() } as unknown as IpcDependencies["attachments"];
+    values.trustedMainWindowSender = () => false;
+    const dispose = registerIpcHandlers(values);
+    for (const channel of attachmentInvokeChannels) {
+      expect(values.commandRegistry.has(channel)).toBe(false);
+      expect(() => electron.handlers.get(channel)?.({})).toThrow("Untrusted IPC request");
+    }
+    dispose();
+    for (const channel of attachmentInvokeChannels) expect(electron.handlers.has(channel)).toBe(false);
   });
 
   it("reads ~/.ssh/config for the window only, never for a paired phone", async () => {

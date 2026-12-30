@@ -913,8 +913,8 @@ describe("ChatView", () => {
       const pick = vi.spyOn(input, "click");
       const add = screen.getByRole("button", { name: "Attachments and tools" });
       fireEvent.click(add);
-      fireEvent.click(screen.getByRole("button", { name: "Attach image" }));
-      expect(pick).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Files" }));
+      await waitFor(() => expect(pick).toHaveBeenCalledOnce());
       expect(add).toHaveAttribute("aria-expanded", "false");
       const image = new File(["a"], "a.png", { type: "image/png" });
       const oversized = new File([], "huge.png", { type: "image/png" });
@@ -927,7 +927,7 @@ describe("ChatView", () => {
     } finally { create.mockRestore(); revoke.mockRestore(); }
   });
 
-  it("captures frontmost window snapshots in ChatView composer, renders removable chips, and prepends formatted prompt on send", async () => {
+  it("omits Window screenshot from the + menu while rendering removable hotkey snapshot chips and sending prompt + image", async () => {
     const sampleSnap: CapturedWindowSnapShot = {
       id: "snap-live-1",
       appName: "Safari",
@@ -938,34 +938,29 @@ describe("ChatView", () => {
       imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       accessibilityText: "Error: test failed in chat.test.ts",
     };
-    const captureFrontmost = vi.fn().mockResolvedValue(sampleSnap);
     const { feed } = fakeFeed();
 
-    render(
-      <ChatView
-        feed={feed}
-        language="en"
-        snapShotClient={{ captureFrontmost }}
-      />,
-    );
+    render(<ChatView feed={feed} language="en" />);
 
     const add = screen.getByRole("button", { name: "Attachments and tools" });
-    expect(screen.queryByRole("button", { name: "Capture Frontmost Window" })).toBeNull();
     fireEvent.click(add);
-    fireEvent.click(screen.getByRole("button", { name: "Capture Frontmost Window" }));
+    expect(screen.queryByRole("button", { name: "Window screenshot" })).toBeNull();
+    fireEvent.click(add);
 
-    await waitFor(() => expect(captureFrontmost).toHaveBeenCalledTimes(1));
+    act(() => {
+      window.dispatchEvent(new CustomEvent("elo:window-snapshot-captured", { detail: sampleSnap }));
+    });
     expect(await screen.findByTestId("chat-composer-snapshots")).toBeInTheDocument();
-    expect(add).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Safari")).toBeInTheDocument();
     expect(screen.getByText("Build Failure Log")).toBeInTheDocument();
 
-    // Remove and re-capture works cleanly
+    // Remove and re-deliver works cleanly
     fireEvent.click(screen.getByRole("button", { name: "Remove snapshot" }));
     expect(screen.queryByTestId("chat-composer-snapshots")).toBeNull();
 
-    fireEvent.click(add);
-    fireEvent.click(screen.getByRole("button", { name: "Capture Frontmost Window" }));
+    act(() => {
+      window.dispatchEvent(new CustomEvent("elo:window-snapshot-captured", { detail: sampleSnap }));
+    });
     expect(await screen.findByTestId("chat-composer-snapshots")).toBeInTheDocument();
 
     const box = screen.getByRole("textbox");
@@ -976,7 +971,11 @@ describe("ChatView", () => {
     await waitFor(() => {
       expect(feed.send).toHaveBeenCalledWith(
         `${expectedPrefix}\n\nPlease diagnose this error`,
-        [],
+        [{
+          name: "Safari-snapshot.png",
+          mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        }],
       );
     });
     expect(screen.queryByTestId("chat-composer-snapshots")).toBeNull();
@@ -1258,5 +1257,114 @@ describe("ChatView", () => {
     rerender(<ChatView feed={interrupted.feed} language="zh-CN" />);
     expect(container.querySelector(".chat-process__summary .chat-line__failed")).toHaveTextContent("1 步失败");
     expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toBeNull();
+  });
+
+  it("supports drag-and-drop files/folders, ignores internal drags, and renders sent bubble attachment cards", async () => {
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === "attachment:inspect") {
+        return [
+          {
+            localPath: "/Users/me/Font",
+            kind: "folder",
+            category: "folder",
+            name: "Font",
+            mimeType: "inode/directory",
+            sizeBytes: 4096,
+            entryCount: 5,
+            sampleEntries: ["Inter.ttf"],
+          },
+        ];
+      }
+      if (channel === "attachment:stage") {
+        const req = payload as { jobId: string; hostId: string; localPath: string };
+        return {
+          jobId: req.jobId,
+          hostId: req.hostId,
+          stagedPath: "/srv/.moshi/attachments/Font",
+          remote: true,
+          sizeBytes: 4096,
+          entryCount: 5,
+          sampleEntries: ["Inter.ttf"],
+        };
+      }
+      return undefined;
+    });
+    vi.stubGlobal("moshi", {
+      invoke,
+      getPathForFile: (file: File) => `/Users/me/${file.name}`,
+      onAttachmentProgress: () => () => undefined,
+    });
+
+    try {
+      const onOpenFile = vi.fn();
+      const { feed } = fakeFeed({
+        events: [
+          {
+            id: "u-att",
+            kind: "user",
+            text: "看看这个目录",
+            attachments: [
+              {
+                id: "sent-1",
+                kind: "folder",
+                category: "folder",
+                name: "Assets",
+                sizeBytes: 2048,
+                entryCount: 3,
+                hostPath: "/srv/.moshi/attachments/Assets",
+              },
+            ],
+          },
+        ],
+      });
+
+      const { container } = render(
+        <ChatView
+          feed={feed}
+          language="zh-CN"
+          hostId="host-remote"
+          hostName="gpu-box"
+          isRemoteHost
+          onOpenFile={onOpenFile}
+        />,
+      );
+
+      // Sent user bubble renders MessageAttachments chip and opens hostPath on click.
+      const sentAttachments = screen.getByTestId("message-attachments");
+      fireEvent.click(within(sentAttachments).getByRole("button", { name: /Assets/ }));
+      expect(onOpenFile).toHaveBeenCalledWith("/srv/.moshi/attachments/Assets");
+
+      const section = container.querySelector<HTMLElement>("section.chat-view")!;
+      // Internal session drag must NOT trigger the OS file drop overlay.
+      fireEvent.dragEnter(section, { dataTransfer: { types: ["application/x-moshi-session"], files: [] } });
+      expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+
+      // Native OS folder drop stages remotely and sends attachment metadata.
+      const folder = new File([""], "Font");
+      fireEvent.dragEnter(section, { dataTransfer: { types: ["Files"], files: [folder], dropEffect: "none" } });
+      expect(screen.getByTestId("attachment-drop-overlay")).toHaveTextContent("gpu-box");
+      fireEvent.drop(section, { dataTransfer: { types: ["Files"], files: [folder] } });
+
+      expect(await screen.findByTestId("attachment-card-folder")).toHaveTextContent("Font");
+      await waitFor(() => expect(screen.getByTestId("attachment-remote-ready")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      await waitFor(() => expect(feed.send).toHaveBeenCalledWith(
+        "",
+        [],
+        expect.objectContaining({
+          attachments: [
+            expect.objectContaining({
+              kind: "folder",
+              name: "Font",
+              hostPath: "/srv/.moshi/attachments/Font",
+              entryCount: 5,
+            }),
+          ],
+        }),
+      ));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

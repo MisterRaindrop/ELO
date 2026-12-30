@@ -8,6 +8,7 @@ import {
   type ActivityAiSummarySettings,
   type ActivityAiSummarySettingsSnapshot,
 } from "../../shared/activity";
+import { stripAttachmentContextBlock } from "../../shared/attachments";
 import { redactSecretLines } from "../../shared/bot-text-scan";
 import type { Language } from "../../shared/contracts";
 import {
@@ -166,7 +167,7 @@ const CONTROLS = /(?![\n\t])[\p{Cc}\p{Cf}]/gu;
 const QUOTED_CREDENTIAL_LABEL = /(["'`])([\w-]*(?:password|passwd|passphrase|token|secret|api[_-]?key|authorization|credential|cookie)[\w-]*|[^"'`\n]*(?:密码|密钥|令牌|口令))\1(?=\s*[:=：])/giu;
 
 function cleanSummaryText(text: string): string {
-  return text.replace(/\r\n?|[\u2028\u2029]/gu, "\n").replace(CONTROLS, "");
+  return stripAttachmentContextBlock(text).replace(/\r\n?|[\u2028\u2029]/gu, "\n").replace(CONTROLS, "");
 }
 
 function redactSummaryText(text: string, apiKey?: string): string {

@@ -89,6 +89,9 @@ import {
   type TmuxSessionInfo,
   structuredChatInvokeChannels,
 } from "../../shared/contracts";
+import { attachmentInvokeChannels } from "../../shared/attachments";
+import type { AttachmentStagingService } from "../attachments/AttachmentStagingService";
+import { registerAttachmentIpc } from "../attachments/register-attachment-ipc";
 import type { StructuredChatService } from "../structured-chat/structured-chat-service";
 import type { StructuredChatRuntimeSettings } from "../../shared/structured-chat";
 import { checkChatMessage } from "../structured-chat/connection";
@@ -220,6 +223,7 @@ export interface IpcDependencies {
   workbenchStore: HostWorkbenchStore;
   remoteFiles: RemoteFileService;
   fileTransfers: RemoteFileTransferService;
+  attachments?: AttachmentStagingService;
   gitRead: GitReadService;
   /** The Git sidebar's stage, commit, push, pull request and AI actions; without it none are handled. */
   gitActions?: GitActionsService;
@@ -425,6 +429,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     ...terminalSettingsInvokeChannels,
     // They start Agents on hosts and answer their permission requests.
     ...structuredChatInvokeChannels,
+    ...attachmentInvokeChannels,
     // They change repositories, push and run Agents on hosts.
     ...gitActionInvokeChannels,
     // PR review attribution, AI review guides and background PR watch dispatch.
@@ -1957,6 +1962,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     }
   }
 
+  if (dependencies.attachments) {
+    registerAttachmentIpc((channel, listener) => {
+      handle(channel, listener, dependencies.trustedMainWindowSender);
+    }, dependencies.attachments);
+  }
   const chats = dependencies.structuredChats;
   if (chats) {
     handle(ipcChannels.structuredChatList, () => chats.list());

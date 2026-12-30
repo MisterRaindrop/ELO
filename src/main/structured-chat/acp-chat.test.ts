@@ -28,6 +28,7 @@ rl.on("line", (line) => {
   } else if (msg.method === "session/new") {
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-ses-1" } });
   } else if (msg.method === "session/prompt") {
+    if (process.env.ACP_PROMPT_FILE) fs.writeFileSync(process.env.ACP_PROMPT_FILE, JSON.stringify(msg.params.prompt));
     if (process.env.SPAWN_CHILD_PID_FILE) {
       const sleeper = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
       fs.writeFileSync(process.env.SPAWN_CHILD_PID_FILE, String(sleeper.pid));
@@ -94,6 +95,28 @@ function pidAlive(pid: number): boolean {
 }
 
 describe("AcpChat", () => {
+  it("sends both a host path and a vision block to session/prompt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-files-"));
+    const executable = join(dir, "agent.cjs");
+    const out = join(dir, "prompt.json");
+    await writeFile(executable, `#!/usr/bin/env node\n${FAKE_ACP_SCRIPT}`, { mode: 0o755 });
+    const { sink, prompts } = makeSink();
+    const chat = new AcpChat("gemini", {
+      host: localHost, local: true, cwd: dir, executable, env: { ...process.env, ACP_PROMPT_FILE: out }, process: {},
+    }, sink);
+    try {
+      const text = "<elo_attachments>\n- a.png (image): /host/a.png\n</elo_attachments>";
+      await chat.send(text, [{ name: "a.png", mimeType: "image/png", data: "AA==" }]);
+      await vi.waitFor(() => expect(prompts.current).toBeDefined());
+      expect(JSON.parse(await readFile(out, "utf8"))).toEqual([
+        { type: "text", text }, { type: "image", mimeType: "image/png", data: "AA==" },
+      ]);
+    } finally {
+      chat.close(0);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reports starting activity and terminates cleanly when closed early", async () => {
     const { activities, sessions, sink } = makeSink();
     const chat = new AcpChat("gemini", {

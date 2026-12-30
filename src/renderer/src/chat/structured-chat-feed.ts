@@ -19,6 +19,7 @@ import type {
   StructuredChatSnapshotResult,
   StructuredChatSummary,
 } from "../../../shared/structured-chat";
+import type { ChatAttachmentPayload } from "../../../shared/attachments";
 import type { ChatEvent, ChatFeed, ChatImage, ChatPrompt, ChatSnapshot, ChatStatus } from "./chat-feed";
 import { structuredDraftKey } from "./chat-draft";
 import { applyRows } from "./chat-rows";
@@ -147,13 +148,22 @@ export class StructuredChatFeed implements ChatFeed {
   async send(
     text: string,
     images?: readonly ChatImage[],
-    options?: { mode?: "queue" | "steer"; target?: ChatTargetSelection; clientMessageId?: string },
+    options?: {
+      mode?: "queue" | "steer";
+      target?: ChatTargetSelection;
+      clientMessageId?: string;
+      attachments?: readonly ChatAttachmentPayload[];
+    },
   ): Promise<void> {
     try {
+      const fittedImages = images?.length
+        ? await Promise.all(images.map((image) => fitStructuredChatImage(image)))
+        : undefined;
       await this.bridge.invoke(ipcChannels.structuredChatSend, {
         chatId: this.chatId,
         text,
-        ...(images?.length ? { images } : {}),
+        ...(fittedImages?.length ? { images: fittedImages } : {}),
+        ...(options?.attachments?.length ? { attachments: [...options.attachments] } : {}),
         ...(options?.mode ? { mode: options.mode } : {}),
         ...(options?.target ? { target: options.target } : {}),
         ...(options?.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),

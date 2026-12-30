@@ -87,6 +87,15 @@ describe("a chat's rows", () => {
 });
 
 describe("a chat's rows within their bounds", () => {
+  it("includes thumbnail data in the timeline memory limit even for empty user text", () => {
+    const timeline = new ChatTimeline();
+    const file = { id: "i", name: "i.jpg", kind: "image", category: "image", sizeBytes: 1,
+      thumbnailDataUrl: "data:image/jpeg;base64," + "x".repeat(90_000) } as const;
+    for (let i = 0; i < 10; i++) timeline.upsert({ id: String(i), kind: "user", text: "", attachments: Array(30).fill(file) });
+    expect(timeline.has("0")).toBe(false);
+    expect(timeline.has("9")).toBe(true);
+  });
+
   it("keeps only the newest rows of an earlier page that would go past the limit, and reads no further", () => {
     const timeline = new ChatTimeline();
     const live = Array.from({ length: MAX_ROWS_WITH_HISTORY - 2 }, (_, at) => ({ id: `h${at}`, kind: "user" as const, text: "x" }));

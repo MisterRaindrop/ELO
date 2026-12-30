@@ -10,6 +10,7 @@
 // directory folders, and the per-repository settings are Moshi's own, never read from orca.yaml.
 
 import { MOSHI_HOME_RELATIVE } from "./moshi-paths";
+import { stripAttachmentContextBlock } from "./attachments";
 
 /** The window's only: they run git on hosts (never in the phone's registry). */
 export const worktreeChannels = {
@@ -278,7 +279,7 @@ const STAGED_IMAGE_PATH_PATTERN = /(?:['"]?(?:\/[^\s'"]*moshi-hub-images[^\s'"]*
 
 /** Builds a concise one-time summary from the initial chat prompt (local rule-based, zero network). */
 export function summarizeInitialPrompt(prompt?: string, fallback?: string): string | undefined {
-  const clean = (raw?: string): string => (raw ?? "")
+  const clean = (raw?: string): string => stripAttachmentContextBlock(raw ?? "")
     .replace(STAGED_IMAGE_PATH_PATTERN, " ")
     .replace(/\r\n?/gu, "\n")
     .replace(/\s+/gu, " ")

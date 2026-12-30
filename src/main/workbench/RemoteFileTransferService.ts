@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { link, lstat, mkdir, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix } from "node:path";
 
 import type {
@@ -7,12 +8,16 @@ import type {
   PreparedRemoteFileDrag,
   RemoteFileTransferResult,
 } from "../../shared/contracts";
+import { REMOTE_ATTACHMENT_DIR_RELATIVE } from "../../shared/attachments";
 import type { RemoteCommandRunner, RemoteFileTransport } from "../remote";
 import type { RemoteProcessSpawner } from "../providers/ccmux/ssh-runner";
 import { streamFolder } from "./remote-folder-stream";
+import {
+  REMOTE_FILE_TRANSFER_LIMIT_BYTES, REMOTE_FOLDER_ENTRY_LIMIT, checkUploadEntry, scanUploadFolder,
+  streamFolderUpload, type FolderPlan, type FolderStats, type UploadProgress,
+} from "./remote-folder-upload-stream";
 
-export const REMOTE_FILE_TRANSFER_LIMIT_BYTES = 4 * 1024 * 1024 * 1024;
-export const REMOTE_FOLDER_ENTRY_LIMIT = 100_000;
+export { REMOTE_FILE_TRANSFER_LIMIT_BYTES, REMOTE_FOLDER_ENTRY_LIMIT };
 export const PREPARED_DRAG_TTL_MS = 10 * 60 * 1_000;
 const REMOTE_FOLDER_DIRECTORY_ENTRY_LIMIT = 5_000;
 
@@ -65,6 +70,37 @@ for entry in ./* ./.[!.]* ./..?*; do
 done
 `;
 
+// Resolve HOME on the host, and never create, chmod or prune through a symlink.
+const ATTACHMENT_ROOT = String.raw`
+set -eu
+unset CDPATH
+umask 077
+case "$HOME" in /*) ;; *) exit 1 ;; esac
+cd -P "$HOME"
+for part in .moshi attachments; do
+  [ ! -L "$part" ] || exit 1
+  mkdir -p "$part"
+  cd -P "$part"
+done
+chmod 700 .
+`;
+
+const NEW_ATTACHMENT_BATCH = ATTACHMENT_ROOT + String.raw`
+mkdir -m 700 "$1"
+cd -P "$1"
+pwd -P
+`;
+
+const PRUNE_ATTACHMENT_BATCHES = ATTACHMENT_ROOT + String.raw`
+cutoff=$(( $(date +%s) - 604800 ))
+for batch in elo-????????-????-4???-????-????????????; do
+  [ -d "$batch" ] && [ ! -L "$batch" ] || continue
+  printf '%s' "$batch" | grep -Eq '^elo-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || continue
+  modified=$(stat -c '%Y' -- "$batch" 2>/dev/null || stat -f '%m' "$batch" 2>/dev/null) || continue
+  if [ "$modified" -lt "$cutoff" ]; then rm -rf -- "./$batch"; fi
+done
+`;
+
 const PREPARE_REMOTE_UPLOAD_SCRIPT = String.raw`
 directory=$1
 target=$2
@@ -96,6 +132,9 @@ elif [ -e "$temporary" ] || [ -L "$temporary" ]; then
   printf 'ERROR\tTEMP_EXISTS\n'
 elif mkdir -- "$temporary"; then
   printf 'OK\n'
+  # Workbench destinations can have aliases such as /tmp on macOS. The stream
+  # opens the physical path component-by-component with O_NOFOLLOW.
+  (cd -P "$temporary" && pwd -P) || :
 else
   printf 'ERROR\tTEMP_CREATE\n'
 fi
@@ -109,7 +148,7 @@ if mkdir -p -- "$directory"; then printf 'OK\n'; else printf 'ERROR\tCREATE\n'; 
 const FINISH_REMOTE_UPLOAD_SCRIPT = String.raw`
 temporary=$1
 target=$2
-if [ ! -f "$temporary" ]; then
+if [ -L "$temporary" ] || [ ! -f "$temporary" ]; then
   printf 'ERROR\tMISSING_TEMP\n'
 elif [ -e "$target" ] || [ -L "$target" ]; then
   printf 'ERROR\tEXISTS\n'
@@ -124,7 +163,7 @@ fi
 const FINISH_REMOTE_FOLDER_UPLOAD_SCRIPT = String.raw`
 temporary=$1
 target=$2
-if [ ! -d "$temporary" ]; then
+if [ -L "$temporary" ] || [ ! -d "$temporary" ]; then
   printf 'ERROR\tMISSING_TEMP\n'
 elif [ -e "$target" ] || [ -L "$target" ]; then
   printf 'ERROR\tEXISTS\n'
@@ -175,13 +214,6 @@ interface PreparedDragFile extends PreparedRemoteFileDrag {
   localPath: string;
 }
 
-interface LocalTreeEntry {
-  localPath: string;
-  relativePath: string;
-  kind: "file" | "directory";
-  size: number;
-}
-
 interface RemoteTreeEntry {
   name: string;
   kind: "file" | "directory" | "link" | "other";
@@ -220,6 +252,7 @@ export class RemoteFileTransferService {
   private readonly preparedDragFiles = new Map<string, PreparedDragFile>();
   private readonly preparedDragTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private cacheReady?: Promise<void>;
+  private readonly lastPrune = new Map<string, number>();
 
   constructor(
     private readonly runner: RemoteCommandRunner & Partial<RemoteProcessSpawner>,
@@ -244,6 +277,42 @@ export class RemoteFileTransferService {
     }
     if (local.isDirectory()) return this.uploadFolder(host, safeLocalPath, safeRemoteDirectory, signal);
     throw new Error("Only regular local files and folders can be uploaded");
+  }
+
+  async uploadAttachment(
+    host: HostRecord, localPath: string, options: { signal?: AbortSignal; onProgress?: UploadProgress } = {},
+  ): Promise<RemoteFileTransferResult & Partial<FolderStats>> {
+    const { signal, onProgress } = options;
+    signal?.throwIfAborted();
+    const source = requiredLocalAbsolutePath(localPath, "attachment path").replace(/\/+$/u, "");
+    requiredLeafName(basename(source));
+    const local = await lstat(source);
+    if (!local.isFile() && !local.isDirectory()) throw new Error("只能上传普通文件或文件夹");
+    if (local.isFile()) assertTransferSize(local.size);
+    const plan = local.isDirectory() ? await scanUploadFolder(source, "attachment", signal) : undefined;
+    signal?.throwIfAborted();
+    const batch = `elo-${randomUUID()}`;
+    const result = await this.runner.run(host, ["sh", "-c", NEW_ATTACHMENT_BATCH, "moshi-attachment-batch", batch],
+      { timeoutMs: 20_000, signal });
+    signal?.throwIfAborted();
+    const directory = requiredRemoteAbsolutePath(result.stdout.replace(/\r?\n$/u, ""), "attachment directory");
+    if (result.exitCode !== 0 || !directory.endsWith(`/${REMOTE_ATTACHMENT_DIR_RELATIVE}/${batch}`)) {
+      throw new Error("无法创建远端附件目录");
+    }
+    if (Date.now() - (this.lastPrune.get(host.id) ?? 0) > 24 * 60 * 60 * 1000) {
+      this.lastPrune.set(host.id, Date.now());
+      void this.runner.run(host, ["sh", "-c", PRUNE_ATTACHMENT_BATCHES, "moshi-attachment-prune"],
+        { timeoutMs: 30_000 }).catch(() => undefined);
+    }
+    if (plan) {
+      const uploaded = await this.uploadFolder(host, source, directory, signal, plan, onProgress);
+      return { ...uploaded, ...plan.stats };
+    }
+    onProgress?.(0, local.size, 0, 1);
+    const uploaded = await this.uploadFile(host, source, directory, local.size, signal,
+      (sent, total) => onProgress?.(sent, total, 0, 1), local);
+    onProgress?.(local.size, local.size, 1, 1);
+    return uploaded;
   }
 
   async download(
@@ -335,6 +404,8 @@ export class RemoteFileTransferService {
     remoteDirectory: string,
     size: number,
     signal?: AbortSignal,
+    onProgress?: (sent: number, total: number) => void,
+    original?: Stats,
   ): Promise<RemoteFileTransferResult> {
     assertTransferSize(size);
     const name = requiredLeafName(basename(localPath));
@@ -343,7 +414,14 @@ export class RemoteFileTransferService {
     await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, false, signal);
     try {
       signal?.throwIfAborted();
-      await this.transport.uploadFile(host, localPath, temporaryPath, { signal });
+      const entry = original && {
+        localPath, relativePath: name, kind: "file" as const, size, ino: original.ino, dev: original.dev, mtimeMs: original.mtimeMs,
+      };
+      if (entry) await checkUploadEntry(entry);
+      signal?.throwIfAborted();
+      await this.transport.uploadFile(host, localPath, temporaryPath, { signal, ...(onProgress ? { onProgress } : {}) });
+      signal?.throwIfAborted();
+      if (entry) await checkUploadEntry(entry);
       signal?.throwIfAborted();
       const finished = await this.runner.run(
         host,
@@ -358,43 +436,59 @@ export class RemoteFileTransferService {
     return { remotePath, name, size, kind: "file" };
   }
 
+  private async uploadFolderEntries(
+    host: HostRecord, temporary: string, plan: FolderPlan, signal?: AbortSignal, onProgress?: UploadProgress,
+  ): Promise<void> {
+    const { entries, stats } = plan;
+    let sent = 0;
+    let processed = 0;
+    const report = (bytes = 0) => onProgress?.(sent + bytes, stats.sizeBytes, processed, entries.length);
+    report();
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      await checkUploadEntry(entry);
+      signal?.throwIfAborted();
+      const target = posix.join(temporary, entry.relativePath);
+      if (entry.kind === "directory") {
+        const created = await this.runner.run(
+          host, ["sh", "-c", CREATE_REMOTE_FOLDER_SCRIPT, "moshi-hub-upload-mkdir", target],
+          { timeoutMs: 20_000, signal },
+        );
+        assertUploadResponse(created.stdout);
+      } else {
+        await this.transport.uploadFile(host, entry.localPath, target, { signal, ...(onProgress ? { onProgress: report } : {}) });
+        signal?.throwIfAborted();
+        await checkUploadEntry(entry);
+        sent += entry.size;
+      }
+      processed++;
+      report();
+    }
+  }
+
   private async uploadFolder(
     host: HostRecord,
     localPath: string,
     remoteDirectory: string,
     signal?: AbortSignal,
+    attachmentPlan?: FolderPlan,
+    onProgress?: UploadProgress,
   ): Promise<RemoteFileTransferResult> {
     signal?.throwIfAborted();
     const name = requiredLeafName(basename(localPath));
-    const entries = await readLocalTree(localPath, signal);
-    const size = entries.reduce((total, entry) => total + entry.size, 0);
-    if (!Number.isSafeInteger(size)) throw new Error("Folder transfer size is too large");
+    const plan = attachmentPlan ?? await scanUploadFolder(localPath, "workbench", signal);
+    const size = plan.stats.sizeBytes;
     const remotePath = posix.join(remoteDirectory, name);
     const temporaryPath = posix.join(remoteDirectory, `.moshi-hub-upload-${randomUUID()}.part`);
-    await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, true, signal);
+    const physicalPath = await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, true, signal);
     try {
-      for (const entry of entries) {
-        signal?.throwIfAborted();
-        const target = posix.join(temporaryPath, entry.relativePath);
-        if (entry.kind === "directory") {
-          const current = await lstat(entry.localPath);
-          if (current.isSymbolicLink() || !current.isDirectory()) {
-            throw new Error(`Local folder changed while it was being uploaded: ${entry.relativePath}`);
-          }
-          const created = await this.runner.run(
-            host,
-            ["sh", "-c", CREATE_REMOTE_FOLDER_SCRIPT, "moshi-hub-upload-mkdir", target],
-            { timeoutMs: 20_000, signal },
-          );
-          assertUploadResponse(created.stdout);
-        } else {
-          const current = await lstat(entry.localPath);
-          if (current.isSymbolicLink() || !current.isFile() || current.size !== entry.size) {
-            throw new Error(`Local file changed while it was being uploaded: ${entry.relativePath}`);
-          }
-          await this.transport.uploadFile(host, entry.localPath, target, { signal });
-        }
-      }
+      // Attachments always use the verified batch directory. Existing workbench uploads
+      // retain their strict manifest (including hidden files) and fallback for deeper trees.
+      const destination = attachmentPlan ? temporaryPath : physicalPath;
+      const streamed = destination && plan.streamable && this.runner.spawnStream && await streamFolderUpload(
+        this.runner.spawnStream.bind(this.runner), host, destination, plan, signal, onProgress,
+      );
+      if (!streamed) await this.uploadFolderEntries(host, temporaryPath, plan, signal, onProgress);
       signal?.throwIfAborted();
       const finished = await this.runner.run(
         host,
@@ -423,7 +517,7 @@ export class RemoteFileTransferService {
     temporary: string,
     folder: boolean,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     signal?.throwIfAborted();
     const prepared = await this.runner.run(
       host,
@@ -440,7 +534,9 @@ export class RemoteFileTransferService {
       // check before reacting to cancellation so cleanup can safely remove it.
       { timeoutMs: 20_000, signal: folder ? undefined : signal },
     );
-    assertUploadResponse(prepared.stdout);
+    const [status, physical] = prepared.stdout.split("\n");
+    assertUploadResponse(status);
+    return physical?.startsWith("/") && posix.basename(physical) === posix.basename(temporary) ? physical : undefined;
   }
 
   private async downloadFile(
@@ -637,35 +733,6 @@ export function parseRemoteTransferDirectory(source: string): RemoteTreeEntry[] 
     entries.push({ name, kind, size });
   }
   return entries;
-}
-
-async function readLocalTree(root: string, signal?: AbortSignal): Promise<LocalTreeEntry[]> {
-  const result: LocalTreeEntry[] = [];
-  const visit = async (directory: string, relativeDirectory: string): Promise<void> => {
-    const names = (await readdir(directory)).sort((left, right) => left.localeCompare(right));
-    for (const name of names) {
-      signal?.throwIfAborted();
-      requiredLeafName(name);
-      const localPath = join(directory, name);
-      const relativePath = relativeDirectory ? posix.join(relativeDirectory, name) : name;
-      const metadata = await lstat(localPath);
-      if (metadata.isSymbolicLink()) throw new Error(`Folder contains a symbolic link: ${relativePath}`);
-      if (metadata.isDirectory()) {
-        result.push({ localPath, relativePath, kind: "directory", size: 0 });
-        await visit(localPath, relativePath);
-      } else if (metadata.isFile()) {
-        assertTransferSize(metadata.size);
-        result.push({ localPath, relativePath, kind: "file", size: metadata.size });
-      } else {
-        throw new Error(`Folder contains an unsupported entry: ${relativePath}`);
-      }
-      if (result.length > REMOTE_FOLDER_ENTRY_LIMIT) {
-        throw new Error(`Folder exceeds the ${REMOTE_FOLDER_ENTRY_LIMIT} entry transfer limit`);
-      }
-    }
-  };
-  await visit(root, "");
-  return result;
 }
 
 function assertUploadResponse(source: string): void {

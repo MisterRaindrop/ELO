@@ -11,6 +11,8 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
   sessionId: string;
   parked?: boolean;
   hostId: string;
+  hostName?: string;
+  isRemoteHost?: boolean;
   connectionId: string | null;
   subscriptionGeneration?: number;
   recoveryActive: boolean;
@@ -27,7 +29,7 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
 // Visual inputs are per pane. Event handlers read the current workspace actions even
 // when a background terminal has kept the same screen through several tab switches.
 export const SessionTerminalView = memo(function SessionTerminalView({
-  sessionId, hostId, connectionId, subscriptionGeneration, recoveryActive, fileLinkCwd, canSplit,
+  sessionId, hostId, hostName, isRemoteHost, connectionId, subscriptionGeneration, recoveryActive, fileLinkCwd, canSplit,
   reconnectPaused, retryRequest, hasHistory, active, takeFocus, actions, colorScheme, displaySettings, language,
   subscribeData, subscribeExit, terminalSkinAppearance, parked,
 }: SessionTerminalViewProps) {
@@ -172,6 +174,8 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       onSplitRight={canSplit ? () => void actions.current.splitTerminalPane("vertical", sessionId) : undefined}
       onSplitDown={canSplit ? () => void actions.current.splitTerminalPane("horizontal", sessionId) : undefined}
       pasteImageHostId={hostId}
+      isRemoteHost={isRemoteHost}
+      hostName={hostName}
       onBeforePasteImage={() => actions.current.takeoverGuard.allowInput(sessionId, "\x16")}
       reconnectPaused={reconnectPaused}
       historySource={hasHistory ? { hostId, sessionId } : undefined}

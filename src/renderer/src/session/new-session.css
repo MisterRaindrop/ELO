@@ -1546,10 +1546,15 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 /* ==================== Rev 5 Image-2 Environment Popover & Flyout Submenus ==================== */
 
-.fast-composer-popover--env {
+.fast-composer-popover--env,
+.fast-composer-popover--context {
   min-width: 248px;
   padding: 6px;
   overflow: visible;
+}
+
+.fast-composer-popover--context {
+  width: 268px;
 }
 
 .env-menu {
