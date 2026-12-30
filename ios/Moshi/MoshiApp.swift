@@ -45,7 +45,10 @@ struct MoshiApp: App {
                     await store.restorePreview(from: preview)
                 }
             } catch { store.connectionRestorationFailed(error) }
-            if !testing { WarmSessionPool.shared.observeRecentSessions(in: store) }
+            if !testing {
+                SimulatorPlayback.makePeer = { WebRTCSimulatorPeer() }
+                WarmSessionPool.shared.observeRecentSessions(in: store)
+            }
             EloL10n.setOverride(store.appearancePreferences.resolvedAppLanguage)
         }
         // A background notification can arrive without creating an AppRoot.

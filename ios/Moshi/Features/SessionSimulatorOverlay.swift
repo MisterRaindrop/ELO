@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import WebKit
@@ -89,7 +90,10 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     var bridgeFailure: String? { url == nil ? bridge.error : nil }
     var bridgeWarning: String? { url != nil ? bridge.error : nil }
     var isActive: Bool { layout != .off }
-    var isLive: Bool { url != nil && !screen.isEmpty }
+    private(set) var nativePlayer: NativeSimulatorPlayer?
+    private var sessionInput = SimulatorSessionInput(desktop: true, legacy: true)
+    var hasSurface: Bool { nativePlayer != nil || url != nil }
+    var isLive: Bool { (nativePlayer?.hasFrame ?? (url != nil)) && !screen.isEmpty }
     var stashedSide: EdgeSide? { if case .stashed(let side) = layout { side } else { nil } }
 
     typealias SimulatorRequest = @MainActor (MacClient, MobileFeature, JSONValue) async throws -> JSONValue
@@ -193,8 +197,22 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                     return
                 }
                 stream = (id, client)
-                try await attemptBridge.startSimulator(client: client, id: id, opened: result,
-                                                       supportsDirect: store.capabilities.contains("mobile:simulator-direct"))
+                let direct = store.capabilities.contains("mobile:simulator-direct")
+                sessionInput = SimulatorSessionInput(desktop: isMacWindow, legacy: !store.capabilities.contains("mobile:simulator-rtc"))
+                if direct, let peer = SimulatorPlayback.peer(client: client, capabilities: store.capabilities) {
+                    let player = NativeSimulatorPlayer(client: client, simulatorID: id, isDesktopMode: isMacWindow,
+                                                       peer: peer, sessionInput: sessionInput, usesOverlayViewport: true)
+                    player.onFatalError = { [weak self] message in
+                        guard self?.generation == attempt else { return }
+                        self?.fail(message)
+                    }
+                    nativePlayer = player
+                    player.setInlineVisible(true)
+                    player.start()
+                } else {
+                    try await attemptBridge.startSimulator(client: client, id: id, opened: result,
+                                                           supportsDirect: direct, input: sessionInput)
+                }
                 guard generation == attempt, store.macClient === client else {
                     attemptBridge.stop()
                     return
@@ -207,7 +225,9 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                             guard let self, self.generation == attempt else { return }
                             _ = try await call(client, .simulatorKeepalive, ["simulatorID": .string(id)])
                         } catch {
-                            if !Task.isCancelled, self?.generation == attempt { self?.fail(error.localizedDescription) }
+                            guard !Task.isCancelled, let self, self.generation == attempt else { return }
+                            if SimulatorPlayback.canContinue(after: error, player: self.nativePlayer) { continue }
+                            self.fail(error.localizedDescription)
                             return
                         }
                     }
@@ -290,6 +310,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         resetDesktopViewport()
         for task in snapshotTasks.values { task.cancel() }
         snapshotTasks.removeAll()
+        nativePlayer?.stop()
+        nativePlayer = nil
         bridge.stop()
         screen = .zero
         webView = nil
@@ -319,13 +341,17 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
 
     func sendDesktopInput(_ event: [String: JSONValue]) {
         guard isMacWindow, let stream else { return }
+        if let nativePlayer {
+            nativePlayer.sendInput(event)
+            return
+        }
         let type = event["type"]?.string
         // Preserve gesture order across RPCs. A newer pointer position supersedes
         // only an unsent position of the same kind, never a press or release.
         if (type == "hover" || type == "move"), pendingDesktopInput.last?["type"]?.string == type {
             pendingDesktopInput[pendingDesktopInput.count - 1] = event
         } else {
-            guard pendingDesktopInput.count < (type == "end" ? 64 : 63) else {
+            guard pendingDesktopInput.count < (type == "end" || type == "cancel" ? 64 : 63) else {
                 desktopInputError = "操作积压，请稍后重试。"
                 return
             }
@@ -335,14 +361,18 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         desktopInputTask = Task { [weak self, call] in
             defer { if !Task.isCancelled { self?.desktopInputTask = nil } }
             while !Task.isCancelled, let self, !pendingDesktopInput.isEmpty {
-                var input = pendingDesktopInput.removeFirst()
+                let event = pendingDesktopInput.removeFirst()
+                guard let packet = sessionInput.sequencer.make(event),
+                      case .object(var input) = sessionInput.payload(packet) else { continue }
                 input["simulatorID"] = .string(stream.id)
                 input["requestId"] = .string(UUID().uuidString)
                 do {
                     _ = try await call(stream.client, .simulatorInput, .object(input))
                     if !Task.isCancelled { desktopInputError = nil }
                 } catch {
-                    if !Task.isCancelled { desktopInputError = "Mac 窗口操作未送达，请重试。" }
+                    guard !Task.isCancelled else { return }
+                    if SimulatorRTCError.isTerminal(error) { fail("画面已关闭，请重新打开预览。"); return }
+                    desktopInputError = "Mac 窗口操作未送达，请重试。"
                 }
             }
         }
@@ -387,7 +417,17 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                 if selection?.id == annotation.id { selection = queuedAnnotations[index] }
             }
         }
-        if let webView, !screen.isEmpty {
+        if let nativePlayer, let image = nativePlayer.captureCurrentFrameImage() {
+            snapshotOrder.append(annotation.id)
+            pruneSnapshotCache()
+            snapshotTasks[annotation.id] = Task { [weak self] in
+                defer { self?.snapshotTasks[annotation.id] = nil }
+                guard let data = await Self.annotatedJPEG(image, at: annotation), !Task.isCancelled,
+                      let self, self.snapshotOrder.contains(annotation.id) else { return nil }
+                self.snapshotData[annotation.id] = data
+                return data
+            }
+        } else if let webView, !screen.isEmpty {
             let bounds = webView.bounds
             let rect = CGRect(x: screen.minX * bounds.width, y: screen.minY * bounds.height,
                               width: screen.width * bounds.width, height: screen.height * bounds.height)
@@ -743,9 +783,9 @@ struct SessionSimulatorOverlay: View {
                 if simulator.layout == .expanded {
                     expandedChrome
                 }
-                if let url = simulator.url {
-                    stream(url, in: frame)
-                        .id(url)
+                if simulator.hasSurface {
+                    stream(in: frame)
+                        .id(simulator.url)
                         .position(x: frame.midX, y: frame.midY)
                         .opacity(simulator.stashedSide == nil ? 1 : 0.001)
                         .accessibilityHidden(!simulator.layout.isInteractive || simulator.pickMode)
@@ -756,7 +796,7 @@ struct SessionSimulatorOverlay: View {
                 case .pip: pipChrome(in: size, frame: frame)
                 case .stashed(let side): edgeTab(side, in: size)
                 case .split:
-                    if simulator.url == nil {
+                    if !simulator.hasSurface {
                         Button { simulator.setLayout(.expanded) } label: {
                             if simulator.connection == .loading { ProgressView().tint(.white) }
                             else { Label("查看实时画面", systemImage: "macwindow.on.rectangle") }
@@ -833,7 +873,7 @@ struct SessionSimulatorOverlay: View {
         return CGRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
     }
 
-    private func stream(_ url: URL, in frame: CGRect) -> some View {
+    private func stream(in frame: CGRect) -> some View {
         let interactive = simulator.layout.isInteractive
         let desktop = interactive && simulator.isMacWindow
         let trackpad = desktop && !simulator.pickMode && simulator.pointerMode == .trackpad
@@ -849,15 +889,30 @@ struct SessionSimulatorOverlay: View {
                                          zoom: desktop ? simulator.zoomScale : 1, pan: desktop ? simulator.panOffset : .zero,
                                          pinch: desktop ? pinch : nil, drag: canPan && pinch == nil ? pan : .zero)
         return ZStack {
-            LocalPreviewWebView(url: url, cookie: simulator.cookie, onWebView: { view in
-                if simulator.url == url { simulator.setSnapshotView(view) }
-            }, onSimulatorScreen: { result in
-                guard simulator.url == url else { return }
-                switch result {
-                case .success(let info): simulator.setScreen(info.rect, aspect: info.aspect)
-                case .failure(let error): simulator.fail(error.localizedDescription)
+            Group {
+                if let player = simulator.nativePlayer {
+                    NativeSimulatorPlayerView(player: player)
+                        .id(ObjectIdentifier(player))
+                        .onChange(of: [webSize.width, webSize.height, player.videoAspect], initial: true) { _, values in
+                            guard simulator.nativePlayer === player else { return }
+                            let bounds = CGRect(origin: .zero, size: webSize)
+                            let rect = AVMakeRect(aspectRatio: CGSize(width: values[2], height: 1), insideRect: bounds)
+                            simulator.setScreen(CGRect(x: rect.minX / webSize.width, y: rect.minY / webSize.height,
+                                                       width: rect.width / webSize.width, height: rect.height / webSize.height),
+                                                aspect: player.videoAspect)
+                        }
+                } else if let url = simulator.url {
+                    LocalPreviewWebView(url: url, cookie: simulator.cookie, onWebView: { view in
+                        if simulator.url == url { simulator.setSnapshotView(view) }
+                    }, onSimulatorScreen: { result in
+                        guard simulator.url == url else { return }
+                        switch result {
+                        case .success(let info): simulator.setScreen(info.rect, aspect: info.aspect)
+                        case .failure(let error): simulator.fail(error.localizedDescription)
+                        }
+                    })
                 }
-            })
+            }
                 .frame(width: webSize.width, height: webSize.height)
                 .scaleEffect(webScale * viewport.scale)
                 .offset(viewport.offset)
@@ -892,7 +947,7 @@ struct SessionSimulatorOverlay: View {
                 simulator.queueSelection(at: point, deviceName: device.name)
             } else {
                 simulator.cursorPosition = point
-                // At 1x WebKit handles direct touches. Once zoomed the same drag
+                // At 1x the player handles direct touches. Once zoomed the same drag
                 // pans locally, so forward only confirmed taps to the Mac.
                 if canPan { sendPointer("tap") }
             }
@@ -949,7 +1004,7 @@ struct SessionSimulatorOverlay: View {
     private func pipChrome(in size: CGSize, frame: CGRect) -> some View {
         let radius: CGFloat = simulator.isMacWindow ? 16 : 22
         return RoundedRectangle(cornerRadius: radius)
-            .fill(simulator.url == nil ? Color(hex: 0x141519) : .clear)
+            .fill(!simulator.hasSurface ? Color(hex: 0x141519) : .clear)
             .frame(width: frame.width, height: frame.height)
             .overlay(alignment: .topLeading) {
                 Circle().fill(simulator.indicator).frame(width: 7, height: 7)
@@ -1016,7 +1071,7 @@ struct SessionSimulatorOverlay: View {
                         .font(.caption2.weight(.medium)).lineLimit(1)
                 }.foregroundStyle(.white.opacity(0.65)).frame(height: 27)
             }
-            if simulator.url == nil {
+            if !simulator.hasSurface {
                 Spacer(minLength: 0)
                 connectionState
                 Spacer(minLength: 0)
@@ -1129,7 +1184,7 @@ struct SessionSimulatorOverlay: View {
             if simulator.isMacWindow && simulator.isLive {
                 permissionsBanner
                 desktopKeyBar
-                if let error = simulator.desktopInputError {
+                if let error = simulator.nativePlayer?.inputError ?? simulator.desktopInputError {
                     Text(error).font(.caption).foregroundStyle(Color(hex: 0xff6961))
                 }
             }

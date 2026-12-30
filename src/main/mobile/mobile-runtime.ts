@@ -9,6 +9,7 @@ import { chmod, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, createPublicKey, randomUUID, X509Certificate } from "node:crypto";
 import { MobileServer, type MobileServerOptions } from "./mobile-server";
+import { relayTurnProvider } from "./mobile-simulator-turn";
 import type { MobilePersistedSettings, MobileRelaySettings, MobileSettingsStatus, RelayConnectionTest } from "../../shared/mobile-settings";
 import { copyMobilePermissions, devicePath, readMobileDevices, writeMobileFile, type MobilePermissions } from "./mobile-persistence";
 import { loadRelayIdentity, memoryMobileSecrets, relaySecretRef, type MobileSecretStore, type RelayIdentity } from "./relay/identity";
@@ -197,17 +198,20 @@ export class MobileRuntime {
     }
     if (generation !== this.generation) throw new Error(this.t("Phone connection startup was cancelled.", "手机连接已取消开启"));
     let transport: RelayTransport | undefined;
+    const relayConnection = identity && relay && this.relaySecret
+      ? { ...relay, serverId: relay.serverId ?? identity.serverId, serverSecret: this.relaySecret } : undefined;
     const server = new MobileServer({ ...this.options, ...https, ...lan, lanAddress: lan?.lanAddress, lanPort: 0,
       dataDirectory: directory, name: hostname(), version: app.getVersion(),
       relayFingerprint: identity?.macFingerprint,
+      simulatorTurn: relayConnection && relayTurnProvider(relayConnection),
       onRelayAllowlistChanged: (_snapshot, required) => transport?.syncAllowlist(required) ?? Promise.resolve(),
       onRelayDisconnectDevice: (reason, deviceId) => {
         if (deviceId) transport?.disconnectDevice(deviceId);
         else transport?.disconnectAll(reason === "revoked");
       },
     });
-    if (identity && relay && this.relaySecret) {
-      transport = new RelayTransport({ ...relay, serverId: relay.serverId ?? identity.serverId, serverSecret: this.relaySecret },
+    if (identity && relayConnection) {
+      transport = new RelayTransport(relayConnection,
         identity.privateKey, () => server.relayAllowlist(), (session, metadata) => server.attachRelaySession(session, metadata));
     }
     try {

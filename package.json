@@ -179,6 +179,7 @@
     "generateUpdatesFilesForAllChannels": true,
     "mac": {
       "extendInfo": {
+        "NSLocalNetworkUsageDescription": "ELO connects to your paired device on the local network to stream and control the window you select.",
         "NSMicrophoneUsageDescription": "ELO uses the microphone when you start a voice discussion."
       },
       "category": "public.app-category.developer-tools",

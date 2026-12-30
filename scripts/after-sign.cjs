@@ -1,12 +1,12 @@
 const { execFileSync, spawnSync } = require("node:child_process");
 const { existsSync, readdirSync, readFileSync, statSync } = require("node:fs");
-const { basename, join } = require("node:path");
+const { basename, join, resolve, sep } = require("node:path");
 const { createRequire } = require("node:module");
 
 const MACHO_MAGICS = new Set([
   0xfeedface, 0xcefaedfe,
   0xfeedfacf, 0xcffaedfe,
-  0xcafebabe, 0xbebafeca,
+  0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca,
 ]);
 
 function isMachOBinary(filePath) {
@@ -26,11 +26,8 @@ function collectFrameworks(rootDir, results = []) {
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     const fullPath = join(rootDir, entry.name);
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    if (entry.name.endsWith(".framework")) {
-      results.push(fullPath);
-    } else {
-      collectFrameworks(fullPath, results);
-    }
+    collectFrameworks(fullPath, results);
+    if (entry.name.endsWith(".framework")) results.push(fullPath);
   }
   return results;
 }
@@ -55,6 +52,67 @@ function inspectSignature(targetPath, inspect = spawnSync) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+}
+
+const capturePlist = join(__dirname, "..", "build", "entitlements.mac.window-capture.plist");
+const captureDir = (app) => resolve(app, "Contents", "Resources", "mac-window-capture");
+
+function expectedTeam() {
+  const team = process.env.APPLE_TEAM_ID || "6FK5SVWK4L";
+  if (!/^[A-Z0-9]{10}$/u.test(team)) throw new Error("Invalid APPLE_TEAM_ID");
+  return team;
+}
+
+function matchesTeam(details) {
+  return /^Authority=Developer ID Application:/mu.test(details)
+    && /^TeamIdentifier=(.+)$/mu.exec(details)?.[1] === expectedTeam();
+}
+
+function captureTargets(dir) {
+  const helper = join(dir, "elo-window-capture");
+  const binaries = collectNestedMachO(dir);
+  if (!binaries.includes(helper)) throw new Error(`Missing Mach-O capture helper: ${helper}`);
+  return [...binaries.filter((path) => path !== helper), ...collectFrameworks(dir), helper];
+}
+
+function verifyCapture(dir, adHoc = false) {
+  for (const target of captureTargets(dir)) {
+    const run = (...args) => execFileSync("/usr/bin/codesign", [...args, target], {
+      encoding: "utf8", stdio: "pipe",
+    }).trim();
+    run("--verify", "--strict", "--all-architectures", ...(adHoc ? [] : [
+      "-R", `=anchor apple generic and certificate leaf[subject.OU] = "${expectedTeam()}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists`,
+    ]));
+    const details = inspectSignature(target);
+    if (adHoc ? !/^Signature=adhoc$/mu.test(details) : !hasHardenedDeveloperIdSignature(target, details)) {
+      throw new Error(`Unexpected capture signature: ${target}`);
+    }
+    // Check every slice. codesign displays an empty plist as "[Dict]" and
+    // no entitlements as empty output. Reject ALL keys, including future ones.
+    if (target.endsWith(".framework")) continue; // Its executable is checked separately.
+    const archs = execFileSync("/usr/bin/lipo", ["-archs", target], { encoding: "utf8" }).trim();
+    for (const arch of archs.split(/\s+/u)) {
+      const entitlements = run("-d", "--arch", arch, "--entitlements", "-");
+      if (entitlements && entitlements !== "[Dict]") {
+        throw new Error(`Unexpected capture entitlements: ${target} (${arch})`);
+      }
+    }
+  }
+}
+
+function signCapture(dir, identity, keychain) {
+  // Local identity=null builds skip electron-builder's afterSign. Prepare
+  // ad-hoc without runtime so unsigned-team dylibs can load without an
+  // entitlement exception. Release builds always replace these signatures.
+  const adHoc = identity === "-";
+  for (const target of captureTargets(dir)) {
+    execFileSync("/usr/bin/codesign", [
+      "--force", ...(adHoc ? ["--timestamp=none"] : ["--options", "runtime", "--timestamp"]),
+      ...(keychain ? ["--keychain", keychain] : []),
+      "--entitlements", capturePlist, "--sign", identity, target,
+    ], { stdio: "pipe" });
+  }
+  verifyCapture(dir, adHoc);
 }
 
 const rustSigningConfigurations = new WeakMap();
@@ -102,14 +160,19 @@ function configureRustDaemonSigning(macOptions) {
   macOptions.sign = async (options, packager) => {
     const binaries = rustBinaryPaths(options.app).filter((candidate) => existsSync(candidate));
     let signingOptions = options;
-    if (binaries.length > 0) {
-      if (!options.identity) throw new Error("Missing signing identity for the packaged Rust binaries");
+    const dir = captureDir(options.app);
+    const capture = existsSync(dir);
+    if (capture || binaries.length > 0) {
+      if (!options.identity) throw new Error("Missing signing identity for packaged binaries");
       for (const binary of binaries) {
         signRustDaemon(binary, options.identity, options.keychain);
       }
+      if (capture) signCapture(dir, options.identity, options.keychain);
       const signedSet = new Set(binaries);
       const ignore = options.ignore;
-      signingOptions = { ...options, ignore: (file) => signedSet.has(file) || ignore?.(file) === true };
+      signingOptions = { ...options, ignore: (file) => signedSet.has(file)
+        || (capture && (resolve(file) === dir || resolve(file).startsWith(dir + sep)))
+        || ignore?.(file) === true };
     }
     if (!customSign) return signApp(signingOptions);
     const { resolveFunction } = fromBuilder("./util/resolve.js");
@@ -120,6 +183,7 @@ function configureRustDaemonSigning(macOptions) {
 
 function resolveSigningAuthority(appPath) {
   const details = inspectSignature(appPath);
+  if (!matchesTeam(details)) return undefined;
   const match = /^Authority=(Developer ID Application:.+)$/mu.exec(details);
   return match?.[1]?.trim();
 }
@@ -128,9 +192,8 @@ function hasTimestampedDeveloperId(details) {
   return /^Authority=Developer ID Application: .+$/mu.test(details) && /^Timestamp=.*\d/mu.test(details);
 }
 
-function hasHardenedDeveloperIdSignature(targetPath) {
-  const details = inspectSignature(targetPath);
-  return hasTimestampedDeveloperId(details) && /flags=.*\(runtime\)/u.test(details);
+function hasHardenedDeveloperIdSignature(targetPath, details = inspectSignature(targetPath)) {
+  return matchesTeam(details) && hasTimestampedDeveloperId(details) && /flags=.*\(runtime\)/u.test(details);
 }
 
 /**
@@ -141,11 +204,12 @@ function hasHardenedDeveloperIdSignature(targetPath) {
 module.exports = async function afterSignMacApp(context) {
   if (context.electronPlatformName !== "darwin") return;
   const { shouldAdHocSign } = require("./after-pack.cjs");
-  if (shouldAdHocSign(context)) return;
 
   const appName = `${context.packager.appInfo.productFilename}.app`;
   const appPath = join(context.appOutDir, appName);
   const resourcesPath = join(appPath, "Contents", "Resources");
+
+  if (shouldAdHocSign(context)) return verifyCapture(captureDir(appPath), true);
 
   const updateConfigPath = join(resourcesPath, "app-update.yml");
   if (!existsSync(updateConfigPath)) {
@@ -170,8 +234,8 @@ module.exports = async function afterSignMacApp(context) {
   }
 
   const authority = resolveSigningAuthority(appPath);
-  if (!authority) {
-    throw new Error(`Expected Developer ID Application signature on ${appPath}, but none was found.`);
+  if (!authority || !hasHardenedDeveloperIdSignature(appPath)) {
+    throw new Error(`Expected Developer ID Application signature for TeamID ${expectedTeam()} on ${appPath}.`);
   }
 
   let reSigned = false;
@@ -196,7 +260,6 @@ module.exports = async function afterSignMacApp(context) {
     join(resourcesPath, "qwen-runtime"),
     join(resourcesPath, "local-voice"),
     join(resourcesPath, "simulator-preview"),
-    join(resourcesPath, "mac-window-capture"),
     join(resourcesPath, "app.asar.unpacked"),
   ];
   const nestedBinaries = [
@@ -280,6 +343,8 @@ module.exports = async function afterSignMacApp(context) {
     stdio: "inherit",
   });
 
+  verifyCapture(captureDir(appPath));
+
   // electron-builder notarizes before afterSign. The release workflows defer
   // notarization until here so the ticket covers the final nested signatures.
   const deferNotarization = process.env.MOSHI_NOTARIZE_AFTER_SIGN === "1";
@@ -306,3 +371,13 @@ module.exports.signRustDaemon = signRustDaemon;
 module.exports.verifyRustDaemonSignature = verifyRustDaemonSignature;
 module.exports.hasTimestampedDeveloperId = hasTimestampedDeveloperId;
 module.exports.configureRustDaemonSigning = configureRustDaemonSigning;
+
+module.exports.verifyCapture = verifyCapture;
+module.exports.matchesTeam = matchesTeam;
+
+if (require.main === module) {
+  const [mode, dir] = process.argv.slice(2);
+  if (mode === "--prepare-adhoc") signCapture(resolve(dir), "-");
+  else if (mode === "--verify-adhoc") verifyCapture(resolve(dir), true);
+  else throw new Error("Expected --prepare-adhoc or --verify-adhoc and a capture directory");
+}

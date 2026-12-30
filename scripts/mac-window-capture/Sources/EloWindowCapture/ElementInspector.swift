@@ -10,10 +10,15 @@ public final class ElementInspector: ElementInspecting, @unchecked Sendable {
         normalizedY: Double,
         target: TargetWindowSnapshot
     ) async -> InspectionResult {
-        let bounds = liveBounds(for: target.windowID) ?? target.bounds
+        guard let target = WindowCatalog.refresh(target) else {
+            return InspectionResult(appName: target.appName, bundleID: target.bundleID, windowTitle: "",
+                                    windowWidth: 0, windowHeight: 0, x: normalizedX, y: normalizedY,
+                                    ax: nil, cdp: nil, warning: "Window unavailable.")
+        }
+        let bounds = target.bounds
         let nx = min(1, max(0, normalizedX))
         let ny = min(1, max(0, normalizedY))
-        let pt = CGPoint(x: bounds.origin.x + nx * bounds.width, y: bounds.origin.y + ny * bounds.height)
+        let pt = WindowFocus.point(x: nx, y: ny, bounds: bounds)
 
         let trusted = AXIsProcessTrusted()
         let ax = trusted ? inspectAX(pid: target.pid, at: pt, in: bounds) : nil
@@ -34,14 +39,6 @@ public final class ElementInspector: ElementInspecting, @unchecked Sendable {
             cdp: cdp,
             warning: trusted ? nil : "未授予 macOS 辅助功能权限，仅附加坐标与截图"
         )
-    }
-
-    private func liveBounds(for windowID: CGWindowID) -> CGRect? {
-        guard let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let info = windows.first?[kCGWindowBounds as String] as? [String: Any],
-              let bounds = CGRect(dictionaryRepresentation: info as CFDictionary),
-              !bounds.isEmpty, !bounds.isInfinite else { return nil }
-        return bounds
     }
 
     private func inspectAX(pid: pid_t, at pt: CGPoint, in bounds: CGRect) -> AXElementSummary? {
@@ -153,7 +150,7 @@ private extension AXUIElement {
 
 // MARK: - Local Chrome DevTools Protocol
 
-private final class LocalCDP: NSObject, URLSessionTaskDelegate {
+final class LocalCDP: NSObject, URLSessionTaskDelegate {
     private struct Page: Decodable {
         let type: String
         let title: String?
@@ -167,6 +164,14 @@ private final class LocalCDP: NSObject, URLSessionTaskDelegate {
             else { return nil }
             return url
         }
+    }
+
+    static func endpoint(in data: Data, matching title: String, port: Int) throws -> URL? {
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let matches = try JSONDecoder().decode([Page].self, from: data)
+            .filter { $0.type == "page" && $0.title == title }
+        guard matches.count == 1, let url = matches.first?.socketURL, url.port == port else { return nil }
+        return url
     }
 
     private struct Reply: Decodable {
@@ -198,9 +203,7 @@ private final class LocalCDP: NSObject, URLSessionTaskDelegate {
             let request = URLRequest(url: url, timeoutInterval: 1.0)
             let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            let pages = try JSONDecoder().decode([Page].self, from: data).filter { $0.socketURL != nil }
-            let match = pages.first { !title.isEmpty && $0.title == title }
-            return (match ?? pages.first)?.socketURL
+            return try Self.endpoint(in: data, matching: title, port: port)
         }
         guard let endpoint, !Task.isCancelled else { return nil }
 

@@ -1,22 +1,6 @@
-import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
-
-enum DesktopInputError: LocalizedError {
-    case accessibilityRequired
-    case invalid(String)
-    case unavailable(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .accessibilityRequired:
-            return "Grant ELO Accessibility permission in macOS System Settings → Privacy & Security → Accessibility to control this window."
-        case .invalid(let message), .unavailable(let message):
-            return message
-        }
-    }
-}
 
 extension DesktopInputEvent {
     // ANSI virtual key codes, independent of the current keyboard layout.
@@ -43,255 +27,296 @@ extension DesktopInputEvent {
     fileprivate func keyFlags() throws -> CGEventFlags {
         var flags: CGEventFlags = []
         for modifier in modifiers ?? [] {
-            switch modifier.lowercased() {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            switch modifier {
+            case "cmd": flags.insert(.maskCommand)
             case "shift": flags.insert(.maskShift)
-            case "opt", "option", "alt": flags.insert(.maskAlternate)
-            case "ctrl", "control": flags.insert(.maskControl)
-            default: throw DesktopInputError.invalid("Unknown key modifier.")
+            case "opt": flags.insert(.maskAlternate)
+            case "ctrl": flags.insert(.maskControl)
+            default: throw DesktopInputError.invalid
             }
         }
         return flags
     }
+}
 
-    func validate() throws {
-        if button == "home" { return }
-        guard button == nil else { throw DesktopInputError.invalid("Unknown desktop button.") }
-        switch type {
-        case "tap", "doubleTap", "rightClick", "begin", "move", "end", "hover":
-            guard let x, let y, x.isFinite, y.isFinite else {
-                throw DesktopInputError.invalid("Pointer input requires x and y.")
+/// Every down is registered together with a prebuilt up, under the same lock
+/// used by disconnect. Cleanup never needs a cooperative AX or input queue.
+final class InputPermit: @unchecked Sendable {
+    enum Held: Hashable { case mouse, key(CGKeyCode) }
+
+    private let lock = NSLock()
+    private var releases = [Held: () -> Void]()
+    private var generation = 0
+    private var closed = false
+
+    var current: Int? { lock.withLock { closed ? nil : generation } }
+
+    func post(_ epoch: Int, holding: Held? = nil, release: (() -> Void)? = nil, _ action: () -> Void) throws {
+        try lock.withLock {
+            guard !closed, epoch == generation else { throw DesktopInputError.closed }
+            if let holding, let release {
+                releases[holding] = release
             }
-        case "scroll":
-            guard dx != nil || dy != nil, (dx ?? 0).isFinite, (dy ?? 0).isFinite,
-                  (x == nil && y == nil) || (x?.isFinite == true && y?.isFinite == true) else {
-                throw DesktopInputError.invalid("Scroll requires a delta and an optional x, y pair.")
-            }
-        case "text":
-            guard let text, !text.isEmpty else { throw DesktopInputError.invalid("Missing input text.") }
-        case "key":
-            guard virtualKey != nil else { throw DesktopInputError.invalid("Invalid key or keyCode.") }
-            _ = try keyFlags()
-        default:
-            throw DesktopInputError.invalid("Unknown desktop input event.")
+            action()
         }
+    }
+
+    func release(_ held: Held, epoch: Int, replacing up: (() -> Void)? = nil) {
+        lock.withLock {
+            guard epoch == generation, let fallback = releases.removeValue(forKey: held) else { return }
+            (up ?? fallback)()
+        }
+    }
+
+    func releaseAll(epoch: Int) {
+        lock.withLock {
+            guard epoch == generation else { return }
+            drain()
+        }
+    }
+
+    func invalidate(permanent: Bool) {
+        lock.withLock {
+            generation += 1
+            closed = closed || permanent
+            drain()
+        }
+    }
+
+    private func drain() {
+        for release in releases.values { release() }
+        releases.removeAll()
     }
 }
 
-public final class InputInjector: InputHandling, @unchecked Sendable {
-    // Keep the entire batch, including click delays and drag state, on one queue.
+final class InputInjector: InputHandling, @unchecked Sendable {
+    typealias Completion = @Sendable (Result<Void, DesktopInputError>) -> Void
+    typealias Delivery = @Sendable (DesktopInputEvent, TargetWindowSnapshot, InputPermit, Int) throws -> Void
+
+    private struct Batch: Sendable {
+        let events: [DesktopInputEvent]
+        let epoch: Int
+        let completion: Completion
+    }
+
+    private let target: TargetWindowSnapshot
+    private let deliver: Delivery
     private let queue = DispatchQueue(label: "elo.window.input", qos: .userInitiated)
-    private var dragPoint: CGPoint?
+    private let admission = NSLock()
+    private var budget = InputBudget()
+    private var pending = [Batch]()
+    private var draining = false
+    private let permit = InputPermit()
+    private var sequenceEpoch = 0 // queue only
+    private var sequencer = InputSequencer() // queue only
 
-    public init() {}
+    init(target: TargetWindowSnapshot, deliver: @escaping Delivery = QuartzInput.inject) {
+        self.target = target
+        self.deliver = deliver
+    }
 
-    public func handle(events: [DesktopInputEvent], target: TargetWindowSnapshot) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                continuation.resume(with: Result { try self.inject(events, target: target) })
-            }
+    deinit { permit.invalidate(permanent: true) }
+
+    func handle(events: [DesktopInputEvent], target: TargetWindowSnapshot) async throws {
+        guard self.target.matches(id: target.windowID, pid: target.pid, bundleID: target.bundleID)
+        else { throw DesktopInputError.unavailable }
+        try await withCheckedThrowingContinuation { continuation in
+            submit(events) { continuation.resume(with: $0) }
         }
     }
 
-    private func inject(_ events: [DesktopInputEvent], target: TargetWindowSnapshot) throws {
-        let actions = events.filter { $0.button != "home" }
-        guard !actions.isEmpty else { return }
-        // Reject a malformed batch before posting even the first mouse down.
-        try actions.forEach { try $0.validate() }
-        guard AXIsProcessTrusted() else { throw DesktopInputError.accessibilityRequired }
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
-            throw DesktopInputError.unavailable("Cannot create a Quartz event source.")
-        }
-        for event in actions {
-            let bounds = try liveBounds(target)
-            switch event.type {
-            case "tap", "doubleTap", "rightClick", "begin", "text", "key":
-                try focusIfNeeded(target, bounds: bounds)
-            default: break
+    // Call directly on the ordered DataChannel callback, without launching
+    // one unstructured Task per packet (which would reorder reliable events).
+    func receive(_ packet: Data, channel label: String, completion: @escaping Completion) {
+        guard packet.count <= DesktopInputEnvelope.maxBytes, let channel = InputChannel(rawValue: label),
+              let batch = try? JSONDecoder().decode(DesktopInputEnvelope.self, from: packet)
+        else { completion(.failure(.invalid)); return }
+        submit(batch.events, channel: channel, completion: completion)
+    }
+
+    func submit(_ events: [DesktopInputEvent], channel: InputChannel? = nil, completion: @escaping Completion) {
+        var cancelled = [Batch]()
+        do {
+            guard (1...DesktopInputEnvelope.maxEvents).contains(events.count) else { throw DesktopInputError.invalid }
+            for event in events {
+                try event.validate(channel: channel)
+                if event.type == "key" && event.virtualKey == nil { throw DesktopInputError.invalid }
             }
-            switch event.type {
-            case "text":
-                if let text = event.text { try typeText(text, source: source) }
-            case "key":
-                if let code = event.virtualKey {
-                    try press(code, flags: event.keyFlags(), source: source)
+            try admission.withLock {
+                guard let epoch = permit.current else { throw DesktopInputError.closed }
+                guard budget.admit(events.count) else {
+                    // A rejected release cannot leave a drag stuck.
+                    if events.contains(where: { $0.type == "end" || $0.type == "cancel" }) {
+                        cancelled = disconnectLocked(permanent: false)
+                    }
+                    throw DesktopInputError.busy
                 }
-            case "scroll":
-                try scroll(event, bounds: bounds, source: source)
-            default:
-                guard let x = event.x, let y = event.y else { continue }
-                try pointer(event, at: point(x: x, y: y, bounds: bounds), source: source)
+                pending.append(Batch(events: events, epoch: epoch, completion: completion))
+                if !draining {
+                    draining = true
+                    queue.async { self.drain() }
+                }
             }
+        } catch {
+            cancelled.forEach { $0.completion(.failure(.closed)) }
+            completion(.failure(error as? DesktopInputError ?? .invalid))
         }
     }
 
-    private func liveBounds(_ target: TargetWindowSnapshot) throws -> CGRect {
-        guard let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], target.windowID) as? [[String: Any]],
-              let info = windows.first else { return target.bounds }
-        if let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != target.pid {
-            throw DesktopInputError.unavailable("The selected window has changed owner.")
+    private func takeNext() -> Batch? {
+        admission.withLock {
+            guard !pending.isEmpty else { draining = false; return nil }
+            return pending.removeFirst()
         }
-        guard let value = info[kCGWindowBounds as String] as? [String: Any],
-              let bounds = CGRect(dictionaryRepresentation: value as CFDictionary), !bounds.isEmpty
-        else { return target.bounds }
-        return bounds
     }
 
-    private func point(x: Double, y: Double, bounds: CGRect) -> CGPoint {
-        // Window bounds and CGEvent both use the global Quartz top-left origin.
-        CGPoint(x: bounds.origin.x + min(1, max(0, x)) * bounds.width,
-                y: bounds.origin.y + min(1, max(0, y)) * bounds.height)
-    }
-
-    private func focusIfNeeded(_ target: TargetWindowSnapshot, bounds: CGRect) throws {
-        let activating = try DispatchQueue.main.sync {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid else { return false }
-            guard let application = NSRunningApplication(processIdentifier: target.pid) else {
-                throw DesktopInputError.unavailable("Cannot activate the selected application.")
+    private func drain() {
+        while let batch = takeNext() {
+            if sequenceEpoch != batch.epoch {
+                sequencer.resetGesture()
+                sequenceEpoch = batch.epoch
             }
-            application.activate(options: [])
-            return true
-        }
-        guard activating else { return }
-        raiseWindow(target, bounds: bounds)
-        Thread.sleep(forTimeInterval: 0.012)
-        guard DispatchQueue.main.sync(execute: {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
-        }) else { throw DesktopInputError.unavailable("The selected application did not receive focus.") }
-    }
-
-    private func raiseWindow(_ target: TargetWindowSnapshot, bounds: CGRect) {
-        let app = AXUIElementCreateApplication(target.pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return }
-
-        // Public AX window attributes expose position and size in Quartz points.
-        // Use the title to disambiguate stacked windows with identical bounds.
-        var matches = [AXUIElement]()
-        for window in windows {
-            var origin = CGPoint.zero
-            var size = CGSize.zero
-            guard let position = axValue(window, kAXPositionAttribute),
-                  let dimensions = axValue(window, kAXSizeAttribute),
-                  AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(dimensions, .cgSize, &size),
-                  abs(origin.x - bounds.minX) <= 2, abs(origin.y - bounds.minY) <= 2,
-                  abs(size.width - bounds.width) <= 2, abs(size.height - bounds.height) <= 2 else { continue }
-            matches.append(window)
-        }
-        let axWindow = matches.count == 1 ? matches.first : matches.first { window in
-            var title: CFTypeRef?
-            return !target.windowTitle.isEmpty &&
-                AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success &&
-                title as? String == target.windowTitle
-        }
-        if let axWindow { AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
-    }
-
-    private func axValue(_ window: AXUIElement, _ attribute: String) -> AXValue? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, attribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        return (value as! AXValue)
-    }
-
-    private func pointer(_ event: DesktopInputEvent, at location: CGPoint, source: CGEventSource) throws {
-        func mouse(_ type: CGEventType, _ button: CGMouseButton = .left, clicks: Int64 = 1) throws -> CGEvent {
-            guard let event = CGEvent(mouseEventSource: source, mouseType: type,
-                                      mouseCursorPosition: location, mouseButton: button) else {
-                throw DesktopInputError.unavailable("Cannot create a mouse event.")
+            let result: Result<Void, DesktopInputError>
+            do {
+                for event in batch.events {
+                    guard permit.current == batch.epoch else { throw DesktopInputError.closed }
+                    for action in sequencer.route(event) where action.button != "home" {
+                        try deliver(action, target, permit, batch.epoch)
+                    }
+                }
+                result = .success(())
+            } catch {
+                permit.releaseAll(epoch: batch.epoch)
+                sequencer.resetGesture()
+                result = .failure(error as? DesktopInputError ?? .unavailable)
             }
-            event.setIntegerValueField(.mouseEventClickState, value: clicks)
-            return event
+            admission.withLock { budget.complete(batch.events.count) }
+            batch.completion(result)
         }
-        // Finish an interrupted gesture before a new click or drag begins.
-        if dragPoint != nil, ["begin", "tap", "doubleTap", "rightClick"].contains(event.type ?? "") {
-            releaseDrag(source: source)
-        }
+    }
+
+    // Invalidate the in-flight batch and clear all queued payloads synchronously.
+    // A transport handoff retains sequence and opId history, never a held key.
+    func disconnect() { invalidate(permanent: false) }
+    func revoke() { invalidate(permanent: true) }
+
+    private func invalidate(permanent: Bool) {
+        let cancelled = admission.withLock { disconnectLocked(permanent: permanent) }
+        cancelled.forEach { $0.completion(.failure(.closed)) }
+    }
+
+    private func disconnectLocked(permanent: Bool) -> [Batch] {
+        permit.invalidate(permanent: permanent)
+        let cancelled = pending
+        pending.removeAll()
+        for batch in cancelled { budget.complete(batch.events.count) }
+        return cancelled
+    }
+}
+
+private struct QuartzInput {
+    let target: TargetWindowSnapshot
+    let permit: InputPermit
+    let epoch: Int
+    let source: CGEventSource
+
+    static func inject(_ event: DesktopInputEvent, target: TargetWindowSnapshot,
+                       permit: InputPermit, epoch: Int) throws {
+        guard permit.current == epoch else { throw DesktopInputError.closed }
+        guard let source = CGEventSource(stateID: .hidSystemState) else { throw DesktopInputError.unavailable }
+        let device = QuartzInput(target: target, permit: permit, epoch: epoch, source: source)
         switch event.type {
-        case "tap", "doubleTap", "rightClick":
-            try mouse(.mouseMoved).post(tap: .cghidEventTap)
+        case "text":
+            if let text = event.text { try device.typeText(text, event: event) }
+        case "key":
+            if let code = event.virtualKey { try device.press(code, flags: event.keyFlags(), event: event) }
+        default:
+            try device.pointer(event)
+        }
+    }
+
+    private func pointer(_ event: DesktopInputEvent) throws {
+        if ["begin", "tap", "doubleTap", "rightClick"].contains(event.type) {
+            permit.release(.mouse, epoch: epoch)
+        }
+        if event.type == "cancel" {
+            _ = try WindowFocus.check(target, event: event)
+            permit.release(.mouse, epoch: epoch)
+            return
+        }
+        for count in 1...(event.type == "doubleTap" ? 2 : 1) {
+            if count == 2 { Thread.sleep(forTimeInterval: 0.020) }
+            guard let location = try WindowFocus.check(target, event: event) else { throw DesktopInputError.unavailable }
             let right = event.type == "rightClick"
-            let button: CGMouseButton = right ? .right : .left
-            for count in 1...(event.type == "doubleTap" ? 2 : 1) {
-                if count == 2 { Thread.sleep(forTimeInterval: 0.020) }
-                let down = try mouse(right ? .rightMouseDown : .leftMouseDown, button, clicks: Int64(count))
-                let up = try mouse(right ? .rightMouseUp : .leftMouseUp, button, clicks: Int64(count))
-                down.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.008)
-                up.post(tap: .cghidEventTap)
+            func mouse(_ type: CGEventType) throws -> CGEvent {
+                guard let click = CGEvent(mouseEventSource: source, mouseType: type,
+                                          mouseCursorPosition: location, mouseButton: right ? .right : .left)
+                else { throw DesktopInputError.unavailable }
+                click.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                return click
             }
-        case "begin":
-            try mouse(.leftMouseDown).post(tap: .cghidEventTap)
-            dragPoint = location
-        case "move" where dragPoint != nil:
-            try mouse(.leftMouseDragged).post(tap: .cghidEventTap)
-            dragPoint = location
-        case "move", "hover":
-            try mouse(.mouseMoved).post(tap: .cghidEventTap)
-        case "end" where dragPoint != nil:
-            try mouse(.leftMouseUp).post(tap: .cghidEventTap)
-            dragPoint = nil
-        default: break
+            // PID targeting also contains a foreground switch between the live
+            // check and Quartz delivery. Never raise or activate a window.
+            let pid = target.pid
+            switch event.type {
+            case "tap", "doubleTap", "rightClick", "begin", "move":
+                let type: CGEventType = event.type == "move" ? .leftMouseDragged :
+                    (right ? .rightMouseDown : .leftMouseDown)
+                let down = try mouse(type)
+                let up = try mouse(right ? .rightMouseUp : .leftMouseUp)
+                try permit.post(epoch, holding: .mouse, release: { up.postToPid(pid) }) { down.postToPid(pid) }
+                if event.type != "begin" && event.type != "move" {
+                    Thread.sleep(forTimeInterval: 0.008)
+                    permit.release(.mouse, epoch: epoch)
+                }
+            case "end":
+                let up = try mouse(.leftMouseUp)
+                permit.release(.mouse, epoch: epoch) { up.postToPid(pid) }
+            case "hover":
+                let move = try mouse(.mouseMoved)
+                try permit.post(epoch) { move.postToPid(pid) }
+            case "scroll":
+                func pixels(_ delta: Double) -> Int32 {
+                    guard delta != 0 else { return 0 }
+                    let magnitude = Int32(max(1, abs(delta).rounded()))
+                    return delta < 0 ? -magnitude : magnitude
+                }
+                guard let dx = event.dx, let dy = event.dy,
+                      let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                          wheel1: pixels(dy), wheel2: pixels(dx), wheel3: 0)
+                else { throw DesktopInputError.unavailable }
+                wheel.location = location
+                try permit.post(epoch) { wheel.postToPid(pid) }
+            default: throw DesktopInputError.invalid
+            }
         }
     }
 
-    private func scroll(_ event: DesktopInputEvent, bounds: CGRect, source: CGEventSource) throws {
-        // Keep the bridge's pixel units and 4000-pixel limit on each axis.
-        func pixels(_ delta: Double?) -> Int32 {
-            guard let delta, delta != 0 else { return 0 }
-            let magnitude = Int32(min(4000, max(1, abs(delta).rounded())))
-            return delta < 0 ? -magnitude : magnitude
-        }
-        guard let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                  wheel1: pixels(event.dy), wheel2: pixels(event.dx), wheel3: 0) else {
-            throw DesktopInputError.unavailable("Cannot create a scroll event.")
-        }
-        if let x = event.x, let y = event.y {
-            let location = point(x: x, y: y, bounds: bounds)
-            try pointer(DesktopInputEvent(type: "hover"), at: location, source: source)
-            wheel.location = location
-        }
-        wheel.post(tap: .cghidEventTap)
-    }
-
-    private func typeText(_ text: String, source: CGEventSource) throws {
+    private func typeText(_ text: String, event: DesktopInputEvent) throws {
         let units = Array(text.utf16)
         var start = 0
         while start < units.count {
             var end = min(start + 16, units.count)
-            // A surrogate pair must travel on the same keystroke.
             if (0xD800...0xDBFF).contains(units[end - 1]) { end -= 1 }
-            try press(0, flags: [], source: source, unicode: units[start..<end])
+            try press(0, flags: [], event: event, unicode: units[start..<end])
             start = end
         }
     }
 
-    private func press(_ code: CGKeyCode, flags: CGEventFlags, source: CGEventSource,
+    private func press(_ code: CGKeyCode, flags: CGEventFlags, event: DesktopInputEvent,
                        unicode: ArraySlice<UInt16>? = nil) throws {
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
-            throw DesktopInputError.unavailable("Cannot create a keyboard event.")
-        }
-        for event in [down, up] {
-            event.flags = flags
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        else { throw DesktopInputError.unavailable }
+        for key in [down, up] {
+            key.flags = flags
             unicode?.withUnsafeBufferPointer {
-                event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress!)
+                key.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress!)
             }
-            event.post(tap: .cghidEventTap)
         }
-    }
-
-    private func releaseDrag(source: CGEventSource?) {
-        if let dragPoint {
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseUp,
-                    mouseCursorPosition: dragPoint, mouseButton: .left)?.post(tap: .cghidEventTap)
-            self.dragPoint = nil
-        }
-    }
-
-    deinit {
-        if dragPoint != nil { releaseDrag(source: CGEventSource(stateID: .hidSystemState)) }
+        _ = try WindowFocus.check(target, event: event)
+        let pid = target.pid
+        try permit.post(epoch, holding: .key(code), release: { up.postToPid(pid) }) { down.postToPid(pid) }
+        permit.release(.key(code), epoch: epoch)
     }
 }

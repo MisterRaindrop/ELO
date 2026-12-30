@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { createElectronSelfInspector, sanitizeDesktopInput } from "./mobile-mac-window-cdp";
 import { MobileSimulator } from "./mobile-simulator";
+import { description, socketpairSimulator } from "./mobile-simulator-rtc.test-support";
 import { AvccFrameDropper } from "./relay/avcc-frame-dropper";
 import { listenOnLoopback } from "./relay/network-test-support";
 
@@ -323,6 +324,17 @@ it.skipIf(!process.env.MOSHI_SIMULATOR_TEST_UDID)("captures real isolated simula
 }, 40_000);
 
 describe("sanitizeDesktopInput", () => {
+  it.each([{ type: "cancel" }, { type: "cancel", x: 0, y: 1 }, { button: "home" }, { type: "key", keyCode: 10 },
+    { type: "text", text: "test" }, { type: "scroll", x: 0, y: 0, dx: 10, dy: 0 }])("preserves safe metadata for %j", (input) => {
+    const event = { ...input, opId: "A".repeat(64), gestureId: "gesture.1_2:3-4", inputSeq: Number.MAX_SAFE_INTEGER };
+    expect(sanitizeDesktopInput({ ...event, simulatorID: "ignore", generation: 7 })).toEqual(event);
+    expect(sanitizeDesktopInput({ ...input, inputSeq: 0 })).toEqual({ ...input, inputSeq: 0 });
+  });
+  it.each([{ opId: "" }, { gestureId: null }, { opId: 1 }, { gestureId: "a".repeat(65) }, { opId: "a".repeat(65) },
+    { gestureId: "bad\n" }, { opId: "bad id" }, { opId: "../x" }, { inputSeq: 1.1 }, { inputSeq: -1 },
+    { inputSeq: Number.MAX_SAFE_INTEGER + 1 }, { inputSeq: "0" }, { x: 1 }, { x: 0, y: NaN }])("rejects unsafe metadata %j", (input) => {
+    expect(sanitizeDesktopInput({ type: "cancel", ...input })).toBeUndefined();
+  });
   it.each(["doubleTap", "rightClick", "hover"])("accepts %s at the edges of the window", (type) => {
     const event = { type, x: 0, y: 1 };
     expect(sanitizeDesktopInput({ ...event, simulatorID: "private" })).toEqual(event);
@@ -362,6 +374,80 @@ describe("sanitizeDesktopInput", () => {
     ["out-of-range key code", { type: "key", keyCode: 256 }],
   ] as const)("rejects %s", (_, event) => {
     expect(sanitizeDesktopInput(event)).toBeUndefined();
+  });
+});
+
+describe.skipIf(process.platform === "win32")("socketpair capture sessions", () => {
+  const deviceID = "win:101";
+  let directory: string, service: MobileSimulator;
+  beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), "elo-ipc-")); });
+  afterEach(async () => {
+    service?.stop();
+    vi.useRealTimers();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it("keeps control responsive, sends safe batches and replays AVCC configuration before IDR", async () => {
+    service = await socketpairSimulator(directory, "legacy");
+    const { simulatorID } = await service.open("owner", { deviceID });
+    await expect(service.rtc("owner", "open", { simulatorID })).rejects.toMatchObject({ code: "rtc_unavailable" });
+    const downstream = createServer((_req, res) => service.stream("owner", simulatorID, "h264", res));
+    try {
+      const response = await fetch("http://127.0.0.1:" + await listenOnLoopback(downstream));
+      const reader = response.body!.getReader();
+      let data = Buffer.alloc(0);
+      while (data.length < 34) data = Buffer.concat([data, (await reader.read()).value!]);
+      expect([data.readUInt32BE(4), data.readUInt32BE(21)]).toEqual([1, 2]);
+      const events = [{ type: "begin", x: 0, y: 1, opId: "1", inputSeq: 0, gestureId: "gesture" },
+        { type: "cancel", opId: "2", inputSeq: 1, gestureId: "gesture" }];
+      await service.input("owner", { simulatorID, events });
+      await expect(service.inspect("owner", { simulatorID, x: 0, y: 0 })).resolves.toMatchObject({ lastInput: { events } });
+      await reader.cancel();
+    } finally {
+      downstream.closeAllConnections();
+      downstream.close();
+    }
+  });
+
+  it("refuses target substitution without attempting HTTP fallback", async () => {
+    service = await socketpairSimulator(directory, "mismatch");
+    await expect(service.open("owner", { deviceID })).rejects.toThrow();
+    expect(service["sessions"].size).toBe(0);
+  });
+
+  it("renews a live peer past 120 seconds and terminates upon the next failed authorization check", async () => {
+    service = await socketpairSimulator(directory);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const isAuthorized = vi.fn(() => true);
+    const { simulatorID } = await service.open("owner", { deviceID }, "default", { isAuthorized, expiresAt: Date.now() + 300_000 });
+    const rtc = service["sessions"].get(simulatorID)!.rtc!;
+    await service.rtc("owner", "open", { simulatorID });
+    await service.rtc("owner", "answer", { simulatorID, generation: 1, sdpAnswer: description() });
+    await vi.waitFor(() => expect(rtc.state).toBe("L1"));
+    vi.advanceTimersByTime(131_000);
+    const status = await service.inspect("owner", { simulatorID, x: 0, y: 0 });
+    expect(status.leases).toBeGreaterThanOrEqual(132);
+    expect(rtc.state).toBe("L1");
+    isAuthorized.mockReturnValue(false);
+    vi.advanceTimersByTime(1_000);
+    expect(rtc.state).toBe("closed");
+    expect(service["sessions"].size).toBe(0);
+  });
+
+  it("reclaims idle L3 sessions and escalates SIGTERM in at most one second", async () => {
+    service = await socketpairSimulator(directory, "stubborn");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "setTimeout", "clearTimeout"] });
+    const { simulatorID } = await service.open("owner", { deviceID });
+    const child = service["sessions"].get(simulatorID)!.child!;
+    const kill = vi.spyOn(child, "kill");
+    try {
+      vi.advanceTimersByTime(121_000);
+      expect(service["sessions"].size).toBe(0);
+      expect(kill).toHaveBeenCalledWith("SIGTERM");
+      expect(kill).not.toHaveBeenCalledWith("SIGKILL");
+      vi.advanceTimersByTime(1_000);
+      expect(kill).toHaveBeenCalledWith("SIGKILL");
+    } finally { child.kill("SIGKILL"); }
   });
 });
 

@@ -95,6 +95,18 @@ Use `sudo systemctl reload moshi-relay` after changing the authorized servers. R
 
 Preserve the certificate state directory so existing pins keep working. If the relay certificate is replaced, verify the new fingerprint on the relay host, update the Mac settings, and generate a fresh pairing QR code for each phone.
 
+## Optional TURN credentials
+
+Enable `turn` in the [example YAML](deploy/moshi-relay.example.yaml) only on a relay with registered Macs. Configure coturn with `use-auth-secret`, the same realm and a separate random `static-auth-secret` generated with `openssl rand -hex 32`. Give the relay read-only access to the literal secret via either a protected one-line file or a named environment variable. Keep this key on the VPS. Forward the endpoints below over HTTPS without logging headers or bodies.
+
+The Mac uses `Authorization: Bearer <serverSecret>` on both requests.
+
+* `POST /v1/turn/credentials` accepts JSON such as `{"serverId":"macA","sessionId":"sessionA","deviceAlias":"phoneA"}`. Generate a fresh random session ID per video session. Use an opaque, stable iPhone alias, never a hostname or device ID. Omitting the alias shares one phone quota across that Mac's phones. Identifiers use 1–128 ASCII letters, digits, underscores or hyphens.
+* The response contains `mac` and `iphone` ICE server objects, each with `urls`, `username` and `credential`, plus a shared `realm`, `ttlSec` and `expiresAt` (Unix seconds). Send only the iPhone object and expiry over encrypted signaling to the selected iPhone. Repeat the same POST before expiry to renew. Another session or alias receives 409. Issuance attempts including renewals and conflicts count toward the per-server minute limit (429).
+* `DELETE /v1/turn/sessions/sessionA?serverId=macA` releases the matching slot (204, idempotent), even if issuance is rate limited.
+
+Run one issuer per server ID. Leases and rate windows are in memory and survive SIGHUP for retained server IDs. SIGHUP validates and swaps TURN settings and file contents together. A failed reload keeps the previous configuration. Restart to change environment values. Coordinate key rotation with coturn. A release or expiry frees the issuer slot only. Existing coturn allocations can continue refreshing. For emergency revocation terminate the allocations on coturn and rotate the secret. Enforce actual bandwidth limits separately on the host.
+
 ## Optional v2 remote host relay
 
 The same process can serve v1 mobile connections and the [RFC 0001](../../docs/rfcs/0001-remote-host-relay.md) host relay. Leaving `uplink` disabled keeps the static `servers` configuration, v1 connection limits and `/ws?v=1` behavior. No database or v2 routes are opened in that mode.

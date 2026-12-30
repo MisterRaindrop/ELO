@@ -5,7 +5,8 @@ import MoshiCore
 enum SimulatorDirectBridge {
     private static let maximumInput = 8 * 1024
 
-    static func serve(_ connection: NWConnection, client: MacClient, simulatorID: String, port: Int, cookie: String) async throws {
+    static func serve(_ connection: NWConnection, client: MacClient, simulatorID: String,
+                      input: SimulatorSessionInput, port: Int, cookie: String) async throws {
         var socket = PreviewSocket(connection)
         while let request = try await socket.readRequest(maximumHeader: 32 * 1024) {
             guard request.authorized(port: port, cookie: cookie, requireOrigin: request.method == "POST") else {
@@ -48,7 +49,7 @@ enum SimulatorDirectBridge {
                 let close = request.values("connection").contains { value in
                     value.lowercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "close" }
                 }
-                guard var event = validatedInput(body) else {
+                guard var event = await input.webPayload(body) else {
                     try await respond("400 Bad Request", to: connection, keepAlive: !close)
                     if close { return }
                     continue
@@ -61,6 +62,7 @@ enum SimulatorDirectBridge {
                     status = "204 No Content"
                 } catch {
                     try Task.checkCancellation()
+                    if SimulatorRTCError.isTerminal(error) { throw error }
                     status = "502 Bad Gateway"
                 }
                 try await respond(status, to: connection, keepAlive: !close)
@@ -70,54 +72,6 @@ enum SimulatorDirectBridge {
                 try await respond("404 Not Found", to: connection)
                 return
             }
-        }
-    }
-
-    private static func validatedInput(_ body: Data) -> [String: JSONValue]? {
-        guard let input = try? JSONDecoder().decode(JSONValue.self, from: body),
-              case let .object(payload) = input else { return nil }
-        if let batch = payload["events"] {
-            guard payload.count == 1, case let .array(events) = batch,
-                  (1...32).contains(events.count), events.allSatisfy(isValidEvent) else { return nil }
-            return payload
-        }
-        return isValidEvent(input) ? payload : nil
-    }
-
-    private static func isValidEvent(_ input: JSONValue) -> Bool {
-        guard case let .object(event) = input else { return false }
-        if event.count == 1, input["button"].string == "home" { return true }
-        guard let type = input["type"].string else { return false }
-        switch type {
-        case "tap", "doubleTap", "rightClick", "begin", "move", "end", "hover", "scroll":
-            guard let x = input["x"].number, let y = input["y"].number,
-                  (0...1).contains(x), (0...1).contains(y) else { return false }
-            if type != "scroll" { return event.count == 3 }
-            guard event.count == 5, let dx = input["dx"].number, let dy = input["dy"].number else { return false }
-            return (-4000...4000).contains(dx) && (-4000...4000).contains(dy)
-        case "text":
-            guard event.count == 2, let text = input["text"].string else { return false }
-            // Match the host's JavaScript string lengths for non-BMP characters.
-            return (1...512).contains(text.utf16.count)
-        case "key":
-            guard event.keys.allSatisfy({ ["type", "key", "keyCode", "modifiers"].contains($0) }),
-                  event["key"] != nil || event["keyCode"] != nil else { return false }
-            if let key = event["key"] {
-                guard let name = key.string, (1...32).contains(name.utf16.count) else { return false }
-            }
-            if let keyCode = event["keyCode"] {
-                guard let code = keyCode.number, UInt8(exactly: code) != nil else { return false }
-            }
-            if let modifiers = event["modifiers"] {
-                guard case let .array(values) = modifiers else { return false }
-                var remaining: Set<String> = ["cmd", "shift", "opt", "ctrl"]
-                for value in values {
-                    guard let name = value.string, remaining.remove(name) != nil else { return false }
-                }
-            }
-            return true
-        default:
-            return false
         }
     }
 
@@ -138,9 +92,10 @@ enum SimulatorDirectBridge {
             group.addTask {
                 let stream: PinnedHTTPStream
                 do {
-                    stream = try await client.openSimulatorStream(simulatorID: simulatorID, codec: codec)
+                    stream = try await client.openSimulatorStream(simulatorID: simulatorID, codec: codec, preservingHTTPStatus: true)
                 } catch {
                     try Task.checkCancellation()
+                    if SimulatorRTCError.isTerminal(error) { throw error }
                     try await respond("502 Bad Gateway", to: connection)
                     return
                 }
@@ -250,7 +205,7 @@ enum SimulatorDirectBridge {
           if (gesture?.id !== e.pointerId) return;
           clearTimeout(gesture.timer);
           if (gesture.mouse) flushMouseTaps();
-          if (gesture.began) send({type:'end', ...gesture.last});
+          if (gesture.began) send({type:'cancel', ...gesture.last});
           gesture = undefined;
         }
         for (const el of [canvas, image]) {

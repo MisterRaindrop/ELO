@@ -36,25 +36,23 @@ public enum WindowCatalog {
     }
 
     public static func findWindow(windowID: UInt32) async -> TargetWindowSnapshot? {
-        // Query only this ID for live input. Quartz already uses a global top-left origin.
-        guard windowID != kCGNullWindowID,
-              let window = quartzWindows([.optionIncludingWindow], windowID).first(where: { $0.id == windowID })
-        else { return nil }
+        guard let window = lookup(windowID) else { return nil }
         return window.snapshot(cdpPort: discoverCDPPort(forPID: window.pid))
     }
 
-    public static func findReplacementWindow(
-        bundleID: String, appName: String, excluding: UInt32?
-    ) async -> TargetWindowSnapshot? {
-        let windows = await eligibleWindows(screenRecording: CGPreflightScreenCaptureAccess())
-            .filter { $0.id != excluding }
-        let byBundle = windows.filter { !bundleID.isEmpty && $0.bundleID == bundleID }
-        let matches = byBundle.isEmpty ? windows.filter { !appName.isEmpty && $0.appName == appName } : byBundle
-        guard let best = matches.max(by: { lhs, rhs in
-            if lhs.onScreen != rhs.onScreen { return rhs.onScreen }
-            return lhs.bounds.width * lhs.bounds.height < rhs.bounds.width * rhs.bounds.height
-        }) else { return nil }
-        return await findWindow(windowID: best.id)
+    private static func lookup(_ id: CGWindowID) -> Window? {
+        guard id != kCGNullWindowID,
+              let window = quartzWindows(.optionIncludingWindow, id).first,
+              window.id == id, window.pid > 0, !window.bundleID.isEmpty,
+              window.layer == 0, !excludedBundles.contains(window.bundleID),
+              !window.bounds.isEmpty, !window.bounds.isInfinite else { return nil }
+        return window
+    }
+
+    static func refresh(_ target: TargetWindowSnapshot) -> TargetWindowSnapshot? {
+        guard let window = lookup(target.windowID),
+              target.matches(id: window.id, pid: window.pid, bundleID: window.bundleID) else { return nil }
+        return window.snapshot(cdpPort: target.cdpPort)
     }
 
     private static let excludedBundles: Set<String> = [
@@ -85,7 +83,8 @@ public enum WindowCatalog {
             var seen = Set<UInt32>()
             return windows.filter { window in
                 window.layer == 0 && window.bounds.width >= 120 && window.bounds.height >= 80
-                    && window.pid != getpid() && !window.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && window.pid > 0 && !window.bundleID.isEmpty && window.pid != getpid()
+                    && !window.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     && !excludedBundles.contains(window.bundleID) && seen.insert(window.id).inserted
             }
         }
@@ -164,6 +163,11 @@ public enum WindowCatalog {
 }
 
 extension TargetWindowSnapshot {
+    func matches(id: CGWindowID, pid: pid_t, bundleID: String) -> Bool {
+        windowID != kCGNullWindowID && windowID == id && pid > 0 && self.pid == pid
+            && !bundleID.isEmpty && self.bundleID == bundleID
+    }
+
     func windowEntry(onScreen: Bool) -> WindowEntry {
         WindowEntry(
             windowID: windowID, pid: pid, appName: appName, windowTitle: windowTitle, bundleID: bundleID,

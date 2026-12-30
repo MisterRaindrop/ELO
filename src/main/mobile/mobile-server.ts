@@ -36,6 +36,8 @@ import type { PhoneTerminalScreen } from "../../shared/voice";
 import { VOICE_IMPORT_BYTES, type MobileVoiceLibrary } from "./mobile-voice-library";
 import type { MobileNotifications } from "./mobile-notifications";
 import type { MobileSimulator } from "./mobile-simulator";
+import { RtcError } from "./mobile-simulator-rtc";
+import type { TurnProvider } from "./mobile-simulator-turn";
 import type { MobilePreview } from "./mobile-preview";
 import { MobileAgentHistory, mobileHistoryLauncher } from "./mobile-agent-history";
 import { MobileArtifacts } from "./mobile-artifacts";
@@ -185,6 +187,7 @@ export interface MobileServerOptions {
   notifications?: MobileNotifications;
   previews?: MobilePreview;
   simulators?: MobileSimulator;
+  simulatorTurn?: TurnProvider;
   /** Shared checkpoint store owned by main so desktop and mobile never race on checkpoints.json. */
   checkpoints?: MobileCheckpoints;
   terminalDiscussion?: (source: { hostId: string; sessionId: string }, screen: () => PhoneTerminalScreen | undefined) => Promise<unknown>;
@@ -702,7 +705,7 @@ export class MobileServer {
       ...(this.options.files?.supportsFolders ? ["mobile:folder-transfer"] : []),
       ...(!limited && this.options.voiceLibrary ? ["mobile:voice-import"] : []),
       ...(!limited && this.options.previews ? ["mobile:preview"] : []),
-      ...(!limited && this.options.simulators ? ["mobile:simulator-direct"] : []),
+      ...(!limited && this.options.simulators ? ["mobile:simulator-direct", "mobile:simulator-rtc"] : []),
       ...(!limited && this.options.simulators?.supportsMacWindows ? ["mobile:mac-window-direct"] : []),
       ...(this.options.relayFingerprint ? ["mobile:relay"] : []),
     ];
@@ -1685,10 +1688,22 @@ export class MobileServer {
       if (req.url?.startsWith("/v1/simulator/") && this.options.simulators) {
         const simulator = this.options.simulators;
         let result: unknown;
-        if (req.url === "/v1/simulator/list") result = await simulator.list();
+        if (req.url.startsWith("/v1/simulator/rtc/")) {
+          // Signalling is strictly point-to-point. Never use once() or queueEvent
+          // here, even for a client that supplied a requestId.
+          const abort = new AbortController();
+          const cancel = () => abort.abort();
+          res.once("close", cancel);
+          try {
+            result = await simulator.rtc(device.id, req.url.slice("/v1/simulator/rtc/".length), body, abort.signal);
+          } finally { res.off("close", cancel); }
+        } else if (req.url === "/v1/simulator/list") result = await simulator.list();
         else if (req.url === "/v1/simulator/inspect") result = await simulator.inspect(device.id, body);
         else if (req.url === "/v1/simulator/open") result = await this.once(device, body, () =>
-          simulator.open(device.id, body, transport === "relay" ? "relay" : "default"));
+          simulator.open(device.id, body, transport === "relay" ? "relay" : "default", {
+            isAuthorized: () => this.isAuthorized(device) && !restricted(device),
+            expiresAt: device.expiresAt, turn: this.options.simulatorTurn,
+          }));
         else if (req.url === "/v1/simulator/keepalive") result = simulator.keepalive(device.id, body);
         else if (req.url === "/v1/simulator/close") result = simulator.close(device.id, body);
         else if (req.url === "/v1/simulator/input") result = typeof body.requestId === "string"
@@ -1896,10 +1911,10 @@ export class MobileServer {
         }
         if (res.headersSent) { res.destroy(); return; }
         if (!req.complete) { res.setHeader("Connection", "close"); res.shouldKeepAlive = false; }
-        res.statusCode = failure instanceof RequestError || failure instanceof MobileThreadRequestError ? failure.status
+        res.statusCode = failure instanceof RequestError || failure instanceof MobileThreadRequestError || failure instanceof RtcError ? failure.status
           : failure instanceof MobileFileConflictError ? 409 : 400;
         await reply({ error: failure instanceof Error ? failure.message.slice(0, 500) : "操作失败",
-          code: failure instanceof RequestError || failure instanceof MobileFileConflictError || failure instanceof MobileThreadRequestError
+          code: failure instanceof RequestError || failure instanceof MobileFileConflictError || failure instanceof MobileThreadRequestError || failure instanceof RtcError
             ? failure.code : undefined });
       }
     } finally { releaseIncomingBody?.(); }

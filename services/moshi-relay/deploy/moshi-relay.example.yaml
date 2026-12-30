@@ -1,4 +1,4 @@
-listen_addr: "0.0.0.0:8443"
+listen_addr: ":8443"
 tls:
   mode: "self-signed"
   public_ips: ["192.0.2.1"]
@@ -26,9 +26,25 @@ limits:
 # Store only sha256:<64 lowercase hex characters> under server_secret_hash.
 servers: []
 
+# Optional coturn REST issuance for registered Macs. Replace the example
+# endpoints and realm. Keep the secret on the VPS, outside this YAML.
+turn:
+  enabled: false
+  urls:
+    - "turn:203.0.113.8:3478?transport=udp"
+    - "turns:turn.relay.example.com:5349?transport=tcp"
+  realm: "turn.relay.example.com"
+  # Choose exactly one source. The file contains just the same random
+  # 64 hex digits as coturn's static-auth-secret. SIGHUP rereads the file.
+  secret_path: "/run/secrets/moshi-turn"
+  # secret_env: "MOSHI_TURN_SECRET"  # variable name, restart to change value
+  ttl_sec: 600  # capped at 600
+  max_active_sessions_per_server: 1  # only 1 is supported
+  rate_limit_per_min: 10
+
 # Optional v2 host relay. Keep SQLite and the marker on persistent local storage.
 # With tls.mode: behind-proxy, bind loopback and replace the empty trusted
-# proxy list above with the actual proxy CIDRs, e.g. ["127.0.0.1/32"].
+# proxy list above with the actual proxy CIDRs, e.g. ["192.0.2.2/32"].
 # uplink:
 #   enabled: true
 #   sqlite_path: "/var/lib/moshi-relay/relay.db"

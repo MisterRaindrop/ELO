@@ -7,12 +7,12 @@ import MoshiCore
 actor PreviewBridgeWorker {
     enum Mode: Sendable {
         case legacy(hostID: String, port: Int, path: String, ipv6: Bool, targetHost: String?)
-        case simulator(id: String)
+        case simulator(id: String, input: SimulatorSessionInput)
     }
 
     private enum Route: Sendable {
         case proxy(lease: String, remotePort: Int, ipv6: Bool, targetHost: String?)
-        case simulator(String)
+        case simulator(String, SimulatorSessionInput)
     }
 
     private let client: MacClient
@@ -64,8 +64,8 @@ actor PreviewBridgeWorker {
             lease = id
             route = .proxy(lease: id, remotePort: port, ipv6: ipv6, targetHost: destination)
             path = initialPath
-        case .simulator(let id):
-            route = .simulator(id)
+        case .simulator(let id, let input):
+            route = .simulator(id, input)
             path = "/"
         }
         let tcp = NWProtocolTCP.Options()
@@ -160,12 +160,15 @@ actor PreviewBridgeWorker {
                     case .proxy(let lease, let remotePort, let ipv6, let targetHost):
                         try await Self.proxy(connection, client: client, lease: lease, port: port,
                                              remotePort: remotePort, ipv6: ipv6, targetHost: targetHost, cookie: cookie)
-                    case .simulator(let simulatorID):
-                        try await SimulatorDirectBridge.serve(connection, client: client, simulatorID: simulatorID, port: port, cookie: cookie)
+                    case .simulator(let simulatorID, let input):
+                        try await SimulatorDirectBridge.serve(connection, client: client, simulatorID: simulatorID,
+                                                              input: input, port: port, cookie: cookie)
                     }
                 } onCancel: { connection.cancel() }
             } catch {
-                if !Task.isCancelled, case .proxy = route {
+                if !Task.isCancelled, case .simulator = route, SimulatorRTCError.isTerminal(error) {
+                    await report("画面已关闭，请重新打开预览。", true)
+                } else if !Task.isCancelled, case .proxy = route {
                     await report("预览连接中断：\(error.localizedDescription)", false)
                 }
             }

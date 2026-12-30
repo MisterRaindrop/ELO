@@ -41,6 +41,9 @@ packages:
     path: Packages/Ghostty
   MoshiCore:
     path: Packages/MoshiCore
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 159.0.0
 targets:
   Moshi:
     type: application
@@ -54,6 +57,7 @@ targets:
       - package: Ghostty
         product: GhosttyTerminal
       - package: MoshiCore
+      - package: WebRTC
       - target: MoshiWidgets
       - target: MoshiShareExtension
     settings:
