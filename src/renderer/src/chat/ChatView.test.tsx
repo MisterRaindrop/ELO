@@ -1163,8 +1163,8 @@ describe("ChatView", () => {
     const { feed } = fakeFeed({ events });
     render(<ChatView feed={feed} language="zh-CN" cwd="/repo" />);
 
-    // Collapsed summary counts only tool calls (3 + 1 + 1 + 10 = 15 steps) + 1 failed.
-    const summary = screen.getByRole("button", { name: /15 步.*1 步失败/u });
+    // Only tool calls count as steps. A later success recovers the earlier failure.
+    const summary = screen.getByRole("button", { name: /15 步.*1 步已恢复/u });
     fireEvent.click(summary);
 
     // Failed earlier step is immediately visible and inspectable without clicking any fold button.
@@ -1200,7 +1200,7 @@ describe("ChatView", () => {
       { id: "a1", kind: "assistant", text: "Done" },
     ];
     const first = render(<ChatView feed={fakeFeed({ events: overflowEvents }).feed} language="zh-CN" cwd="/repo" />);
-    fireEvent.click(screen.getByRole("button", { name: /22 步.*10 步失败/u }));
+    fireEvent.click(screen.getByRole("button", { name: /22 步.*10 步已恢复/u }));
     expect(screen.getByRole("button", { name: /前 2 步已折叠.*含 2 步失败/u })).toBeTruthy();
     expect(screen.getByRole("button", { name: /读取\s*f9\.ts.*失败/u })).toBeTruthy();
     first.unmount();
@@ -1213,5 +1213,50 @@ describe("ChatView", () => {
     render(<ChatView feed={fakeFeed({ events: thoughtEvents }).feed} language="en" />);
     fireEvent.click(screen.getByRole("button", { name: /Thought/u }));
     expect(screen.getByRole("button", { name: "3 earlier thoughts collapsed" })).toBeTruthy();
+  });
+
+  it("softens recovered intermediate tool failures in settled process summaries while keeping red failure badges for unrecovered or interrupted turns", () => {
+    const recoveredEvents = [
+      { id: "u1", kind: "user" as const, text: "跑一下测试" },
+      { id: "t1", kind: "tool" as const, name: "Bash", text: '{"command":"vitest"}', callID: "c1" },
+      { id: "r1", kind: "result" as const, text: "Cannot find package", callID: "c1", failed: true },
+      { id: "t2", kind: "tool" as const, name: "Bash", text: '{"command":"npm test"}', callID: "c2" },
+      { id: "r2", kind: "result" as const, text: "all passed", callID: "c2" },
+      { id: "a1", kind: "assistant" as const, text: "测试全部通过。" },
+    ];
+    const { container, rerender } = render(<ChatView feed={fakeFeed({ events: recoveredEvents }).feed} language="zh-CN" />);
+    const summary = container.querySelector<HTMLButtonElement>(".chat-process__summary")!;
+    expect(summary.querySelector(".chat-line__failed")).toBeNull();
+    expect(summary.querySelector(".chat-process__recovered")).toHaveTextContent("· 1 步已恢复");
+    // Expanding still highlights the individual failed step inside.
+    fireEvent.click(summary);
+    expect(within(screen.getByRole("button", { name: /运行\s*vitest/u })).getByText("失败")).toBeInTheDocument();
+
+    // English phrasing for recovered intermediate failure.
+    rerender(<ChatView feed={fakeFeed({ events: recoveredEvents }).feed} language="en" />);
+    expect(container.querySelector(".chat-process__summary .chat-line__failed")).toBeNull();
+    expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toHaveTextContent("· 1 recovered");
+
+    // Unrecovered failure (last tool failed) keeps the red failure badge.
+    const unrecovered = fakeFeed({
+      events: [
+        { id: "u2", kind: "user", text: "跑测试" },
+        { id: "t3", kind: "tool", name: "Bash", text: '{"command":"npm test"}', callID: "c3" },
+        { id: "r3", kind: "result", text: "exit 1", callID: "c3", failed: true },
+        { id: "a2", kind: "assistant", text: "测试失败了。" },
+      ],
+    });
+    rerender(<ChatView feed={unrecovered.feed} language="zh-CN" />);
+    expect(container.querySelector(".chat-process__summary .chat-line__failed")).toHaveTextContent("1 步失败");
+    expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toBeNull();
+
+    // Interrupted turn keeps the red failure badge even if a later tool succeeded before interruption.
+    const interrupted = fakeFeed({
+      events: recoveredEvents.slice(0, -1),
+      lastTurn: { status: "interrupted", endedAt: "2026-12-30T05:50:00Z" },
+    });
+    rerender(<ChatView feed={interrupted.feed} language="zh-CN" />);
+    expect(container.querySelector(".chat-process__summary .chat-line__failed")).toHaveTextContent("1 步失败");
+    expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toBeNull();
   });
 });

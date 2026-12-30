@@ -1559,9 +1559,17 @@ function ProcessRowBlock({
               · {row.toolCount === 1 && singleDetail ? singleDetail : processSteps(row.toolCount, language)}
             </span>
           ) : null}
-          {row.failedCount > 0 ? <span className="chat-line__failed">
-            {zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`}
-          </span> : null}
+          {row.failedCount > 0 ? (
+            settled && !row.interrupted && !row.lastToolFailed ? (
+              <span className="chat-process__recovered">
+                · {zh ? `${row.failedCount} 步已恢复` : `${row.failedCount} recovered`}
+              </span>
+            ) : (
+              <span className="chat-line__failed">
+                {zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`}
+              </span>
+            )
+          ) : null}
           <span className="chat-process__arrow" aria-hidden="true">›</span>
         </button>
       )}

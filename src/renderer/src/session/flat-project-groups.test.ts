@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeEntry, WorktreeOverview } from "../../../shared/worktrees";
-import { buildFlatProjectGroups, sortFlatProjectItems, type FlatProjectGroupsInput } from "./flat-project-groups";
+import { buildFlatProjectGroups, projectSidebarRows, sortFlatProjectItems, type FlatProjectGroupsInput } from "./flat-project-groups";
 import { deriveFolders, type SidebarDirectoryView } from "./folders";
 import { projectKey } from "./projects";
-import { applySidebarViewSettings } from "./sidebar-view";
+import { applySidebarViewSettings, groupSidebarView } from "./sidebar-view";
 import { type SidebarWorktreeView, worktreeKey } from "./worktree-groups";
 
 const repo = "/src/cloudberry";
@@ -200,7 +200,22 @@ describe("buildFlatProjectGroups", () => {
       "Zeta weather",
     ]);
 
-    // When timestamps are tied (or missing), active rows rank ahead of idle rows.
+    // Actively working rows ("now") stay ahead of non-working rows even if their saved timestamp is older.
+    const workingOldTimestamp = { ...session("work-now", "working"), lastActivityAt: "2026-12-01T00:30:00Z" };
+    const [withWorking] = project([directory(repo, {
+      sessions: [oldest, workingOldTimestamp, brandNew],
+      chats: [middleChat],
+    })], {
+      sessionNamesById: new Map([["old", "Oldest"], ["fresh", "Zeta weather"], ["work-now", "Live run"]]),
+    });
+    expect(sortFlatProjectItems(withWorking, "recent").map((item) => item.title)).toEqual([
+      "Live run",
+      "Zeta weather",
+      "Alpha chat",
+      "Oldest",
+    ]);
+
+    // Working rows stay first even when all timestamps are missing.
     const [tied] = project([directory(repo, {
       sessions: [
         { ...session("idle-a", "idle"), lastActivityAt: undefined },
@@ -208,6 +223,56 @@ describe("buildFlatProjectGroups", () => {
         { ...session("wait-c", "waiting"), lastActivityAt: undefined },
       ],
     })]);
-    expect(sortFlatProjectItems(tied, "recent").map((item) => item.id)).toEqual(["wait-c", "work-b", "idle-a"]);
+    expect(sortFlatProjectItems(tied, "recent").map((item) => item.id)).toEqual(["work-b", "wait-c", "idle-a"]);
+  });
+
+  it("sorts items across projects and hosts by recency or name inside status and ungrouped sections", () => {
+    const firstDir = directory("/src/alpha", {
+      sessions: [
+        { ...session("old-a", "idle"), lastActivityAt: "2026-12-01T01:00:00Z" },
+        { ...session("work-a", "working"), lastActivityAt: "2026-12-01T00:10:00Z" },
+      ],
+      chats: [{ ...chat("mid-a", "idle"), title: "Beta chat", updatedAt: "2026-12-01T03:00:00Z" }],
+    });
+    const secondDir = directory("/src/zeta", {
+      sessions: [{ ...session("recent-z", "idle"), lastActivityAt: "2026-12-01T05:00:00Z" }],
+      chats: [{ ...chat("fresh-z", "idle"), title: "Alpha chat", updatedAt: "2026-12-01T06:00:00Z" }],
+    });
+    const [machine] = deriveFolders([host("mac")], {});
+    const folders = [{ ...machine, name: "My Mac", directories: [firstDir, secondDir] }];
+    const groups = buildFlatProjectGroups({
+      ...defaults,
+      folders,
+      sessionNamesById: new Map([
+        ["old-a", "Oldest"],
+        ["work-a", "Working now"],
+        ["recent-z", "Recent session"],
+      ]),
+    });
+
+    // Omitted sortBy defaults to "recent": working ("now") -> 06:00 -> 05:00 -> 03:00 -> 01:00.
+    const statusProjects = { directories: [], expanded: [], sidebarViewSettings: { groupBy: "status" as const } };
+    const statusWorkflow = groupSidebarView(folders, statusProjects.sidebarViewSettings, statusProjects, new Set());
+    const statusView = projectSidebarRows(groups, statusProjects, statusWorkflow, {});
+    expect(statusView.sections).toHaveLength(1);
+    expect(statusView.sections![0].items.map((item) => item.title)).toEqual([
+      "Working now",
+      "Alpha chat",
+      "Recent session",
+      "Beta chat",
+      "Oldest",
+    ]);
+
+    // Name sort orders rows alphabetically across checkouts in flat ("none") mode too.
+    const nameProjects = { directories: [], expanded: [], sidebarViewSettings: { groupBy: "none" as const, sortBy: "name" as const } };
+    const nameWorkflow = groupSidebarView(folders, nameProjects.sidebarViewSettings, nameProjects, new Set());
+    const nameView = projectSidebarRows(groups, nameProjects, nameWorkflow, {});
+    expect(nameView.sections![0].items.map((item) => item.title)).toEqual([
+      "Alpha chat",
+      "Beta chat",
+      "Oldest",
+      "Recent session",
+      "Working now",
+    ]);
   });
 });

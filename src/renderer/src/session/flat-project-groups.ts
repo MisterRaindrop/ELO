@@ -222,10 +222,23 @@ export function buildFlatProjectGroups(input: FlatProjectGroupsInput): FlatProje
   return groups;
 }
 
+function sortFlatItems(items: readonly FlatProjectItem[], sortBy: FlatProjectSortBy): FlatProjectItem[] {
+  if (items.length < 2 || sortBy === "manual") return [...items];
+  if (sortBy === "name") {
+    return [...items].sort((a, b) => a.title.localeCompare(b.title));
+  }
+  const activeRank = (item: FlatProjectItem): number => item.status === "working" ? 1 : 0;
+  return [...items].sort((a, b) =>
+    activeRank(b) - activeRank(a)
+    || b.activityMs - a.activityMs
+    || FLAT_STATUS_RANK[b.status] - FLAT_STATUS_RANK[a.status],
+  );
+}
+
 /**
  * Order conversations within a flat project group.
- * Default ("recent") places newly created and most recently active conversations first across
- * both terminal sessions and structured chats, matching Antigravity Desktop.
+ * Default ("recent") places actively working ("now") and most recently active conversations first
+ * across both terminal sessions and structured chats, matching Antigravity Desktop.
  */
 export function sortFlatProjectItems(
   group: FlatProjectGroup,
@@ -246,13 +259,7 @@ export function sortFlatProjectItems(
       sessionOrders[key] ? orderByKeys(rows, (item) => `${item.kind}:${item.id}`, sessionOrders[key]) : rows,
     );
   }
-  if (sortBy === "name") {
-    return [...group.items].sort((a, b) => a.title.localeCompare(b.title));
-  }
-  return [...group.items].sort((a, b) =>
-    b.activityMs - a.activityMs
-    || FLAT_STATUS_RANK[b.status] - FLAT_STATUS_RANK[a.status],
-  );
+  return sortFlatItems(group.items, sortBy);
 }
 
 export interface FlatFolder {
@@ -325,6 +332,7 @@ export function projectSidebarRows(
 
   // groupSidebarView owns checkout ordering and workflow status resolution. In the
   // hide-main view a main checkout is represented by its directory instead.
+  const sectionSortBy = projects.sidebarViewSettings?.sortBy ?? "recent";
   const sections = workflow.map(({ key, status, entries }) => {
     const sectionItems: FlatProjectItem[] = [];
     for (const { directory, worktree } of entries) {
@@ -351,7 +359,7 @@ export function projectSidebarRows(
         });
       }
     }
-    return { key, label: status?.label, items: sectionItems };
+    return { key, label: status?.label, items: sectionSortBy === "manual" ? sectionItems : sortFlatItems(sectionItems, sectionSortBy) };
   }).filter((section) => section.items.length);
   return { ...result, sections };
 }

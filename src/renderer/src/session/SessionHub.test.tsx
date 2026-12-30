@@ -534,12 +534,12 @@ describe("SessionHub flat projects", () => {
     const modes = within(screen.getByRole("group", { name: "分组依据" }));
     const choose = (name: string) => fireEvent.click(modes.getByRole("button", { name }));
     choose("状态");
-    expect(document.querySelector(".flat-project-group__header, .flat-folder__state")).toBeNull();
+    expect(document.querySelector(".flat-project-group__header, .flat-projects > .flat-folder__header")).toBeNull();
     expect(screen.getByText("Todo").parentElement?.parentElement).toContainElement(row("Local shell"));
     expect(screen.getByText("In progress").parentElement?.parentElement).toContainElement(row("1"));
     expect(screen.getByRole("region", { name: "AuditGroup" })).toContainElement(row(chat.title));
     choose("无分组");
-    expect(document.querySelector(".flat-project-group__header, .sidebar-status-group__header, .flat-folder__state")).toBeNull();
+    expect(document.querySelector(".flat-project-group__header, .sidebar-status-group__header, .flat-projects > .flat-folder__header")).toBeNull();
     expect(document.querySelectorAll(".flat-project-row")).toHaveLength(3);
     expect(row("1").parentElement).toBe(row("Local shell").parentElement);
     expect(row("1")).toHaveTextContent("app · host-b");
@@ -548,6 +548,24 @@ describe("SessionHub flat projects", () => {
     choose("项目");
     expect(titles()).toEqual(["1"]);
     expect(screen.getByRole("region", { name: "AuditGroup" })).toContainElement(row(chat.title));
+  });
+
+  it("orders conversations by recency across hosts and projects when grouped by status or ungrouped with default recent sort", () => {
+    const stale = { ...manual, id: "s-stale", displayName: "Stale remote", lastActivityAt: "2026-11-19T00:00:00Z", runtimeState: "idle" as const };
+    const workingOld = { ...manual, id: "s-working", displayName: "Running now", lastActivityAt: "2026-11-18T00:00:00Z", runtimeState: "working" as const };
+    const freshLocal = { ...mac.sessions[0], id: "s-fresh", displayName: "Just chatted", lastActivityAt: "2026-11-21T12:00:00Z", runtimeState: "idle" as const };
+    renderHub({
+      hosts: [
+        { ...host, sessions: [stale, workingOld] },
+        { ...mac, sessions: [freshLocal] },
+      ],
+      projects: { directories: [], expanded: [], sidebarViewSettings: { groupBy: "status" } },
+    });
+    const renderedTitles = () => [...document.querySelectorAll(".flat-project-row__title")].map((node) => node.textContent);
+    expect(renderedTitles()).toEqual(["Running now", "Just chatted", "Stale remote"]);
+    fireEvent.click(button("侧栏视图设置"));
+    fireEvent.click(within(screen.getByRole("group", { name: "分组依据" })).getByRole("button", { name: "无分组" }));
+    expect(renderedTitles()).toEqual(["Running now", "Just chatted", "Stale remote"]);
   });
 
   it("displays the final path segment and full tooltip under long SSH labels in either fold state", () => {
@@ -563,7 +581,15 @@ describe("SessionHub flat projects", () => {
     expect(repo).toHaveAttribute("data-tooltip", cwd);
     const project = leaf.closest("button")!;
     expect(project).toHaveAttribute("aria-expanded", "true");
+    expect(project.querySelector(".flat-project-group__host")).toBeNull();
+    fireEvent.click(button("侧栏视图设置"));
+    const showHostSwitch = screen.getByRole("switch", { name: "显示主机" });
+    expect(showHostSwitch).not.toBeChecked();
+    fireEvent.click(showHostSwitch);
+    expect(showHostSwitch).toBeChecked();
     expect(project.querySelector(".flat-project-group__host")).toHaveAttribute("title", displayName);
+    fireEvent.click(showHostSwitch);
+    expect(project.querySelector(".flat-project-group__host")).toBeNull();
     fireEvent.click(project);
     expect(project).toHaveAttribute("aria-expanded", "false");
     expect(repo).toHaveAttribute("data-tooltip", cwd);
@@ -614,8 +640,9 @@ describe("SessionHub flat projects", () => {
 
   it("expands a host with only silent projects from its own header", () => {
     renderHub({ hosts: [mac, { ...host, sessions: [{ ...manual, runtimeState: "completed" }] }] });
-    const machine = button(/host-b 在线 1/);
+    const machine = button("host-b");
     expect(machine).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "app ☁ host-b" })).toBeNull();
     fireEvent.click(machine);
     expect(machine).toHaveAttribute("aria-expanded", "true");
     expect(group()).toContainElement(row("1"));
@@ -1075,11 +1102,14 @@ describe("SessionHub ordering and filing", () => {
       projects: { directories: [], expanded: [], folders: [saved] }, chats: projectChats(), onProjectsChange, onNewSession,
     });
     const filed = screen.getByRole("region", { name: "Saved" });
+    const count = () => filed.querySelector(".flat-folder__count");
+    expect(count()).toHaveTextContent(/^1$/);
     expect(filed).toContainElement(row("1"));
     expect(titles()).toEqual([chat.title]);
     fireEvent.click(contextMenu(row(chat.title), "聊天操作").getByRole("menuitem", { name: "移到「Saved」" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ folders: [{ ...saved, items: [manual.id, "chat:c"] }] }));
     expect(filed).toContainElement(row(chat.title));
+    expect(count()).toHaveTextContent(/^2$/);
     expect(document.querySelector(".flat-project-group")).toBeNull();
     fireEvent.click(contextMenu(row("1"), "会话操作").getByRole("menuitem", { name: /文件夹操作 · Saved/ }));
     fireEvent.click(menuItem("在这里新建会话"));
@@ -1088,27 +1118,35 @@ describe("SessionHub ordering and filing", () => {
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ folders: [saved] }));
     expect(titles()).toEqual([chat.title]);
     expect(filed).not.toContainElement(row(chat.title));
+    expect(count()).toHaveTextContent(/^1$/);
   });
 });
 
 describe("SessionHub host menus", () => {
-  it("provides host status, a direct menu, drag reorder and manual reveal through both collapsed levels", () => {
+  it("keeps host menus, drag reorder and manual reveal on headers without status or counts", () => {
     const onMoveHost = vi.fn(), onSyncHost = vi.fn();
     renderHub({ hosts: [host, mac], onMoveHost, onSyncHost, selectedSessionId: manual.id, revealSessions: false });
-    const machine = button(/host-b 在线 1/);
+    const machine = button("host-b");
+    const first = machine.closest<HTMLElement>(".flat-folder__header")!;
+    const second = button("Laptop").closest<HTMLElement>(".flat-folder__header")!;
+    for (const header of [first, second]) {
+      expect(header.querySelector(".flat-folder__state, .flat-folder__count")).toBeNull();
+    }
     expect(row("1")).toHaveAccessibleDescription("可连接");
+    expect(contextMenu(machine, "文件夹操作").getByRole("menuitem", { name: "同步" })).toBeEnabled();
+    fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(button("主机操作 · host-b"));
     fireEvent.click(menuItem("同步"));
     expect(onSyncHost).toHaveBeenCalledExactlyOnceWith(host.host.id);
-    const [first, second] = document.querySelectorAll<HTMLElement>(".flat-folder__header");
     const dataTransfer = { setData: vi.fn() };
     fireEvent.dragStart(first.querySelector(".flat-folder__grip")!, { dataTransfer });
     fireEvent.dragOver(second, { dataTransfer });
     fireEvent.drop(second, { dataTransfer });
     expect(onMoveHost).toHaveBeenCalledExactlyOnceWith(host.host.id, undefined);
     fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(machine);
-    expect(screen.queryByText("app ☁ host-b")).toBeNull();
+    expect(screen.queryByRole("button", { name: "app ☁ host-b" })).toBeNull();
     expect(machine).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(button("在侧栏定位当前会话"));
     expect(machine).toHaveAttribute("aria-expanded", "true");

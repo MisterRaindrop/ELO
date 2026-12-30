@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it as test } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandOptions, RemoteCommandResult, RemoteCommandRunner } from "../remote";
-import { createSessionWorktree, provisionSessionWorktree, resolveMainCheckout } from "./session-worktree";
+import { createSessionWorktree, prepareSessionWorktree, provisionSessionWorktree, resolveMainCheckout } from "./session-worktree";
 
 const host = { id: "host-1" } as HostRecord;
 
@@ -564,5 +564,77 @@ esac`);
     expect(failure).toContain("[moshi] 设置脚本失败（退出码 1），后面的命令没有运行");
     // The script travels on stdin; the argv holds only Moshi's own values.
     expect(runner.calls.at(-1)?.slice(3)).toEqual(["moshi-worktree-provision", created.main, created.path, "1"]);
+  });
+
+  it("automatically shares existing gitignored node_modules when unconfigured, unless opted out or unconfirmed", async ({ checkout: { scratch, env, runner } }) => {
+    const repo = join(scratch, "js-repo");
+    const run = async (...args: string[]) => (await execute("git", ["-C", repo, ...args], { env })).stdout.trim();
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    await run("init", "-q", "-b", "main");
+    writeFileSync(join(repo, ".gitignore"), "node_modules/\n.cache/\n");
+    writeFileSync(join(repo, "README"), "hello\n");
+    await run("add", ".");
+    await run("-c", "user.email=t@e", "-c", "user.name=T", "commit", "-q", "-m", "base");
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "module.exports = 42;\n");
+
+    // Unconfigured repo: automatically shares main checkout's gitignored node_modules.
+    const auto = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000001",
+      settings: async () => ({ sharedDirectories: [] }),
+      terminal: true,
+    });
+    expect(auto.outcome.shared).toEqual({ linked: ["node_modules"], skipped: [] });
+    expect(readFileSync(join(auto.worktree.path, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 42;\n");
+
+    // Opted out via disableAutoSharedDefaults: skips auto-sharing without running provision.
+    const callsBeforeOptOut = runner.calls.length;
+    const optedOut = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000002",
+      settings: async () => ({ sharedDirectories: [], disableAutoSharedDefaults: true }),
+      terminal: true,
+    });
+    expect(runner.calls.length - callsBeforeOptOut).toBe(1);
+    expect(optedOut.outcome.shared).toBeUndefined();
+    expect(existsSync(join(optedOut.worktree.path, "node_modules"))).toBe(false);
+
+    // Explicit sharedDirectories: honors only the user's configured list.
+    const explicit = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000003",
+      settings: async () => ({ sharedDirectories: [".cache"] }),
+      terminal: true,
+    });
+    expect(explicit.outcome.shared).toEqual({ linked: [], skipped: [{ path: ".cache", reason: "missing" }] });
+    expect(existsSync(join(explicit.worktree.path, "node_modules"))).toBe(false);
+
+    // Unconfirmed settings after host change: does not run provision or auto-share.
+    const callsBeforeUnconfirmed = runner.calls.length;
+    const unconfirmed = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000004",
+      settings: async () => ({ sharedDirectories: ["node_modules"], needsConfirmation: true }),
+      terminal: true,
+    });
+    expect(runner.calls.length - callsBeforeUnconfirmed).toBe(1);
+    expect(unconfirmed.outcome.settingsUnconfirmed).toBe(true);
+    expect(unconfirmed.outcome.shared).toBeUndefined();
+    expect(existsSync(join(unconfirmed.worktree.path, "node_modules"))).toBe(false);
+
+    const unreadable = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000006",
+      settings: async () => { throw new Error("Settings unavailable"); },
+      terminal: true,
+    });
+    expect(unreadable.outcome.shared).toBeUndefined();
+    expect(existsSync(join(unreadable.worktree.path, "node_modules"))).toBe(false);
+  });
+
+  it("skips auto-sharing without extra provisioning when node_modules is absent", async ({ checkout: { repo, runner } }) => {
+    const callsBefore = runner.calls.length;
+    const prepared = await prepareSessionWorktree(runner, host, repo, {
+      id: "a0000005",
+      settings: async () => ({ sharedDirectories: [] }),
+      terminal: true,
+    });
+    expect(runner.calls.length - callsBefore).toBe(1);
+    expect(prepared.outcome.shared).toBeUndefined();
   });
 });

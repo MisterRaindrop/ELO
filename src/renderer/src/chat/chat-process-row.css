@@ -41,6 +41,13 @@ button.chat-process__summary:is(:hover, :focus-visible) {
   font-variant-numeric: tabular-nums;
 }
 
+.chat-process__recovered {
+  flex: none;
+  color: var(--chat-fainter);
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
+}
+
 .chat-process__arrow {
   font-size: 1.25em;
   line-height: 1;

@@ -225,7 +225,7 @@ export interface StructuredChatServiceOptions {
   /** Makes worktrees (the new-session page's host commands); without it a chat cannot get one. */
   commands?: RemoteCommandRunner;
   /** A repository's shared directories (a chat has no terminal, so its setup script never runs). */
-  worktreeSettings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "setupScript" | "needsConfirmation"> | undefined>;
+  worktreeSettings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "disableAutoSharedDefaults" | "setupScript" | "needsConfirmation"> | undefined>;
   /** Every patch, besides `subscribe`'s listeners. */
   publish?: (patch: StructuredChatPatch) => void;
   /** Auto-mode LLM classifier shared with Bot Auto for ACP and Codex chats. */

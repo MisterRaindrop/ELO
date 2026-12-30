@@ -17,6 +17,7 @@ import type { HostRecord, NewWorktreeOutcome } from "../../shared/contracts";
 import {
   branchFromTask,
   checkBranchName,
+  DEFAULT_WORKTREE_SHARED_DIRECTORIES,
   MAX_SETUP_SCRIPT,
   normalizeSharedDirectory,
   worktreeLeafFromTask,
@@ -42,6 +43,8 @@ export interface SessionWorktree {
   includeFailed?: boolean;
   /** The remote branch could not be fetched; the copy already on the host was used. */
   fetchFailed?: boolean;
+  /** Default gitignored dependency directories found in the main checkout and absent in the worktree. */
+  detectedShared?: string[];
 }
 
 export interface SessionWorktreeOptions {
@@ -71,8 +74,9 @@ const COMMIT = /^[0-9a-f]{4,64}$/u;
  * ~/.moshi/worktrees), $6 include limit, $7 branch, $8 naming (once: a clash is an error; suffix:
  * branch and folder numbered -2, -3…; exact: the branch is kept, only the folder is numbered), $9
  * the folder's last part. Prints MOSHI_WORKTREE and one line each: top, path, branch, commit,
- * prefix, included, main checkout, fetched (1, 0 or empty); or a MOSHI_* word saying why not. The
- * include list is counted before the worktree is made, so a refused one leaves nothing behind.
+ * prefix, included, main checkout, fetched (1, 0 or empty), and detected defaults (comma-separated).
+ * On failure it prints a MOSHI_* word saying why. The include list is counted before the
+ * worktree is made, so a refused one leaves nothing behind.
  */
 const SCRIPT = String.raw`
 dir=$1; kind=$2; base=$3; id=$4; root=$5; limit=$6; branch=$7; naming=$8; leaf=$9
@@ -126,7 +130,13 @@ if [ "$included" -gt 0 ]; then
     && (cd "$path" && tar -xkf "$archive") 2>/dev/null; then :; else included=failed; fi
   rm -f "$archive"
 fi
-printf 'MOSHI_WORKTREE\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$top" "$path" "$branch" "$commit" "$prefix" "$included" "$main" "$fetched"
+auto_shared=
+for candidate in ${DEFAULT_WORKTREE_SHARED_DIRECTORIES.join(" ")}; do
+  if [ -d "$main/$candidate" ] && [ ! -e "$path/$candidate" ] && [ ! -L "$path/$candidate" ] && git -C "$main" check-ignore -q -- "$candidate" 2>/dev/null; then
+    if [ -n "$auto_shared" ]; then auto_shared="$auto_shared,$candidate"; else auto_shared="$candidate"; fi
+  fi
+done
+printf 'MOSHI_WORKTREE\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$top" "$path" "$branch" "$commit" "$prefix" "$included" "$main" "$fetched" "$auto_shared"
 `;
 
 /**
@@ -177,11 +187,13 @@ export async function createSessionWorktree(
     }
     throw new Error(result.stderr.trim().slice(0, 600) || "新建 worktree 失败");
   }
-  const [repo = "", path = "", branch = "", commit = "", prefix = "", included = "0", main = "", fetched = ""] = lines.slice(at + 1);
+  const [repo = "", path = "", branch = "", commit = "", prefix = "", included = "0", main = "", fetched = "", autoSharedLine = ""] = lines.slice(at + 1);
   if (!isRemotePath(repo) || !isRemotePath(path) || !branch || !/^[0-9a-f]{7,64}$/u.test(commit)) {
     throw new Error("新建 worktree 的结果无法读取");
   }
   const inside = prefix.replace(/\/+$/u, "");
+  const candidates = autoSharedLine.split(",");
+  const detectedShared = DEFAULT_WORKTREE_SHARED_DIRECTORIES.filter((entry) => candidates.includes(entry));
   return {
     repo,
     main: isRemotePath(main) ? main : repo,
@@ -192,6 +204,7 @@ export async function createSessionWorktree(
     included: Number.parseInt(included, 10) || 0,
     ...(included === "failed" ? { includeFailed: true } : {}),
     ...(fetched === "0" ? { fetchFailed: true } : {}),
+    ...(detectedShared.length ? { detectedShared } : {}),
   };
 }
 
@@ -457,7 +470,7 @@ export async function prepareSessionWorktree(
   directory: string,
   options: SessionWorktreeOptions & {
     /** The repository's settings by its main checkout, on the host's machine. */
-    settings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "setupScript" | "needsConfirmation"> | undefined>;
+    settings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "disableAutoSharedDefaults" | "setupScript" | "needsConfirmation"> | undefined>;
     /** When settings were vetted before creation, the worktree must belong to that repository. */
     expectedMain?: string;
     /** The setup script is run only in a terminal, and only when this is not false. */
@@ -479,11 +492,15 @@ export async function prepareSessionWorktree(
     ...(worktree.includeFailed ? { includeFailed: true } : {}),
     ...(worktree.fetchFailed ? { fetchFailed: true } : {}),
   };
-  const saved = await settingsOf?.(host, worktree.main).catch(() => undefined);
+  // A read error could hide an opt-out. Leave the new worktree usable without provisioning it.
+  const saved = await settingsOf?.(host, worktree.main).catch(() => null);
+  if (saved === null) return { worktree, outcome };
   // Settings saved while the host reached another machine are not run until the user confirms them.
   if (saved?.needsConfirmation) outcome.settingsUnconfirmed = true;
   const settings = saved?.needsConfirmation ? undefined : saved;
-  const shared = settings?.sharedDirectories ?? [];
+  const explicitShared = settings?.sharedDirectories ?? [];
+  const isAutoShared = !saved?.needsConfirmation && explicitShared.length === 0 && !settings?.disableAutoSharedDefaults;
+  const shared = isAutoShared ? worktree.detectedShared ?? [] : explicitShared;
   const script = settings?.setupScript?.trim() ? settings.setupScript : undefined;
   const runScript = Boolean(script) && terminal && runSetup !== false;
   if (script && !runScript) outcome.setup = "skipped";
@@ -495,11 +512,15 @@ export async function prepareSessionWorktree(
       sharedDirectories: shared,
       ...(runScript ? { setupScript: script } : {}),
     });
-    if (shared.length) outcome.shared = { linked: provisioned.linked.map((entry) => entry.path), skipped: provisioned.skipped };
+    if (shared.length) {
+      const linked = provisioned.linked.map((entry) => entry.path);
+      const skipped = isAutoShared ? [] : provisioned.skipped;
+      if (linked.length || skipped.length) outcome.shared = { linked, skipped };
+    }
     if (runScript) outcome.setup = provisioned.setup ? "started" : "failed";
     return { worktree, outcome, ...(runScript && provisioned.setup ? { setup: provisioned.setup } : {}) };
   } catch {
-    if (shared.length) outcome.shared = { linked: [], skipped: shared.map((path) => ({ path, reason: "failed" })) };
+    if (shared.length && !isAutoShared) outcome.shared = { linked: [], skipped: shared.map((path) => ({ path, reason: "failed" })) };
     if (runScript) outcome.setup = "failed";
     return { worktree, outcome };
   }

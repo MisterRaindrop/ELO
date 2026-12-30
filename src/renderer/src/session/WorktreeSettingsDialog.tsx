@@ -21,7 +21,8 @@ const copy = {
     launchWorktree: "通过 Worktree 启动",
     launchDirect: "不通过 Worktree 启动（当前目录）",
     shared: "共享目录",
-    sharedHint: "每行一个，写相对仓库根目录的路径（如 node_modules、.venv）。只有主 checkout 里已经存在、而且被 git 忽略的目录才会共享。macOS 上和 worktree 在同一个 APFS 卷时用 APFS 克隆（各自独立，几乎不占空间），否则用符号链接（所有 worktree 共用一份；git 的忽略规则盖不住这个链接时，会在仓库的 .git/info/exclude 里加一行，免得它被当成未跟踪文件）。",
+    sharedHint: "每行一个，写相对仓库根目录的路径（如 node_modules、.venv）。留空时，若启用下方自动共享，会自动共享主 checkout 中已有且被 git 忽略的 node_modules。macOS 上和 worktree 在同一个 APFS 卷时用 APFS 克隆（各自独立，几乎不占空间），否则用符号链接（所有 worktree 共用一份；git 的忽略规则盖不住这个链接时，会在仓库的 .git/info/exclude 里加一行，免得它被当成未跟踪文件）。",
+    autoShareDefaults: "留空时自动共享主 checkout 已有的 node_modules",
     invalid: (lines: string) => `这些行不是仓库里的相对路径，不会保存：${lines}`,
     setup: "设置脚本",
     setupHint: "新 worktree 建好后，先在它的终端里用 bash 运行这个脚本（出错即停），成功后才启动 Agent 或第一条命令。可用环境变量 MOSHI_ROOT_PATH（主 checkout）、MOSHI_WORKTREE_PATH、MOSHI_WORKSPACE_NAME。",
@@ -46,7 +47,8 @@ const copy = {
     launchWorktree: "Start in a worktree",
     launchDirect: "Do not use a worktree (current directory)",
     shared: "Shared directories",
-    sharedHint: "One per line, relative to the repository root (node_modules, .venv). Only directories that exist in the main checkout and that git ignores are shared. On a Mac, on the same APFS volume as the worktree, they are APFS clones (independent, almost no space); otherwise symlinks (one copy for every worktree; when git's ignore rules do not cover the link, a line goes into the repository's .git/info/exclude so it never shows as an untracked file).",
+    sharedHint: "One per line, relative to the repository root (node_modules, .venv). When left empty and auto-sharing is enabled below, existing gitignored node_modules in the main checkout is shared automatically. On a Mac, on the same APFS volume as the worktree, they are APFS clones (independent, almost no space); otherwise symlinks (one copy for every worktree; when git's ignore rules do not cover the link, a line goes into the repository's .git/info/exclude so it never shows as an untracked file).",
+    autoShareDefaults: "Automatically share existing node_modules from the main checkout when empty",
     invalid: (lines: string) => `These lines are not paths inside the repository and are not saved: ${lines}`,
     setup: "Setup script",
     setupHint: "Runs with bash in each new worktree's terminal first (stopping at the first error); the Agent or first command starts only once it succeeded. MOSHI_ROOT_PATH (the main checkout), MOSHI_WORKTREE_PATH and MOSHI_WORKSPACE_NAME are set.",
@@ -82,6 +84,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
   const t = copy[language];
   const [launchMode, setLaunchMode] = useState<WorktreeLaunchMode>("inherit");
   const [shared, setShared] = useState("");
+  const [autoShareDefaults, setAutoShareDefaults] = useState(true);
   const [script, setScript] = useState("");
   const [state, setState] = useState<"loading" | "ready" | "saving">("loading");
   const [unconfirmed, setUnconfirmed] = useState(false);
@@ -97,6 +100,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
       if (!active) return;
       setLaunchMode(settings?.launchMode ?? "inherit");
       setShared((settings?.sharedDirectories ?? []).join("\n"));
+      setAutoShareDefaults(settings?.disableAutoSharedDefaults !== true);
       setScript(settings?.setupScript ?? "");
       setUnconfirmed(settings?.needsConfirmation === true);
       machine.current = settings?.machine;
@@ -121,6 +125,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
       repo,
       machine: machine.current,
       sharedDirectories: lines,
+      ...(!autoShareDefaults ? { disableAutoSharedDefaults: true as const } : {}),
       setupScript: script,
       ...(launchMode !== "inherit" ? { launchMode } : {}),
     }).then(
@@ -133,6 +138,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
         // The host was edited meanwhile: show what stands for the machine it reaches now.
         setLaunchMode(result.settings.launchMode ?? "inherit");
         setShared(result.settings.sharedDirectories.join("\n"));
+        setAutoShareDefaults(result.settings.disableAutoSharedDefaults !== true);
         setScript(result.settings.setupScript ?? "");
         setUnconfirmed(result.settings.needsConfirmation === true);
         machine.current = result.settings.machine;
@@ -199,6 +205,14 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
               <textarea rows={4} value={shared} spellCheck={false} placeholder="node_modules" onChange={(event) => setShared(event.target.value)} />
               <small>{t.sharedHint}</small>
               {invalid.length ? <small className="wtd-error">{t.invalid(invalid.join("、"))}</small> : null}
+            </label>
+            <label className="wtd-checkbox">
+              <input
+                type="checkbox"
+                checked={autoShareDefaults}
+                onChange={(event) => setAutoShareDefaults(event.target.checked)}
+              />
+              <span>{t.autoShareDefaults}</span>
             </label>
             <label className="wtd-field">
               <span>{t.setup}</span>

@@ -27,6 +27,7 @@ export interface FlatProjectListProps {
   folders?: readonly FlatFolder[];
   machines?: readonly SidebarFolderView[];
   sections?: readonly FlatSection[];
+  showHost?: boolean;
   hideWorktrees?: boolean;
   hideMainCheckout?: boolean;
   sessionState?(session: SessionRecord): string;
@@ -47,11 +48,6 @@ export interface FlatProjectListProps {
   onChatMenu?(chatId: string, x: number, y: number): void;
   onWorktreeMenu?(worktreeKey: string, x: number, y: number): void;
 }
-
-const hostStates = {
-  en: { online: "Online", connecting: "Connecting", syncing: "Syncing", offline: "Offline", disconnected: "Disconnected" },
-  "zh-CN": { online: "在线", connecting: "连接中", syncing: "同步中", offline: "离线", disconnected: "已断开" },
-};
 
 const statusLabels = {
   en: { working: "Working", waiting: "Waiting", unread: "Unread" },
@@ -426,7 +422,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
               <span className="flat-project-group__leaf">{split > 0 ? group.repo.slice(split + 1) : group.repo}</span>
             </span>
             {cloudProject ? <ChevronIcon size={13} open={!collapsed} />
-              : (!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
+              : props.showHost && (!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
           </button>
           {!cloudProject && <button
             type="button"
@@ -457,7 +453,6 @@ export function FlatProjectList(props: FlatProjectListProps) {
       if (onlyIdle) setShowIdle(true);
       if (!onlyIdle || isCollapsed(key)) toggleGroup(key);
     };
-    const state = machine?.host?.runtimeState;
     const canDrag = Boolean(machine && machines.length > 1 && props.onMoveHost);
     const menuLabel = machine ? (zh ? "主机操作" : "Host actions") : (zh ? "文件夹操作" : "Folder actions");
     const edgeOf = (event: DragEvent<HTMLDivElement>) => {
@@ -507,8 +502,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
         <button type="button" className="flat-folder__toggle" aria-expanded={open} onClick={toggle}>
           {machine ? <ChevronIcon size={13} open={open} /> : <FolderIcon size={14} open={open} />}
           <span className="flat-folder__name" data-tooltip={name}>{name}</span>
-          {state && <span className="flat-folder__state" data-state={state}>{hostStates[language][state]}</span>}
-          <span className="flat-folder__count">{count}</span>
+          {!machine && <span className="flat-folder__count">{count}</span>}
         </button>
         {props.onFolderMenu && (
           <button type="button" className="flat-folder__menu" aria-label={`${menuLabel} · ${name}`}
