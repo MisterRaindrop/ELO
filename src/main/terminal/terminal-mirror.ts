@@ -6,7 +6,7 @@ import { advancePartialEscapeTail } from "../../daemon/emulation/terminal-partia
 import { readSavedCursorRegister, serializeWithAbsoluteCursor } from "../../daemon/emulation/terminal-serialize-absolute-cursor";
 import type { TerminalChunk, TerminalExitPayload, TerminalHistoryPageRequest, TerminalHistoryPageResponse, TerminalShellEvent } from "../../shared/contracts";
 import {
-  DaemonTerminalScreenSource, staleHistoryPage, type AuthorityScreen, type TerminalScreenSource,
+  DaemonTerminalScreenSource, staleHistoryPage, type AuthorityScreen, type OutputPauseState, type TerminalScreenSource,
 } from "./terminal-screen-source";
 import { modernUnicodeWidths } from "../../shared/unicode-widths";
 import { WINDOWS_DRIVE_PATH_PREFIX } from "../../shared/orca/file-links/file-uri-path";
@@ -363,10 +363,21 @@ export class MirrorTerminalScreenSource implements TerminalScreenSource {
   }
 }
 
+type ParkedOutput = { dirty: boolean; restore?: Promise<boolean>; draining?: Promise<void> };
+type OutputPause = { parked?: ParkedOutput; state?: OutputPauseState };
+
 type Viewer = {
-  output: "pending" | "live" | { dirty: boolean; restore?: Promise<boolean>; draining?: Promise<void> };
+  output: "pending" | "live" | ParkedOutput;
   outputSeq: number;
 };
+
+function unchangedOutput(before: OutputPauseState, after: OutputPauseState, columns: number, rows: number): boolean {
+  const counter = (value?: number) => value !== undefined && Number.isSafeInteger(value) && value >= 0;
+  return counter(before.streamSeq) && before.streamSeq === after.streamSeq &&
+    counter(before.resizeGeneration) && before.resizeGeneration === after.resizeGeneration &&
+    Number.isSafeInteger(columns) && columns >= 2 && before.cols === columns && after.cols === columns &&
+    Number.isSafeInteger(rows) && rows >= 1 && before.rows === rows && after.rows === rows;
+}
 
 export class TerminalDelivery<T extends Viewer> {
   readonly subscribers = new Map<number, T>();
@@ -382,6 +393,7 @@ export class TerminalDelivery<T extends Viewer> {
     done: Promise<void>;
   };
   private outputSeq = 0;
+  private outputPause?: OutputPause;
   private authority?: AuthorityScreen;
   private source: TerminalScreenSource;
   private unsubscribeShellEvents: () => void = () => undefined;
@@ -403,6 +415,7 @@ export class TerminalDelivery<T extends Viewer> {
 
   private openSource(authority?: AuthorityScreen): TerminalScreenSource {
     this.authority = authority;
+    this.outputPause = undefined;
     let source: TerminalScreenSource;
     if (authority) {
       source = new DaemonTerminalScreenSource(this.connectionId, authority);
@@ -420,19 +433,31 @@ export class TerminalDelivery<T extends Viewer> {
     return source;
   }
 
-  /** A paused authority does not send dirty notifications, so resume from a fresh cut. */
-  updateOutputPause(): void {
-    if (!this.authority?.setOutputPaused || this.exited || !this.started) return;
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.output === "live" || (typeof subscriber.output === "object" && subscriber.output.restore)) {
-        this.authority.setOutputPaused(false);
+  private async setOutputPaused(paused: boolean, parked?: ParkedOutput): Promise<OutputPauseState | undefined> {
+    if (!this.authority?.setOutputPaused || Boolean(this.outputPause) === paused) return;
+    // Each transition owns its acknowledgement. A late reply can only update
+    // its old pause, never a subsequent park or a replacement authority.
+    const pause: OutputPause | undefined = paused ? { parked } : undefined;
+    this.outputPause = pause;
+    try {
+      const state = await this.authority.setOutputPaused(paused);
+      if (!state) return;
+      if (pause) pause.state = state;
+      return state;
+    } catch {
+      return undefined;
+    }
+  }
+
+  updateOutputPause(parked?: ParkedOutput): void {
+    if (!this.authority?.setOutputPaused || this.exited || !this.started || this.restore) return;
+    for (const { output } of this.subscribers.values()) {
+      if (output === "live" || (typeof output === "object" && output.restore)) {
+        void this.setOutputPaused(false);
         return;
       }
     }
-    for (const subscriber of this.subscribers.values()) {
-      if (typeof subscriber.output === "object") subscriber.output.dirty = true;
-    }
-    this.authority.setOutputPaused(true);
+    void this.setOutputPaused(true, parked);
   }
 
   start(): void {
@@ -442,6 +467,11 @@ export class TerminalDelivery<T extends Viewer> {
   }
 
   resize(columns: number, rows: number): void {
+    if (this.authority?.setOutputPaused && (this.columns !== columns || this.rows !== rows)) {
+      for (const { output } of this.subscribers.values()) {
+        if (typeof output === "object") output.dirty = true;
+      }
+    }
     this.columns = columns;
     this.rows = rows;
     if (!this.authority) this.mirrors.resize(this.connectionId, columns, rows);
@@ -492,7 +522,10 @@ export class TerminalDelivery<T extends Viewer> {
     if (this.exited) return false;
     if (subscriber.output === "live") {
       subscriber.output = { dirty: Boolean(this.restore?.queued.length) };
-      this.updateOutputPause();
+      // Only a caught-up viewer that parks the stream itself can reuse its
+      // screen. A later unsubscribe or initial hidden open has no such cut.
+      const caughtUp = this.subscribers.size === 1 && subscriber.outputSeq === this.outputSeq;
+      this.updateOutputPause(caughtUp ? subscriber.output : undefined);
       return true;
     }
     if (typeof subscriber.output === "object" && subscriber.output.restore) {
@@ -518,17 +551,33 @@ export class TerminalDelivery<T extends Viewer> {
   ): boolean | Promise<boolean> {
     const parked = subscriber.output;
     if (typeof parked !== "object" || this.exited) return false;
-    if (parked.restore) return parked.restore;
+    if (parked.restore) {
+      if (redraw) parked.dirty = true;
+      return parked.restore;
+    }
     const stillParked = () => callbacks.current() && subscriber.output === parked;
     const goLive = () => {
       subscriber.output = "live";
       callbacks.goLive();
     };
-    if (!parked.dirty && !redraw && !this.restore) {
+    const clean = () => !parked.dirty && !redraw && !parked.draining && !this.restore;
+    if (!this.authority?.setOutputPaused && clean()) {
       goLive();
       return true;
     }
+    // Read the acknowledgement synchronously. If pause is still in flight,
+    // enqueue resume and a fresh cut on the same ordered control socket.
+    const pausedAt = this.outputPause?.parked === parked ? this.outputPause.state : undefined;
+    const resumed = this.setOutputPaused(false);
     parked.restore = (async () => {
+      if (pausedAt && clean() && this.subscribers.size === 1) {
+        const state = await resumed;
+        if (!stillParked() || this.exited) return false;
+        if (state && clean() && this.subscribers.size === 1 && unchangedOutput(pausedAt, state, this.columns, this.rows)) {
+          goLive();
+          return true;
+        }
+      }
       if (parked.draining) await parked.draining;
       for (let attempt = 1; attempt <= restoreAttempts; attempt += 1) {
         while (this.restore && stillParked() && !this.exited) await this.restore.done;
@@ -537,7 +586,6 @@ export class TerminalDelivery<T extends Viewer> {
         const queued: TerminalChunk[] = [];
         const capture = { queued, queuedChars: 0, cutReached: false, gapped: false, done: Promise.resolve() };
         const source = this.source;
-        this.authority?.setOutputPaused?.(false);
         this.restore = capture;
         capture.done = (async () => {
           let timer: ReturnType<typeof setTimeout> | undefined;

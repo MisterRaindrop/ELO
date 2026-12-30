@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { TerminalPanePriority } from "./TerminalFrameScheduler";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
 
-function fixture() {
+function fixture(accelerateLive?: () => boolean, priority?: () => TerminalPanePriority) {
   const page = { visibilityState: "visible" };
   vi.stubGlobal("document", page);
   let now = 0;
@@ -12,9 +13,11 @@ function fixture() {
   vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   const writes: string[] = [], parsed: (() => void)[] = [];
   const ack = vi.fn();
-  const writer = new TerminalFrameWriter((text, done) => { writes.push(text); parsed.push(done); }, ack);
+  const writer = new TerminalFrameWriter((text, done) => { writes.push(text); parsed.push(done); }, ack, priority, accelerateLive);
   return { page, writer, writes, parsed, ack, frames,
-    send(data: string, epoch = 1) { writer.enqueue({ connectionId: "a", data, ack: { chars: data.length, epoch } }); },
+    send(data: string, epoch = 1, onResult?: (parsed: boolean) => void) {
+      writer.enqueue({ connectionId: "a", data, ack: { chars: data.length, epoch } }, undefined, onResult);
+    },
     tick(spentMs = 0) {
       now += 1000 / 120;
       const callbacks = [...frames.values()];
@@ -176,6 +179,125 @@ describe("TerminalFrameWriter", () => {
     expect(t.writes).toHaveLength(1);
     expect(t.frames.size).toBe(0);
     expect(t.ack.mock.calls).toEqual([["a", 40_000, 1], ["a", 4, 3]]);
+  });
+});
+
+describe("live redraw acceleration", () => {
+  it("parses a large live packet from one frame with one pending slice and one final ACK", () => {
+    const t = fixture(() => true);
+    const result = vi.fn();
+    const data = "界".repeat(1_580_000);
+    t.writer.enqueue({ connectionId: "a", data, ack: { chars: 1234, epoch: 7 } }, undefined, result);
+    t.tick();
+    while (t.parsed.length) {
+      expect(t.parsed).toHaveLength(1);
+      expect(t.frames.size).toBe(0);
+      expect(t.ack).not.toHaveBeenCalled();
+      expect(result).not.toHaveBeenCalled();
+      t.advance(30);
+      t.parsed.shift()!();
+    }
+    expect(t.writes.join("")).toBe(data);
+    expect(t.writes.slice(0, -1).every((slice) => slice.length === 16_384)).toBe(true);
+    expect(t.ack.mock.calls).toEqual([["a", 1234, 7]]);
+    expect(result).toHaveBeenCalledExactlyOnceWith(true);
+    expect(t.writer.hasMoreQueued).toBe(false);
+    t.writer.dispose();
+  });
+
+  it("continues through coalesced, partial and subsequent packets without mixing their credit", () => {
+    const t = fixture(() => true, () => "visible");
+    const result = vi.fn();
+    const report = (parsed: boolean) => result(parsed, t.writer.hasMoreQueued);
+    t.send("a".repeat(1_000), 1, report);
+    t.send("b".repeat(20_000), 1, report);
+    t.send("tail", 2, report);
+    t.tick();
+    t.parsed.shift()!();
+    expect(t.writes.map((text) => text.length)).toEqual([16_384, 4_616]);
+    expect(t.parsed).toHaveLength(1);
+    expect(t.ack.mock.calls).toEqual([["a", 1_000, 1]]);
+    t.parsed.shift()!();
+    expect(t.writes.at(-1)).toBe("tail");
+    expect(t.parsed).toHaveLength(1);
+    expect(t.ack.mock.calls).toEqual([["a", 1_000, 1], ["a", 20_000, 1]]);
+    t.parsed.shift()!();
+    expect(t.ack.mock.calls).toEqual([["a", 1_000, 1], ["a", 20_000, 1], ["a", 4, 2]]);
+    expect(result.mock.calls).toEqual([[true, true], [true, true], [true, false]]);
+    expect(t.frames.size).toBe(0);
+    t.writer.dispose();
+  });
+
+  it("does not submit a second slice from a frame queued by an onResult callback", () => {
+    const t = fixture(() => true);
+    t.send("first", 1, () => t.send("b".repeat(20_000), 2));
+    t.parsed.shift()!();
+    expect(t.parsed).toHaveLength(1);
+    t.tick();
+    expect(t.parsed).toHaveLength(1);
+    t.parsed.shift()!();
+    expect(t.writes.at(-1)).toHaveLength(3_616);
+    t.parsed.shift()!();
+    expect(t.ack.mock.calls).toEqual([["a", 5, 1], ["a", 20_000, 2]]);
+    t.writer.dispose();
+  });
+
+  it.each(["disabled", "background", "hidden"])("resamples %s state before submitting the next live slice", (state) => {
+    let active = true;
+    let pane: TerminalPanePriority = "focused";
+    const t = fixture(() => active, () => pane);
+    t.send("x".repeat(20_000));
+    t.tick();
+    if (state === "disabled") active = false;
+    if (state === "background") pane = "background";
+    if (state === "hidden") t.page.visibilityState = "hidden";
+    t.parsed.shift()!();
+    expect(t.writes).toHaveLength(1);
+    expect(t.ack).not.toHaveBeenCalled();
+    if (state === "hidden") t.writer.flush();
+    else t.tick();
+    t.parsed.shift()!();
+    expect(t.ack.mock.calls).toEqual([["a", 20_000, 1]]);
+    t.writer.dispose();
+  });
+
+  it("returns to frame pacing when onResult ends the hold and never accelerates across a reset", () => {
+    let active = true;
+    const t = fixture(() => active);
+    const replay = { before: vi.fn(), after: vi.fn() };
+    t.send("first", 1, () => { active = false; });
+    t.send("second", 2);
+    t.writer.enqueue({ connectionId: "a", data: "reset", reset: true }, replay);
+    t.send("tail", 3);
+    t.parsed.shift()!();
+    expect(t.writes).toEqual(["first"]);
+    active = true;
+    t.tick();
+    t.parsed.shift()!();
+    expect(t.writes).toEqual(["first", "second"]);
+    expect(replay.before).not.toHaveBeenCalled();
+    t.tick();
+    t.parsed.shift()!();
+    expect(replay.after).toHaveBeenCalledExactlyOnceWith(true);
+    expect(t.writes.at(-1)).toBe("reset");
+    t.tick();
+    t.parsed.shift()!();
+    expect(t.writes.at(-1)).toBe("tail");
+    t.writer.dispose();
+  });
+
+  it("never recurses when xterm parses live data synchronously", () => {
+    const t = fixture();
+    const write = vi.fn((_text: string, done: () => void) => done());
+    const writer = new TerminalFrameWriter(write, t.ack, undefined, () => true);
+    writer.enqueue({ connectionId: "a", data: "x".repeat(20_000), ack: { chars: 20_000, epoch: 1 } });
+    t.tick();
+    expect(write).toHaveBeenCalledOnce();
+    expect(t.ack).not.toHaveBeenCalled();
+    t.tick();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(t.ack.mock.calls).toEqual([["a", 20_000, 1]]);
+    writer.dispose();
   });
 });
 

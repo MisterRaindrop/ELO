@@ -194,6 +194,112 @@ describe("TerminalResizeController", () => {
     expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 60, 24);
   });
 
+  it("fits 92×64 on activation but reports only 92×65 after the renderer, observer and font callbacks settle", () => {
+    let metrics = "dom/font1";
+    const test = fixture(() => metrics);
+    Object.assign(test.container, { clientWidth: 920, clientHeight: 1_280 });
+    test.controller.activate(920, 1_280);
+    expect(test.terminal).toMatchObject({ cols: 92, rows: 64 });
+    test.controller.observe(920, 1_280);
+    test.controller.sync(true); // The connection effect runs before the mirror request.
+    vi.advanceTimersByTime(60);
+    metrics = "webgl/font1";
+    test.controller.rendererChanged();
+    test.controller.sync(true); // The preferences effect runs on the next animation frame.
+    expect(test.fit).toHaveBeenCalledTimes(2);
+    expect(test.onResize).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(40);
+    test.container.clientHeight = 1_300;
+    test.controller.observe(920, 1_300);
+    vi.advanceTimersByTime(30);
+    metrics = "webgl/font2";
+    test.controller.sync();
+    expect(test.terminal).toMatchObject({ cols: 92, rows: 65 });
+    vi.advanceTimersByTime(119);
+    expect(test.onResize).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 92, 65);
+    expect(test.fit).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits for layout even when activation initially fits xterm's default grid", () => {
+    const test = fixture(() => "dom");
+    test.controller.activate(800, 480);
+    test.controller.sync(true);
+    test.container.clientHeight = 500;
+    test.controller.observe(800, 500);
+    vi.advanceTimersByTime(120);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 80, 25);
+  });
+
+  it("starts a quiet period for a renderer change even outside activation", () => {
+    const test = fixture();
+    Object.assign(test.container, { clientWidth: 920, clientHeight: 1_280 });
+    test.controller.rendererChanged();
+    expect(test.terminal.rows).toBe(64);
+    vi.advanceTimersByTime(90);
+    test.container.clientHeight = 1_300;
+    test.controller.observe(920, 1_300);
+    vi.advanceTimersByTime(119);
+    expect(test.onResize).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 92, 65);
+  });
+
+  it.each([true, false])("rechecks font metrics at fixed bounds (during replay %s)", (replaying) => {
+    let cellHeight = 21;
+    const test = fixture(() => String(cellHeight));
+    Object.assign(test.container, { clientWidth: 920, clientHeight: 1_300 });
+    test.fit.mockImplementation(() => test.terminal.resize(92, Math.floor(test.container.clientHeight / cellHeight)));
+    test.controller.sync();
+    test.onResize.mockClear();
+
+    const finish = replaying ? test.controller.beginSnapshot(120, 40) : undefined;
+    cellHeight = 20.25;
+    test.controller.sync();
+    finish?.();
+    expect(test.terminal.rows).toBe(64);
+    vi.advanceTimersByTime(119);
+    expect(test.onResize).not.toHaveBeenCalled();
+    cellHeight = 20;
+    vi.advanceTimersByTime(1);
+    expect(test.terminal.rows).toBe(65);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 92, 65);
+  });
+
+  it.each([true, false])("fits the latest pane before restoring scroll without flushing the activation report (sync during replay %s)", (sync) => {
+    const test = fixture();
+    Object.assign(test.container, { clientWidth: 920, clientHeight: 1_280 });
+    test.controller.activate(920, 1_280);
+    const finish = test.controller.beginSnapshot(120, 40);
+    vi.advanceTimersByTime(90);
+    test.container.clientHeight = 1_300;
+    test.controller.observe(920, 1_300);
+    if (sync) test.controller.sync(true);
+    expect(test.terminal).toMatchObject({ cols: 120, rows: 40 });
+    finish();
+    expect(test.terminal).toMatchObject({ cols: 92, rows: 65 });
+    vi.advanceTimersByTime(119);
+    expect(test.onResize).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 92, 65);
+  });
+
+  it("opens immediately on activation and lets an explicit retry bypass a pending report", () => {
+    const test = fixture();
+    test.setConnection(null);
+    test.controller.activate(800, 480);
+    expect(test.onReady).toHaveBeenCalledExactlyOnceWith(80, 24);
+    test.setConnection("connection-1");
+    test.container.clientWidth = 920;
+    test.controller.activate(920, 480);
+    test.controller.retry();
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 92, 24);
+    vi.advanceTimersByTime(120);
+    expect(test.onResize).toHaveBeenCalledTimes(1);
+  });
+
   it("notifies a replacement connection even when the grid is unchanged", () => {
     const test = fixture();
     test.setConnection(null); test.controller.sync(); test.controller.sync();

@@ -257,7 +257,11 @@ export type DaemonRequestMap = {
     request: { id: string; scrollbackRows?: number; attachmentId?: string; screenViewport?: boolean }
     response: { info: TerminalInfo; snapshot: TerminalSnapshot; screen?: DaemonScreenSnapshot } & Partial<AttachBarrier>
   }
-  detach: { request: { id: string }; response: { detached: boolean } }
+  detach: {
+    request: { id: string }
+    /** Older pause-output.v1 daemons only acknowledge the attachment. */
+    response: { detached: boolean; streamSeq?: number; resizeGeneration?: number; cols?: number; rows?: number }
+  }
   /** `binary`: each character of `data` is one byte, written as is (X10 mouse reports), not UTF-8. */
   write: {
     request: { id: string; data: string; binary?: boolean; waitForWrite?: boolean }

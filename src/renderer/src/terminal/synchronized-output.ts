@@ -20,11 +20,29 @@ interface ScrollViewport {
   syncScrollArea(immediate?: boolean): void;
   _innerRefresh?: () => void;
   _refreshAnimationFrame?: number | null;
+  _viewportElement?: Pick<HTMLElement, "scrollTop">;
+  _currentRowHeight?: number;
 }
 
 export function terminalViewport(terminal: Terminal): ScrollViewport | undefined {
   const viewport = (terminal as Terminal & { _core?: { viewport?: ScrollViewport } })._core?.viewport;
   return typeof viewport?.syncScrollArea === "function" ? viewport : undefined;
+}
+
+function holdViewport(viewport: ScrollViewport): () => void {
+  const { syncScrollArea, _innerRefresh: innerRefresh } = viewport;
+  if (viewport._refreshAnimationFrame != null) {
+    cancelAnimationFrame(viewport._refreshAnimationFrame);
+    viewport._refreshAnimationFrame = null;
+  }
+  // RIS and parser scrolls can schedule a sync. A frame already being dispatched
+  // calls _innerRefresh directly, bypassing syncScrollArea.
+  viewport.syncScrollArea = () => undefined;
+  if (innerRefresh) viewport._innerRefresh = () => undefined;
+  return () => {
+    viewport.syncScrollArea = syncScrollArea;
+    if (innerRefresh) viewport._innerRefresh = innerRefresh;
+  };
 }
 
 export interface SynchronizedOutputGate {
@@ -53,7 +71,7 @@ export function attachSynchronizedOutput(
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let replayHolds = 0;
   const viewport = terminalViewport(terminal);
-  const syncScrollArea = viewport?.syncScrollArea;
+  let restoreViewport: (() => void) | undefined;
   let disposed = false;
   let restoreRenderer: (() => void) | undefined;
   let clearBeforePaint: (() => void) | undefined;
@@ -69,6 +87,17 @@ export function attachSynchronizedOutput(
     if (disposed || isHeld()) return;
     restoreRenderer?.();
     restoreRenderer = undefined;
+    restoreViewport?.();
+    restoreViewport = undefined;
+    if (viewport) {
+      viewport.syncScrollArea(true);
+      // A hidden viewport can lose its DOM scrollTop while xterm's cached
+      // _lastScrollTop still matches. Let xterm suppress its own scroll event.
+      const { _viewportElement: element, _currentRowHeight: rowHeight } = viewport;
+      if (element && rowHeight && Math.abs(element.scrollTop - terminal.buffer.active.viewportY * rowHeight) >= 1) {
+        viewport._innerRefresh?.();
+      }
+    }
     terminal.refresh(0, terminal.rows - 1);
     if (notify) onRelease?.();
   }
@@ -102,7 +131,8 @@ export function attachSynchronizedOutput(
     setRenderer.call(service, renderer);
   };
 
-  function ensureRendererHeld(): void {
+  function ensureHeld(): void {
+    if (!restoreViewport && viewport) restoreViewport = holdViewport(viewport);
     if (!restoreRenderer && rendererSlot.value) holdRenderer(rendererSlot.value);
   }
 
@@ -112,7 +142,7 @@ export function attachSynchronizedOutput(
     deadline = setTimeout(() => {
       releaseDec2026(true);
     }, synchronizedOutputTimeoutMs);
-    ensureRendererHeld();
+    ensureHeld();
   }
 
   const handlers = [
@@ -137,32 +167,21 @@ export function attachSynchronizedOutput(
     holdReplay() {
       if (disposed) return () => undefined;
       onHold?.();
-      // RIS and parser scroll events schedule native scrolls even with both
-      // renderers frozen. Commit the thumb only after reflow and intent restore.
-      if (!replayHolds && viewport && syncScrollArea) {
-        if (viewport._refreshAnimationFrame != null) {
-          cancelAnimationFrame(viewport._refreshAnimationFrame);
-          viewport._refreshAnimationFrame = null;
-        }
-        viewport.syncScrollArea = () => undefined;
-      }
       replayHolds += 1;
-      ensureRendererHeld();
+      ensureHeld();
       let released = false;
       return () => {
         if (released) return;
         released = true;
         if (replayHolds > 0) replayHolds -= 1;
-        if (!disposed && !replayHolds && viewport && syncScrollArea) {
-          viewport.syncScrollArea = syncScrollArea;
-          viewport.syncScrollArea(true);
-        }
         flushIfReleased(true);
       };
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
-      if (replayHolds && viewport && syncScrollArea) viewport.syncScrollArea = syncScrollArea;
+      restoreViewport?.();
+      restoreViewport = undefined;
       replayHolds = 0;
       if (deadline !== undefined) clearTimeout(deadline);
       deadline = undefined;

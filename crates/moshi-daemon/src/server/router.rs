@@ -442,9 +442,24 @@ impl Server {
                     paused == Some(false),
                 );
                 if paused != Some(false)
-                    && let Some(stream) = stream
+                    && let Some(stream) = &stream
                 {
                     stream.detach(id);
+                }
+                // Observe the cut without allocating a new sequence number.
+                // A missing stream or a terminating session cannot certify it.
+                if paused.is_some()
+                    && stream.is_some()
+                    && session.killing.is_none()
+                    && session.meta.ended_at.is_none()
+                {
+                    return Ok(json!({
+                        "detached": false,
+                        "streamSeq": session.stream_seq,
+                        "resizeGeneration": session.resize_generation(),
+                        "cols": session.meta.cols,
+                        "rows": session.meta.rows,
+                    }));
                 }
                 Ok(json!({"detached":paused.is_none()}))
             }
@@ -501,6 +516,9 @@ impl Server {
                 let (old_cols, old_rows) = (session.meta.cols, session.meta.rows);
                 let resized = session.resize(cols, rows)?;
                 if resized && (old_cols, old_rows) != (cols, rows) {
+                    // A resize racing the pause request may already be part of
+                    // both replies, even if the size has since changed back.
+                    session.next_seq();
                     session.invalidate_cuts();
                     let Runtime {
                         session, screen, ..

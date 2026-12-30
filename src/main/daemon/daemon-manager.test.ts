@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Terminal } from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonServer } from "../../daemon/server/daemon-server";
@@ -13,14 +14,15 @@ import type { SpawnPty } from "../../daemon/session/session";
 import { DaemonManager, type DaemonEngine, type DaemonEndpointSource } from "./daemon-manager";
 import { DaemonClient, DaemonConnectionError, DaemonRequestError } from "./daemon-client";
 import * as daemonLauncher from "./daemon-launcher";
-import { OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
+import { OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonClientRequestMap, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
 import { createRequestRouter } from "../../daemon/server/daemon-request-router";
 import { TerminalHost } from "../../daemon/server/terminal-host";
 import { createNoopDaemonLog } from "../../daemon/shared/daemon-log";
 import { DaemonStreamBatcher } from "../../daemon/transport/daemon-stream-batcher";
 import { publishDaemonPidFileReplacingDead } from "../../daemon/endpoint/daemon-pid-file";
 import type { TerminalChunk } from "../../shared/contracts";
-import { daemonViewSizing, openDaemonPty } from "../terminal/daemon-pty";
+import { daemonViewSizing, openDaemonPty, screenAttachmentObserver } from "../terminal/daemon-pty";
+import type { ScreenAttachment } from "../terminal/terminal-screen-source";
 import { TerminalManager } from "../terminal/TerminalManager";
 import { TerminalDelivery, TerminalMirrors } from "../terminal/terminal-mirror";
 import type { PtyLike } from "../terminal/types";
@@ -665,6 +667,118 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
   });
 
   const terminal = (id: string) => ({ id, cols: 80, rows: 24, cwd: home(), env: { HOME: home() } });
+
+  describe("terminal.pause-output.v1", () => {
+    async function setup(binary = true) {
+      const id = "park";
+      const endpoint = publish("0.21.0+rust", "rust");
+      endpoint.identity.capabilities!.push("terminal.pause-output.v1");
+      endpoint.host.create(terminal(id));
+      const daemon = manager(source(true), "rust");
+      await daemon.listTerminals();
+      const [client] = clients.keys();
+      vi.spyOn(client, "binaryStream", "get").mockReturnValue(binary);
+      vi.spyOn(client, "authoritativeScreen", "get").mockReturnValue(true);
+      let emit!: (event: DaemonEvent) => void;
+      vi.spyOn(client, "onSessionEvent").mockImplementation((_id, listener) => {
+        emit = listener;
+        return () => undefined;
+      });
+
+      // Add the Rust wire fields and stream marker to the in-process router.
+      const state = { streamSeq: 0, resizeGeneration: 0, cols: 80, rows: 24 };
+      const transition = vi.fn(async (_paused: boolean): Promise<DaemonClientRequestMap["detach"]["response"]> =>
+        ({ detached: false, ...state }));
+      const route = endpoint.route;
+      endpoint.route = async (clientId, request) => {
+        const payload = request.payload as { attachmentId: string; pauseOutput?: boolean };
+        if (request.type === "detach" && payload.pauseOutput !== undefined) return transition(payload.pauseOutput);
+        const result = await route(clientId, request);
+        if (request.type !== "attach") return result;
+        const barrier = { attachmentId: payload.attachmentId, generation: 1, snapshotSeq: ++state.streamSeq };
+        emit({ type: "event", event: "attached", sessionId: id, streamSeq: binary ? BigInt(state.streamSeq) : undefined, ...barrier });
+        return { ...(result as object), ...barrier, screen: {} };
+      };
+      let screen!: ScreenAttachment;
+      const onData = vi.fn();
+      const attachment = await screenAttachmentObserver.run((value) => { screen = value; }, () => daemon.attach(id, { onData }));
+      await nextTurn();
+      const delivery = new TerminalDelivery(id, new TerminalMirrors(), 80, 24, vi.fn(), screen.authority);
+      const subscriber = { output: "live" as const, outputSeq: 0 };
+      delivery.subscribers.set(1, subscriber);
+      delivery.start();
+      const park = () => delivery.park(subscriber);
+      const restore = async (snapshot: boolean) => {
+        const goLive = vi.fn();
+        const sendRecovery = vi.fn(() => true);
+        expect(await delivery.restoreSubscriber(subscriber, false, {
+          current: () => true, flush: vi.fn(), deliver: vi.fn(), setProducerPaused: vi.fn(), sendRecovery, goLive,
+        })).toBe(true);
+        expect(goLive).toHaveBeenCalledOnce();
+        expect(sendRecovery).toHaveBeenCalledTimes(snapshot ? 1 : 0);
+        if (snapshot) expect(sendRecovery).toHaveBeenCalledWith(expect.objectContaining({ reset: true }));
+      };
+      return { id, daemon, state, transition, park, restore, onData, emit, attachment };
+    }
+
+    it.each(["idle", "output", "resize", "legacy", "pending", "pause failure", "resume failure"] as const)(
+      "restores from the acknowledged stream cut (%s)", async (scenario) => {
+        const { state, transition, park, restore, attachment } = await setup();
+        if (scenario === "legacy") transition.mockResolvedValue({ detached: false });
+        if (scenario === "pause failure") transition.mockRejectedValueOnce(new Error("pause failed"));
+        expect(park()).toBe(true);
+        if (scenario !== "pending") await nextTurn();
+        if (scenario === "output") state.streamSeq++;
+        if (scenario === "resize") state.resizeGeneration++;
+        if (scenario === "resume failure") transition.mockRejectedValueOnce(new Error("resume failed"));
+        await restore(scenario !== "idle");
+        expect(transition.mock.calls).toEqual([[true], [false]]);
+        await attachment.detach();
+      },
+    );
+
+    it("rejects matching replies ahead of the received stream and trusts the next snapshot barrier", async () => {
+      const { state, park, restore, attachment } = await setup();
+      state.streamSeq++; // Output queued at the daemon and cleared by pause before it reaches this client.
+      park();
+      await nextTurn();
+      await restore(true);
+      park();
+      await nextTurn();
+      await restore(false);
+      await attachment.detach();
+    });
+
+    it("trusts an NDJSON marker only until unsequenced data arrives", async () => {
+      const { id, emit, park, restore, attachment } = await setup(false);
+      park();
+      await nextTurn();
+      await restore(false);
+      emit({ type: "event", event: "data", sessionId: id, data: "unsequenced" });
+      park();
+      await nextTurn();
+      await restore(true);
+      await attachment.detach();
+    });
+
+    it("invalidates a pause when an in-flight frame is filtered or another view needs the stream", async () => {
+      const { id, daemon, state, transition, park, restore, onData, emit, attachment } = await setup();
+      park();
+      emit({ type: "event", event: "data", sessionId: id, data: "in flight", streamSeq: BigInt(state.streamSeq) });
+      await nextTurn();
+      expect(onData).not.toHaveBeenCalled();
+      await restore(true);
+      const phone = await daemon.attach(id, { onData: vi.fn() });
+      transition.mockClear();
+      park();
+      await nextTurn();
+      await restore(true);
+      expect(transition).not.toHaveBeenCalled();
+      await phone.detach();
+      await attachment.detach();
+    });
+  });
+
   const foreground = (id: string) => ({
     ...terminal(id),
     command: "stty -echo; echo foreground-ready; while read -r line; do printf 'same-pid=%s %s\\n' \"$$\" \"$line\"; done",

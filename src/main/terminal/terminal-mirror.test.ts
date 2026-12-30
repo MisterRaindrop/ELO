@@ -1,4 +1,5 @@
-import type { AuthorityScreen } from "./terminal-screen-source";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import type { AuthorityScreen, OutputPauseState } from "./terminal-screen-source";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import headless from "@xterm/headless";
 import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
@@ -43,10 +44,11 @@ function setup(columns = 40, rows = 5): TerminalMirrors {
   return mirrors;
 }
 
-function setupRestore() {
+function setupRestore(setOutputPaused?: AuthorityScreen["setOutputPaused"]) {
   const mirrors = new TerminalMirrors();
   const captures: Array<{ cut: () => void; finish: (snapshot?: string) => void; fail: (error: Error) => void }> = [];
   const authority: AuthorityScreen = {
+    setOutputPaused,
     captureViewport: (_layered, cut) => new Promise((resolve, reject) => {
       captures.push({ cut, fail: reject, finish: (snapshotAnsi) => resolve(snapshotAnsi === undefined ? undefined : {
         snapshot: {
@@ -61,19 +63,173 @@ function setupRestore() {
     readHistoryPage: vi.fn(),
   };
   const view = new TerminalDelivery("c1", mirrors, 80, 24, vi.fn(), authority);
-  const subscriber = { output: { dirty: true }, outputSeq: 0 };
+  const subscriber: { output: "live" | { dirty: boolean }; outputSeq: number } = {
+    output: setOutputPaused ? "live" : { dirty: true }, outputSeq: 0,
+  };
   view.subscribers.set(1, subscriber);
   const live: string[] = [];
   const deliver = (chunk: TerminalChunk) => live.push(chunk.data);
   const sendRecovery = vi.fn(() => true);
   const goLive = vi.fn();
   const setProducerPaused = vi.fn();
-  const restore = () => view.restoreSubscriber(subscriber, true, {
+  const restore = (redraw = true) => view.restoreSubscriber(subscriber, redraw, {
     current: () => true, flush: vi.fn(), deliver, sendRecovery, goLive, setProducerPaused,
   });
   const write = (data: string) => view.write({ connectionId: "c1", data }, authority, deliver);
   return { view, subscriber, captures, live, write, sendRecovery, goLive, setProducerPaused, restore };
 }
+
+describe("parked daemon output", () => {
+  const idle = { streamSeq: 42, resizeGeneration: 0, cols: 80, rows: 24 };
+
+  function park(pause: NonNullable<AuthorityScreen["setOutputPaused"]>) {
+    const context = setupRestore(pause);
+    const { view, subscriber, captures, sendRecovery, goLive, restore } = context;
+    view.start();
+    expect(view.park(subscriber)).toBe(true);
+    const expectSnapshot = async (restoring = restore(false)) => {
+      await nextTurn();
+      expect(captures).toHaveLength(1);
+      expect(goLive).not.toHaveBeenCalled();
+      captures[0].cut();
+      captures[0].finish("fresh");
+      expect(await restoring).toBe(true);
+      expect(sendRecovery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reset: true, data: "fresh" }));
+      expect(goLive).toHaveBeenCalledOnce();
+      view.close();
+    };
+    return { ...context, expectSnapshot };
+  }
+
+  it("goes live without a capture, reset or producer pause after an unchanged round trip", async () => {
+    const pause = vi.fn(async () => ({ ...idle }));
+    const { view, subscriber, captures, goLive, sendRecovery, setProducerPaused, restore, write, live } = park(pause);
+    await nextTurn();
+    expect(await restore(false)).toBe(true);
+    expect(pause.mock.calls).toEqual([[true], [false]]);
+    expect(captures).toHaveLength(0);
+    expect(setProducerPaused).not.toHaveBeenCalled();
+    expect(sendRecovery).not.toHaveBeenCalled();
+    expect(goLive).toHaveBeenCalledOnce();
+    expect(subscriber.output).toBe("live");
+    write("following");
+    expect(live).toEqual(["following"]);
+    view.close();
+  });
+
+  it.each([
+    ["output", { ...idle, streamSeq: 43 }],
+    ["resize back to the original grid", { ...idle, resizeGeneration: 2 }],
+    ["different columns", { ...idle, cols: 81 }],
+    ["different rows", { ...idle, rows: 25 }],
+    ["missing resume state", undefined],
+  ] as const)("captures after %s", async (_reason, resumed) => {
+    const { expectSnapshot } = park(async (paused) => paused ? idle : resumed);
+    await nextTurn();
+    await expectSnapshot();
+  });
+
+  it.each([
+    ["legacy reply", undefined],
+    ["missing generation", { streamSeq: 42, cols: 80, rows: 24 }],
+    ["unsafe sequence", { ...idle, streamSeq: Number.MAX_SAFE_INTEGER + 1 }],
+    ["negative generation", { ...idle, resizeGeneration: -1 }],
+    ["mismatched local grid", { ...idle, rows: 23 }],
+  ] as const)("rejects matching but untrusted pause replies (%s)", async (_reason, result) => {
+    const { expectSnapshot } = park(async () => result);
+    await nextTurn();
+    await expectSnapshot();
+  });
+
+  it.each([true, false])("captures if the pauseOutput=%s RPC rejects", async (failed) => {
+    const pause = vi.fn(async (paused: boolean) => {
+      if (paused === failed) throw new Error("unavailable");
+      return idle;
+    });
+    const { expectSnapshot } = park(pause);
+    await nextTurn();
+    await expectSnapshot();
+    expect(pause.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it("does not wait for or reuse a late pause acknowledgement", async () => {
+    let finish!: (value: OutputPauseState) => void;
+    const pending = new Promise<OutputPauseState>((resolve) => { finish = resolve; });
+    const { expectSnapshot, restore, captures } = park(async (paused) => paused ? pending : idle);
+    const restoring = restore(false);
+    expect(captures).toHaveLength(1);
+    finish(idle);
+    await expectSnapshot(restoring);
+  });
+
+  it.each(["write", "resize", "redraw"] as const)("rechecks a %s racing the resume acknowledgement", async (action) => {
+    const { view, write, restore, expectSnapshot } = park(async () => idle);
+    await nextTurn();
+    const restoring = restore(false);
+    if (action === "write") write("after resume");
+    if (action === "resize") {
+      view.resize(90, 24);
+      view.resize(80, 24);
+    }
+    if (action === "redraw") expect(restore(true)).toBe(restoring);
+    await expectSnapshot(restoring);
+  });
+
+  it("keeps bytes seen before the pause acknowledgement dirty", async () => {
+    const { write, expectSnapshot } = park(async () => idle);
+    write("before pause");
+    await nextTurn();
+    await expectSnapshot();
+  });
+
+  it("honors an explicit redraw even when the authority is unchanged", async () => {
+    const { restore, expectSnapshot } = park(async () => idle);
+    await nextTurn();
+    await expectSnapshot(restore(true));
+  });
+
+  it("does not revive a terminal that exited during resume", async () => {
+    const { view, restore, goLive, captures } = park(async () => idle);
+    await nextTurn();
+    const restoring = restore(false);
+    view.exitPayload = "c1";
+    expect(await restoring).toBe(false);
+    expect(goLive).not.toHaveBeenCalled();
+    expect(captures).toHaveLength(0);
+    view.close();
+  });
+
+  it("cannot use a cancelled resume to revive a re-parked subscriber", async () => {
+    const { view, subscriber, restore, goLive, expectSnapshot } = park(async () => idle);
+    await nextTurn();
+    const restoring = restore(false);
+    view.park(subscriber);
+    expect(await restoring).toBe(false);
+    expect(goLive).not.toHaveBeenCalled();
+    await expectSnapshot();
+  });
+
+  it("waits for another subscriber's cut and then takes its own snapshot", async () => {
+    const { view, captures, restore, sendRecovery, goLive } = park(async () => idle);
+    await nextTurn();
+    const other = { output: { dirty: true }, outputSeq: 0 };
+    view.subscribers.set(2, other);
+    const first = view.restoreSubscriber(other, true, {
+      current: () => true, flush: vi.fn(), deliver: vi.fn(), setProducerPaused: vi.fn(), sendRecovery, goLive,
+    });
+    const second = restore(false);
+    expect(captures).toHaveLength(1);
+    captures[0].cut();
+    captures[0].finish("other");
+    expect(await first).toBe(true);
+    expect(captures).toHaveLength(2);
+    captures[1].cut();
+    captures[1].finish("ours");
+    expect(await second).toBe(true);
+    expect(sendRecovery).toHaveBeenCalledTimes(2);
+    view.close();
+  });
+});
 
 it("retries an overflowing restore cut while live subscribers keep seeing output in order", async () => {
   const { view, captures, live, write, sendRecovery, goLive, restore } = setupRestore();

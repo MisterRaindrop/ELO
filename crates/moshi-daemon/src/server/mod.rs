@@ -131,6 +131,24 @@ pub struct Server {
     started: Instant,
 }
 
+impl runtime::Runtime {
+    // The PTY reader feeds the runtime under the same lock used by detach.
+    // A delivered Data delta advances stream_seq in Runtime::deliver. When
+    // everyone is parked (or the decoder only buffered a partial character)
+    // there is no such delta, but the next pause check must see the write.
+    fn output(
+        &mut self,
+        bytes: &[u8],
+        deliver: bool,
+    ) -> (String, crate::emulation::FeedEvents, bool, bool) {
+        let output = self.session.output(bytes, deliver);
+        if !bytes.is_empty() && (!deliver || output.0.is_empty()) {
+            self.next_seq();
+        }
+        output
+    }
+}
+
 impl Server {
     pub fn new(config: Config) -> Arc<Self> {
         let claimant = Claimant {
@@ -1478,9 +1496,46 @@ mod history_tests {
                 .ok()
                 .unwrap()
         };
-        stream.data("term", 1, "queued before parking");
+        let pause = |paused| call("detach", json!({"id":"term","pauseOutput":paused}));
+        let idle = pause(true);
+        assert_eq!(idle["detached"], false);
+        assert!(idle["streamSeq"].is_u64());
+        assert_eq!(idle["resizeGeneration"], 0);
+        assert_eq!(idle["cols"], 80);
+        assert_eq!(idle["rows"], 12);
+        call("resize", json!({"id":"term","cols":80,"rows":12}));
+        assert_eq!(pause(false), idle);
+
+        assert_eq!(pause(true), idle);
+        call("resize", json!({"id":"term","cols":90,"rows":15}));
+        let resized = pause(false);
+        assert_eq!(resized["resizeGeneration"], 1);
+        assert_eq!(resized["cols"], 90);
+        assert_eq!(resized["rows"], 15);
+        assert_eq!(pause(true), resized);
+        call("resize", json!({"id":"term","cols":80,"rows":12}));
+        call("resize", json!({"id":"term","cols":90,"rows":15}));
+        let round_trip = pause(false);
+        assert_eq!(round_trip["resizeGeneration"], 3);
+        assert_ne!(round_trip, resized);
+
+        let terminal = server.state.lock().unwrap().sessions["term"].clone();
+        // A partial character has no Data frame yet. Finishing it and
+        // resetting the grid while parked must advance the cut again.
+        assert!(terminal.lock().output(b"\xf0", true).0.is_empty());
+        let partial = pause(true);
+        assert_ne!(partial["streamSeq"], round_trip["streamSeq"]);
+        terminal.lock().output(b"\x9f\x99\x82\x1bc", false);
+        let reset = pause(false);
+        assert_ne!(reset["streamSeq"], partial["streamSeq"]);
+        assert!(stream.drained());
+
+        terminal
+            .lock()
+            .deliver(runtime::Delta::Data(Arc::from("queued"), 6));
         assert!(!stream.drained());
-        call("detach", json!({"id":"term","pauseOutput":true}));
+        let before_output = pause(true);
+        assert_ne!(before_output["streamSeq"], reset["streamSeq"]);
         assert!(stream.drained());
         let deadline = Instant::now() + Duration::from_secs(5);
         for i in 0..12 {
@@ -1496,6 +1551,16 @@ mod history_tests {
             }
             assert!(stream.drained());
         }
+        let after_output = pause(false);
+        assert!(
+            after_output["streamSeq"].as_u64().unwrap()
+                > before_output["streamSeq"].as_u64().unwrap()
+        );
+        assert_eq!(
+            after_output["resizeGeneration"],
+            before_output["resizeGeneration"]
+        );
+        pause(true);
         let result = call(
             "attach",
             json!({"id":"term","attachmentId":"resume","scrollbackRows":0}),
