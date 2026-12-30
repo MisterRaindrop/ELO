@@ -984,6 +984,48 @@ describe("terminal grid and synchronized repaint", () => {
       observer.disconnect();
     }
   });
+
+  it("unpauses a hidden RenderService, repairs scrollTop, and paints rows synchronously on activation", async () => {
+    const session = await mountSession();
+    const { terminal } = session;
+    try {
+      const pane = terminal.element!.parentElement!;
+      const width = 80 * cellWidth + 15, height = 24 * cellHeight;
+      Object.defineProperties(pane, { clientWidth: { value: width }, clientHeight: { value: height } });
+      Object.assign(pane.style, { width: `${width}px`, height: `${height}px` });
+      terminal.element!.style.padding = "0px";
+      vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, width, height));
+
+      await session.print(coloredHistory(0, 420));
+      await session.painted();
+      const buffer = terminal.buffer.active;
+      const expectedTop = buffer.baseY * cellHeight;
+      const viewportEl = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
+      const rowsEl = terminal.element!.querySelector<HTMLElement>(".xterm-rows")!;
+      expect(viewportEl.scrollTop).toBe(expectedTop);
+
+      session.setActive(false);
+      // Simulate Blink hiding (`display: none`): scrollTop drops to 0, xterm's
+      // IntersectionObserver pauses RenderService, and DOM rows are cleared.
+      viewportEl.scrollTop = 0;
+      const service = (terminal as unknown as {
+        _core: { _renderService: { _isPaused: boolean; _needsFullRefresh: boolean } };
+      })._core._renderService;
+      service._isPaused = true;
+      service._needsFullRefresh = true;
+      for (const row of [...rowsEl.children]) row.replaceChildren();
+
+      // Re-activating must restore scrollTop and render DOM rows synchronously before any rAF.
+      session.setActive(true);
+      expect(service._isPaused).toBe(false);
+      expect(service._needsFullRefresh).toBe(false);
+      expect(viewportEl.scrollTop).toBe(expectedTop);
+      const immediateRows = [...rowsEl.children].map((row) => (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd());
+      expect(immediateRows.at(-1)).toBe(historyLine(419));
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
 });
 
 describe("a program that asks for X10-encoded mouse reports", () => {

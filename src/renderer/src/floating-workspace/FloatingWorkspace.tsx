@@ -295,7 +295,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
 
     const parkOpts = terminalSettings?.performanceMode
       ? { delayMs: 30_000, limit: 2 }
-      : { delayMs: 120_000, limit: 4 };
+      : undefined;
     const evaluateParking = (): void => {
       const tickNow = Date.now();
       setParkedTerminals((current) => {

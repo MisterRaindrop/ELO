@@ -272,7 +272,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
             ) : null}
             <PageBoundary language={language} label={paneName} resetKey={connectionId ?? session.id}>
               <SessionTerminalView
-                parked={!!parkedTerminals[session.id]}
+                parked={!!parkedTerminals[session.id] && !foreground}
                 sessionId={session.id}
                 hostId={session.hostId}
                 connectionId={connectionId}
