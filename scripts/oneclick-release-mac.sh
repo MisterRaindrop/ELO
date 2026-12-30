@@ -14,6 +14,7 @@ Usage:
 
 Options:
   --mode <local|always|draft|prerelease|never>  Publish mode (default: always)
+  --install                               Install and open the verified app before uploading
   --skip-tests                            Skip npm test (default: run tests)
   --summary "<English highlight>"         Custom one-line English highlight for release notes
   --publish-only                          Skip bump/build/notarize and only upload/publish existing release/ assets
@@ -58,6 +59,10 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --skip-bump)
       skip_bump=1
+      shift
+      ;;
+    --install)
+      export ELO_INSTALL_AFTER_VERIFY=1
       shift
       ;;
     --skip-tests)

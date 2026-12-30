@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { beforeEach, describe, it, lock, sourceFixture, temporaryDirectory } from "./test-fixtures.mjs";
@@ -164,7 +164,7 @@ cp "$out/fixture" "$out/$name"
     `, dir], {
       cwd: join(import.meta.dirname, "../.."), stdio: "pipe",
       env: { ...process.env, MOSHI_SIGNED: "0", CARGO: cargo, CARGO_TARGET_DIR: join(dir, "target"), SOURCE_DATE_EPOCH: "0",
-        TMPDIR: dir, CLANG_MODULE_CACHE_PATH: join(dir, "modules") },
+        TMPDIR: dir, ELO_BUILD_CACHE_DIR: join(dir, "uplink-cache"), CLANG_MODULE_CACHE_PATH: join(dir, "modules") },
     });
     for (const [subdir, name] of [["daemon", "moshi-daemon"], ["uplink", "elo-uplink"], ["core", "elo-core"]]) {
       for (const arch of ["arm64", "x64"]) {
@@ -479,7 +479,10 @@ describe("remote manifest identities", () => {
     put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
     const env = { MOSHI_SIGNED: "1" };
     let staged;
+    const fingerprint = createHash("sha1").update("certificate").digest("hex");
+    const findIdentity = () => `1) ${fingerprint} "${developerId}"`;
     const run = (_, args) => {
+      if (args[0] === "--display") writeFileSync(`${args[1].split("=")[1]}0`, "certificate");
       if (args[0] === "--verify") {
         assert.equal(args[1], "--strict");
         staged = args[2];
@@ -487,7 +490,7 @@ describe("remote manifest identities", () => {
       }
       return "";
     };
-    const reuse = (stderr) => builder.canReuseReleaseBundles(root, options, { env, run, inspect: () => ({ stderr }) });
+    const reuse = (stderr) => builder.canReuseReleaseBundles(root, options, { env, run, findIdentity, inspect: () => ({ stderr }) });
     assert.equal(builder.canReuseReleaseBundles(root, options, { env: {} }), true);
     assert.equal(reuse(signedDetails), true);
     assert.ok(staged);
@@ -502,7 +505,7 @@ describe("remote manifest identities", () => {
       assert.equal(existsSync(staged), false);
     }
     assert.equal(builder.canReuseReleaseBundles(root, options, {
-      env, run: () => { throw new Error("invalid signature"); }, inspect: () => ({ stderr: signedDetails }),
+      env, findIdentity, run: () => { throw new Error("invalid signature"); }, inspect: () => ({ stderr: signedDetails }),
     }), false);
     put("out/remote-daemon/moshi-daemon-rust-0.9.0-darwin-x64.tar.gz", gz);
     assert.equal(reuse(signedDetails), false);
@@ -657,6 +660,28 @@ describe("per-engine archive clocks", () => {
     assert.equal(builder.sourceDateEpoch(root, daemonBuildInputs(root, "node"), { SOURCE_DATE_EPOCH: "0" }), "0");
   });
 
+  it("keeps the Node tar clock on a version-only commit but advances it on a lock change", () => {
+    const { root, put, commit } = gitFixture();
+    const lock = JSON.parse(readFileSync(join(root, "package-lock.json")));
+    const pkg = JSON.parse(readFileSync(join(root, "package.json")));
+    const bump = (version) => {
+      put("package.json", JSON.stringify({ ...pkg, version }));
+      put("package-lock.json", JSON.stringify({ ...lock, version, packages: { ...lock.packages, "": { version } } }));
+    };
+    bump("0.9.0");
+    commit(1700000100);
+    const first = packedIdentity(root, "node");
+    bump("0.9.1");
+    commit(1700000200);
+    assert.deepEqual(packedIdentity(root, "node"), first);
+    lock.packages["node_modules/node-pty"].integrity = "updated";
+    bump("0.9.2");
+    commit(1700000300);
+    const changed = packedIdentity(root, "node");
+    assert.equal(changed.epoch, "1700000300");
+    assert.notEqual(changed.sourceHash, first.sourceHash);
+  });
+
   it("advances only the affected engine for dependency, daemon, profile and Node changes", () => {
     const { root, put, commit } = gitFixture();
     const before = { rust: packedIdentity(root, "rust"), node: packedIdentity(root, "node") };
@@ -680,5 +705,118 @@ describe("per-engine archive clocks", () => {
     assert.equal(next.epoch, "1700000400");
     for (const key of ["sourceHash", "sha256", "installId"]) assert.notEqual(next[key], before.node[key]);
     assert.deepEqual(packedIdentity(root, "rust"), previous);
+  });
+});
+
+describe("cross-worktree daemon release cache", () => {
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const elf = Buffer.alloc(64);
+  elf.writeUInt32BE(0x7f454c46);
+  elf[4] = 2;
+  elf[5] = 1;
+  elf.writeUInt16LE(62, 18);
+
+  function archive(out, file, member, bytes) {
+    const gz = builder.packDeterministicTarGz(member, bytes, 0);
+    writeFileSync(join(out, file), gz);
+    return { file, size: gz.length, sha256: sha256(gz) };
+  }
+
+  function seed(input, out, bytes) {
+    const { engine, sourceHash, pin } = input;
+    const member = engine === "rust" ? "moshi-daemon" : "./daemon-entry.js";
+    const files = {
+      executableSize: bytes.length, executableSha256: sha256(bytes), sourceHash, sourceDateEpoch: 0,
+      daemon: archive(out, `${engine}-previous.tar.gz`, member, bytes),
+    };
+    if (engine === "node") {
+      const dirName = `node-v${pin.version}-linux-x64`;
+      const runtime = Buffer.from("runtime");
+      files.runtime = {
+        ...archive(out, pin.linux.x64.file, `./${dirName}/bin/node`, runtime),
+        dirName, executableSha256: sha256(runtime), officialArchive: pin.linux.x64.file,
+        officialSha256: pin.linux.x64.sha256,
+      };
+    }
+    builder.remoteArtifactCache(input).save(out, files);
+    return files;
+  }
+
+  it("publishes both engines for a new version with no Docker, Vite, downloads or Cargo", () => {
+    const { root, put } = sourceFixture();
+    const cacheDir = temporaryDirectory();
+    for (const file of ["build-artifact-cache.mjs", "after-sign.cjs", "remote-daemon/build-remote-daemon.mjs",
+      "remote-daemon/cargo-inputs.mjs", "remote-daemon/daemon-build-inputs.mjs", "remote-daemon/node-runtime-pin.json"]) {
+      put(`scripts/${file}`, readFileSync(new URL(`../${file}`, import.meta.url)));
+    }
+    put("src/daemon/protocol/daemon-protocol.ts", "export const PROTOCOL_VERSION = 1;");
+    put("package-lock.json", JSON.stringify({ version: "0.9.0", packages: { "": { version: "0.9.0" },
+      "node_modules/node-pty": { version: "1.1.0", resolved: "fixture", integrity: "pinned" } } }));
+    const pin = JSON.parse(readFileSync(join(root, "scripts/remote-daemon/node-runtime-pin.json")));
+    const input = (engine) => ({ cacheDir, platform: "linux", arch: "x64", epoch: "0", protocol: 1, engine, pin,
+      sourceHash: builder.computeDaemonSourceHash(root, engine) });
+    const node = seed(input("node"), root, Buffer.from("daemon"));
+    const rust = seed(input("rust"), root, elf);
+    for (const file of ["package.json", "package-lock.json"]) {
+      put(file, readFileSync(join(root, file), "utf8").replaceAll("0.9.0", "0.9.1"));
+    }
+    put("src/renderer/page.ts", "unrelated");
+    put("docker", "#!/bin/sh\nexit 1\n");
+    chmodSync(join(root, "docker"), 0o755);
+    const run = (...args) => execFileSync(process.execPath, [
+      "scripts/remote-daemon/build-remote-daemon.mjs", "--release", "--arch", "x64", ...args,
+    ], { cwd: root, stdio: "pipe", env: { ...process.env, SOURCE_DATE_EPOCH: "0",
+      ELO_REMOTE_DAEMON_CACHE_DIR: cacheDir, PATH: `${root}:${process.env.PATH}` } });
+    run();
+    const out = join(root, "out/remote-daemon");
+    const manifest = normalizeRemoteDaemonManifest(JSON.parse(readFileSync(join(out, "manifest.json"))));
+    assert.equal(manifest.version, "0.9.1");
+    const target = manifest.targets["linux-x64"];
+    for (const [engine, previous] of Object.entries({ node, rust })) {
+      assert.equal(target[engine].daemon.sha256, previous.daemon.sha256);
+      assert.match(target[engine].daemon.file, /-0\.9\.1-linux-x64\.tar\.gz$/u);
+      assert.notEqual(target[engine].installId, computeInstallId("0.9.0", "linux-x64", engine, 1, previous));
+    }
+    const sums = readFileSync(join(out, "SHA256SUMS"), "utf8").trim().split("\n").sort();
+    assert.deepEqual(sums, readdirSync(out).filter((name) => name !== "SHA256SUMS")
+      .map((name) => `${sha256(readFileSync(join(out, name)))}  ${name}`).sort());
+    assert.throws(() => run("--force"), /Docker is unavailable/u);
+    put("src/daemon/daemon-entry.ts", "updated");
+    assert.throws(() => run(), /Docker is unavailable/u);
+    assert.deepEqual(JSON.parse(readFileSync(join(out, "manifest.json"))), manifest);
+  });
+
+  it("separates inputs and rechecks archive bytes, architecture and developer paths on hits", () => {
+    const cacheDir = temporaryDirectory();
+    const out = temporaryDirectory();
+    const input = { cacheDir, engine: "rust", sourceHash: sha256("sources"), protocol: 1, platform: "linux", arch: "x64", epoch: "0" };
+    const restore = (changes = {}) => builder.remoteArtifactCache({ ...input, ...changes }).restore(temporaryDirectory(), "2.0.0");
+    seed(input, out, elf);
+    assert.equal(restore().executableSha256, sha256(elf));
+    for (const change of [{ protocol: 2 }, { sourceHash: sha256("changed") }, { epoch: "1" },
+      { arch: "arm64" }, { platform: "darwin" }, { native: { fingerprint: "rotated" } }]) assert.equal(restore(change), undefined);
+    const entries = join(cacheDir, "artifacts-v1");
+    const file = join(entries, readdirSync(entries)[0], "0.tar.gz");
+    writeFileSync(file, Buffer.alloc(readFileSync(file).length));
+    assert.equal(restore(), undefined);
+    seed(input, out, Buffer.concat([elf, Buffer.from("/Users/dev/home")]));
+    assert.equal(restore(), undefined);
+    seed(input, out, machO(0x0100000c));
+    assert.equal(restore(), undefined);
+  });
+
+  it("rejects a renewed certificate with the same display name and a different fingerprint", () => {
+    const cert = "old";
+    const old = createHash("sha1").update(cert).digest("hex").toUpperCase();
+    const current = "A".repeat(40);
+    const fingerprint = builder.darwinSigningFingerprint({ MOSHI_SIGNED: "1" }, () => `1) ${current} "${developerId}"`);
+    assert.equal(fingerprint, current);
+    const run = (_, args) => {
+      if (args[0] === "--display") writeFileSync(`${args[1].split("=")[1]}0`, cert);
+      return "";
+    };
+    const verify = (expected) => builder.verifyDarwinBinary(elf, expected, run, () => ({ stderr: signedDetails }));
+    assert.doesNotThrow(() => verify(old));
+    assert.throws(() => verify(fingerprint), /certificate/u);
   });
 });

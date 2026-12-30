@@ -287,6 +287,7 @@
       "createDesktopShortcut": true
     },
     "dmg": {
+      "format": "ULFO",
       "title": "ELO ${version}",
       "contents": [
         {
