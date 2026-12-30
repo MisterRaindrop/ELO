@@ -2111,7 +2111,7 @@ export function SessionHub({
                 title={t.hideSidebar}
                 onClick={onCollapseSidebar}
               >
-                <PanelLeftIcon size={16} />
+                <PanelLeftIcon size={16} open />
               </button>
             ) : null}
             <div className="session-hub__history-nav">
@@ -2123,7 +2123,7 @@ export function SessionHub({
                 disabled={!(canGoBack ?? historyBack)}
                 onClick={() => (onHistoryBack ? onHistoryBack() : window.history.back())}
               >
-                <HistoryBackIcon size={13} />
+                <HistoryBackIcon size={14} />
               </button>
               <button
                 type="button"
@@ -2133,11 +2133,12 @@ export function SessionHub({
                 disabled={!(canGoForward ?? historyForward)}
                 onClick={() => (onHistoryForward ? onHistoryForward() : window.history.forward())}
               >
-                <HistoryForwardIcon size={13} />
+                <HistoryForwardIcon size={14} />
               </button>
             </div>
           </div>
-          <div className="mode-switch-pill" role="tablist" aria-label={t.modeSwitch}>
+          <div className="mode-switch-pill" role="tablist" aria-label={t.modeSwitch} data-mode={activeMode}>
+            <span className="mode-switch-pill__indicator" aria-hidden="true" />
             <button
               type="button"
               className={`mode-switch-pill__btn${activeMode === "chat" ? " mode-switch-pill__btn--active" : ""}`}

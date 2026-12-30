@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import type React from "react";
 import type { WorkspaceStatus } from "../../../shared/worktrees";
+import { overlayRoot } from "../overlay-root";
 
 export const BOARD_CARD_SELECTOR = "[data-workspace-board-card-id]";
 export const STATUS_DROP_TARGET_SELECTOR = "[data-workspace-status-drop-target]";
@@ -64,6 +65,7 @@ interface DragState {
   preview: HTMLElement | null;
   previewOffsetX: number;
   previewOffsetY: number;
+  liftPreview: boolean;
   started: boolean;
   frameId: number | null;
   latestDropTarget: TrackedDropTarget | null;
@@ -271,6 +273,17 @@ function setDraggedCardsDragging(board: HTMLElement | null, keys: readonly strin
   }
 }
 
+function shouldLiftDragPreview(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  if (document.documentElement.dataset.reduceEffects === "true") return false;
+  return window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
+}
+
+function dragPreviewTransform(x: number, y: number, lifted: boolean): string {
+  const translate = `translate3d(${x}px, ${y}px, 0)`;
+  return lifted ? `${translate} scale(1.018)` : translate;
+}
+
 function createDragPreview(state: DragState): HTMLElement {
   // Remove any stray preview left behind by an interrupted gesture.
   document.querySelectorAll<HTMLElement>(`[${POINTER_DRAG_PREVIEW_ATTR}]`).forEach((el) => el.remove());
@@ -279,6 +292,7 @@ function createDragPreview(state: DragState): HTMLElement {
   const clone = state.sourceCard.cloneNode(true) as HTMLElement;
   state.previewOffsetX = Math.min(Math.max(state.startX - rect.left, 0), rect.width || 120);
   state.previewOffsetY = Math.min(Math.max(state.startY - rect.top, 0), rect.height || 40);
+  state.liftPreview = shouldLiftDragPreview();
   preview.setAttribute(POINTER_DRAG_PREVIEW_ATTR, "true");
   preview.setAttribute("aria-hidden", "true");
   preview.setAttribute("inert", "");
@@ -303,8 +317,13 @@ function createDragPreview(state: DragState): HTMLElement {
   preview.style.top = "0";
   preview.style.width = `${Math.max(180, rect.width)}px`;
   preview.style.pointerEvents = "none";
-  preview.style.transform = `translate3d(${state.currentX - state.previewOffsetX}px, ${state.currentY - state.previewOffsetY}px, 0)`;
-  document.body.appendChild(preview);
+  preview.style.transformOrigin = "center center";
+  preview.style.transform = dragPreviewTransform(
+    state.currentX - state.previewOffsetX,
+    state.currentY - state.previewOffsetY,
+    state.liftPreview,
+  );
+  overlayRoot().appendChild(preview);
   return preview;
 }
 
@@ -335,7 +354,7 @@ export function updateCardDropIndicator(board: HTMLElement, target: BoardCardDro
     indicator.style.left = "0";
     indicator.style.top = "0";
     indicator.style.pointerEvents = "none";
-    document.body.appendChild(indicator);
+    overlayRoot().appendChild(indicator);
   }
   const inset = 8;
   indicator.dataset.workspaceStatus = target.status;
@@ -466,7 +485,11 @@ export function useWorkspaceBoardPointerDrag({
 
     state.preview?.style.setProperty(
       "transform",
-      `translate3d(${state.currentX - state.previewOffsetX}px, ${state.currentY - state.previewOffsetY}px, 0)`,
+      dragPreviewTransform(
+        state.currentX - state.previewOffsetX,
+        state.currentY - state.previewOffsetY,
+        state.liftPreview,
+      ),
     );
 
     let scrolled = false;
@@ -624,6 +647,7 @@ export function useWorkspaceBoardPointerDrag({
       preview: null,
       previewOffsetX: 0,
       previewOffsetY: 0,
+      liftPreview: false,
       started: false,
       frameId: null,
       latestDropTarget: null,

@@ -232,7 +232,7 @@ const copy = {
 } as const;
 
 export const McpAppCard = memo(function McpAppCard({
-  descriptor,
+  descriptor: input,
   language = "en",
   theme: themeProp,
   verifiedReadOnlyTools,
@@ -245,6 +245,11 @@ export const McpAppCard = memo(function McpAppCard({
   const t = copy[language] ?? copy.en;
   const documentTheme = useDocumentTheme();
   const theme = themeProp ?? documentTheme;
+  // Parsing a closed fence again creates fresh objects, including its tool declarations.
+  const descriptor = useMemo(() => input, [
+    input.id, input.serverName, input.toolName, input.resourceUri, input.html,
+    input.title, input.height, JSON.stringify(input.declaredReadOnlyTools),
+  ]);
 
   const [nonce, setNonce] = useState<string>(() => generateMcpAppNonce());
   const [modalNonce, setModalNonce] = useState<string>(() => generateMcpAppNonce());
@@ -280,8 +285,12 @@ export const McpAppCard = memo(function McpAppCard({
     setHeight(clampInitialHeight(descriptor.height));
   }, [descriptor.height, descriptor.id]);
 
+  // Use the latest handler and metadata on reload without restarting an in-flight read
+  // for every trailing Markdown token.
+  const needsHtml = !descriptor.html && !!onFetchHtml;
   useEffect(() => {
-    if (descriptor.html || !onFetchHtml) {
+    setFetchedHtml("");
+    if (!needsHtml || !onFetchHtml) {
       setFetchingHtml(false);
       setFetchError(null);
       return;
@@ -304,7 +313,7 @@ export const McpAppCard = memo(function McpAppCard({
     return () => {
       active = false;
     };
-  }, [descriptor, onFetchHtml, reloadCount]);
+  }, [descriptor.resourceUri, descriptor.serverName, descriptor.toolName, needsHtml, reloadCount]);
 
   const srcDoc = useMemo(
     () => (resolvedHtml ? buildSandboxedMcpAppHtml(resolvedHtml, { theme, nonce }) : ""),

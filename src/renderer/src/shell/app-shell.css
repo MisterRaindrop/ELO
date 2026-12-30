@@ -98,14 +98,14 @@
 }
 
 .workspace-breadcrumb__sep {
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: color-mix(in srgb, var(--elo-muted, var(--mac-tertiary)) 52%, transparent);
   font-size: 12px;
   flex: 0 0 auto;
   user-select: none;
 }
 
 .workspace-breadcrumb__repo {
-  font-weight: 550;
+  font-weight: 500;
   color: var(--elo-fg, var(--mac-text));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -113,21 +113,48 @@
 }
 
 .workspace-breadcrumb__branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   font-family: var(--mac-mono);
   font-size: 12px;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--elo-secondary, var(--mac-secondary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-breadcrumb__branch > svg {
+  flex: none;
+  opacity: 0.78;
+}
+
+.workspace-breadcrumb__branch-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .workspace-breadcrumb__diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--mac-mono);
   font-size: 11.5px;
-  color: var(--elo-accent, var(--mac-accent));
+  font-variant-numeric: tabular-nums;
   margin-left: 4px;
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+.workspace-breadcrumb__diff-add {
+  color: var(--mac-accent-text, var(--elo-accent, var(--mac-accent)));
+}
+
+.workspace-breadcrumb__diff-del {
+  color: var(--mac-danger-text, var(--elo-danger, var(--mac-danger)));
 }
 
 .workspace-breadcrumb__placeholder {
@@ -161,15 +188,21 @@
   z-index: 60;
   min-width: 212px;
   padding: 5px;
-  border: 1px solid var(--mac-separator-strong);
-  border-radius: 10px;
+  border: 0;
+  border-radius: 12px;
   background: var(--mac-menu);
-  box-shadow: var(--mac-shadow-popover);
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
   backdrop-filter: saturate(180%) blur(24px);
   display: flex;
   flex-direction: column;
   gap: 2px;
   -webkit-app-region: no-drag;
+}
+
+@media (forced-colors: active) {
+  .workspace__titlebar-menu {
+    border: 1px solid CanvasText;
+  }
 }
 
 .workspace__titlebar-menu-item {
@@ -180,7 +213,7 @@
   height: 30px;
   padding: 0 9px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--mac-text);
   font-size: 12px;

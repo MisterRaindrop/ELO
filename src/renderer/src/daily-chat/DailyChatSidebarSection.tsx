@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import { compareDailyChatSummaries, DAILY_CHAT_MAX_TITLE_CHARS, type DailyChatSummary } from "../../../shared/daily-chat";
+import { confirmAction } from "../components/ConfirmSheet";
 import { InlineTextEdit } from "../InlineTextEdit";
 import { formatCompactRelativeTime, useMinuteClock } from "../session/compact-time";
 import { PinIcon } from "../session/WorktreeContextMenu";
@@ -205,7 +206,10 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
           <button type="button" role="menuitem" className="daily-chat-menu__danger" onClick={() => {
             menu.opener.focus();
             setMenu(undefined);
-            if (window.confirm(t.confirm(menuChat.title))) void run(() => onDelete(menuChat.id));
+            void confirmAction({ message: t.confirm(menuChat.title), confirmLabel: t.remove, danger: true })
+              .then((confirmed) => {
+                if (confirmed) void run(() => onDelete(menuChat.id));
+              });
           }}>{t.remove}</button>
         </div>, document.body,
       ) : null}
@@ -248,30 +252,32 @@ const DailyChatRow = memo(function DailyChatRow({
         <InlineTextEdit label={t.rename} className="daily-chat-sidebar__edit" value={chat.title} allowUnchangedSubmit
           onCancel={() => onFinishRename()} onSave={(title) => onFinishRename(chat.id, title)} />
       ) : (
-        <button type="button" className="daily-chat-sidebar__open" aria-current={active ? "page" : undefined}
-          title={chat.title} onClick={() => onOpenChat(chat.id)}>
-          {chat.pinned ? <PinIcon size={13} /> : null}
-          <span className="daily-chat-sidebar__name">{chat.title}</span>
-          {timeLabel ? <span className="daily-chat-sidebar__time" aria-hidden="true">{timeLabel}</span> : null}
-          {tone ? <span className="daily-chat-sidebar__dot" data-tone={tone}
-            data-unread={chat.unread || undefined} role="img" aria-label={status} title={status} /> : null}
-        </button>
+        <>
+          <button type="button" className="daily-chat-sidebar__open" aria-current={active ? "page" : undefined}
+            title={chat.title} onClick={() => onOpenChat(chat.id)}>
+            {chat.pinned ? <PinIcon size={13} /> : null}
+            <span className="daily-chat-sidebar__name">{chat.title}</span>
+            {tone ? <span className="daily-chat-sidebar__dot" data-tone={tone}
+              data-unread={chat.unread || undefined} role="img" aria-label={status} title={status} /> : null}
+            {timeLabel ? <span className="daily-chat-sidebar__time" aria-hidden="true">{timeLabel}</span> : null}
+          </button>
+          <div className="daily-chat-sidebar__actions">
+            <button className="daily-chat-sidebar__icon" type="button" aria-label={pin} title={pin}
+              onClick={() => onPin(chat)}><PinIcon size={13} /></button>
+            <button className="daily-chat-sidebar__icon" type="button" aria-label={t.actions} title={t.actions}
+              aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
+              onClick={(event) => {
+                if (!sidebarVisible || menuOpen) {
+                  onMenu(undefined);
+                  return;
+                }
+                const opener = event.currentTarget;
+                const anchor = opener.getBoundingClientRect();
+                onMenu({ chatId: chat.id, opener, x: anchor.left, y: anchor.bottom + 4 });
+              }}><MoreIcon size={14} /></button>
+          </div>
+        </>
       )}
-      <div className="daily-chat-sidebar__actions">
-        <button className="daily-chat-sidebar__icon" type="button" aria-label={pin} title={pin}
-          onClick={() => onPin(chat)}><PinIcon size={13} /></button>
-        <button className="daily-chat-sidebar__icon" type="button" aria-label={t.actions} title={t.actions}
-          aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-          onClick={(event) => {
-            if (!sidebarVisible || menuOpen) {
-              onMenu(undefined);
-              return;
-            }
-            const opener = event.currentTarget;
-            const anchor = opener.getBoundingClientRect();
-            onMenu({ chatId: chat.id, opener, x: anchor.left, y: anchor.bottom + 4 });
-          }}><MoreIcon size={14} /></button>
-      </div>
     </li>
   );
 });

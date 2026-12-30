@@ -174,6 +174,11 @@
   /* One outer shadow layer: callers put `inset` in front of it. */
   --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
   --mac-backdrop: rgba(0, 0, 0, 0.4);
+  --z-popover: 110;
+  --z-menu: 125;
+  --z-modal: 150;
+  --z-tooltip: 200;
+  accent-color: var(--mac-blue);
   font-family: var(--mac-font);
   color: var(--mac-text);
   background: transparent;
@@ -182,6 +187,8 @@
   font-variant-ligatures: no-contextual;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--mac-text) 20%, transparent) transparent;
 }
 
 [data-reduce-effects="true"] *,
@@ -192,6 +199,23 @@
   transition-delay: 0s !important;
   animation-delay: 0s !important;
   backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-reduce-effects="true"] {
+  --mac-sidebar: #111114;
+  --mac-toolbar: #111114;
+  --mac-menu: #1e1e22;
+  --elo-menu: #222227;
+  --elo-float-bg: #1e1e23;
+}
+
+:root[data-reduce-effects="true"][data-theme="light"] {
+  --mac-sidebar: #f5f5f7;
+  --mac-toolbar: #f5f5f7;
+  --mac-menu: #ffffff;
+  --elo-menu: #ffffff;
+  --elo-float-bg: #ffffff;
 }
 
 :root[data-performance-mode="true"] {
@@ -435,6 +459,63 @@ label,
   user-select: none;
 }
 
+/* macOS native chrome cursor policy: shell buttons, tabs, and menu items use the arrow cursor,
+ * while hyperlinks, draggables, image previews, and splitters keep their semantic affordance cursors. */
+:root[data-platform="mac"] :is(
+  .session-hub button:not([draggable="true"]),
+  .workspace__titlebar button,
+  .sidebar-footer button,
+  .right-surface-tabbar button,
+  .chat-composer__bar button,
+  [role="menuitem"],
+  [role="menuitemradio"],
+  [role="menuitemcheckbox"],
+  [role="tab"]
+) {
+  cursor: default;
+}
+
+:root[data-platform="mac"] a[href] {
+  cursor: pointer;
+}
+
+:root[data-platform="mac"] :is(
+  .flat-folder__grip,
+  .flat-project-row__branch[draggable="true"],
+  .flat-project-row[data-worktree-key]:not([data-session-id], [data-chat-id])[draggable="true"]
+) {
+  cursor: grab;
+}
+
+:root[data-platform="mac"] :is(
+  .chat-composer__image-preview,
+  .daily-chat-draft__image-preview,
+  .new-session__image-preview,
+  .bot-takeover-chip__preview,
+  .bot-message__image,
+  .local-voice-diagram__preview
+) {
+  cursor: zoom-in;
+}
+
+:root[data-platform="mac"] :is(
+  .hub-resizer,
+  .wb-lane__resize,
+  .floating-workspace__divider.is-vertical,
+  .terminal-split-divider--vertical,
+  .right-surface-resizer--vertical
+) {
+  cursor: col-resize;
+}
+
+:root[data-platform="mac"] :is(
+  .floating-workspace__divider.is-horizontal,
+  .terminal-split-divider--horizontal,
+  .right-surface-resizer--horizontal
+) {
+  cursor: row-resize;
+}
+
 /* Icons and images in controls are not dragged out as files. */
 button img,
 button svg,
@@ -462,6 +543,29 @@ time,
 :where(:focus-visible) {
   outline: 2px solid var(--mac-focus-color);
   outline-offset: 1px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--mac-blue) 30%, transparent);
+  color: inherit;
+}
+
+.hub-layout[data-skin] ::selection {
+  background: color-mix(in srgb, var(--skin-accent, var(--mac-blue)) 32%, transparent);
+  color: inherit;
+}
+
+/* Native macOS inactive window chrome dimming: recede titlebars & sidebar chrome without dimming active reading content. */
+@media (prefers-reduced-motion: no-preference) {
+  .workspace__titlebar,
+  .session-hub__titlebar,
+  .session-hub__list {
+    transition: opacity 160ms ease;
+  }
+}
+
+:root[data-window-focused="false"] :is(.workspace__titlebar, .session-hub__titlebar, .session-hub__list) {
+  opacity: 0.68;
 }
 
 .app-shell {
@@ -744,7 +848,7 @@ time,
 }
 
 /* With a panel docked on its left, the sheet stands off that edge too, whatever the sidebar does. */
-.workspace--dock-left:has(> .right-surface-panel:not([hidden])) .workspace__content {
+.workspace--dock-left:has(> .right-surface-panel:not([hidden]), [data-surface-panel-open="true"]) .workspace__content {
   margin-left: 8px;
   animation: none;
 }
@@ -1408,16 +1512,22 @@ time,
   align-items: flex-start;
   gap: 10px;
   padding: 11px 12px 11px 13px;
-  border: 1px solid color-mix(in srgb, var(--mac-text) 11%, transparent);
+  border: 0;
   border-radius: 12px;
   color: var(--mac-text);
   background: color-mix(in srgb, var(--mac-menu) 92%, transparent);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), 0 1px 0 inset color-mix(in srgb, var(--mac-text) 7%, transparent);
+  box-shadow: var(--mac-shadow-popover);
   font-size: 12.5px;
   line-height: 1.45;
   -webkit-backdrop-filter: blur(24px) saturate(1.7);
   backdrop-filter: blur(24px) saturate(1.7);
   animation: toast-in 320ms var(--ease-out) both;
+}
+
+@media (forced-colors: active) {
+  .toast__card {
+    border: 1px solid CanvasText;
+  }
 }
 
 .toast__card i,

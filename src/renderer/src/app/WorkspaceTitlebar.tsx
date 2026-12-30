@@ -9,7 +9,8 @@ import type {
 } from "../../../shared/contracts";
 import { getRuntimePathBasename } from "../../../shared/orca/file-access/cross-platform-path";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { ChatModeIcon, CloseIcon, EloBrandIcon, FloatingChatIcon, MoreVerticalIcon, PanelRightIcon, SplitIcon, TerminalPromptIcon } from "../shell/icons";
+import { useFocusScope } from "../focus-scope";
+import { ChatModeIcon, CloseIcon, EloBrandIcon, FloatingChatIcon, MicroBranchIcon, MoreVerticalIcon, PanelRightIcon, SplitIcon, TerminalPromptIcon } from "../shell/icons";
 import type { AppCopyStrings, WorkspaceMode } from "./workspace-helpers";
 import "../shell/app-shell.css";
 
@@ -114,6 +115,16 @@ export function WorkspaceTitlebar({
 }: WorkspaceTitlebarProps): React.JSX.Element {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useFocusScope(moreMenuRef, {
+    kind: "menu",
+    enabled: moreOpen,
+    initialFocus: "first",
+    returnFocus: moreButtonRef,
+    onEscape: () => setMoreOpen(false),
+  });
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -122,14 +133,9 @@ export function WorkspaceTitlebar({
         setMoreOpen(false);
       }
     };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setMoreOpen(false);
-    };
     window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
     };
   }, [moreOpen]);
 
@@ -178,7 +184,12 @@ export function WorkspaceTitlebar({
           {hostLabel && repoLabel ? separator : null}
           {repoLabel ? <span className="workspace-breadcrumb__repo" title={repoLabel}>{repoLabel}</span> : null}
           {(hostLabel || repoLabel) && activeBranch ? separator : null}
-          {activeBranch ? <span className="workspace-breadcrumb__branch" title={activeBranch}>⎇ {activeBranch}</span> : null}
+          {activeBranch ? (
+            <span className="workspace-breadcrumb__branch" title={activeBranch}>
+              <MicroBranchIcon size={12} />
+              <span className="workspace-breadcrumb__branch-name">{activeBranch}</span>
+            </span>
+          ) : null}
           {sessionLabel && (hostLabel || repoLabel || activeBranch) ? separator : null}
           {sessionLabel && <span className="workspace-breadcrumb__session" title={sessionLabel}>{sessionLabel}</span>}
           {!sidebarVisible && !hostLabel && !repoLabel && !activeBranch && !sessionLabel ? (
@@ -188,13 +199,17 @@ export function WorkspaceTitlebar({
             </span>
           ) : null}
           {diffStats && (diffStats.added > 0 || diffStats.removed > 0) ? (
-            <span className="workspace-breadcrumb__diff">+{diffStats.added} / -{diffStats.removed}</span>
+            <span className="workspace-breadcrumb__diff">
+              <span className="workspace-breadcrumb__diff-add">+{diffStats.added}</span>
+              <span className="workspace-breadcrumb__diff-del">−{diffStats.removed}</span>
+            </span>
           ) : null}
         </div>
       </div>
       <div className="workspace__titlebar-actions">
         <div className="workspace__titlebar-menu-wrap" ref={moreRef}>
           <button
+            ref={moreButtonRef}
             type="button"
             className={buttonClass(moreOpen)}
             aria-label={moreLabel}
@@ -206,7 +221,29 @@ export function WorkspaceTitlebar({
             <MoreVerticalIcon size={15} />
           </button>
           {moreOpen ? (
-            <div className="workspace__titlebar-menu" role="menu" aria-label={moreLabel}>
+            <div
+              ref={moreMenuRef}
+              className="workspace__titlebar-menu"
+              role="menu"
+              aria-label={moreLabel}
+              onKeyDown={(event) => {
+                if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+                if (!items.length) return;
+                event.preventDefault();
+                if (event.key === "Home") {
+                  items[0]?.focus();
+                  return;
+                }
+                if (event.key === "End") {
+                  items.at(-1)?.focus();
+                  return;
+                }
+                const current = items.indexOf(document.activeElement as HTMLButtonElement);
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                items[(current + step + items.length) % items.length]?.focus();
+              }}
+            >
               <button
                 type="button"
                 role="menuitemcheckbox"

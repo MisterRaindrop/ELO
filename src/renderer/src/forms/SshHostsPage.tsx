@@ -3,6 +3,7 @@ import type { HostRecord, HostSnapshot, Language } from "../../../shared/contrac
 import { hookChannels, hookTrustFailureCopy, type HostHookStatus } from "../../../shared/hook-contracts";
 import { proposedSessionKeeper } from "../../../shared/session-keeper";
 import { sshConfigChannels, type SshConfigEntry, type SshConfigNote, type SshConfigRead } from "../../../shared/ssh-config";
+import { confirmAction } from "../components/ConfirmSheet";
 import { HostEditor, type HostFormDraft, type HostFormValue } from "./HostDialog";
 import { TailscaleImportSection } from "./TailscaleImportSection";
 import { UplinkAddHostModal } from "./UplinkAddHostModal";
@@ -374,7 +375,7 @@ export function SshHostsPage({ language, data, view, onView, invoke = bridgeInvo
 
   const addAll = async (): Promise<void> => {
     const batch = addable;
-    if (!batch.length || !window.confirm(t.addAllConfirm(batch.length))) return;
+    if (!batch.length || !(await confirmAction({ message: t.addAllConfirm(batch.length), danger: true }))) return;
     let added = 0;
     const failed: string[] = [];
     // host:save puts a new host over one with the same target; two entries never become one.

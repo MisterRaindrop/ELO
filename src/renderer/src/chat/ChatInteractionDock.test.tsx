@@ -340,4 +340,51 @@ describe("ChatInteractionDock", () => {
     click(/Submit/);
     expect(onAnswer).toHaveBeenCalledTimes(2);
   });
+
+  it("moves focus cleanly to the summary button when Escape collapses the focused body", () => {
+    const { root } = setup(questions);
+    act(() => root.focus());
+    const radio = screen.getByRole("radio", { name: /Red/ });
+    expect(radio).toHaveFocus();
+    fireEvent.keyDown(radio, { key: "Escape" });
+    const summary = root.querySelector<HTMLButtonElement>(".ci-summary");
+    expect(summary).toBeVisible();
+    expect(summary).toHaveFocus();
+  });
+
+  it("marks the clicked permission button as pending while dimming peers and deduplicates English Directory lines", async () => {
+    let rejectSubmit!: (reason: Error) => void;
+    const onAnswer = vi.fn<ChatInteractionDockProps["onAnswer"]>(
+      () => new Promise<void>((_, reject) => { rejectSubmit = reject; }),
+    );
+    const { container } = setup({
+      ...base,
+      kind: "permission",
+      category: "command",
+      command: { display: "npm test", cwd: "/workspace/app" },
+      detail: "npm test\n\nDirectory: /workspace/app\n\nAdditional context",
+      decisions: [
+        { id: "yes", label: "Allow", effect: "allow", scope: "once", comment: "none" },
+        { id: "no", label: "Reject", effect: "deny", scope: "once", comment: "none" },
+      ],
+    }, { onAnswer });
+
+    // English "Directory: /workspace/app" is deduplicated from detail.
+    expect(screen.queryByText(/Directory: \/workspace\/app/)).toBeNull();
+    expect(screen.getByText("Additional context")).toBeVisible();
+
+    const allowBtn = button("Allow Once");
+    const rejectBtn = button("Reject");
+    fireEvent.click(allowBtn);
+    expect(allowBtn).toHaveAttribute("data-pending", "true");
+    expect(allowBtn).toHaveAttribute("aria-busy", "true");
+    expect(allowBtn.querySelector(".ci-pending-spinner")).toBeTruthy();
+    expect(rejectBtn).toHaveAttribute("data-dimmed", "true");
+    expect(container.querySelectorAll("[data-pending]")).toHaveLength(1);
+
+    await act(async () => rejectSubmit(new Error("Timed out")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Timed out");
+    expect(allowBtn).not.toHaveAttribute("data-pending");
+    expect(rejectBtn).not.toHaveAttribute("data-dimmed");
+  });
 });

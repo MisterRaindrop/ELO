@@ -715,7 +715,8 @@ describe("SessionHub flat projects", () => {
     const onNewSession = vi.fn(), onProjectsChange = vi.fn();
     renderHub({ worktreeState: { overviews: { "host-1": overview }, refresh: vi.fn(), receive: vi.fn() }, onNewSession, onProjectsChange });
     expect(titles()).toEqual(["1", "review"]);
-    expect(row("1")).toHaveTextContent("⎇ main");
+    expect(row("1").querySelector(".flat-project-row__branch")).toHaveTextContent("main");
+    expect(row("1").querySelector(".flat-project-row__branch svg")).toBeInTheDocument();
     const checkout = row("review");
     expect(checkout.parentElement).toBe(row("1").parentElement);
     expect(checkout).toHaveAttribute("data-worktree-key", worktreeKey("host-1", path));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { Language } from "../../../shared/contracts";
 import { createChatCitation, normalizeCitationQuote, type ChatCitation } from "./message-citation";
 
@@ -53,6 +53,10 @@ function isIgnoredSelectionTarget(element: HTMLElement | null): boolean {
   );
 }
 
+function isNonEmptyRect(rect: DOMRect | undefined): rect is DOMRect {
+  return Boolean(rect && (rect.width > 0 || rect.height > 0 || rect.top !== 0 || rect.left !== 0));
+}
+
 export function CitationSelectionBar({
   containerRef,
   language,
@@ -62,6 +66,15 @@ export function CitationSelectionBar({
 }: CitationSelectionBarProps): React.JSX.Element | null {
   const t = copy[language] ?? copy["zh-CN"];
   const [candidate, setCandidate] = useState<SelectionCandidate | null>(null);
+  const candidateRef = useRef<SelectionCandidate | null>(null);
+  candidateRef.current = candidate;
+
+  const draggingRef = useRef(false);
+  const readFrameRef = useRef<number | undefined>(undefined);
+  const onCiteRef = useRef(onCite);
+  onCiteRef.current = onCite;
+  const onSideAskRef = useRef(onSideAsk);
+  onSideAskRef.current = onSideAsk;
 
   const readSelection = useCallback((): void => {
     const container = containerRef.current;
@@ -112,78 +125,145 @@ export function CitationSelectionBar({
     const role: ChatCitation["role"] = startRow.classList.contains("chat-row--user") ? "user" : "assistant";
     const sourceLabel = role === "user" ? t.user : assistantLabel?.trim() || t.assistant;
 
-    const rect = range.getBoundingClientRect?.();
+    // Anchor to the first visual line of the selection rather than the full multi-line bounding box.
+    const firstClientRect = range.getClientRects?.()?.[0];
+    const boundingRect = range.getBoundingClientRect?.();
     const containerRect = container.getBoundingClientRect?.();
-    const hasRect = Boolean(rect && (rect.width > 0 || rect.height > 0 || rect.top !== 0 || rect.left !== 0));
     const fallbackRect = startRow.getBoundingClientRect?.();
-    const anchorRect = hasRect ? rect : fallbackRect;
+    const anchorRect = isNonEmptyRect(firstClientRect)
+      ? firstClientRect
+      : isNonEmptyRect(boundingRect)
+        ? boundingRect
+        : fallbackRect;
+
+    if (
+      anchorRect
+      && containerRect
+      && containerRect.height > 0
+      && (anchorRect.bottom < containerRect.top || anchorRect.top > containerRect.bottom)
+    ) {
+      setCandidate(null);
+      return;
+    }
 
     const viewportWidth = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 800;
     const rawLeft = anchorRect ? anchorRect.left + anchorRect.width / 2 : 120;
-    const margin = onSideAsk ? 108 : 56;
+    const margin = onSideAskRef.current ? 108 : 56;
     const left = Math.max(margin, Math.min(viewportWidth - margin, rawLeft));
     const minTop = containerRect && containerRect.top > 0 ? containerRect.top + 8 : 8;
     const aboveTop = anchorRect ? anchorRect.top - 40 : minTop;
     const top = aboveTop >= minTop ? aboveTop : (anchorRect ? anchorRect.bottom + 8 : minTop);
 
     setCandidate({ messageId, role, rawText, sourceLabel, top, left });
-  }, [containerRef, assistantLabel, onSideAsk, t.assistant, t.user]);
+  }, [containerRef, assistantLabel, t.assistant, t.user]);
+
+  const readSelectionRef = useRef(readSelection);
+  readSelectionRef.current = readSelection;
 
   const emitCitation = useCallback((action: (citation: ChatCitation) => void): void => {
-    if (!candidate) return;
+    const active = candidateRef.current;
+    if (!active) return;
     const citation = createChatCitation({
-      messageId: candidate.messageId,
-      role: candidate.role,
-      rawText: candidate.rawText,
-      sourceLabel: candidate.sourceLabel,
+      messageId: active.messageId,
+      role: active.role,
+      rawText: active.rawText,
+      sourceLabel: active.sourceLabel,
     });
     if (citation) action(citation);
     window.getSelection?.()?.removeAllRanges();
     setCandidate(null);
-  }, [candidate]);
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
+    const cancelScheduledRead = (): void => {
+      if (readFrameRef.current !== undefined) {
+        window.cancelAnimationFrame?.(readFrameRef.current);
+        readFrameRef.current = undefined;
+      }
+    };
+    const scheduleRead = (): void => {
+      cancelScheduledRead();
+      if (typeof window.requestAnimationFrame === "function") {
+        readFrameRef.current = window.requestAnimationFrame(() => {
+          readFrameRef.current = undefined;
+          if (!draggingRef.current) readSelectionRef.current();
+        });
+      } else if (!draggingRef.current) {
+        readSelectionRef.current();
+      }
+    };
+    const handlePointerDown = (event: PointerEvent): void => {
+      if (event.button !== undefined && event.button !== 0) return;
+      const target = elementFromNode(event.target as Node | null);
+      if (target?.closest(".chat-citation-selection-bar")) return;
+      draggingRef.current = true;
+      cancelScheduledRead();
+      if (candidateRef.current) setCandidate(null);
+    };
+    const handlePointerEnd = (): void => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      scheduleRead();
+    };
     const handleSelectionChange = (): void => {
-      readSelection();
+      if (draggingRef.current) return;
+      readSelectionRef.current();
+    };
+    const handleKeyUp = (): void => {
+      if (draggingRef.current) return;
+      readSelectionRef.current();
     };
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
         setCandidate(null);
         return;
       }
-      if (!candidate || event.repeat || event.isComposing) return;
+      if (!candidateRef.current || event.repeat || event.isComposing) return;
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
         const key = event.key.toLowerCase();
         if (key === "l" || event.code === "KeyL") {
           event.preventDefault();
           event.stopPropagation();
-          emitCitation(onCite);
-        } else if (onSideAsk && (key === "e" || event.code === "KeyE")) {
+          emitCitation(onCiteRef.current);
+        } else if (onSideAskRef.current && (key === "e" || event.code === "KeyE")) {
           event.preventDefault();
           event.stopPropagation();
-          emitCitation(onSideAsk);
+          emitCitation(onSideAskRef.current);
         }
       }
     };
     const handleScroll = (): void => {
-      setCandidate(null);
+      cancelScheduledRead();
+      if (candidateRef.current) setCandidate(null);
+    };
+    const handleScrollEnd = (): void => {
+      if (draggingRef.current) return;
+      readSelectionRef.current();
     };
 
     document.addEventListener("selectionchange", handleSelectionChange);
     document.addEventListener("keydown", handleKeyDown, true);
-    container?.addEventListener("mouseup", handleSelectionChange);
-    container?.addEventListener("keyup", handleSelectionChange);
+    window.addEventListener("pointerup", handlePointerEnd);
+    window.addEventListener("pointercancel", handlePointerEnd);
+    container?.addEventListener("pointerdown", handlePointerDown);
+    container?.addEventListener("keyup", handleKeyUp);
     container?.addEventListener("scroll", handleScroll, { passive: true });
+    container?.addEventListener("scrollend", handleScrollEnd, { passive: true });
 
     return () => {
+      cancelScheduledRead();
+      draggingRef.current = false;
       document.removeEventListener("selectionchange", handleSelectionChange);
       document.removeEventListener("keydown", handleKeyDown, true);
-      container?.removeEventListener("mouseup", handleSelectionChange);
-      container?.removeEventListener("keyup", handleSelectionChange);
+      window.removeEventListener("pointerup", handlePointerEnd);
+      window.removeEventListener("pointercancel", handlePointerEnd);
+      container?.removeEventListener("pointerdown", handlePointerDown);
+      container?.removeEventListener("keyup", handleKeyUp);
       container?.removeEventListener("scroll", handleScroll);
+      container?.removeEventListener("scrollend", handleScrollEnd);
     };
-  }, [candidate, containerRef, emitCitation, onCite, onSideAsk, readSelection]);
+  }, [containerRef, emitCitation]);
 
   if (!candidate) return null;
 

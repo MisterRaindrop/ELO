@@ -26,6 +26,23 @@ const anchors = new Map([["a", "ra"], ["b", "rb"], ["c", "rc"]]);
 const turns = deriveChatTurns(events, anchors);
 
 describe("deriveChatTurns", () => {
+  it("shares historical nodes while replacing only the active summary or state", () => {
+    const history: ChatEvent[] = Array.from({ length: 200 }, (_, i) => ({ kind: "user", id: String(i), text: "Question" }));
+    const rows = new Map(history.map(({ id }) => [id, id]));
+    const stream = (text: string, status: "working" | "idle" = "working") =>
+      deriveChatTurns([...history, { kind: "assistant", id: "reply", text }], new Map(rows), { status });
+    const first = stream("A");
+    const next = stream("Answer");
+    expect(next.slice(0, -1).every((node, index) => node === first[index])).toBe(true);
+    expect(first.at(-1)).toMatchObject({ assistantSummary: "A", state: "working" });
+    expect(next.at(-1)).toMatchObject({ assistantSummary: "Answer", state: "working" });
+    expect(stream("Answer", "idle").at(-1)?.state).toBe("complete");
+    rows.set("0", "new-row");
+    const moved = stream("Answer");
+    expect(moved[0]?.anchorRowKey).toBe("new-row");
+    expect(moved[1]).toBe(first[1]);
+  });
+
   it("preserves visible order and keeps replies inside their user boundary", () => {
     const result = deriveChatTurns([
       { id: "orphan", kind: "assistant", text: "orphan" },
@@ -87,6 +104,46 @@ function setup(overrides: Partial<ChatTurnRailProps> = {}, scrollHeight = 1200) 
 }
 
 describe("ChatTurnRail", () => {
+  it("keeps reading and preview observers attached through tokens and uses the latest offset lookup", () => {
+    vi.useFakeTimers();
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class { observe = observe; disconnect = disconnect; });
+    const rows = new Map([["ra", 0], ["rb", 4], ["rc", 9]]);
+    const { props, rerender, scroller, unmount } = setup({ rowIndexByKey: rows });
+    const remove = vi.spyOn(scroller, "removeEventListener");
+    const add = vi.spyOn(scroller, "addEventListener");
+    const dots = screen.getAllByRole("button");
+    fireEvent.mouseEnter(dots[2]!);
+    advance(75);
+    const tooltip = screen.getByRole("tooltip");
+    const lookup = vi.fn(() => 5);
+    const jump = vi.fn();
+    for (const text of ["a", "an", "answer"]) {
+      const streamed = [...turns.slice(0, 2), { ...turns[2]!, assistantSummary: text }];
+      rerender(<ChatTurnRail {...props} turns={streamed} rowIndexByKey={new Map(rows)}
+        scrollerRef={{ current: scroller }} findIndexAtOffset={() => lookup()} onJumpToTurn={jump} />);
+      expect(tooltip).toHaveTextContent(text);
+    }
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    fireEvent.click(dots[2]!);
+    expect(jump).toHaveBeenCalledWith(expect.objectContaining({ assistantSummary: "answer" }));
+    scroller.scrollTop = 430;
+    fireEvent.scroll(scroller);
+    advance(20);
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(dots[1]).toHaveAttribute("aria-current", "location");
+    unmount();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+    expect(remove).toHaveBeenCalledWith("scroll", expect.any(Function));
+    remove.mockRestore();
+    add.mockRestore();
+  });
+
   it("hides a single turn and localizes navigation and the hover preview", () => {
     vi.useFakeTimers();
     const { rerender, props } = setup({ turns: turns.slice(0, 1), language: "zh-CN" });
@@ -241,7 +298,8 @@ describe("ChatTurnRail", () => {
     Object.defineProperty(preview, "offsetHeight", { value: 130 });
     const top = () => {
       fireEvent(window, new Event("resize"));
-      return parseFloat(preview.style.top);
+      const parts = preview.style.translate.trim().split(/\s+/u);
+      return parseFloat(parts[1] ?? preview.style.top);
     };
     // The dot's centre is at 444. The preview starts from the rail's top, not from the first dot.
     expect(45 + top() + 130 / 2).toBe(444);

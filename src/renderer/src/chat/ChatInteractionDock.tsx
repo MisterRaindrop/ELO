@@ -62,7 +62,9 @@ function DockContent({
   const [error, setError] = useState("");
   const [answered, setAnswered] = useState(false);
   const body = useRef<HTMLDivElement>(null);
+  const summaryRef = useRef<HTMLButtonElement>(null);
   const reveal = useRef(false);
+  const focusSummary = useRef(false);
   const secret = interaction.kind === "question" && interaction.questions.some(q => q.isSecret);
 
   function focusControl() {
@@ -79,6 +81,9 @@ function DockContent({
     if (reveal.current && !collapsed) {
       reveal.current = false;
       focusControl();
+    } else if (focusSummary.current && collapsed) {
+      focusSummary.current = false;
+      summaryRef.current?.focus({ preventScroll: true });
     }
   }, [collapsed]);
 
@@ -135,12 +140,13 @@ function DockContent({
       onKeyDown={event => {
         if (!collapsed && event.key === "Escape" && !event.nativeEvent.isComposing && !event.defaultPrevented) {
           event.stopPropagation();
+          focusSummary.current = true;
           setCollapsed(true);
         }
       }}>
       {collapsed && <div className="ci-bar">
         {mark}
-        <button type="button" className="ci-summary" onClick={() => { reveal.current = true; setCollapsed(false); }}>{title}</button>
+        <button ref={summaryRef} type="button" className="ci-summary" onClick={() => { reveal.current = true; setCollapsed(false); }}>{title}</button>
         {tools()}
       </div>}
       <div ref={body} hidden={collapsed} aria-busy={busy}>

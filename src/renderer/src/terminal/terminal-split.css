@@ -164,11 +164,12 @@ body.terminal-split-dragging--vertical * {
 
 .close-pane-backdrop {
   position: fixed;
-  z-index: 60;
+  z-index: var(--z-modal, 150);
   inset: 0;
   display: grid;
   place-items: center;
   background: var(--mac-backdrop);
+  animation: mac-fade var(--dur-pop, 150ms) ease-out;
 }
 
 .close-pane-dialog {
@@ -180,6 +181,22 @@ body.terminal-split-dragging--vertical * {
   color: var(--mac-text);
   background: var(--mac-elevated);
   box-shadow: var(--mac-shadow-sheet);
+  animation: mac-pop-in var(--dur-pop, 150ms) var(--ease-out);
+}
+
+[data-presence="closing"] .close-pane-backdrop {
+  animation: mac-fade-out var(--dur-sheet-out, 140ms) ease-out both;
+}
+
+[data-presence="closing"] .close-pane-dialog {
+  animation: mac-sheet-out var(--dur-sheet-out, 140ms) ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .close-pane-backdrop,
+  .close-pane-dialog {
+    animation: none;
+  }
 }
 
 .close-pane-dialog h2 {

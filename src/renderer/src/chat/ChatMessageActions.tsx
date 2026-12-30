@@ -261,11 +261,11 @@ export function ChatMessageActions({
           aria-label={copied ? t.copied : copyLabel}
           title={copied ? t.copied : copyLabel}
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.34" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             {copied ? <path d="M2.5 8.5 6 12l7.5-8.5" /> : (
               <>
-                <rect x="5.5" y="5.5" width="8.5" height="9" rx="1.5" />
-                <path d="M10.5 4V3A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h1" />
+                <rect x="5.45" y="5.5" width="8.5" height="8.8" rx="2" />
+                <path d="M10.25 3.65Q10.25 1.6 8.2 1.6H3.8Q1.65 1.6 1.65 3.75V8.1Q1.65 10.3 3.8 10.3" />
               </>
             )}
           </svg>
@@ -279,9 +279,8 @@ export function ChatMessageActions({
             title={t.undoToHere}
             onClick={() => void openRewind()}
           >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M5.5 4.5 2.5 7.5l3 3" />
-              <path d="M2.5 7.5h6.5a4 4 0 0 1 0 8H7" />
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.36" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5.65 3.6 2.5 6.75 5.65 9.9M2.7 6.75H9.35C14.4 6.75 14.4 14.1 9.35 14.1H7.25" />
             </svg>
           </button>
         ) : null}
@@ -294,11 +293,8 @@ export function ChatMessageActions({
             title={forking ? t.forking : t.forkSideChat}
             onClick={() => void triggerFork()}
           >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M9.5 13.5V4.5" />
-              <path d="M7 7 9.5 4.5 12 7" />
-              <path d="M9.5 10.5H7.2a2.7 2.7 0 0 1-2.7-2.7V6" />
-              <path d="M2.7 7.8 4.5 6l1.8 1.8" />
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.34" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M10.6 13.45V3M8.25 5.4 10.6 3l2.35 2.4M10.6 10.9H8.5Q4.4 10.9 4.4 6.8V5.6M2.4 7.6 4.4 5.6l2 2" />
             </svg>
           </button>
         ) : null}

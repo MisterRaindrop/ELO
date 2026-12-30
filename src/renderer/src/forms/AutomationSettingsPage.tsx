@@ -5,6 +5,7 @@ import { botChannels, type BotConversationRecord, type BotScheduleDraft, type Bo
 import { pluginChannels, type PluginSummary } from "../../../shared/plugins/plugin-ipc";
 import type { BotClient } from "../bot/bot-client";
 import { ScheduleDialog } from "../bot/ExecutionViews";
+import { confirmAction } from "../components/ConfirmSheet";
 import { SettingsIcon } from "./settings-icons";
 import { SettingsMenu } from "./SettingsMenu";
 
@@ -176,7 +177,13 @@ export function AutomationSettingsPage({ language, client, plugins = [], onPlugi
                     { text: schedule.enabled ? t.disable : t.enable, onSelect: () => void run(() => client.invoke(botChannels.scheduleSave, draftOf(schedule, { enabled: !schedule.enabled }))) },
                   ] : []),
                   ...(hasConversation && onOpenConversation ? [{ text: t.open, onSelect: () => onOpenConversation(schedule.conversationId) }] : []),
-                  { text: t.remove, danger: true, onSelect: () => { if (window.confirm(t.removeConfirm)) void run(() => client.invoke(botChannels.scheduleDelete, schedule.id)); } },
+                  { text: t.remove, danger: true, onSelect: () => {
+                    void (async () => {
+                      if (await confirmAction({ message: t.removeConfirm, danger: true })) {
+                        await run(() => client.invoke(botChannels.scheduleDelete, schedule.id));
+                      }
+                    })();
+                  } },
                 ]} />
               </div>
               );
@@ -227,7 +234,13 @@ export function AutomationSettingsPage({ language, client, plugins = [], onPlugi
             schedules={schedules.filter((schedule) => schedule.conversationId === dialogConversation.id)}
             onCancel={() => setDialog(undefined)}
             onSave={(draft) => void run(() => client.invoke(botChannels.scheduleSave, draft)).then((saved) => { if (saved) setDialog(undefined); })}
-            onDelete={(id) => { if (window.confirm(t.removeConfirm)) void run(() => client.invoke(botChannels.scheduleDelete, id)); }}
+            onDelete={(id) => {
+              void (async () => {
+                if (await confirmAction({ message: t.removeConfirm, danger: true })) {
+                  await run(() => client.invoke(botChannels.scheduleDelete, id));
+                }
+              })();
+            }}
             onRun={(id) => void run(() => client.invoke(botChannels.scheduleRun, id))}
           />
         </div>

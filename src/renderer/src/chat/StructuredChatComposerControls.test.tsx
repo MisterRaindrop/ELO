@@ -410,4 +410,49 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     );
     expect(screen.queryByRole("button", { name: "选择思考深度" })).toBeNull();
   });
+
+  it("manages menu focus with Escape return, flips menus below when space above is tight, and renders SVG checkmarks", () => {
+    const { feed } = makeFeed({
+      agent: "codex",
+      model: "gpt-5.4",
+      effort: "medium",
+      status: "idle",
+      events: [],
+      hasEarlier: false,
+    });
+    const prevInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+    try {
+      render(
+        <StructuredChatComposerControls
+          chat={{ id: "c-menu", hostId: "local", cwd: "/repo", agent: "codex", model: "gpt-5.4", effort: "medium" }}
+          feed={feed}
+          language="en"
+          discoveredModels={DISCOVERED_MODELS}
+          installedAgents={["codex"]}
+        />,
+      );
+      const trigger = screen.getByRole("button", { name: "Choose model or switch Agent" });
+      trigger.getBoundingClientRect = () => new DOMRect(40, 24, 160, 34);
+      const scrollHeightSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(220);
+      try {
+        fireEvent.click(trigger);
+        const menu = screen.getByRole("menu", { name: "Choose model or switch Agent" });
+        expect(menu.dataset.placement).toBe("below");
+        expect(menu.className).toContain("chat-control-menu--below");
+        const activeOption = screen.getByRole("menuitemradio", { name: "GPT-5.4" });
+        expect(activeOption.querySelector("svg")).toBeTruthy();
+        expect(activeOption.textContent).not.toContain("✓");
+
+        // Escape closes the menu via useFocusScope and returns focus to trigger.
+        fireEvent.keyDown(activeOption, { key: "Escape" });
+        expect(screen.queryByRole("menu", { name: "Choose model or switch Agent" })).toBeNull();
+        expect(document.activeElement).toBe(trigger);
+      } finally {
+        scrollHeightSpy.mockRestore();
+      }
+    } finally {
+      Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+    }
+  });
 });

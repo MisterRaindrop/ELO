@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isStructuredChatAgentId, structuredChatPermissions } from "../../../shared/agent-catalog";
 import type { Language, NewSessionPermission } from "../../../shared/contracts";
 import { ApprovalIcon, ChevronDownIcon } from "../bot/workspace/workspace-icons";
+import { useFocusScope } from "../focus-scope";
+import { MicroCheckIcon } from "../shell/icons";
 
 export interface ChatPermissionPickerProps {
   agent: string;
@@ -82,11 +84,56 @@ export function ChatPermissionPicker({
   const t = COPY[language];
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [menuLayout, setMenuLayout] = useState<{ below: boolean; maxHeight?: number; shiftX: number }>({
+    below: false,
+    shiftX: 0,
+  });
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const options: NewSessionPermission[] = isStructuredChatAgentId(agent)
     ? structuredChatPermissions(agent)
     : ["default", "read-only", "auto", "full"];
+
+  const closeMenu = useCallback((): void => {
+    setOpen(false);
+  }, []);
+
+  useFocusScope(menuRef, {
+    kind: "menu",
+    enabled: open,
+    initialFocus: "first",
+    returnFocus: triggerRef,
+    onEscape: closeMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuLayout({ below: false, shiftX: 0 });
+      return;
+    }
+    const triggerEl = triggerRef.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl || typeof window === "undefined") return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+    const menuHeight = menuEl.scrollHeight || menuEl.offsetHeight || menuRect.height;
+    const viewportHeight = window.innerHeight || 0;
+    const viewportWidth = window.innerWidth || 0;
+    if (viewportHeight <= 0 || (triggerRect.top === 0 && triggerRect.bottom === 0 && menuHeight === 0)) return;
+    const spaceAbove = Math.max(0, triggerRect.top - 12);
+    const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - 12);
+    const below = menuHeight > spaceAbove && spaceBelow > spaceAbove;
+    const available = below ? spaceBelow : spaceAbove;
+    const maxHeight = available > 0 && available < 340 ? Math.max(120, Math.floor(available)) : undefined;
+    let shiftX = 0;
+    if (viewportWidth > 0 && menuRect.width > 0) {
+      if (menuRect.right > viewportWidth - 8) shiftX = Math.round(viewportWidth - 8 - menuRect.right);
+      else if (menuRect.left < 8) shiftX = Math.round(8 - menuRect.left);
+    }
+    setMenuLayout({ below, maxHeight, shiftX });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -95,14 +142,9 @@ export function ChatPermissionPicker({
         setOpen(false);
       }
     };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setOpen(false);
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
 
@@ -122,6 +164,7 @@ export function ChatPermissionPicker({
   return (
     <div className="chat-permission-picker" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="chat-permission-picker__trigger"
         aria-label={`${t.ariaLabel}: ${t.labels[permission]}`}
@@ -136,7 +179,17 @@ export function ChatPermissionPicker({
         <ChevronDownIcon />
       </button>
       {open ? (
-        <div className="chat-permission-picker__menu" role="menu" aria-label={t.menuLabel}>
+        <div
+          ref={menuRef}
+          className={`chat-permission-picker__menu${menuLayout.below ? " chat-permission-picker__menu--below" : ""}`}
+          data-placement={menuLayout.below ? "below" : "above"}
+          role="menu"
+          aria-label={t.menuLabel}
+          style={{
+            ...(menuLayout.maxHeight ? { maxHeight: `${menuLayout.maxHeight}px` } : {}),
+            ...(menuLayout.shiftX ? { transform: `translateX(${menuLayout.shiftX}px)` } : {}),
+          }}
+        >
           {options.map((level) => {
             const active = level === permission;
             return (
@@ -155,7 +208,11 @@ export function ChatPermissionPicker({
                   <strong>{t.labels[level]}</strong>
                   <small>{t.descriptions[level]}</small>
                 </span>
-                {active ? <span className="chat-permission-picker__check" aria-hidden="true">✓</span> : null}
+                {active ? (
+                  <span className="chat-permission-picker__check" aria-hidden="true">
+                    <MicroCheckIcon size={12} />
+                  </span>
+                ) : null}
               </button>
             );
           })}

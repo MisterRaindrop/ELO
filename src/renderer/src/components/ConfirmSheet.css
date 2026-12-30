@@ -1,0 +1,165 @@
+.confirm-sheet__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 150);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.42);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  animation: confirm-sheet-fade-in 140ms var(--ease-out);
+}
+
+[data-theme="light"] .confirm-sheet__backdrop {
+  background: rgba(20, 20, 19, 0.24);
+}
+
+.confirm-sheet {
+  width: min(400px, calc(100vw - 32px));
+  padding: 18px 20px 16px;
+  border: 0;
+  border-radius: 16px;
+  outline: 1px solid transparent;
+  outline-offset: -1px;
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-menu, var(--mac-menu));
+  box-shadow: var(--elo-float-shadow, var(--mac-shadow-sheet));
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  font: 13px var(--mac-font);
+  animation: confirm-sheet-pop-in 150ms var(--ease-out);
+}
+
+.confirm-sheet__title {
+  margin: 0 0 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.confirm-sheet__message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--elo-secondary, var(--mac-secondary));
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.confirm-sheet__checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--elo-hover, var(--mac-control));
+  color: var(--elo-fg, var(--mac-text));
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.confirm-sheet__checkbox input {
+  margin-top: 2px;
+  flex: none;
+}
+
+.confirm-sheet__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.confirm-sheet__btn {
+  min-width: 72px;
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 120ms var(--ease-out), opacity 120ms var(--ease-out), transform 90ms var(--ease-out);
+}
+
+.confirm-sheet__btn:active {
+  transform: scale(0.97);
+}
+
+.confirm-sheet__btn:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.confirm-sheet__btn--secondary {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--mac-control));
+}
+
+.confirm-sheet__btn--secondary:hover {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+.confirm-sheet__btn--primary {
+  color: var(--mac-on-primary);
+  background: var(--mac-primary);
+}
+
+.confirm-sheet__btn--primary:hover {
+  background: var(--mac-primary-hover);
+}
+
+.confirm-sheet__btn--danger {
+  color: #ffffff;
+  background: var(--mac-danger-fill, #d23a30);
+}
+
+.confirm-sheet__btn--danger:hover {
+  background: color-mix(in srgb, var(--mac-danger-fill, #d23a30) 88%, black);
+}
+
+[data-presence="closing"] .confirm-sheet__backdrop {
+  animation: confirm-sheet-fade-out 120ms ease-out both;
+}
+
+[data-presence="closing"] .confirm-sheet {
+  animation: confirm-sheet-pop-out 120ms ease-out both;
+}
+
+@keyframes confirm-sheet-fade-in {
+  from { opacity: 0; }
+}
+
+@keyframes confirm-sheet-fade-out {
+  to { opacity: 0; }
+}
+
+@keyframes confirm-sheet-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+
+@keyframes confirm-sheet-pop-out {
+  to {
+    opacity: 0;
+    transform: translateY(2px) scale(0.99);
+  }
+}
+
+@media (forced-colors: active) {
+  .confirm-sheet {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .confirm-sheet__backdrop,
+  .confirm-sheet {
+    animation: none;
+  }
+}

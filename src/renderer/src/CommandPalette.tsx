@@ -127,6 +127,16 @@ function PaletteBody({
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               if (shown.length) setIndex((active + (event.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length);
+            } else if (event.key === "Home" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+              if (shown.length) {
+                event.preventDefault();
+                setIndex(0);
+              }
+            } else if (event.key === "End" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+              if (shown.length) {
+                event.preventDefault();
+                setIndex(shown.length - 1);
+              }
             } else if (event.key === "Enter") {
               event.preventDefault();
               runAt(active);
@@ -134,7 +144,7 @@ function PaletteBody({
           }}
         />
         <div className="command-palette__list" role="listbox" id={listId} ref={listRef} aria-label={copy.title}>
-          {shown.length ? <div key={`highlight:${query}`} className="command-palette__highlight" style={{ transform: `translateY(${active * 100}%)` }} aria-hidden="true" /> : null}
+          {shown.length ? <div className="command-palette__highlight" style={{ transform: `translateY(${active * 100}%)` }} aria-hidden="true" /> : null}
           {shown.map((command, at) => (
             <div
               key={command.id}

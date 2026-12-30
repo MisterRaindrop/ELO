@@ -6,6 +6,7 @@ import {
   buildProcessSegments,
   chatRows,
   computeTurnEndRowKeys,
+  findActiveStreamingAssistantId,
   formatCollapsedProcessSegment,
   isToolRowFailed,
   latestTurnStartIndex,
@@ -40,6 +41,20 @@ describe("chat rows", () => {
     expect(rows.map(rowKey)).toEqual(["u", "process:u", "a", "process:a", "done"]);
     expect(rows[1]).toMatchObject({ running: false, items: [{ kind: "thinking" }, { running: false }] });
     expect(chatRows([user, reply], working)).toHaveLength(2);
+  });
+
+  it("keeps the working placeholder through blank assistant deltas until text arrives", () => {
+    const blank: ChatEvent = { id: "a", kind: "assistant", text: " \t\n" };
+    const events = [user, blank];
+    expect(projectChatRows(events, working)).toEqual(projectChatRows([user], working));
+    expect(projectChatRows([blank], working)).toEqual(projectChatRows([], working));
+    expect(chatRows(events)).toEqual(chatRows([user]));
+    expect(chatRows([{ ...user, id: "older" }, blank], working).map(rowKey)).toEqual(["older"]);
+    expect(chatRows([user, thought, blank], working)).toEqual(chatRows([user, thought], working));
+    const streamed = applyRows(events, { upsert: [{ ...blank, text: " ready" }] });
+    expect(chatRows(streamed, working).map(rowKey)).toEqual(["u", "a"]);
+    expect(findActiveStreamingAssistantId(streamed, true)).toBe("a");
+    expect(findActiveStreamingAssistantId(events, true)).toBeUndefined();
   });
 
   it("uses explicit lifecycle before partial results and isolates reused call IDs", () => {
@@ -269,6 +284,26 @@ describe("artifact rows", () => {
     expect(map.get("result")).toBe("process:edit");
     expect(map.get("artifact:plan")).toBe("artifact:plan");
     expect(chatRows([tool], { status: "waiting" })[0]).toMatchObject({ waiting: true });
+  });
+
+  it("identifies the streaming reply in history without treating earlier replies as active", () => {
+    const reply: ChatEvent = { id: "reply", kind: "assistant", text: "Ready", artifacts: [plan] };
+    const events = [tool, reply];
+    const { history, tail } = projectChatRows(events, { status: "working" });
+    expect(tail).toBeUndefined();
+    expect(history.map(rowKey)).toEqual(["process:edit", "reply", "artifact:plan"]);
+    expect(findActiveStreamingAssistantId(events, true)).toBe("reply");
+    expect(findActiveStreamingAssistantId(events, false)).toBeUndefined();
+    expect(findActiveStreamingAssistantId([reply, tool], true)).toBeUndefined();
+    expect(findActiveStreamingAssistantId([], true)).toBeUndefined();
+  });
+
+  it("preserves both the latest artifact and the placeholder before the first visible token", () => {
+    const user: ChatEvent = { id: "u", kind: "user", text: "go" };
+    const blank: ChatEvent = { id: "reply", kind: "assistant", text: "  ", artifacts: [plan] };
+    const { history, tail } = projectChatRows([user, blank], { status: "working" });
+    expect(history.map(rowKey)).toEqual(["u", "artifact:plan"]);
+    expect(tail).toMatchObject({ id: "process:u", placeholder: true, running: true });
   });
 
   it("projects the latest version after the reply even on a cached tail replacement", () => {

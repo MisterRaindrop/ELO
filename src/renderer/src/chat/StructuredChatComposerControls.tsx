@@ -1,5 +1,5 @@
 import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from "react";
 import {
   isStructuredChatAgentId,
   structuredChatAgentIds,
@@ -20,8 +20,58 @@ import {
 } from "../../../shared/structured-chat-capabilities";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { ChevronDownIcon, TerminalIcon } from "../bot/workspace/workspace-icons";
+import { useFocusScope } from "../focus-scope";
+import { MicroCheckIcon, MicroCloseIcon } from "../shell/icons";
 import { chatDraft } from "./chat-draft";
 import type { ChatFeed, ChatSnapshot, ChatTargetSelection } from "./chat-feed";
+
+interface MenuPlacement {
+  below: boolean;
+  maxHeight?: number;
+  shiftX: number;
+}
+
+function useMenuPlacement(
+  open: boolean,
+  triggerRef: RefObject<HTMLElement | null>,
+  menuRef: RefObject<HTMLElement | null>,
+): { below: boolean; style?: CSSProperties } {
+  const [placement, setPlacement] = useState<MenuPlacement>({ below: false, shiftX: 0 });
+  useLayoutEffect(() => {
+    if (!open) {
+      setPlacement({ below: false, shiftX: 0 });
+      return;
+    }
+    const triggerEl = triggerRef.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl || typeof window === "undefined") return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+    const menuHeight = menuEl.scrollHeight || menuEl.offsetHeight || menuRect.height;
+    const viewportHeight = window.innerHeight || 0;
+    const viewportWidth = window.innerWidth || 0;
+    if (viewportHeight <= 0 || (triggerRect.top === 0 && triggerRect.bottom === 0 && menuHeight === 0)) return;
+    const spaceAbove = Math.max(0, triggerRect.top - 12);
+    const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - 12);
+    const below = menuHeight > spaceAbove && spaceBelow > spaceAbove;
+    const available = below ? spaceBelow : spaceAbove;
+    const maxHeight = available > 0 && available < 340 ? Math.max(120, Math.floor(available)) : undefined;
+    let shiftX = 0;
+    if (viewportWidth > 0 && menuRect.width > 0) {
+      if (menuRect.right > viewportWidth - 8) shiftX = Math.round(viewportWidth - 8 - menuRect.right);
+      else if (menuRect.left < 8) shiftX = Math.round(8 - menuRect.left);
+    }
+    setPlacement({ below, maxHeight, shiftX });
+  }, [open, triggerRef, menuRef]);
+
+  const style: CSSProperties | undefined = placement.maxHeight || placement.shiftX
+    ? {
+      ...(placement.maxHeight ? { maxHeight: `${placement.maxHeight}px` } : {}),
+      ...(placement.shiftX ? { transform: `translateX(${placement.shiftX}px)` } : {}),
+    }
+    : undefined;
+  return { below: placement.below, style };
+}
 
 type EffortOption = NewSessionEffort | "auto";
 
@@ -265,6 +315,28 @@ export function StructuredChatComposerControls({
   const [feedback, setFeedback] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<{ target: ChatTargetSelection; warning: string } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortMenuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback((): void => setOpenMenu(null), []);
+
+  useFocusScope(modelMenuRef, {
+    kind: "menu",
+    enabled: openMenu === "model",
+    initialFocus: "first",
+    returnFocus: modelTriggerRef,
+    onEscape: closeMenu,
+  });
+  useFocusScope(effortMenuRef, {
+    kind: "menu",
+    enabled: openMenu === "effort",
+    initialFocus: "first",
+    returnFocus: effortTriggerRef,
+    onEscape: closeMenu,
+  });
+  const modelPlacement = useMenuPlacement(openMenu === "model", modelTriggerRef, modelMenuRef);
+  const effortPlacement = useMenuPlacement(openMenu === "effort", effortTriggerRef, effortMenuRef);
 
   useEffect(() => {
     if (injectedModels) {
@@ -365,14 +437,9 @@ export function StructuredChatComposerControls({
         setOpenMenu(null);
       }
     };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setOpenMenu(null);
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [openMenu]);
 
@@ -486,6 +553,7 @@ export function StructuredChatComposerControls({
       {/* Model / Agent Picker */}
       <div className="chat-control-picker chat-control-picker--model">
         <button
+          ref={modelTriggerRef}
           type="button"
           className="chat-control-pill chat-control-pill--model"
           title={modelNextTurn ? `${modelButtonText} · ${t.nextTurn}` : modelButtonText}
@@ -501,7 +569,14 @@ export function StructuredChatComposerControls({
         </button>
 
         {openMenu === "model" ? (
-          <div className="chat-control-menu" role="menu" aria-label={t.modelAria}>
+          <div
+            ref={modelMenuRef}
+            className={`chat-control-menu${modelPlacement.below ? " chat-control-menu--below" : ""}`}
+            data-placement={modelPlacement.below ? "below" : "above"}
+            style={modelPlacement.style}
+            role="menu"
+            aria-label={t.modelAria}
+          >
             <div className="chat-control-menu__section">{t.currentAgent} · {terminalAgent(activeAgent)?.label ?? activeAgent}</div>
             {activeAgentModels.length > 0 ? activeAgentModels.map((model) => {
               const active = !pendingTarget && currentModel === model.id;
@@ -515,7 +590,7 @@ export function StructuredChatComposerControls({
                   onClick={() => void selectSameAgentModel(model.id)}
                 >
                   <span>{model.label}</span>
-                  {active ? <span aria-hidden="true">✓</span> : null}
+                  {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                 </button>
               );
             }) : (
@@ -566,7 +641,7 @@ export function StructuredChatComposerControls({
                         onClick={() => selectCrossAgent(agentId)}
                       >
                         <span>{label} · {t.defaultModel}</span>
-                        {isPending ? <span aria-hidden="true">✓</span> : null}
+                        {isPending ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                       </button>
                     );
                   }
@@ -585,7 +660,7 @@ export function StructuredChatComposerControls({
                             onClick={() => selectCrossAgent(agentId, model.id)}
                           >
                             <span>{model.label}</span>
-                            {active ? <span aria-hidden="true">✓</span> : null}
+                            {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                           </button>
                         );
                       })}
@@ -602,6 +677,7 @@ export function StructuredChatComposerControls({
       {showEffortPicker ? (
         <div className="chat-control-picker chat-control-picker--effort">
           <button
+            ref={effortTriggerRef}
             type="button"
             className="chat-control-pill chat-control-pill--effort"
             title={effortNextTurn ? `${effortLabel} · ${t.nextTurn}` : `${t.effortAria} · ${effortLabel}`}
@@ -615,7 +691,14 @@ export function StructuredChatComposerControls({
             <ChevronDownIcon />
           </button>
           {openMenu === "effort" ? (
-            <div className="chat-control-menu chat-control-menu--compact" role="menu" aria-label={t.effortAria}>
+            <div
+              ref={effortMenuRef}
+              className={`chat-control-menu chat-control-menu--compact${effortPlacement.below ? " chat-control-menu--below" : ""}`}
+              data-placement={effortPlacement.below ? "below" : "above"}
+              style={effortPlacement.style}
+              role="menu"
+              aria-label={t.effortAria}
+            >
               {availableEfforts.map((effort) => {
                 const active = effort === currentEffort;
                 return (
@@ -628,7 +711,7 @@ export function StructuredChatComposerControls({
                     onClick={() => void selectEffort(effort)}
                   >
                     <span>{EFFORT_LABELS[language][effort]}</span>
-                    {active ? <span aria-hidden="true">✓</span> : null}
+                    {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                   </button>
                 );
               })}
@@ -650,7 +733,13 @@ export function StructuredChatComposerControls({
           >
             {t.confirmRelaxation}
           </button>
-          <button type="button" onClick={() => setPendingConfirm(null)}>×</button>
+          <button
+            type="button"
+            aria-label={language === "zh-CN" ? "关闭" : "Dismiss"}
+            onClick={() => setPendingConfirm(null)}
+          >
+            <MicroCloseIcon size={11} />
+          </button>
         </span>
       ) : null}
 
@@ -696,7 +785,29 @@ export function TerminalChatComposerControls({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortMenuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback((): void => setOpenMenu(null), []);
   const switchable = Boolean(onSwitchOptions);
+
+  useFocusScope(modelMenuRef, {
+    kind: "menu",
+    enabled: switchable && openMenu === "model",
+    initialFocus: "first",
+    returnFocus: modelTriggerRef,
+    onEscape: closeMenu,
+  });
+  useFocusScope(effortMenuRef, {
+    kind: "menu",
+    enabled: switchable && openMenu === "effort",
+    initialFocus: "first",
+    returnFocus: effortTriggerRef,
+    onEscape: closeMenu,
+  });
+  const modelPlacement = useMenuPlacement(switchable && openMenu === "model", modelTriggerRef, modelMenuRef);
+  const effortPlacement = useMenuPlacement(switchable && openMenu === "effort", effortTriggerRef, effortMenuRef);
 
   useEffect(() => {
     if (!switchable) return;
@@ -729,14 +840,9 @@ export function TerminalChatComposerControls({
     const onPointerDown = (event: MouseEvent): void => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpenMenu(null);
     };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setOpenMenu(null);
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [openMenu]);
 
@@ -810,6 +916,7 @@ export function TerminalChatComposerControls({
     <div className="chat-composer-controls" ref={rootRef}>
       <div className="chat-control-picker chat-control-picker--model">
         <button
+          ref={modelTriggerRef}
           type="button"
           className="chat-control-pill chat-control-pill--model"
           aria-label={t.modelAria}
@@ -827,7 +934,14 @@ export function TerminalChatComposerControls({
         </button>
 
         {openMenu === "model" ? (
-          <div className="chat-control-menu" role="menu" aria-label={t.modelAria}>
+          <div
+            ref={modelMenuRef}
+            className={`chat-control-menu${modelPlacement.below ? " chat-control-menu--below" : ""}`}
+            data-placement={modelPlacement.below ? "below" : "above"}
+            style={modelPlacement.style}
+            role="menu"
+            aria-label={t.modelAria}
+          >
             <div className="chat-control-menu__section">{t.currentAgent} · {activeAgentLabel}</div>
             {activeAgentModels.length > 0 ? activeAgentModels.map((model) => {
               const active = currentModel === model.id;
@@ -841,7 +955,7 @@ export function TerminalChatComposerControls({
                   onClick={() => void runSwitch({ targetAgentType: activeAgent, model: model.id })}
                 >
                   <span>{model.label}</span>
-                  {active ? <span aria-hidden="true">✓</span> : null}
+                  {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                 </button>
               );
             }) : (
@@ -923,6 +1037,7 @@ export function TerminalChatComposerControls({
       {showEffortPicker ? (
         <div className="chat-control-picker chat-control-picker--effort">
           <button
+            ref={effortTriggerRef}
             type="button"
             className="chat-control-pill chat-control-pill--effort"
             aria-label={t.effortAria}
@@ -937,7 +1052,14 @@ export function TerminalChatComposerControls({
             </svg>
           </button>
           {openMenu === "effort" ? (
-            <div className="chat-control-menu chat-control-menu--compact" role="menu" aria-label={t.effortAria}>
+            <div
+              ref={effortMenuRef}
+              className={`chat-control-menu chat-control-menu--compact${effortPlacement.below ? " chat-control-menu--below" : ""}`}
+              data-placement={effortPlacement.below ? "below" : "above"}
+              style={effortPlacement.style}
+              role="menu"
+              aria-label={t.effortAria}
+            >
               {availableEfforts.map((effort) => {
                 const active = effort === currentEffort;
                 return (
@@ -950,7 +1072,7 @@ export function TerminalChatComposerControls({
                     onClick={() => void runSwitch({ targetAgentType: activeAgent, ...(currentModel ? { model: currentModel } : {}), effort })}
                   >
                     <span>{EFFORT_LABELS[language][effort]}</span>
-                    {active ? <span aria-hidden="true">✓</span> : null}
+                    {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
                   </button>
                 );
               })}

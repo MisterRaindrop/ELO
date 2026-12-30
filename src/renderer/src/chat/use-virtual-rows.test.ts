@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { computeVirtualWindow, useVirtualRows } from "./use-virtual-rows";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeVirtualWindow, useVirtualRows, VIRTUAL_OVERSCAN } from "./use-virtual-rows";
 
 describe("computeVirtualWindow", () => {
   it.each([5, 40, 41, 200])("keeps real rows mounted in reserved space with %i rows", (count) => {
@@ -47,6 +47,29 @@ describe("computeVirtualWindow", () => {
     }
     for (const tailReservePx of [-100, NaN, Infinity]) {
       expect(computeVirtualWindow({ ...input, tailReservePx })).toEqual(computeVirtualWindow(input));
+    }
+  });
+
+  it("reserves only the short turn deficit, counting inter-row gaps once", () => {
+    const input = {
+      keys: Array.from({ length: 41 }, (_, i) => String(i)),
+      heights: new Map([["39", 100], ["40", 60]]),
+      estimatedRowHeight: 100,
+      rowGap: 10,
+      viewportHeight: 500,
+      scrollTop: 0,
+      pinTail: true,
+      overscan: 0,
+      tailReservePx: 400,
+    };
+    // The final two rows occupy 90 + 10 + 50. Only 250px of whitespace remains.
+    expect(computeVirtualWindow({ ...input, latestTurnStartIndex: 39 })).toEqual(
+      computeVirtualWindow({ ...input, tailReservePx: 250 }),
+    );
+    expect(computeVirtualWindow({ ...input, latestTurnStartIndex: 39 }).topSpacerPx).toBe(3800);
+    expect(computeVirtualWindow({ ...input, latestTurnStartIndex: 39, tailReservePx: 399 }).topSpacerPx).toBe(3700);
+    for (const latestTurnStartIndex of [-1, 41, 39.5, NaN]) {
+      expect(computeVirtualWindow({ ...input, latestTurnStartIndex })).toEqual(computeVirtualWindow(input));
     }
   });
 
@@ -152,6 +175,113 @@ describe("computeVirtualWindow", () => {
 });
 
 describe("useVirtualRows measurements", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function measuredRows() {
+    const scroller = document.createElement("div");
+    const column = document.createElement("div");
+    scroller.append(column);
+    let width = 600;
+    Object.defineProperties(scroller, { clientHeight: { value: 400 }, clientWidth: { get: () => width } });
+    const add = (id: string, height: number) => {
+      const node = document.createElement("div");
+      node.dataset.row = id;
+      node.style.margin = "2px 0 3px";
+      const read = vi.fn(() => height);
+      Object.defineProperty(node, "offsetHeight", { get: read });
+      column.append(node);
+      return { node, read };
+    };
+    const a = add("a", 40);
+    const b = add("b", 70);
+    let notify: (node: Element, height?: number) => void;
+    const observe = vi.fn();
+    const unobserve = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) {
+        notify = (target, blockSize) => act(() => {
+          const borderBoxSize = blockSize === undefined ? [] : [{ blockSize, inlineSize: width }];
+          callback([{
+            target, borderBoxSize, contentBoxSize: [], contentRect: new DOMRect(), devicePixelContentBoxSize: [],
+          }], this);
+        });
+      }
+      observe = observe;
+      unobserve = unobserve;
+      disconnect = disconnect;
+    });
+    const style = vi.spyOn(window, "getComputedStyle");
+    const scan = vi.spyOn(column, "querySelectorAll");
+    const view = renderHook(({ size = 14, contrast = 100, language = "en", targetKey }: {
+      size?: number; contrast?: number; language?: string; targetKey?: string;
+    }) => useVirtualRows(["a", "b", "c"], { current: scroller }, { current: column }, {
+      visible: true, pinTail: true, targetKey, layoutSignature: JSON.stringify([{ fontSize: size, contrast }, language]),
+    }), { initialProps: {} });
+    return { ...view, a, b, add, notify: notify!, scan, style, unobserve, disconnect, resize: () => { width -= 100; notify(scroller); } };
+  }
+
+  it("measures only new and resized rows and reuses margins across token and contrast changes", () => {
+    const { a, b, add, result, rerender, unmount, notify, scan, style, unobserve, disconnect } = measuredRows();
+    expect(result.current.getRowOffset("c")).toBe(120);
+    style.mockClear();
+    for (let i = 0; i < 10; i++) {
+      b.node.textContent = String(i);
+      rerender({ contrast: 100 + i });
+    }
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(a.read).toHaveBeenCalledTimes(1);
+    expect(b.read).toHaveBeenCalledTimes(1);
+    notify(b.node, 100);
+    expect(result.current.getRowOffset("c")).toBe(150);
+    expect(a.read).toHaveBeenCalledTimes(1);
+    expect(b.read).toHaveBeenCalledTimes(1);
+    expect(style).not.toHaveBeenCalled();
+    a.node.remove();
+    const c = add("c", 15);
+    rerender({});
+    expect(unobserve).toHaveBeenCalledWith(a.node);
+    expect(c.read).toHaveBeenCalledTimes(1);
+    expect(result.current.totalHeight).toBe(170);
+    c.read.mockReturnValue(25);
+    rerender({ targetKey: "c" });
+    expect(result.current.totalHeight).toBe(180);
+    expect(style).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates widths, fonts and language while ignoring skipped and zero-height placeholders", () => {
+    const { a, b, notify, resize, rerender, result, unmount } = measuredRows();
+    a.read.mockReturnValue(0);
+    notify(a.node);
+    expect(result.current.getRowOffset("b")).toBe(45);
+    const checkVisibility = vi.fn(() => false);
+    Object.assign(a.node, { checkVisibility });
+    a.read.mockReturnValue(999);
+    notify(a.node);
+    expect(checkVisibility).toHaveBeenCalledWith({ contentVisibilityAuto: true });
+    expect(result.current.getRowOffset("b")).toBe(45);
+    checkVisibility.mockReturnValue(true);
+    a.read.mockReturnValue(50);
+    act(() => { a.node.dispatchEvent(Object.assign(new Event("contentvisibilityautostatechange"), { skipped: false })); });
+    expect(result.current.getRowOffset("b")).toBe(55);
+    b.node.remove();
+    a.read.mockReturnValue(80);
+    resize();
+    expect(result.current.getRowOffset("c")).toBe(85 + 96);
+    a.read.mockReturnValue(100);
+    rerender({ size: 16 });
+    expect(result.current.getRowOffset("b")).toBe(105);
+    a.read.mockReturnValue(120);
+    rerender({ size: 16, language: "zh-CN" });
+    expect(result.current.getRowOffset("b")).toBe(125);
+    unmount();
+  });
+
   it("counts only inter-row gaps, retaining margins across measurement and reset", () => {
     const scroller = document.createElement("div");
     Object.defineProperties(scroller, { clientHeight: { value: 400 }, clientWidth: { value: 600 } });
@@ -222,6 +352,26 @@ describe("useVirtualRows measurements", () => {
 });
 
 describe("logical row coordinates", () => {
+  it("stops adding reserve once the latest turn fills it, without changing row offsets", () => {
+    const keys = Array.from({ length: 100 }, (_, i) => String(i));
+    const ref = { current: null };
+    const { result, rerender, unmount } = renderHook(
+      (latestTurnStartIndex: number) =>
+        useVirtualRows(keys, ref, ref, { visible: true, pinTail: true, tailReservePx: 384, latestTurnStartIndex }),
+      { initialProps: 98 },
+    );
+    act(() => result.current.onScrollMetrics(0, 480));
+    const { getRowOffset, totalHeight } = result.current;
+    expect(result.current.window.startIndex).toBe(97 - VIRTUAL_OVERSCAN);
+    rerender(96);
+    expect(result.current.window.startIndex).toBe(95 - VIRTUAL_OVERSCAN);
+    rerender(80);
+    expect(result.current.window.startIndex).toBe(95 - VIRTUAL_OVERSCAN);
+    expect(result.current.totalHeight).toBe(totalHeight);
+    expect(result.current.getRowOffset).toBe(getRowOffset);
+    unmount();
+  });
+
   it("updates the reserved window and anchor without changing logical offsets", () => {
     const keys = Array.from({ length: 200 }, (_, i) => String(i));
     const ref = { current: null };

@@ -6,6 +6,7 @@ import { Presence } from "../Presence";
 import { AgentGlyph } from "../shell/icons";
 import { isTerminalAgentId } from "../../../shared/agent-catalog";
 import { showToast } from "../Toasts";
+import { confirmAction, confirmActionWithOption } from "../components/ConfirmSheet";
 import { ImageLightbox, type LightboxImage } from "../components/ImageLightbox";
 import { ipcChannels, type BoardStageRecord, type HostSnapshot, type Language, type TaskRecord } from "../../../shared/contracts";
 import {
@@ -1167,6 +1168,20 @@ export function BotWorkspace({
     withExecutionLock(executionId, () => client.invoke(channel, payload));
   };
 
+  const confirmCancelExecution = (id: string): void => {
+    void confirmAction({
+      title: en ? "Cancel task" : "取消任务",
+      message: en
+        ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish."
+        : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。",
+      confirmLabel: en ? "Cancel task" : "取消任务",
+      cancelLabel: en ? "Keep running" : "继续运行",
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed) executionAction(id, executionChannels.cancel, id);
+    });
+  };
+
 
   const attachmentOptions = useMemo(() => {
     if (attachmentType === "host") {
@@ -1592,9 +1607,17 @@ export function BotWorkspace({
 
   const deleteBotById = async (botId: string): Promise<boolean> => {
     const bot = state.bots.find((candidate) => candidate.id === botId);
-    if (!bot || !window.confirm(en
-      ? `Delete Bot "${bot.name}"? It will be removed from contacts, chats, and group memberships.`
-      : `删除 Bot“${bot.name}”？它会从联系人、会话和群聊成员中移除。`)) return false;
+    if (!bot) return false;
+    const confirmed = await confirmAction({
+      title: en ? "Delete Bot" : "删除 Bot",
+      message: en
+        ? `Delete Bot "${bot.name}"? It will be removed from contacts, chats, and group memberships.`
+        : `删除 Bot“${bot.name}”？它会从联系人、会话和群聊成员中移除。`,
+      confirmLabel: en ? "Delete" : "删除",
+      cancelLabel: en ? "Cancel" : "取消",
+      danger: true,
+    });
+    if (!confirmed) return false;
     const done = await run(async () => {
       await client.deleteBot(botId);
       return true;
@@ -1646,15 +1669,26 @@ export function BotWorkspace({
   };
 
   const deleteConversation = async (target = parentConversation): Promise<void> => {
-    if (!target || !window.confirm(en
-      ? `Delete group chat "${target.name}"? Local chat history will also be removed.`
-      : `删除群聊“${target.name}”？本地聊天记录也会被移除。`)) return;
-    const conversationId = target.id;
+    if (!target) return;
     const temp = target.workspace?.kind === "temp" ? target.workspace.path : undefined;
+    const { confirmed, checked } = await confirmActionWithOption({
+      title: en ? "Delete group chat" : "删除群聊",
+      message: en
+        ? `Delete group chat "${target.name}"? Local chat history will also be removed.`
+        : `删除群聊“${target.name}”？本地聊天记录也会被移除。`,
+      confirmLabel: en ? "Delete" : "删除",
+      danger: true,
+      ...(temp ? {
+        checkboxLabel: en
+          ? `Also move the temporary workspace to Trash (${temp})`
+          : `同时把临时工作区移到废纸篓（${temp}）`,
+        checkboxDefaultChecked: false,
+      } : {}),
+    });
+    if (!confirmed) return;
+    const conversationId = target.id;
     // Kept unless the user says otherwise: what the Agents made there may be what they wanted.
-    const removeWorkspace = Boolean(temp) && window.confirm(en
-      ? `Also move the temporary workspace to Trash?\n${temp}\n\nClick Cancel to keep it.`
-      : `同时把临时工作区移到废纸篓吗？\n${temp}\n\n点“取消”会保留它。`);
+    const removeWorkspace = Boolean(temp) && checked;
     const done = await run(async () => {
       await client.deleteConversation(conversationId, removeWorkspace);
       return true;
@@ -1965,9 +1999,7 @@ export function BotWorkspace({
     retryConnectorOffer: (conversationId, messageId, offerId) => void run(() => client.invoke(botChannels.connectorOfferRetry, { conversationId, messageId, offerId })),
     undoMemory: (messageId) => void run(() => client.invoke(botChannels.memoryUndo, { messageId })),
     confirmPlan: (id) => executionAction(id, executionChannels.confirmPlan, id),
-    cancel: (id) => {
-      if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-    },
+    cancel: confirmCancelExecution,
     decide: (message, approvalId, approve, always) => {
       if (message.meta && "executionId" in message.meta && message.meta.executionId) executionAction(message.meta.executionId, executionChannels.decideApproval, { approvalId, approve, ...(always ? { always: true } : {}) });
     },
@@ -2515,9 +2547,7 @@ export function BotWorkspace({
               language={lang}
               onPause={(id) => executionAction(id, executionChannels.pause, id)}
               onResume={(id) => executionAction(id, executionChannels.resume, id)}
-              onCancel={(id) => {
-                if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-              }}
+              onCancel={confirmCancelExecution}
             />
 
             {activeConversation.kind === "group" ? (
@@ -3123,8 +3153,16 @@ export function BotWorkspace({
             void refreshWorkspace();
           })}
           onDelete={(id) => {
-            if (!window.confirm(en ? "Delete this schedule?" : "删除这个自动推进计划？")) return;
-            void run(() => client.invoke(botChannels.scheduleDelete, id)).then(() => refreshWorkspace());
+            void confirmAction({
+              title: en ? "Delete schedule" : "删除自动推进计划",
+              message: en ? "Delete this schedule?" : "删除这个自动推进计划？",
+              confirmLabel: en ? "Delete" : "删除",
+              cancelLabel: en ? "Cancel" : "取消",
+              danger: true,
+            }).then((confirmed) => {
+              if (!confirmed) return;
+              void run(() => client.invoke(botChannels.scheduleDelete, id)).then(() => refreshWorkspace());
+            });
           }}
           onRun={(id) => void run(() => client.invoke(botChannels.scheduleRun, id)).then(() => refreshWorkspace())}
           onResetBreaker={(id) => void run(() => client.invoke(botChannels.scheduleBreakerReset, { scheduleId: id })).then(() => refreshWorkspace())}
@@ -3147,9 +3185,7 @@ export function BotWorkspace({
             onOpenDiff(executionLocation(execution));
           } : undefined}
           onResume={(id) => executionAction(id, executionChannels.resume, id)}
-          onStop={(id) => {
-            if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-          }}
+          onStop={confirmCancelExecution}
           onDecideApproval={(approval, approve) => executionAction(approval.executionId, executionChannels.decideApproval, { approvalId: approval.id, approve })}
           onCancel={() => { runtimeNavigationRef.current += 1; setRuntimeCenterOpen(false); }}
           onEdit={(id, goal) => void run(() => client.invoke(executionChannels.queueUpdate, { id, goal })).then(() => refreshWorkspace())}

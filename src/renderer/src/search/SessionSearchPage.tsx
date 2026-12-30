@@ -7,7 +7,7 @@
  * list, read-only unless a Moshi session is already in it.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { HostSnapshot, Language, SessionRecord, StartSessionInput, StartSessionResult } from "../../../shared/contracts";
 import {
   sessionSearchChannels,
@@ -169,6 +169,7 @@ export function SessionSearchPage({
   onStartSession, onOpenSession, onOpenChat, onContinued, onOpenSettings,
 }: SessionSearchPageProps): React.JSX.Element {
   const t = copy[language];
+  const resultsListId = useId();
   const [sources, setSources] = useState<SessionSearchSource[]>();
   const [sourcesError, setSourcesError] = useState<string>();
   const [query, setQuery] = useState("");
@@ -335,15 +336,20 @@ export function SessionSearchPage({
 
   const selectedKey = selected ? hitKey(selected) : undefined;
   const hasQuery = Boolean(settled);
+  const activeDescendantId = fresh && hits[highlight] ? `${resultsListId}-row-${highlight}` : undefined;
+  useEffect(() => {
+    if (!activeDescendantId) return;
+    document.getElementById(activeDescendantId)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeDescendantId]);
   const resultRows = useMemo(() => hits.map((hit, index) => {
     const key = hitKey(hit);
     return (
-      <SearchResultRow key={key} hit={hit} index={index} language={language}
+      <SearchResultRow key={key} rowId={`${resultsListId}-row-${index}`} hit={hit} index={index} language={language}
         source={sourcesByKey.get(hit.source)} selected={selectedKey === key}
         highlighted={highlight === index} fresh={fresh} hasQuery={hasQuery}
         asOf={asOf} onHighlight={setHighlight} onOpen={open} />
     );
-  }), [hits, language, sourcesByKey, selectedKey, highlight, fresh, hasQuery, asOf, open]);
+  }), [hits, resultsListId, language, sourcesByKey, selectedKey, highlight, fresh, hasQuery, asOf, open]);
   const readingRecord = !selection.exact || showRecord;
   const liveChat = useMemo(() => selected && chatForHit(selected, chats, hosts, localUser), [selected, chats, hosts, localUser]);
   const liveSession = useMemo(() => located && hosts.flatMap((host) => host.sessions).find((session) => session.id === located), [located, hosts]);
@@ -418,6 +424,8 @@ export function SessionSearchPage({
                 type="search"
                 value={query}
                 aria-label={t.search}
+                aria-controls={resultsListId}
+                aria-activedescendant={activeDescendantId}
                 placeholder={t.placeholder}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
@@ -426,6 +434,14 @@ export function SessionSearchPage({
                     event.preventDefault();
                     if (!fresh || !hits.length) return;
                     setHighlight((current) => (current + (event.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length);
+                  } else if (event.key === "Home") {
+                    if (!fresh || !hits.length) return;
+                    event.preventDefault();
+                    setHighlight(0);
+                  } else if (event.key === "End") {
+                    if (!fresh || !hits.length) return;
+                    event.preventDefault();
+                    setHighlight(hits.length - 1);
                   } else if (event.key === "Enter" && hits[highlight]) {
                     event.preventDefault();
                     void open(hits[highlight]!);
@@ -499,7 +515,7 @@ export function SessionSearchPage({
               </div>
             </div>
           ) : (
-            <ul className={`session-search__results${fresh ? "" : " session-search__results--stale"}`} aria-label={t.search} aria-busy={!fresh || pending.size > 0}>
+            <ul id={resultsListId} className={`session-search__results${fresh ? "" : " session-search__results--stale"}`} aria-label={t.search} aria-busy={!fresh || pending.size > 0}>
               {resultRows}
               {fresh && !pending.size && !hits.length && asked.length ? (
                 <li className="session-search__empty">{building ? t.building : settled ? t.noMatch : t.noneYet}</li>
@@ -548,8 +564,9 @@ export function SessionSearchPage({
 }
 
 const SearchResultRow = memo(function SearchResultRow({
-  hit, index, language, source, selected, highlighted, fresh, hasQuery, asOf, onHighlight, onOpen,
+  rowId, hit, index, language, source, selected, highlighted, fresh, hasQuery, asOf, onHighlight, onOpen,
 }: {
+  rowId: string;
   hit: SessionSearchHit;
   index: number;
   language: Language;
@@ -567,6 +584,7 @@ const SearchResultRow = memo(function SearchResultRow({
   return (
     <li className="session-search__result">
       <button
+        id={rowId}
         type="button"
         className={`session-search-row${selected ? " session-search-row--selected" : ""}${highlighted ? " session-search-row--highlight" : ""}`}
         disabled={!fresh}

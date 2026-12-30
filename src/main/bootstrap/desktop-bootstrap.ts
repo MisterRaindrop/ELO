@@ -126,8 +126,10 @@ export function createDesktopWindow({
   let mainWindow: BrowserWindow | null = null;
   let windowFitTimer: ReturnType<typeof setTimeout> | undefined;
   let windowBoundsSaveTimer: ReturnType<typeof setTimeout> | undefined;
-  let surfaceExpansionAnchor: SurfaceWindowExpansionAnchor | null = null;
-  let surfaceReportedPanelWidth = 0;
+  let surfaceExpansionAnchor: (SurfaceWindowExpansionAnchor & {
+    reportedWidthCss: number;
+    collapseWidthDip: number;
+  }) | null = null;
   const persistWindowState = shouldPersistWindowState(testMode);
 
   function collapseSurfaceExpansionOnReset(window: BrowserWindow): void {
@@ -138,7 +140,7 @@ export function createDesktopWindow({
     const nextBounds = computeOutwardCollapseBounds(
       bounds,
       anchor,
-      surfaceReportedPanelWidth || anchor.panelWidth,
+      anchor.collapseWidthDip,
       screen.getDisplayMatching(bounds).workArea,
       MAIN_WINDOW_MIN_WIDTH,
     );
@@ -146,15 +148,20 @@ export function createDesktopWindow({
   }
 
   function adjustSurfaceWindow(request: SurfaceWindowAdjustRequest): SurfaceWindowAdjustResult {
-    const panelWidth = Number.isFinite(request.panelWidth)
-      ? Math.max(0, Math.min(1600, Math.round(request.panelWidth)))
-      : 0;
     if (!mainWindow || mainWindow.isDestroyed()) {
       surfaceExpansionAnchor = null;
       return { expanded: false, appliedDeltaWidth: 0 };
     }
+    const widthCss = Number.isFinite(request.panelWidth) ? Math.max(0, Math.min(1600, request.panelWidth)) : 0;
+    const zoomFactor = mainWindow.webContents.getZoomFactor();
+    const toDip = (css: number) => Math.round(css * zoomFactor);
+    if (surfaceExpansionAnchor && widthCss > 0 && widthCss !== surfaceExpansionAnchor.reportedWidthCss) {
+      // Zoom alone never resizes the native window. Account only for actual splitter
+      // movement, converting both ends of the drag at the same zoom.
+      surfaceExpansionAnchor.collapseWidthDip += toDip(widthCss) - toDip(surfaceExpansionAnchor.reportedWidthCss);
+      surfaceExpansionAnchor.reportedWidthCss = widthCss;
+    }
     if (request.expanded) {
-      surfaceReportedPanelWidth = panelWidth;
       if (surfaceExpansionAnchor) {
         return { expanded: true, appliedDeltaWidth: surfaceExpansionAnchor.appliedDeltaWidth };
       }
@@ -163,11 +170,11 @@ export function createDesktopWindow({
       }
       const bounds = mainWindow.getBounds();
       const workArea = screen.getDisplayMatching(bounds).workArea;
-      const { bounds: nextBounds, anchor } = computeOutwardExpandBounds(bounds, panelWidth, workArea);
+      const { bounds: nextBounds, anchor } = computeOutwardExpandBounds(bounds, toDip(widthCss), workArea);
       if (!anchor) {
         return { expanded: true, appliedDeltaWidth: 0 };
       }
-      surfaceExpansionAnchor = anchor;
+      surfaceExpansionAnchor = { ...anchor, reportedWidthCss: widthCss, collapseWidthDip: anchor.panelWidth };
       mainWindow.setBounds(nextBounds, false);
       return { expanded: true, appliedDeltaWidth: anchor.appliedDeltaWidth };
     }
@@ -178,8 +185,7 @@ export function createDesktopWindow({
     }
     const bounds = mainWindow.getBounds();
     const workArea = screen.getDisplayMatching(bounds).workArea;
-    const collapseWidth = panelWidth > 0 ? panelWidth : (surfaceReportedPanelWidth || anchor.panelWidth);
-    const nextBounds = computeOutwardCollapseBounds(bounds, anchor, collapseWidth, workArea, MAIN_WINDOW_MIN_WIDTH);
+    const nextBounds = computeOutwardCollapseBounds(bounds, anchor, anchor.collapseWidthDip, workArea, MAIN_WINDOW_MIN_WIDTH);
     mainWindow.setBounds(nextBounds, false);
     return { expanded: false, appliedDeltaWidth: 0 };
   }
@@ -192,7 +198,7 @@ export function createDesktopWindow({
       ? computeOutwardCollapseBounds(
           rawBounds,
           surfaceExpansionAnchor,
-          surfaceReportedPanelWidth || surfaceExpansionAnchor.panelWidth,
+          surfaceExpansionAnchor.collapseWidthDip,
           screen.getDisplayMatching(rawBounds).workArea,
           MAIN_WINDOW_MIN_WIDTH,
         )
@@ -276,7 +282,7 @@ export function createDesktopWindow({
       minHeight: MAIN_WINDOW_MIN_HEIGHT,
       show: false,
       ...initialWindowMaterial(app.getPath("userData"), nativeTheme.shouldUseDarkColors, process.platform),
-      ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : {}),
+      ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 14, y: 17 } } : {}),
       title: appName,
       webPreferences: {
         preload: preloadPath,

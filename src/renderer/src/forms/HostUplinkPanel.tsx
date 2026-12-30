@@ -10,6 +10,7 @@ import {
   type UplinkOnboardingOperation,
   type UplinkOnboardingStage,
 } from "../../../shared/uplink/contracts";
+import { confirmAction } from "../components/ConfirmSheet";
 import { activeLanguage } from "../locale";
 import "./uplink-settings.css";
 
@@ -335,9 +336,11 @@ export function HostUplinkPanel({
                 const msg = en
                   ? "Revoke this Mac's uplink access to this host? Other authorized Macs will keep working."
                   : "取消本台 Mac 对这台主机的中继授权？其他已授权 Mac 不受影响。";
-                if (window.confirm(msg)) {
-                  void runAction("revoke", uplinkChannels.hostRevokeThisDevice, { hostId });
-                }
+                void (async () => {
+                  if (await confirmAction({ message: msg, danger: true })) {
+                    await runAction("revoke", uplinkChannels.hostRevokeThisDevice, { hostId });
+                  }
+                })();
               }}
             >
               {busy === "revoke" ? (en ? "Revoking…" : "正在取消…") : (en ? "Unbind this Mac" : "取消本机授权")}
@@ -350,9 +353,11 @@ export function HostUplinkPanel({
                 const msg = en
                   ? "Decommission uplink globally on this remote host? ALL Macs in your Space will lose relay access to this host."
                   : "彻底退役这台远端主机的中继服务？同空间内的所有 Mac 都将失去该主机的中继连接。";
-                if (window.confirm(msg)) {
-                  void runAction("decommission", uplinkChannels.hostDecommission, { hostId });
-                }
+                void (async () => {
+                  if (await confirmAction({ message: msg, danger: true })) {
+                    await runAction("decommission", uplinkChannels.hostDecommission, { hostId });
+                  }
+                })();
               }}
             >
               {busy === "decommission" ? (en ? "Decommissioning…" : "正在退役…") : (en ? "Decommission host" : "彻底退役远端中继")}

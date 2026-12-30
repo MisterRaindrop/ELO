@@ -30,8 +30,9 @@ import {
 import { RichText } from "../bot/ExecutionViews";
 import { PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
 import { ComposerIdleScene } from "../composer-idle-scene";
-import { AgentGlyph } from "../shell/icons";
-import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot } from "./chat-feed";
+import { useFocusScope } from "../focus-scope";
+import { AgentGlyph, MicroChevronIcon, MicroSteerIcon } from "../shell/icons";
+import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot, QueuedChatMessage } from "./chat-feed";
 import { ChatArtifactCard } from "./ChatArtifactCard";
 import { ChatContextRing } from "./ChatContextRing";
 import { ChatDictationButton, type DictationAdapter } from "./ChatDictationButton";
@@ -79,6 +80,8 @@ import {
   buildEventToRowKeyMap,
   buildProcessSegments,
   computeTurnEndRowKeys,
+  PROCESS_TAIL_VISIBLE_ITEMS,
+  findActiveStreamingAssistantId,
   formatCollapsedProcessSegment,
   isToolRowFailed,
   latestTurnStartIndex,
@@ -290,6 +293,7 @@ export function parseClearCommand(raw: string): boolean {
 /** Rows drawn at first and added per 「加载更早的消息」; older ones wait above. */
 const PAGE_ROWS = 150;
 const RE_STICK_THRESHOLD_PX = 24;
+const QUEUE_UNDO_TIMEOUT_MS = 5000;
 const TOP = "\u0000top";
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
 const MAX_IMAGES = MAX_ATTACHED_IMAGES;
@@ -316,6 +320,8 @@ const copy = {
     pendingSubmissionNotice: "上一条消息的送达状态尚未确认，请核对上方记录后再决定是否继续。",
     openFile: "打开文件", collapsedFailed: (count: number) => `含 ${count} 步失败`,
     approvedBadge: "已批准", deniedBadge: "已拒绝",
+    stopGuardedHint: "准备中，再点一次停止",
+    queueRemovedToast: "已从队列移除", undo: "撤销",
   },
   en: {
     region: "Chat", earlier: "Load earlier messages", loadingEarlier: "Loading…",
@@ -337,6 +343,8 @@ const copy = {
     pendingSubmissionNotice: "Previous message delivery is unconfirmed. Check the transcript before retrying.",
     openFile: "Open file", collapsedFailed: (count: number) => `${count} failed`,
     approvedBadge: "Approved", deniedBadge: "Denied",
+    stopGuardedHint: "Starting — click again to stop",
+    queueRemovedToast: "Removed from queue", undo: "Undo",
   },
 } as const;
 
@@ -357,6 +365,11 @@ function chatFontPresetAttr(fontFamily?: string): "inter" | "system" | undefined
   if (/^\s*(?:"?Inter\b|inter$)/i.test(fontFamily ?? "")) return "inter";
   if (/^\s*(?:-apple-system\b|system$)/i.test(fontFamily ?? "")) return "system";
   return undefined;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reduceEffects === "true") return true;
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
 /** The chat's colours and type as CSS variables. */
@@ -431,15 +444,105 @@ export function ChatView({
     [snapshot?.events, snapshot?.status, snapshot?.activeTurn, snapshot?.lastTurn]);
   const rows = useMemo(() => (tail ? [...history, tail] : history), [history, tail]);
   const status = snapshot?.status ?? "starting";
-  const turnEndRowKeys = useMemo(() => computeTurnEndRowKeys(rows, status), [rows, status]);
-  const eventToRowKey = useMemo(() => buildEventToRowKeyMap(rows), [rows]);
-  const turns = useMemo(
-    () => deriveChatTurns(snapshot?.events ?? [], eventToRowKey, {
-      activeTurnUserEventId: snapshot?.activeTurn?.userEventId,
-      status: snapshot?.status,
-    }),
-    [snapshot?.events, eventToRowKey, snapshot?.activeTurn?.userEventId, snapshot?.status],
+  const tailKey = tail ? rowKey(tail) : undefined;
+  const tailKind = tail?.kind;
+  const tailEventKind = tail?.kind === "message" ? tail.event.kind : undefined;
+  const tailPending = tail?.kind === "message" ? Boolean(tail.event.pending) : false;
+  const tailProcessItems = tail?.kind === "process" && tail.items.length > 0 ? tail.items : undefined;
+
+  const historyTurnEnd = useMemo(() => {
+    const settledKeys = computeTurnEndRowKeys(history, "working");
+    let trailingAssistant: string | undefined;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const row = history[i]!;
+      if (row.kind !== "message") continue;
+      if (row.event.kind === "user") break;
+      if (row.event.kind === "assistant" && !row.event.pending) {
+        trailingAssistant = rowKey(row);
+        break;
+      }
+    }
+    return { settledKeys, trailingAssistant };
+  }, [history]);
+  const turnEndRowKeys = useMemo(() => {
+    const settled = status !== "working" && status !== "waiting";
+    let extra: string | undefined;
+    if (tailKind === "message" && tailEventKind === "user") {
+      extra = historyTurnEnd.trailingAssistant;
+    } else if (settled) {
+      if (tailKind === "message" && tailEventKind === "assistant" && !tailPending) {
+        extra = tailKey;
+      } else {
+        extra = historyTurnEnd.trailingAssistant;
+      }
+    }
+    if (!extra || historyTurnEnd.settledKeys.has(extra)) return historyTurnEnd.settledKeys;
+    const next = new Set(historyTurnEnd.settledKeys);
+    next.add(extra);
+    return next;
+  }, [historyTurnEnd, tailKind, tailEventKind, tailKey, tailPending, status]);
+
+  const historyEventToRowKey = useMemo(() => buildEventToRowKeyMap(history), [history]);
+  const eventToRowKey = useMemo(() => {
+    if (!tailKey) return historyEventToRowKey;
+    if (!tailProcessItems) {
+      if (historyEventToRowKey.get(tailKey) === tailKey) return historyEventToRowKey;
+      const next = new Map(historyEventToRowKey);
+      next.set(tailKey, tailKey);
+      return next;
+    }
+    const next = new Map(historyEventToRowKey);
+    next.set(tailKey, tailKey);
+    for (const item of tailProcessItems) {
+      next.set(item.event.id, tailKey);
+      if (item.kind === "tool" && item.receiptId) next.set(item.receiptId, tailKey);
+      if (item.kind === "tool" && item.result) next.set(item.result.id, tailKey);
+    }
+    return next;
+  }, [historyEventToRowKey, tailKey, tailProcessItems]);
+
+  const historyMessageEvents = useMemo(
+    () => history.flatMap((row) => (row.kind === "message" ? [row.event] : [])),
+    [history],
   );
+  const historyTurns = useMemo(
+    () => deriveChatTurns(historyMessageEvents, historyEventToRowKey),
+    [historyMessageEvents, historyEventToRowKey],
+  );
+  const tailUserEvent = tail?.kind === "message" && tail.event.kind === "user" ? tail.event : undefined;
+  const tailAssistantEvent = status !== "working" && tail?.kind === "message" && tail.event.kind === "assistant"
+    ? tail.event
+    : undefined;
+  const turns = useMemo(() => {
+    let next: ChatTurnNode[] | undefined;
+    if (tailUserEvent && !tailUserEvent.approvalReceipt && tailUserEvent.text.trim()) {
+      const added = deriveChatTurns([tailUserEvent], eventToRowKey)[0];
+      if (added) {
+        next = [...historyTurns, { ...added, ordinal: historyTurns.length + 1 }];
+      }
+    } else if (tailAssistantEvent && !tailAssistantEvent.approvalReceipt && tailAssistantEvent.text.trim() && historyTurns.length > 0) {
+      const last = historyTurns[historyTurns.length - 1]!;
+      if (!tailAssistantEvent.turnId || !last.turnId || tailAssistantEvent.turnId === last.turnId) {
+        const stubUser: ChatEvent = { id: last.userEventId, kind: "user", text: "x", turnId: last.turnId };
+        const summaryMap = new Map([[last.userEventId, last.anchorRowKey]]);
+        const tailSummary = deriveChatTurns([stubUser, tailAssistantEvent], summaryMap)[0]?.assistantSummary;
+        if (tailSummary && tailSummary !== last.assistantSummary) {
+          next = [...historyTurns.slice(0, -1), { ...last, assistantSummary: tailSummary }];
+        }
+      }
+    }
+    if (snapshot?.status === "working" || snapshot?.status === "waiting") {
+      const list = next ?? historyTurns;
+      const activeId = snapshot.activeTurn?.userEventId;
+      const activeIdx = activeId === undefined ? list.length - 1 : list.findIndex((turn) => turn.userEventId === activeId);
+      if (activeIdx >= 0 && list[activeIdx]!.state !== "pending" && list[activeIdx]!.state !== snapshot.status) {
+        const target = list[activeIdx]!;
+        next = list.slice();
+        next[activeIdx] = { ...target, state: snapshot.status };
+      }
+    }
+    return next ?? historyTurns;
+  }, [historyTurns, tailUserEvent, tailAssistantEvent, eventToRowKey, snapshot?.activeTurn?.userEventId, snapshot?.status]);
   const disclosureMap = useMemo(() => getDisclosureStore(feed), [feed, feed.draftKey]);
   const [disclosureVersion, setDisclosureVersion] = useState(0);
   const getRowDisclosure = useCallback((key: string): boolean | undefined => disclosureMap.get(key), [disclosureMap, disclosureVersion]);
@@ -506,14 +609,28 @@ export function ChatView({
   }, []);
   useLayoutEffect(() => cancelGlide, [feed, feed.draftKey, visible, cancelGlide]);
   const programmaticBottomTop = useRef<number | null>(null);
+  const autoPinFrameRef = useRef<number | undefined>(undefined);
+  const autoPinTokenRef = useRef(0);
+  useEffect(() => () => {
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+  }, []);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const releaseFollow = (element: HTMLDivElement): void => {
-    if (!stuck.current) return;
+    if (!stuck.current || element.scrollHeight <= element.clientHeight + 2) return;
     cancelGlide();
+    autoPinTokenRef.current += 1;
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+    delete element.dataset.eloAutoPin;
     stuck.current = false;
     programmaticBottomTop.current = null;
     element.style.overflowAnchor = "auto";
-    if (element.scrollHeight - element.clientHeight > 1) setAwayFromLatest(true);
+    setAwayFromLatest(true);
   };
   const [earlier, setEarlier] = useState<{ loading: boolean; error?: string }>({ loading: false });
   const [anchor, setAnchor] = useState<{ key: string; offset: number }>();
@@ -528,6 +645,7 @@ export function ChatView({
       pinTail: !awayFromLatest,
       tailReservePx,
       latestTurnKey,
+      latestTurnStartIndex: latestTurnIndex >= 0 ? latestTurnIndex : undefined,
       resetKey: feed.draftKey,
       targetKey: pendingJumpId ?? (anchor?.key !== firstShown ? anchor?.key : undefined),
     },
@@ -568,10 +686,27 @@ export function ChatView({
   const pinToBottom = useCallback((element: HTMLDivElement | null): void => {
     if (!element) return;
     const before = element.scrollTop;
+    const token = ++autoPinTokenRef.current;
+    element.dataset.eloAutoPin = "true";
     element.scrollTop = element.scrollHeight;
     const after = element.scrollTop;
     if (after !== before) programmaticBottomTop.current = after;
     if (element.clientHeight > 0) onScrollMetrics(after, element.clientHeight);
+    const clearPin = (): void => {
+      if (autoPinTokenRef.current === token) delete element.dataset.eloAutoPin;
+    };
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+    if (after !== before && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      autoPinFrameRef.current = window.requestAnimationFrame(() => {
+        autoPinFrameRef.current = undefined;
+        clearPin();
+      });
+    } else {
+      queueMicrotask(clearPin);
+    }
   }, [onScrollMetrics]);
   const toBottom = useCallback((): void => {
     pinToBottom(scroller.current);
@@ -743,8 +878,11 @@ export function ChatView({
   }, [setCitations]);
 
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flashAnimationRef = useRef<Animation | null>(null);
   useEffect(() => () => {
     if (flashTimer.current !== undefined) clearTimeout(flashTimer.current);
+    flashAnimationRef.current?.cancel();
+    flashAnimationRef.current = null;
   }, []);
 
   const pendingItem = useRef<string | undefined>(undefined);
@@ -759,10 +897,32 @@ export function ChatView({
       .find((candidate) => item ? candidate.dataset.runItem === item : candidate.dataset.row === messageId);
     if (!target) return false;
     stuck.current = false;
-    target.scrollIntoView?.({ behavior, block: options?.block ?? "center" });
+    const reduced = prefersReducedMotion();
+    target.scrollIntoView?.({ behavior: reduced ? "instant" : behavior, block: options?.block ?? "center" });
     if (options?.flash !== false) {
-      target.classList.remove("chat-row--citation-flash");
-      void target.offsetWidth;
+      flashAnimationRef.current?.cancel();
+      flashAnimationRef.current = null;
+      if (!reduced && typeof target.animate === "function") {
+        const anim = target.animate(
+          [
+            {
+              backgroundColor: "color-mix(in srgb, var(--mac-blue, #0a84ff) 24%, transparent)",
+              boxShadow: "0 0 0 2px color-mix(in srgb, var(--mac-blue, #0a84ff) 35%, transparent)",
+            },
+            {
+              backgroundColor: "transparent",
+              boxShadow: "0 0 0 0 transparent",
+            },
+          ],
+          { duration: 1200, easing: "ease" },
+        );
+        flashAnimationRef.current = anim;
+        const clearAnim = () => {
+          if (flashAnimationRef.current === anim) flashAnimationRef.current = null;
+        };
+        anim.onfinish = clearAnim;
+        anim.oncancel = clearAnim;
+      }
       target.classList.add("chat-row--citation-flash");
       if (flashTimer.current !== undefined) clearTimeout(flashTimer.current);
       flashTimer.current = setTimeout(() => {
@@ -792,7 +952,7 @@ export function ChatView({
         setRowDisclosure(item.event.id, true);
         setRowDisclosure(row.id + ":earlier", true);
       }
-    } else if (focusMessageElement(targetRowKey, "smooth", style)) {
+    } else if (focusMessageElement(targetRowKey, prefersReducedMotion() ? "instant" : "smooth", style)) {
       setAwayFromLatest(true);
       return;
     }
@@ -851,6 +1011,116 @@ export function ChatView({
   const effectiveThreadId = threadId ?? feed.draftKey;
   const draftStore = useMemo(() => chatDraft(feed), [feed]);
   const currentDraftText = useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot).text;
+
+  const [removedQueueUndo, setRemovedQueueUndo] = useState<{ item: QueuedChatMessage; index: number } | null>(null);
+  const [undoingQueue, setUndoingQueue] = useState(false);
+  const removedQueueUndoTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingQueueRestoreRef = useRef<{
+    text: string;
+    targetIndex: number;
+    previousIds: ReadonlySet<string>;
+    expiresAt: number;
+  } | null>(null);
+  const clearRemovedQueueUndo = useCallback((): void => {
+    if (removedQueueUndoTimerRef.current !== undefined) {
+      clearTimeout(removedQueueUndoTimerRef.current);
+      removedQueueUndoTimerRef.current = undefined;
+    }
+    setRemovedQueueUndo(null);
+  }, []);
+  useEffect(() => () => {
+    if (removedQueueUndoTimerRef.current !== undefined) {
+      clearTimeout(removedQueueUndoTimerRef.current);
+      removedQueueUndoTimerRef.current = undefined;
+    }
+  }, []);
+  useEffect(() => {
+    clearRemovedQueueUndo();
+    pendingQueueRestoreRef.current = null;
+  }, [feed, clearRemovedQueueUndo]);
+
+  const restoreRemovedItemToDraft = useCallback((text: string): void => {
+    const current = draftStore.getSnapshot().text;
+    if (!current.trim()) {
+      draftStore.setText(text);
+    } else {
+      draftStore.setText(`${current}\n${text}`);
+    }
+    textarea.current?.focus({ preventScroll: true });
+  }, [draftStore]);
+
+  const handleRemoveQueueItem = useCallback(async (id: string): Promise<void> => {
+    if (!feed.queueRemove) return;
+    const currentQueue = snapshot?.queuedMessages ?? [];
+    const removedIndex = currentQueue.findIndex((entry) => entry.id === id);
+    const removedItem = removedIndex >= 0 ? currentQueue[removedIndex] : undefined;
+    await feed.queueRemove(id);
+    if (removedItem && removedItem.text.trim().length > 0) {
+      if (removedQueueUndoTimerRef.current !== undefined) {
+        clearTimeout(removedQueueUndoTimerRef.current);
+      }
+      setRemovedQueueUndo({ item: removedItem, index: removedIndex });
+      removedQueueUndoTimerRef.current = setTimeout(() => {
+        removedQueueUndoTimerRef.current = undefined;
+        setRemovedQueueUndo(null);
+      }, QUEUE_UNDO_TIMEOUT_MS);
+    }
+  }, [feed, snapshot?.queuedMessages]);
+
+  const handleUndoRemovedQueueItem = useCallback(async (): Promise<void> => {
+    const entry = removedQueueUndo;
+    if (!entry || undoingQueue) return;
+    clearRemovedQueueUndo();
+    const { item, index } = entry;
+    const canRequeueLive = (status === "working" || status === "waiting")
+      && !snapshot?.cannotSend
+      && item.imageCount === 0
+      && item.text.trim().length > 0;
+    if (!canRequeueLive) {
+      restoreRemovedItemToDraft(item.text);
+      return;
+    }
+    setUndoingQueue(true);
+    const currentQueue = snapshot?.queuedMessages ?? [];
+    const previousIds = new Set(currentQueue.map((candidate) => candidate.id));
+    if (feed.queueReorder && index >= 0 && index < currentQueue.length) {
+      pendingQueueRestoreRef.current = {
+        text: item.text,
+        targetIndex: index,
+        previousIds,
+        expiresAt: Date.now() + QUEUE_UNDO_TIMEOUT_MS,
+      };
+    }
+    try {
+      await feed.send(item.text, [], {
+        mode: "queue",
+        ...(item.target ? { target: item.target } : {}),
+      });
+    } catch {
+      pendingQueueRestoreRef.current = null;
+      restoreRemovedItemToDraft(item.text);
+    } finally {
+      setUndoingQueue(false);
+    }
+  }, [clearRemovedQueueUndo, feed, removedQueueUndo, restoreRemovedItemToDraft, snapshot?.cannotSend, snapshot?.queuedMessages, status, undoingQueue]);
+
+  useEffect(() => {
+    const pending = pendingQueueRestoreRef.current;
+    if (!pending || !feed.queueReorder) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingQueueRestoreRef.current = null;
+      return;
+    }
+    const list = snapshot?.queuedMessages;
+    if (!list?.length) return;
+    const insertedIndex = list.findIndex((entry) => !pending.previousIds.has(entry.id) && entry.text === pending.text);
+    if (insertedIndex < 0) return;
+    pendingQueueRestoreRef.current = null;
+    const clampedTarget = Math.max(0, Math.min(pending.targetIndex, list.length - 1));
+    if (insertedIndex !== clampedTarget) {
+      void feed.queueReorder(list[insertedIndex]!.id, clampedTarget).catch(() => undefined);
+    }
+  }, [feed, snapshot?.queuedMessages]);
 
   const [guestShareOpen, setGuestShareOpen] = useState(false);
   const handledShareRequest = useRef<number | undefined>(undefined);
@@ -999,6 +1269,10 @@ export function ChatView({
 
   const hasHeader = showHeader;
   const agent = agentLabel(snapshot?.agent ?? "");
+  const activeStreamingAssistantId = useMemo(
+    () => findActiveStreamingAssistantId(snapshot?.events ?? [], status === "working"),
+    [snapshot?.events, status],
+  );
   const renderRow = (row: ChatRow) => {
     const key = rowKey(row);
     return (
@@ -1010,7 +1284,7 @@ export function ChatView({
         t={t}
         language={language}
         cwd={cwd}
-        streaming={Boolean(tail?.kind === "message" && tail.event.kind === "assistant" && key === tail.event.id && status === "working")}
+        streaming={key === activeStreamingAssistantId}
         disclosureOpen={getRowDisclosure(key)}
         getDisclosure={getRowDisclosure}
         onSetDisclosure={toggleDisclosure}
@@ -1129,8 +1403,23 @@ export function ChatView({
         className="chat-view__scroll"
         ref={scroller}
         style={{ overflowAnchor: awayFromLatest ? "auto" : "none" }}
+        onPointerDown={(event) => {
+          if (event.button !== undefined && event.button !== 0) return;
+          const element = event.currentTarget;
+          if (!stuck.current || element.scrollHeight <= element.clientHeight + 2) return;
+          const target = event.target instanceof Element
+            ? event.target
+            : event.target instanceof Node
+              ? event.target.parentElement
+              : null;
+          if (!target || target === element) return;
+          if (target.closest('button, a, summary, input, textarea, [role="button"]')) return;
+          if (target.closest(".chat-row")) releaseFollow(element);
+        }}
         onWheel={(event) => {
-          if (event.deltaY < 0) releaseFollow(event.currentTarget);
+          if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight + 2) {
+            releaseFollow(event.currentTarget);
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === "PageUp" || event.key === "ArrowUp" || event.key === "Home") releaseFollow(event.currentTarget);
@@ -1214,11 +1503,33 @@ export function ChatView({
       />
       <footer className="chat-view__dock">
         {awayFromLatest ? (
-          <button type="button" className="chat-view__latest" onClick={() => {
-            stuck.current = true;
-            setAwayFromLatest(false);
-            toBottom();
-          }}>{t.latest} ↓</button>
+          <button
+            type="button"
+            className="chat-view__latest"
+            data-live={status === "working" ? "true" : undefined}
+            onClick={() => {
+              stuck.current = true;
+              setAwayFromLatest(false);
+              toBottom();
+            }}
+          >
+            {status === "working" ? <span className="chat-view__latest-dot" aria-hidden="true" /> : null}
+            <span>{t.latest}</span>
+            <svg
+              className="chat-view__latest-arrow"
+              aria-hidden="true"
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
+            </svg>
+          </button>
         ) : null}
         <StatusLine
           snapshot={snapshot}
@@ -1245,11 +1556,27 @@ export function ChatView({
           language={language}
           onReorder={feed.queueReorder ? (id, toIndex) => feed.queueReorder!(id, toIndex) : undefined}
           onEdit={feed.queueEdit ? (id, text) => feed.queueEdit!(id, text) : undefined}
-          onRemove={feed.queueRemove ? (id) => feed.queueRemove!(id) : undefined}
+          onRemove={feed.queueRemove ? handleRemoveQueueItem : undefined}
           onSteer={feed.queueSteer ? (id) => feed.queueSteer!(id) : undefined}
           onSendAll={feed.queueSendAll ? () => feed.queueSendAll!() : undefined}
           onResume={feed.queueResume ? () => feed.queueResume!() : undefined}
         />
+        {removedQueueUndo ? (
+          <div className="chat-view__status chat-queue-undo" role="status">
+            <span className="chat-queue-undo__text">
+              {t.queueRemovedToast}
+              {removedQueueUndo.item.text.trim() ? ` · ${removedQueueUndo.item.text.trim()}` : ""}
+            </span>
+            <button
+              type="button"
+              className="chat-status__action chat-queue-undo__btn"
+              disabled={undoingQueue}
+              onClick={() => void handleUndoRemovedQueueItem()}
+            >
+              {t.undo}
+            </button>
+          </div>
+        ) : null}
         <GuestMessageRequestBar
           pendingMessages={activePendingGuestMessages}
           language={language}
@@ -1291,6 +1618,7 @@ export function ChatView({
           onOpenQuota={onOpenQuota}
           onAttachBrowserContext={onAttachBrowserContext}
           dropFilesRef={dropFilesRef}
+          draggingFiles={isDraggingFiles}
           status={status}
           cannotSend={snapshot?.cannotSend}
           resumable={snapshot?.resumable === true}
@@ -1593,9 +1921,27 @@ function ProcessRowBlock({
   const settled = !row.running && !row.waiting;
   const pageKey = row.id + ":earlier";
   const showAll = getDisclosure?.(pageKey) === true;
+  // Pin the earliest visible tail step while an expanded running process grows past 12 steps
+  // so the step the user is reading is never silently evicted, while preserving chronological
+  // failed-step visibility and collapsed span counts.
+  const pinnedStartRef = useRef<{ rowId: string; itemId: string } | null>(null);
+  if (!expanded || showAll) {
+    if (pinnedStartRef.current?.rowId === row.id) pinnedStartRef.current = null;
+  } else if (pinnedStartRef.current?.rowId !== row.id && row.items.length > 0) {
+    const startIdx = Math.max(0, row.items.length - PROCESS_TAIL_VISIBLE_ITEMS);
+    const startItem = row.items[startIdx];
+    if (startItem) pinnedStartRef.current = { rowId: row.id, itemId: startItem.event.id };
+  }
+  const pinnedIndex = expanded && !showAll && pinnedStartRef.current?.rowId === row.id
+    ? row.items.findIndex((item) => item.event.id === pinnedStartRef.current!.itemId)
+    : -1;
+  const tailCount = pinnedIndex >= 0
+    ? Math.max(PROCESS_TAIL_VISIBLE_ITEMS, row.items.length - pinnedIndex)
+    : PROCESS_TAIL_VISIBLE_ITEMS;
   const segments = expanded
     ? buildProcessSegments(row.items, {
         showAll,
+        tailCount,
         isExpanded: (key) => getDisclosure?.(`${row.id}:${key}`) === true,
       })
     : [];
@@ -1604,6 +1950,17 @@ function ProcessRowBlock({
   const singleTool = row.toolCount === 1 ? row.items.find((item): item is ToolChatRow => item.kind === "tool") : undefined;
   const rawSingleDetail = singleTool ? toolSummary(singleTool.event.name, singleTool.event.text, language, { cwd }).target : row.activeDetail;
   const singleDetail = rawSingleDetail && rawSingleDetail.length > 48 ? `${rawSingleDetail.slice(0, 47)}…` : rawSingleDetail;
+  const detailText = row.toolCount > 0
+    ? (row.toolCount === 1 && singleDetail ? singleDetail : processSteps(row.toolCount, language))
+    : undefined;
+  const compressDetail = settled && !expanded && !row.interrupted && !row.waiting && row.failedCount === 0;
+  const isRecoveredFailure = row.failedCount > 0 && settled && !row.interrupted && !row.lastToolFailed;
+  const failureSummaryText = row.failedCount > 0
+    ? isRecoveredFailure
+      ? (zh ? `${row.failedCount} 步已恢复` : `${row.failedCount} recovered`)
+      : (zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`)
+    : undefined;
+  const summaryAccessibleLabel = [summaryText, detailText, failureSummaryText].filter(Boolean).join(" · ");
   const mcpApps = useMemo(() => {
     const cards: Array<{ id: string; descriptor: NonNullable<ReturnType<typeof extractMcpAppFromToolOutput>> }> = [];
     for (const item of row.items) {
@@ -1629,30 +1986,33 @@ function ProcessRowBlock({
           type="button"
           className="chat-process__summary"
           aria-expanded={expanded}
+          aria-label={summaryAccessibleLabel}
+          title={summaryAccessibleLabel}
           onClick={() => onSetDisclosure?.(row.id, !expanded)}
         >
           {label}
-          {settled && !expanded && row.toolCount > 0 ? (
+          {settled && !expanded && !compressDetail && detailText ? (
             <span className="chat-process__detail">
-              · {row.toolCount === 1 && singleDetail ? singleDetail : processSteps(row.toolCount, language)}
+              · {detailText}
             </span>
           ) : null}
-          {row.failedCount > 0 ? (
-            settled && !row.interrupted && !row.lastToolFailed ? (
+          {failureSummaryText ? (
+            isRecoveredFailure ? (
               <span className="chat-process__recovered">
-                · {zh ? `${row.failedCount} 步已恢复` : `${row.failedCount} recovered`}
+                · {failureSummaryText}
               </span>
             ) : (
               <span className="chat-line__failed">
-                {zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`}
+                {failureSummaryText}
               </span>
             )
           ) : null}
-          <span className="chat-process__arrow" aria-hidden="true">›</span>
+          <span className="chat-process__arrow" aria-hidden="true"><MicroChevronIcon size={12} /></span>
         </button>
       )}
       {segments.length > 0 ? (
         <div className="chat-process__items">
+          {detailText ? <div className="chat-process__meta">{detailText}</div> : null}
           {segments.map((segment) => {
             if (segment.kind === "collapsed") {
               const disclosureKey = collapsedSegmentCount === 1 && segment.position === "leading"
@@ -1881,9 +2241,50 @@ export function ComposerTools({
 }): React.JSX.Element {
   const t = copy[language];
   const [open, setOpen] = useState(false);
+  const [menuLayout, setMenuLayout] = useState<{ below: boolean; maxHeight?: number; shiftX: number }>({
+    below: false,
+    shiftX: 0,
+  });
   const trigger = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback((): void => setOpen(false), []);
+
+  useFocusScope(menuRef, {
+    kind: "menu",
+    enabled: open,
+    initialFocus: "first",
+    returnFocus: trigger,
+    onEscape: closeMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuLayout({ below: false, shiftX: 0 });
+      return;
+    }
+    const triggerEl = trigger.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl || typeof window === "undefined") return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+    const menuHeight = menuEl.scrollHeight || menuEl.offsetHeight || menuRect.height;
+    const viewportHeight = window.innerHeight || 0;
+    const viewportWidth = window.innerWidth || 0;
+    if (viewportHeight <= 0 || (triggerRect.top === 0 && triggerRect.bottom === 0 && menuHeight === 0)) return;
+    const spaceAbove = Math.max(0, triggerRect.top - 12);
+    const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - 12);
+    const below = menuHeight > spaceAbove && spaceBelow > spaceAbove;
+    const available = below ? spaceBelow : spaceAbove;
+    const maxHeight = available > 0 && available < 340 ? Math.max(120, Math.floor(available)) : undefined;
+    let shiftX = 0;
+    if (viewportWidth > 0 && menuRect.width > 0) {
+      if (menuRect.right > viewportWidth - 8) shiftX = Math.round(viewportWidth - 8 - menuRect.right);
+      else if (menuRect.left < 8) shiftX = Math.round(8 - menuRect.left);
+    }
+    setMenuLayout({ below, maxHeight, shiftX });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -1912,13 +2313,6 @@ export function ComposerTools({
     <div
       className="chat-composer__add"
       ref={root}
-      onKeyDown={(event) => {
-        if (open && event.key === "Escape") {
-          event.stopPropagation();
-          setOpen(false);
-          trigger.current?.focus();
-        }
-      }}
     >
       <button
         ref={trigger}
@@ -1926,6 +2320,7 @@ export function ComposerTools({
         className="chat-control-attach"
         title={t.add}
         aria-label={t.add}
+        aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled && !contextUsage && !(accountQuota?.status === "ok" && accountQuota.windows.length)}
         onClick={() => setOpen((value) => !value)}
@@ -1951,7 +2346,17 @@ export function ComposerTools({
         }}
       />
       {/* Keep the dictation session mounted while the menu closes. Only its live stop control stays inline. */}
-      <div className={open ? "chat-control-menu chat-composer__attachments" : "chat-composer__quick"}>
+      <div
+        ref={menuRef}
+        role={open ? "menu" : undefined}
+        aria-label={open ? t.add : undefined}
+        data-placement={open ? (menuLayout.below ? "below" : "above") : undefined}
+        style={open && (menuLayout.maxHeight || menuLayout.shiftX) ? {
+          ...(menuLayout.maxHeight ? { maxHeight: `${menuLayout.maxHeight}px` } : {}),
+          ...(menuLayout.shiftX ? { transform: `translateX(${menuLayout.shiftX}px)` } : {}),
+        } : undefined}
+        className={open ? `chat-control-menu chat-composer__attachments${menuLayout.below ? " chat-control-menu--below" : ""}` : "chat-composer__quick"}
+      >
         {open ? (
           <ComposerContextMenu
             language={language}
@@ -1988,7 +2393,7 @@ export function ComposerTools({
 
 function Composer({
   feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, accountQuota, onOpenQuota,
-  onAttachBrowserContext, dropFilesRef,
+  onAttachBrowserContext, dropFilesRef, draggingFiles = false,
   status, cannotSend, resumable = false, supportsSteer = false, availableCommands, onSearchFiles, onForkSideChat,
   dictationAdapter, onPermissionChange, permissionChangePending,
   textarea, spellCheck = true, composerControls, citations, onCitationsChange, onJumpToMessage, stashStore,
@@ -2008,6 +2413,7 @@ function Composer({
   onOpenQuota?(): void;
   onAttachBrowserContext?(): void | Promise<void>;
   dropFilesRef: React.MutableRefObject<((files: readonly File[]) => void) | null>;
+  draggingFiles?: boolean;
   status: ChatSnapshot["status"];
   cannotSend?: string;
   /** Stopped, and a message starts the Agent again (a structured chat). */
@@ -2157,8 +2563,10 @@ function Composer({
   }, [visible]);
   const [stopping, setStopping] = useState(false);
   const [stopGuarded, setStopGuarded] = useState(false);
+  const [stopHint, setStopHint] = useState("");
   const stopGuardUntilRef = useRef(0);
   const stopGuardTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const stopHintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [forkingSide, setForkingSide] = useState(false);
   const [clearingContext, setClearingContext] = useState(false);
   const [error, setError] = useState("");
@@ -2169,15 +2577,24 @@ function Composer({
       mountedRef.current = false;
       if (toastTimer.current !== undefined) clearTimeout(toastTimer.current);
       if (stopGuardTimer.current !== undefined) clearTimeout(stopGuardTimer.current);
+      if (stopHintTimer.current !== undefined) clearTimeout(stopHintTimer.current);
     };
   }, []);
   const armStopGuard = useCallback((): void => {
     stopGuardUntilRef.current = Date.now() + 650;
     setStopGuarded(true);
+    setStopHint("");
     if (stopGuardTimer.current !== undefined) clearTimeout(stopGuardTimer.current);
     stopGuardTimer.current = setTimeout(() => {
       if (mountedRef.current) setStopGuarded(false);
     }, 650);
+  }, []);
+  const showStopHint = useCallback((message: string): void => {
+    setStopHint(message);
+    if (stopHintTimer.current !== undefined) clearTimeout(stopHintTimer.current);
+    stopHintTimer.current = setTimeout(() => {
+      if (mountedRef.current) setStopHint("");
+    }, 1800);
   }, []);
   const showToast = useCallback((message: string): void => {
     setStashToast(message);
@@ -2186,8 +2603,12 @@ function Composer({
       if (mountedRef.current) setStashToast("");
     }, 2400);
   }, []);
-  // Match the Bot composer. CSS caps the growing textarea at 140px.
+  // Match the Bot composer. CSS field-sizing: content handles height natively where supported;
+  // keep the synchronous JS fallback for older engines and jsdom.
   useLayoutEffect(() => {
+    if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content")) {
+      return;
+    }
     const element = textarea.current;
     if (!element) return;
     element.style.height = "auto";
@@ -2256,11 +2677,14 @@ function Composer({
       : !closed && !cannotSend && !sending && !restoring && !failed && hasDraftContent;
   const working = status === "working";
   const activeTurn = status === "working" || status === "waiting";
+  useEffect(() => {
+    if (!activeTurn && stopHint) setStopHint("");
+  }, [activeTurn, stopHint]);
   const effectiveSetPermission = onPermissionChange
     ?? (feed.setPermission ? (next: NewSessionPermission) => feed.setPermission!(next) : undefined);
   const showPermissionPicker = typeof effectiveSetPermission === "function";
   const defaultNote = readOnly ? "" : sideCommand ? t.sideHint : clearCommand ? t.clearHint : cannotSend || t.newline;
-  const note = error || deliveryError || (composerControls == null ? defaultNote : cannotSend);
+  const note = error || deliveryError || stopHint || (composerControls == null ? defaultNote : cannotSend);
 
   const applyRestoredStash = useCallback((entry: PromptStashEntry): void => {
     store.setText(entry.text);
@@ -2417,7 +2841,13 @@ function Composer({
     }
   };
   const stop = async (): Promise<void> => {
-    if (Date.now() < stopGuardUntilRef.current) return;
+    if (Date.now() < stopGuardUntilRef.current) {
+      stopGuardUntilRef.current = 0;
+      setStopGuarded(false);
+      showStopHint(t.stopGuardedHint);
+      return;
+    }
+    setStopHint("");
     setStopping(true);
     setError("");
     try {
@@ -2670,11 +3100,12 @@ function Composer({
         ) : null}
         {working && supportsSteer && !sideCommand ? (
           <button type="button" className="chat-composer__steer" aria-label={t.steerNow} title={t.steerNow} disabled={!canSend} onClick={() => void send(false, "steer")}>
+            <MicroSteerIcon size={13} className="chat-composer__steer-icon" />
             <span>{t.steerNow}</span>
           </button>
         ) : null}
         <div className="chat-composer__spacer">
-          {note ? <small className="chat-composer__note" role={error || deliveryError ? "alert" : undefined} title={note}>{note}</small> : null}
+          {note ? <small className="chat-composer__note" role={error || deliveryError ? "alert" : stopHint ? "status" : undefined} title={note}>{note}</small> : null}
         </div>
         {composerControls}
         {activeTurn ? (
@@ -2707,6 +3138,7 @@ function Composer({
           && citations.length === 0
           && slashCandidates.length === 0
           && !mentionToken
+          && !draggingFiles
         }
       />
       </div>

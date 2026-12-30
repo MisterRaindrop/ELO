@@ -4,7 +4,7 @@ import { withTerminalActivity } from "../../../shared/session-turn-state";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { SessionRuntimeContext, useSessionActivity } from "../app/session-runtime";
 import { cloudProjectLabel, CloudSessionBadge } from "../app/WorkspaceTitlebar";
-import { ChevronIcon, CloudIcon, FolderIcon, GripDotsIcon, MoreIcon } from "../shell/icons";
+import { ChevronIcon, CloudIcon, FolderIcon, GripDotsIcon, MicroBranchIcon, MicroCloudIcon, MoreIcon } from "../shell/icons";
 import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
 import { chatBoardKey, sessionBoardKey } from "../workspace-board/board-projection";
 import {
@@ -20,6 +20,16 @@ import "./flat-project-list.css";
 
 /** Default number of recent conversations visible per project before folding older idle rows (aligned with Antigravity Desktop). */
 export const DEFAULT_MAX_VISIBLE_ITEMS_PER_GROUP = 5;
+
+const MAX_BRANCH_DISPLAY_CHARS = 22;
+
+/** Middle-truncates long branch names while preserving prefix and suffix identifier. */
+export function truncateBranchMiddle(branch: string, maxLength = MAX_BRANCH_DISPLAY_CHARS): string {
+  if (branch.length <= maxLength) return branch;
+  const suffixLen = Math.min(8, Math.floor((maxLength - 1) / 2));
+  const prefixLen = maxLength - 1 - suffixLen;
+  return `${branch.slice(0, prefixLen)}…${branch.slice(-suffixLen)}`;
+}
 
 export interface FlatProjectListProps {
   groups: readonly FlatProjectGroup[];
@@ -267,6 +277,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
   const [expandedItemGroups, setExpandedItemGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [showIdle, setShowIdle] = useState(false);
   const dragging = useRef<string | undefined>(undefined);
+  const [draggingHostId, setDraggingHostId] = useState<string>();
   const [drop, setDrop] = useState<{ id: string; edge: "before" | "after" }>();
   const isCollapsed = (key: string) => isGroupCollapsed?.(key) ?? collapsedKeys.has(key);
   const machines = props.machines ?? [];
@@ -371,7 +382,10 @@ export function FlatProjectList(props: FlatProjectListProps) {
               className="flat-project-row__branch"
               title={`${branch} · ${dragHint}`}
               {...workspaceDrag("worktree", checkoutKey)}
-            >⎇ {branch}</span>
+            >
+              <MicroBranchIcon size={11} />
+              <span className="flat-project-row__branch-text">{truncateBranchMiddle(branch)}</span>
+            </span>
           )}
           {stateLabel && <span className="flat-project-row__state" aria-hidden="true">{stateLabel}</span>}
           {timeLabel && <span className="flat-project-row__time" aria-hidden="true">{timeLabel}</span>}
@@ -422,13 +436,17 @@ export function FlatProjectList(props: FlatProjectListProps) {
               <span className="flat-project-group__leaf">{split > 0 ? group.repo.slice(split + 1) : group.repo}</span>
             </span>
             {cloudProject ? <ChevronIcon size={13} open={!collapsed} />
-              : props.showHost && (!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
+              : props.showHost && (!group.isLocal || mixedHosts) && (
+                <span className="flat-project-group__host" title={group.hostName}>
+                  {group.isLocal ? "· local" : <><MicroCloudIcon size={11} /><span className="flat-project-group__host-name">{group.hostName}</span></>}
+                </span>
+              )}
           </button>
           {!cloudProject && <button
             type="button"
             className="flat-project-group__add"
             aria-label={`${addLabel} · ${group.repo} ${host}`}
-            title={addLabel}
+            title={`${addLabel} · ${group.repo}`}
             onClick={() => onNewSession({ hostId: group.hostId, directory: group.directoryPath })}
           >
             +
@@ -484,19 +502,27 @@ export function FlatProjectList(props: FlatProjectListProps) {
           event.preventDefault();
           props.onMoveHost?.(dragging.current, machine.id, edgeOf(event));
           dragging.current = undefined;
+          setDraggingHostId(undefined);
           setDrop(undefined);
         }}
       >
         {canDrag && machine && (
           <span
-            className="flat-folder__grip" draggable
+            className="flat-folder__grip"
+            draggable
+            data-dragging={draggingHostId === machine.id || undefined}
             title={zh ? "拖动调整主机顺序" : "Drag to reorder hosts"}
             onDragStart={(event) => {
               dragging.current = machine.id;
+              setDraggingHostId(machine.id);
               event.dataTransfer.effectAllowed = "move";
               event.dataTransfer.setData("application/x-elo-host", machine.id);
             }}
-            onDragEnd={() => { dragging.current = undefined; setDrop(undefined); }}
+            onDragEnd={() => {
+              dragging.current = undefined;
+              setDraggingHostId(undefined);
+              setDrop(undefined);
+            }}
           ><GripDotsIcon /></span>
         )}
         <button type="button" className="flat-folder__toggle" aria-expanded={open} onClick={toggle}>

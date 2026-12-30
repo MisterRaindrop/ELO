@@ -61,22 +61,26 @@
 
 .chat-turn-rail__track button::before {
   content: "";
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--chat-text) 40%, var(--chat-canvas));
-  transition: scale 200ms cubic-bezier(0.16, 1, 0.3, 1), background-color 200ms ease;
+  transition: width 200ms cubic-bezier(0.16, 1, 0.3, 1), height 200ms cubic-bezier(0.16, 1, 0.3, 1), scale 200ms cubic-bezier(0.16, 1, 0.3, 1), background-color 200ms ease;
 }
 
-/* The turn being read differs only in brightness; every dot keeps one size and one spacing. */
+/* The turn being read and hovered/focused dots step cleanly to 6px while inactive turns stay at 4px. */
 .chat-turn-rail__track button[aria-current]::before {
+  width: 6px;
+  height: 6px;
   background: var(--chat-text);
   box-shadow: none;
   scale: 1;
 }
 
 .chat-turn-rail__track button:is(:hover, :focus-visible)::before {
-  scale: 1.25;
+  width: 6px;
+  height: 6px;
+  scale: 1;
 }
 
 .chat-turn-rail__track button:not([aria-current]):is(:hover, :focus-visible)::before {
@@ -91,6 +95,7 @@
 .chat-turn-rail__preview {
   --rail-shade: oklch(from var(--chat-canvas) 0 0 0 / calc(0.44 - 0.36 * l));
   position: absolute;
+  top: 0;
   left: calc(100% + 10px);
   width: 288px;
   max-height: 100%;
@@ -141,16 +146,30 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .chat-turn-rail__preview { animation: chat-turn-rail-preview 120ms var(--ease-out, ease-out); }
+  :root:not([data-reduce-effects="true"]) .chat-turn-rail__preview {
+    animation: chat-turn-rail-preview 120ms var(--ease-out, ease-out);
+    transition: translate 140ms var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+  }
 }
 
 @keyframes chat-turn-rail-preview {
-  from { opacity: 0; translate: -4px 0; }
+  from { opacity: 0; transform: translateX(-4px); }
+}
+
+:root[data-reduce-effects="true"] .chat-turn-rail__track,
+:root[data-reduce-effects="true"] .chat-turn-rail__track button::before,
+:root[data-reduce-effects="true"] .chat-turn-rail__preview {
+  transition: none;
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .chat-turn-rail__track,
-  .chat-turn-rail__track button::before { transition: none; }
+  .chat-turn-rail__track button::before,
+  .chat-turn-rail__preview {
+    transition: none;
+    animation: none;
+  }
 }
 
 /* Forced colours drop the shadow that edges the preview. */

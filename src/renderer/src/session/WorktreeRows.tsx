@@ -218,17 +218,20 @@ export function WorktreeRows({
     const customVisual = customStatusDef ? getWorkspaceStatusVisual(customStatusDef) : undefined;
     const isDropBefore = dropIndicator?.key === worktree.key && dropIndicator.edge === "before";
     const isDropAfter = dropIndicator?.key === worktree.key && dropIndicator.edge === "after";
+    const isDragging = draggingKey === worktree.key;
 
     return (
       <section
         key={worktree.key}
-        className={`sidebar-folder sidebar-worktree${entry.main ? " sidebar-worktree--main" : entry.moshi ? " sidebar-worktree--moshi" : ""}${open ? " sidebar-folder--open" : ""}${current ? " sidebar-folder--current" : ""}${entry.prunable ? " sidebar-worktree--missing" : ""}${worktree.sleeping ? " sidebar-worktree--sleeping" : ""}${depth > 0 ? " sidebar-worktree--child" : ""}${draggingKey === worktree.key ? " sidebar-worktree--dragging" : ""}${isDropBefore ? " sidebar-worktree--drag-before" : ""}${isDropAfter ? " sidebar-worktree--drag-after" : ""}`}
+        className={`sidebar-folder sidebar-worktree${entry.main ? " sidebar-worktree--main" : entry.moshi ? " sidebar-worktree--moshi" : ""}${open ? " sidebar-folder--open" : ""}${current ? " sidebar-folder--current" : ""}${entry.prunable ? " sidebar-worktree--missing" : ""}${worktree.sleeping ? " sidebar-worktree--sleeping" : ""}${depth > 0 ? " sidebar-worktree--child" : ""}${isDragging ? " sidebar-worktree--dragging" : ""}${isDropBefore ? " sidebar-worktree--drag-before" : ""}${isDropAfter ? " sidebar-worktree--drag-after" : ""}`}
         data-folder-key={worktree.key}
         data-worktree-key={worktree.key}
+        data-dragging={isDragging ? "true" : undefined}
         aria-label={entry.main ? `${label} · ${t.main}` : label}
       >
         <div
           className="sidebar-folder__row"
+          data-dragging={isDragging ? "true" : undefined}
           data-sidebar-swipe={!entry.main && onDelete ? "" : undefined}
           data-swipe-open={!entry.main && onDelete && swipe?.openKey === worktree.key ? "true" : undefined}
           onWheel={!entry.main && onDelete ? (event) => swipe?.onWheel(worktree.key, event) : undefined}

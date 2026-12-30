@@ -14,6 +14,7 @@ import type {
 } from "../../../shared/uplink/contracts";
 import { parseOobDevicePairingUri } from "../../../shared/uplink/pairing-uri";
 import { isValidRecoveryKitCode } from "../../../shared/uplink/recovery-kit";
+import { confirmAction } from "../components/ConfirmSheet";
 import { activeLanguage } from "../locale";
 import { CheckSymbol, CloseSymbol } from "../workbench/symbols";
 import { QrCodeSvg } from "./QrCodeSvg";
@@ -232,11 +233,12 @@ export function UplinkDevicesModal({
   };
 
   const handleRevokeDevice = async (clientId: string, deviceName: string): Promise<void> => {
-    const confirmed = window.confirm(
-      en
+    const confirmed = await confirmAction({
+      message: en
         ? `Revoke "${deviceName}"? Its Relay access and Uplink tunnels will be terminated and its managed SSH key removed from online hosts.`
         : `确认撤销设备「${deviceName}」？该设备在中继上的凭据与活跃隧道将被立即切断，在线主机上的托管 SSH 公钥也会同步移除。`,
-    );
+      danger: true,
+    });
     if (!confirmed) return;
     setBusy(`revoke:${clientId}`);
     setError(undefined);

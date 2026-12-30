@@ -91,6 +91,36 @@ describe("ChatArtifactCard", () => {
     expect(screen.getByRole("article")).not.toHaveClass("chat-artifact--embed");
     expect(screen.getByText("Chart")).toBeVisible();
   });
+
+  it("triggers proceed on scoped Cmd/Ctrl+Enter when focused and ignores IME, repeat, nested inputs, and ineligible cards", async () => {
+    const onProceed = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<ChatArtifactCard artifact={plan} language="en" canProceed onProceed={onProceed} />);
+    const card = screen.getByRole("article");
+    act(() => card.focus());
+
+    // Ignores IME composition and key repeat.
+    fireEvent.keyDown(card, { key: "Enter", metaKey: true, isComposing: true });
+    fireEvent.keyDown(card, { key: "Enter", metaKey: true, repeat: true });
+    expect(onProceed).not.toHaveBeenCalled();
+
+    // Ignores shortcut fired from a nested input inside the card.
+    const nestedInput = document.createElement("input");
+    card.appendChild(nestedInput);
+    fireEvent.keyDown(nestedInput, { key: "Enter", ctrlKey: true });
+    expect(onProceed).not.toHaveBeenCalled();
+    nestedInput.remove();
+
+    // Fires proceed on Ctrl+Enter when card is focused and eligible.
+    fireEvent.keyDown(card, { key: "Enter", ctrlKey: true });
+    expect(await screen.findByText("Proceeded")).toBeVisible();
+    expect(onProceed).toHaveBeenCalledExactlyOnceWith(plan);
+
+    // Does not trigger when canProceed is false on a fresh revision.
+    const onProceedDisabled = vi.fn();
+    rerender(<ChatArtifactCard artifact={{ ...plan, revision: "2" }} language="en" canProceed={false} onProceed={onProceedDisabled} />);
+    fireEvent.keyDown(screen.getByRole("article"), { key: "Enter", metaKey: true });
+    expect(onProceedDisabled).not.toHaveBeenCalled();
+  });
 });
 
 describe("ChatTurnDiffPanel", () => {

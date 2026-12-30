@@ -1,6 +1,6 @@
 import { DaemonConnectionError, DaemonRequestError } from "../daemon/daemon-client";
 import { TerminalOpenCancelledError, TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
-import { opaqueBackground, saveWindowMaterial } from "../bootstrap/performance-window";
+import { opaqueBackground, saveWindowMaterial, shouldUseOpaqueWindow } from "../bootstrap/performance-window";
 import { resolveLocalCliHost } from "../bootstrap/connectors-bootstrap";
 import { appearanceChannels } from "../../shared/settings/appearance-channels";
 import {
@@ -502,6 +502,36 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     dependencies.onLanguageChanged?.(value);
     return snapshot;
   });
+  let appearance: { preference: "system" | "light" | "dark"; colorScheme: "light" | "dark"; opaqueWindow?: boolean } | undefined;
+  const appliedMaterials = new WeakMap<BrowserWindow, { background: string; opaqueWindow?: boolean }>();
+  const applyWindowAppearance = () => {
+    if (!appearance) return;
+    const { preference, colorScheme, opaqueWindow } = appearance;
+    if (opaqueWindow === undefined) {
+      // Legacy callers only request a transparent background on each open window.
+      for (const win of BrowserWindow.getAllWindows()) {
+        const background = "#00000000";
+        if (appliedMaterials.get(win)?.background !== background) win.setBackgroundColor(background);
+        appliedMaterials.set(win, { background });
+      }
+      return;
+    }
+    const scheme = preference === "system" && typeof nativeTheme.shouldUseDarkColors === "boolean"
+      ? (nativeTheme.shouldUseDarkColors ? "dark" : "light") : colorScheme;
+    const opaque = shouldUseOpaqueWindow(opaqueWindow, process.platform);
+    const main = dependencies.getMainWindow?.();
+    if (main && !main.isDestroyed()) {
+      const previous = appliedMaterials.get(main);
+      if (process.platform === "darwin" && previous?.opaqueWindow !== opaque) {
+        main.setVibrancy?.(opaque ? null : "sidebar");
+      }
+      const background = opaque ? opaqueBackground(scheme) : "#00000000";
+      if (previous?.background !== background) main.setBackgroundColor(background);
+      appliedMaterials.set(main, { background, opaqueWindow: opaque });
+    }
+    // The OS override is transient. Resolve it again at launch and on nativeTheme updates.
+    return saveWindowMaterial(app.getPath("userData"), opaqueWindow, scheme, preference);
+  };
   handle(ipcChannels.windowAppearanceSet, (_event, value: unknown) => {
     const input = value as { preference?: unknown; colorScheme?: unknown; opaqueWindow?: boolean } | null;
     if (
@@ -518,17 +548,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (input.opaqueWindow !== undefined && typeof input.opaqueWindow !== "boolean") {
       throw new Error("Unsupported opaque window preference");
     }
-    nativeTheme.themeSource = input.preference;
-    if (input.opaqueWindow === undefined) {
-      for (const window of BrowserWindow.getAllWindows()) window.setBackgroundColor("#00000000");
-      return;
-    }
-    const main = dependencies.getMainWindow?.();
-    if (main && !main.isDestroyed()) {
-      if (process.platform === "darwin") main.setVibrancy?.(input.opaqueWindow ? null : "sidebar");
-      main.setBackgroundColor(input.opaqueWindow ? opaqueBackground(input.colorScheme) : "#00000000");
-    }
-    return saveWindowMaterial(app.getPath("userData"), input.opaqueWindow, input.colorScheme, input.preference);
+    if (!appearance) nativeTheme.on?.("updated", applyWindowAppearance);
+    appearance = { preference: input.preference, colorScheme: input.colorScheme, opaqueWindow: input.opaqueWindow };
+    if (nativeTheme.themeSource !== input.preference) nativeTheme.themeSource = input.preference;
+    return applyWindowAppearance();
   });
   handle(appearanceChannels.uiZoomGet, (event) => {
     const factor = event.sender?.getZoomFactor?.() ?? 1;
@@ -537,7 +560,18 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   handle(appearanceChannels.uiZoomSet, (event, value: unknown) => {
     const raw = (value as { zoomPercent?: unknown } | null)?.zoomPercent;
     const percent = typeof raw === "number" && Number.isFinite(raw) ? Math.min(150, Math.max(75, Math.round(raw))) : 100;
-    event.sender?.setZoomFactor?.(percent / 100);
+    const zoomFactor = percent / 100;
+    event.sender?.setZoomFactor?.(zoomFactor);
+    // The renderer restores its saved zoom through this handler on startup too.
+    if (process.platform === "darwin") {
+      const win = dependencies.getMainWindow?.();
+      if (win && !win.isDestroyed() && win.webContents === event.sender) {
+        win.setWindowButtonPosition?.({
+          x: 14,
+          y: Math.max(10, Math.min(24, Math.round((46 * zoomFactor - 12) / 2))),
+        });
+      }
+    }
     return { zoomPercent: percent };
   });
   handle(appearanceChannels.fontsList, () => listInstalledFontSuggestions());
@@ -2138,6 +2172,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
 
   const dispose = () => {
+    if (appearance) nativeTheme.removeListener?.("updated", applyWindowAppearance);
     disposeCloudSessions();
     for (const controller of directoryReads.values()) controller.abort();
     directoryReads.clear();

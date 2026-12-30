@@ -7,10 +7,10 @@
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid var(--mac-separator-strong);
-  color: var(--mac-secondary);
-  background: var(--mac-menu);
-  transition: background 130ms var(--ease-out), color 120ms;
+  border: 1px solid var(--mac-separator);
+  color: var(--mac-tertiary);
+  background: color-mix(in srgb, var(--mac-menu) 72%, transparent);
+  transition: background-color 130ms var(--ease-out), border-color 130ms var(--ease-out), color 120ms ease;
 }
 
 .workspace__workbench[inert] .right-surface-edge-handle {
@@ -19,6 +19,7 @@
 
 .right-surface-edge-handle:hover {
   color: var(--mac-text);
+  border-color: var(--mac-separator-strong);
   background: var(--mac-control-hover);
 }
 
@@ -163,11 +164,11 @@
 }
 
 .right-surface-resizer:hover::after {
-  background: color-mix(in srgb, var(--mac-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--mac-text) 24%, transparent);
 }
 
 .right-surface-resizer--dragging::after {
-  background: var(--mac-accent);
+  background: color-mix(in srgb, var(--mac-text) 45%, transparent);
 }
 
 .right-surface-panel {
@@ -217,7 +218,7 @@
   min-height: 320px;
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 56px);
-  border: 1px solid var(--mac-separator-strong);
+  border: 0;
   border-radius: 12px;
   box-shadow: var(--mac-shadow-sheet);
 }
@@ -260,7 +261,7 @@
 }
 
 .hub-layout--sidebar-hidden .right-surface-panel--dock-left .right-surface-tabbar {
-  padding-left: 84px;
+  padding-left: var(--traffic-light-inset, 84px);
 }
 
 .right-surface-panel--dock-floating .right-surface-tabbar {
@@ -364,12 +365,6 @@
   cursor: default;
 }
 
-.right-surface-dock-menu--context {
-  position: fixed;
-  right: auto;
-  z-index: 160;
-}
-
 .right-surface-dock-wrap {
   position: relative;
   display: inline-flex;
@@ -380,10 +375,10 @@
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  z-index: 56;
+  z-index: var(--z-menu, 125);
   min-width: 164px;
   padding: 5px;
-  border: 1px solid var(--mac-separator-strong);
+  border: 0;
   border-radius: 10px;
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-popover);
@@ -391,6 +386,20 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.right-surface-dock-menu--context {
+  position: fixed;
+  top: auto;
+  right: auto;
+  z-index: 160;
+}
+
+@media (forced-colors: active) {
+  .right-surface-dock-menu,
+  .right-surface-panel--dock-floating {
+    border: 1px solid CanvasText;
+  }
 }
 
 .right-surface-dock-menu__item {

@@ -145,7 +145,7 @@
 .dialog-card input:focus,
 .dialog-card select:focus,
 .dialog-card textarea:focus {
-  border-color: var(--mac-accent);
+  border-color: var(--mac-focus-color);
   box-shadow: var(--mac-focus-ring);
 }
 

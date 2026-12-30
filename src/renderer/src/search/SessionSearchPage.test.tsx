@@ -337,11 +337,35 @@ describe("对话搜索", () => {
     expect(await screen.findByRole("button", { name: /新的命中/u })).toBeEnabled();
   });
 
-  it("moves through the results with the arrow keys and opens one with Enter; Escape clears the query", async () => {
-    const { props } = setup({ results: { local: { source: "local", outcome: "searched", hits: [hit("local", A, "第一段"), hit("local", C, "第二段")] } } });
-    await waitFor(() => expect(rows()).toHaveLength(2));
+  it("moves through the results with arrows, Home/End, updates aria-activedescendant and scrolls highlighted rows into view", async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const { props } = setup({
+      results: {
+        local: {
+          source: "local",
+          outcome: "searched",
+          hits: [hit("local", A, "第一段"), hit("local", B, "第二段"), hit("local", C, "第三段")],
+        },
+      },
+    });
+    await waitFor(() => expect(rows()).toHaveLength(3));
     const field = screen.getByRole("searchbox", { name: "搜索对话" });
+    const rowButtons = [...document.querySelectorAll<HTMLButtonElement>(".session-search-row")];
+    expect(field).toHaveAttribute("aria-activedescendant", rowButtons[0]!.id);
+
+    scrollIntoView.mockClear();
+    fireEvent.keyDown(field, { key: "End" });
+    expect(field).toHaveAttribute("aria-activedescendant", rowButtons[2]!.id);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+
+    scrollIntoView.mockClear();
+    fireEvent.keyDown(field, { key: "Home" });
+    expect(field).toHaveAttribute("aria-activedescendant", rowButtons[0]!.id);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+
     fireEvent.keyDown(field, { key: "ArrowDown" });
+    expect(field).toHaveAttribute("aria-activedescendant", rowButtons[1]!.id);
     fireEvent.keyDown(field, { key: "Enter" });
     expect(await screen.findByRole("region", { name: "第二段" })).toBeInTheDocument();
     fireEvent.change(field, { target: { value: "x" } });

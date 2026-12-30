@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import ReactMarkdown from "react-markdown";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MCP_APP_MIME_TYPE } from "../../../shared/mcp-apps";
+import { MCP_APP_MIME_TYPE, type McpAppDescriptor } from "../../../shared/mcp-apps";
 import { ChatMarkdownContent } from "../chat/ChatMarkdownContent";
 import { RichText } from "./ExecutionViews";
 
@@ -20,16 +20,19 @@ afterEach(() => {
 });
 
 describe("streaming RichText", () => {
-  it.each(["```", "~~~~"])("appends literal code inside an open %s fence without reparsing it", (marker) => {
+  it.each(["```", "~~~~"])("keeps the toolbar and parses an open %s fence just once across appends", (marker) => {
     const prefix = "## Example\n\n";
     let text = prefix + marker + "ts\nconst first = 1;\n";
     const { container, rerender } = render(<RichText text={text} streaming />);
     const code = container.querySelector("pre code")!;
+    const toolbar = container.querySelector(".bot-code[data-lang='ts'] .bot-code__bar")!;
+    expect(toolbar.querySelector(".bot-code__lang")?.textContent).toBe("ts");
     for (let i = 0; i < 64; i++) {
       text += "<img src=x> &" + "x".repeat(1000) + "\n";
       rerender(<RichText text={text} streaming />);
     }
     expect(parsed()).toHaveLength(1);
+    expect(container.querySelector(".bot-code__bar")).toBe(toolbar);
     expect(container.querySelector("pre code")).toBe(code);
     expect(code.className).toBe("language-ts");
     expect(code.textContent).toBe(text.slice(prefix.length + marker.length + 3));
@@ -44,6 +47,7 @@ describe("streaming RichText", () => {
     rerender(<RichText text={text} />);
     expect(parsed().at(-1)).toBe(text);
     expect(container.innerHTML).toBe(rendered);
+    expect(container.querySelector(".bot-code__bar")).toBe(toolbar);
   });
 
   it("throttles a growing paragraph without starving the latest token, and flushes on completion", () => {
@@ -159,6 +163,53 @@ describe("streaming RichText", () => {
       rerender(<><RichText text={text} streaming /><RichText text={text} /></>);
       expect(container.children[0].innerHTML).toBe(container.children[1].innerHTML);
     }
+  });
+
+  it.each([
+    ["elo-visual title=First", "<p>one</p>", ".chat-markdown-content iframe"],
+    ["mcp-app", JSON.stringify({ _meta: { ui: { resourceUri: "ui://weather/report" } } }), ".mcp-app-card"],
+  ])("preserves the preceding prose selection when the first %s fence closes", (info, body, card) => {
+    const view = (suffix: string) => <ChatMarkdownContent content={"Keep **selected** text.\n\n" + suffix}
+      renderMarkdown={(md, key) => <RichText key={key} text={md} streaming />} />;
+    const { container, rerender } = render(view(""));
+    const paragraph = container.querySelector("p")!;
+    const text = paragraph.querySelector("strong")!.firstChild!;
+    const selection = window.getSelection()!;
+    selection.setBaseAndExtent(text, 0, text, 8);
+    const open = "```" + info + "\n" + body + "\n";
+    rerender(view(open));
+    expect(container.querySelector(card)).toBeNull();
+    expect(container.querySelector("p")).toBe(paragraph);
+    rerender(view(open + "```"));
+    expect(container.querySelector(card)).toBeTruthy();
+    expect(container.querySelector("p")).toBe(paragraph);
+    expect(selection.anchorNode).toBe(text);
+    expect(selection.toString()).toBe("selected");
+  });
+
+  it("fetches an MCP resource once across pending and settled trailing updates and refreshes on reload", async () => {
+    const onFetchHtml = vi.fn(async (_descriptor: McpAppDescriptor) => "<p>Sunny</p>");
+    const view = (suffix: string, title = "Weather", serverName = "weather") => {
+      const app = JSON.stringify({ serverName, toolName: "report", _meta: { ui: { title, resourceUri: "ui://weather/report" } } });
+      return <ChatMarkdownContent content={["Intro", "```mcp-app", app, "```", suffix].join("\n")}
+        mcpAppHandlers={{ onFetchHtml: (descriptor) => onFetchHtml(descriptor) }}
+        renderMarkdown={(md, key) => <RichText key={key} text={md} streaming />} />;
+    };
+    const { container, rerender, findByTitle, getByRole } = render(view(""));
+    rerender(view("After"));
+    rerender(view("After the"));
+    const frame = await findByTitle("Weather");
+    rerender(view("After the card"));
+    rerender(view("After the card.", "Forecast"));
+    expect(onFetchHtml).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("iframe")).toBe(frame);
+    expect(frame.title).toBe("Forecast");
+    await act(async () => { fireEvent.click(getByRole("button", { name: "Reload" })); });
+    expect(onFetchHtml).toHaveBeenCalledTimes(2);
+    expect(onFetchHtml).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Forecast" }));
+    await act(async () => { rerender(view("New server", "Forecast", "other")); });
+    expect(onFetchHtml).toHaveBeenCalledTimes(3);
+    expect(onFetchHtml).toHaveBeenLastCalledWith(expect.objectContaining({ serverName: "other" }));
   });
 
   it("keeps both visual cards and the MCP app mounted while the trailing Markdown streams", () => {

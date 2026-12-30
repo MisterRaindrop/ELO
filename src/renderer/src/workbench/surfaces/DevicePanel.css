@@ -76,7 +76,7 @@
 
 .device-panel__btn:disabled {
   opacity: 0.48;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .device-panel__btn:focus-visible,
@@ -84,7 +84,7 @@
 .device-panel__switch:focus-visible,
 .device-panel__input:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring, 0 0 0 3px rgba(48, 209, 88, 0.32));
+  box-shadow: var(--mac-focus-ring);
 }
 
 .device-panel__btn--primary {
@@ -104,8 +104,8 @@
 }
 
 .device-panel__btn--danger {
-  border-color: color-mix(in srgb, var(--mac-red, #ff453a) 45%, transparent);
-  color: var(--mac-red, #ff6961);
+  border-color: color-mix(in srgb, var(--mac-danger, #ff6961) 45%, transparent);
+  color: var(--mac-danger, #ff6961);
 }
 
 /* Wireless ADB Popover */
@@ -161,7 +161,7 @@
 
 .device-panel__popover-error {
   margin: 0;
-  color: var(--mac-red, #ff6961);
+  color: var(--mac-danger, #ff6961);
   font-size: 11px;
 }
 
@@ -289,7 +289,7 @@
 
 .device-panel__state-pill--unauthorized {
   background: rgba(255, 69, 58, 0.16);
-  color: var(--mac-red, #ff6961);
+  color: var(--mac-danger, #ff6961);
 }
 
 /* Agent Control Safety Bar */
@@ -382,8 +382,8 @@
 }
 
 .device-panel__notice--error {
-  background: color-mix(in srgb, var(--mac-red, #ff453a) 12%, var(--mac-window, #1b1b1d));
-  color: var(--mac-red, #ff6961);
+  background: color-mix(in srgb, var(--mac-danger, #ff6961) 12%, var(--mac-window, #1b1b1d));
+  color: var(--mac-danger, #ff6961);
 }
 
 /* Main workspace: mirror + optional UI tree drawer */

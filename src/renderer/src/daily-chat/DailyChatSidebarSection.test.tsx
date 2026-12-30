@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DailyChatSummary } from "../../../shared/daily-chat";
 import { DailyChatSidebarSection, type DailyChatSidebarSectionProps } from "./DailyChatSidebarSection";
@@ -106,7 +106,7 @@ describe("DailyChatSidebarSection", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("pins quickly, renames in place, promotes and confirms deletion through the menu", () => {
+  it("pins quickly, renames in place, promotes and confirms deletion through the menu", async () => {
     const sidebar = props({ chats: [chat("One", 1)] });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<DailyChatSidebarSection {...sidebar} />);
@@ -126,7 +126,20 @@ describe("DailyChatSidebarSection", () => {
     showMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
     expect(confirm).toHaveBeenCalledOnce();
-    expect(sidebar.onDelete).toHaveBeenCalledWith("One");
+    await waitFor(() => expect(sidebar.onDelete).toHaveBeenCalledWith("One"));
+  });
+
+  it("hides row actions while renaming so inline editing is never overlapped", () => {
+    render(<DailyChatSidebarSection {...props({ chats: [chat("One", 1)] })} />);
+    const row = screen.getByRole("listitem");
+    expect(row.querySelector(".daily-chat-sidebar__actions")).toBeInTheDocument();
+
+    const editor = openRename();
+    expect(row).toContainElement(editor);
+    expect(row.querySelector(".daily-chat-sidebar__actions")).toBeNull();
+
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(row.querySelector(".daily-chat-sidebar__actions")).toBeInTheDocument();
   });
 
   it("confirms the current title on Enter without requiring an edit", () => {

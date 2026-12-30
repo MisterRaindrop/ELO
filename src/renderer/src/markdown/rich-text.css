@@ -4,6 +4,7 @@
   overflow-wrap: break-word;
 }
 .bot-markdown :is(p, ul, ol, blockquote, pre) { margin: 0 0 0.6em; }
+.bot-markdown :is(p, li) { text-wrap: pretty; }
 .bot-markdown :is(h1, h2) { margin: 1.1em 0 0.4em; font-size: 1.14em; font-weight: 600; line-height: 1.35; letter-spacing: -0.015em; text-wrap: balance; }
 .bot-markdown h1 { font-size: 1.22em; }
 .bot-markdown :is(h3, h4, h5, h6) { margin: 1em 0 0.35em; font-size: 1em; font-weight: 600; line-height: 1.4; letter-spacing: -0.008em; }
@@ -19,7 +20,7 @@
 .bot-markdown a:hover { text-decoration: underline; }
 .bot-markdown hr { margin: 1em 0; border: 0; border-top: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); }
 /* Tables: horizontal hairlines only, a quiet header, the first column kept on one line. */
-.bot-markdown table { display: block; max-width: 100%; margin: 0.25em 0 1em; overflow-x: auto; border-collapse: collapse; font-size: 0.93em; line-height: 1.5; }
+.bot-markdown table { display: block; max-width: 100%; margin: 0.25em 0 1em; overflow-x: auto; border-collapse: collapse; font-size: 0.93em; font-variant-numeric: tabular-nums; line-height: 1.5; }
 .bot-markdown :is(th, td) { padding: 0.45em 1.1em 0.45em 0; border-bottom: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); text-align: left; vertical-align: top; }
 .bot-markdown th { padding-top: 0; color: var(--bot-secondary); font-size: 0.92em; font-weight: 500; white-space: nowrap; }
 .bot-markdown td:first-child { font-weight: 500; white-space: nowrap; }
@@ -35,6 +36,120 @@
   overflow-wrap: anywhere;
 }
 .bot-markdown pre code { padding: 0; background: none; font: inherit; }
+
+/* Decorated fenced code blocks: language label, hover/focus copy bar, horizontal scrolling. */
+.bot-markdown .bot-code {
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: 0 0 0.6em;
+  border: 1px solid var(--bot-separator, rgba(127, 127, 127, 0.22));
+  border-radius: 10px;
+  background: var(--bot-fill, rgba(127, 127, 127, 0.1));
+  overflow: hidden;
+}
+
+.bot-markdown .bot-code__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 0.5px solid color-mix(in srgb, var(--bot-separator, rgba(127, 127, 127, 0.25)) 60%, transparent);
+  color: var(--bot-secondary);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.bot-markdown .bot-code:not([data-lang]) > .bot-code__bar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  min-height: 0;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.bot-markdown .bot-code__lang {
+  overflow: hidden;
+  color: var(--bot-tertiary);
+  font-family: var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.bot-markdown .bot-code__copy {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  margin-inline-start: auto;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--bot-tertiary);
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 140ms ease, color 120ms ease, background-color 120ms ease, transform 90ms ease;
+}
+
+.bot-markdown .bot-code:is(:hover, :focus-within) .bot-code__copy,
+.bot-markdown .bot-code__copy:is(:focus-visible, [aria-label="Copied"], [aria-label="已复制"]) {
+  opacity: 1;
+}
+
+.bot-markdown .bot-code__copy:hover {
+  color: inherit;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.bot-markdown .bot-code__copy:active {
+  transform: scale(0.94);
+}
+
+.bot-markdown .bot-code__copy:focus-visible {
+  outline: 1.5px solid var(--mac-focus-color, currentColor);
+  outline-offset: 1px;
+}
+
+.bot-markdown .bot-code__copy:is([aria-label="Copied"], [aria-label="已复制"]) {
+  color: var(--mac-accent-text, var(--mac-accent, #30d158));
+}
+
+.bot-markdown .bot-code__copy svg {
+  width: 14px;
+  height: 14px;
+}
+
+.bot-markdown .bot-code pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  white-space: pre;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  max-inline-size: 100%;
+}
+
+.bot-markdown .bot-code:not([data-lang]) pre {
+  padding-inline-end: 2.6em;
+}
+
+@media (hover: none) {
+  .bot-markdown .bot-code__copy { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-markdown .bot-code__copy { transition: none; }
+}
 
 /* Reset the outer edges after block spacing, including nested quotes and lists. */
 .bot-markdown > :first-child,
