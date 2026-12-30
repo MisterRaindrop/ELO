@@ -131,6 +131,8 @@ export interface SidebarViewSettings {
   groupBy?: "project" | "status" | "none";
   sortBy?: "manual" | "recent" | "name";
   directoryPathDepth?: "auto" | 1 | 2 | 3;
+  /** Whether to show the host badge (e.g. `☁ host`) on project headers (default false). */
+  showHost?: boolean;
   hideWorktrees?: boolean;
   hideMainCheckout?: boolean;
   hideHiddenWorktreesSection?: boolean;
@@ -357,12 +359,20 @@ export interface WorktreeOverview {
 /** How a repository starts new sessions by default: follow the global toggle, always a new worktree, or directly in the checkout. */
 export type WorktreeLaunchMode = "inherit" | "worktree" | "direct";
 
+/** Default gitignored dependency directories auto-shared from the main checkout when not explicitly configured. */
+export const DEFAULT_WORKTREE_SHARED_DIRECTORIES = ["node_modules"] as const;
+
 /** A repository's worktree settings, by host and main checkout path. */
 export interface WorktreeRepoSettings {
   hostId: string;
   repo: string;
   /** Gitignored directories of the main checkout linked into each new worktree (repository-relative). */
   sharedDirectories: string[];
+  /**
+   * When true, skip automatic sharing of default dependency directories (such as `node_modules`)
+   * when `sharedDirectories` is empty.
+   */
+  disableAutoSharedDefaults?: true;
   /** Runs in each new worktree's terminal before its Agent starts. */
   setupScript?: string;
   /** Per-repository launch mode override; absent or "inherit" follows the global setting. */
@@ -475,5 +485,11 @@ export function sanitizeWorktreeRepoSettings(value: unknown): Omit<WorktreeRepoS
   if (script.includes("\u0000")) throw new Error("设置脚本不能含 NUL 字符");
   if (new TextEncoder().encode(script).length > MAX_SETUP_SCRIPT) throw new Error("设置脚本太长（上限 64 KB）");
   const launchMode: WorktreeLaunchMode | undefined = record.launchMode === "worktree" || record.launchMode === "direct" ? record.launchMode : undefined;
-  return { sharedDirectories, ...(script.trim() ? { setupScript: script } : {}), ...(launchMode ? { launchMode } : {}) };
+  const disableAutoSharedDefaults: true | undefined = record.disableAutoSharedDefaults === true ? true : undefined;
+  return {
+    sharedDirectories,
+    ...(disableAutoSharedDefaults ? { disableAutoSharedDefaults } : {}),
+    ...(script.trim() ? { setupScript: script } : {}),
+    ...(launchMode ? { launchMode } : {}),
+  };
 }

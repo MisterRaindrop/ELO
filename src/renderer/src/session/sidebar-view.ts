@@ -23,7 +23,13 @@ export function latestSidebarActivity(item: ActivityItem): number {
   const timestamp = (value?: string): number => value ? Date.parse(value) || 0 : 0;
   let latest = item.entry?.activityAt ?? 0;
   for (const session of item.sessions) {
-    latest = Math.max(latest, timestamp(session.lastActivityAt), timestamp(session.createdAt), session.worktree?.createdAt ?? 0);
+    latest = Math.max(
+      latest,
+      timestamp(session.lastActivityAt),
+      timestamp(session.createdAt),
+      session.worktree?.createdAt ?? 0,
+      session.programStatus?.stateSince ?? 0,
+    );
   }
   for (const chat of item.chats) latest = Math.max(latest, timestamp(chat.updatedAt), timestamp(chat.createdAt));
   return latest;
@@ -72,7 +78,7 @@ export function hasActiveSidebarViewSettings(settings: SidebarViewSettings = {})
     || (settings.groupBy && settings.groupBy !== "project")
     || (settings.sortBy && settings.sortBy !== "recent")
     || (settings.directoryPathDepth && settings.directoryPathDepth !== 1)
-    || settings.hideWorktrees || settings.hideSleeping || settings.hideMainCheckout || settings.hideDetachedHead
+    || settings.showHost || settings.hideWorktrees || settings.hideSleeping || settings.hideMainCheckout || settings.hideDetachedHead
     || settings.hideHiddenWorktreesSection || settings.hideInactiveDays || settings.hideEmptyWorktreesDays,
   );
 }
@@ -222,7 +228,8 @@ export function groupSidebarView(
   }));
   const activity = (entry: SidebarViewEntry): ActivityItem => entry.worktree ?? entry.directory;
   const paths = folders.flatMap((folder) => folder.directories.map((directory) => directory.path));
-  const sorted = sortSidebarItems(entries.map((entry) => ({ ...entry, ...activity(entry) })), settings, (entry) =>
+  const effectiveSettings = settings.sortBy ? settings : { ...settings, sortBy: "recent" as const };
+  const sorted = sortSidebarItems(entries.map((entry) => ({ ...entry, ...activity(entry) })), effectiveSettings, (entry) =>
     entry.worktree ? worktreeLabel(entry.worktree.entry, entry.worktree.details) : directoryName(entry.directory, entry.machine, settings, paths), unread);
   if (settings.groupBy === "none") return [{ key: "none", entries: sorted }];
   const statuses = withDefaultWorkspaceStatuses(projects.workspaceStatuses?.length ? projects.workspaceStatuses : defaultStatuses);

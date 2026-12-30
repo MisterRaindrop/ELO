@@ -14,8 +14,8 @@ const repo = (trees: SidebarWorktreeView[]): SidebarDirectoryView => directory("
 
 describe("sidebar view", () => {
   it("recognizes only non-default settings", () => {
-    expect(hasActiveSidebarViewSettings({ groupBy: "project", sortBy: "recent", directoryPathDepth: 1, hideWorktrees: false, hideMainCheckout: false, hostIds: [] })).toBe(false);
-    for (const settings of [{ sortBy: "manual" as const }, { sortBy: "name" as const }, { hideWorktrees: true }, { hideMainCheckout: true }, { hideInactiveDays: 7 as const }, { hideEmptyWorktreesDays: 3 as const }, { directoryPathDepth: "auto" as const }, { repoKeys: ["h\0/repo"] }, { groupBy: "none" as const }]) expect(hasActiveSidebarViewSettings(settings)).toBe(true);
+    expect(hasActiveSidebarViewSettings({ groupBy: "project", sortBy: "recent", directoryPathDepth: 1, showHost: false, hideWorktrees: false, hideMainCheckout: false, hostIds: [] })).toBe(false);
+    for (const settings of [{ sortBy: "manual" as const }, { sortBy: "name" as const }, { showHost: true }, { hideWorktrees: true }, { hideMainCheckout: true }, { hideInactiveDays: 7 as const }, { hideEmptyWorktreesDays: 3 as const }, { directoryPathDepth: "auto" as const }, { repoKeys: ["h\0/repo"] }, { groupBy: "none" as const }]) expect(hasActiveSidebarViewSettings(settings)).toBe(true);
   });
 
   it("filters hosts and repositories without mutating source or losing filed items in scope", () => {
@@ -62,6 +62,22 @@ describe("sidebar view", () => {
     const item = tree("chat", { sessions: [], chats: [...chats] });
     expect(latestSidebarActivity(item)).toBe(now - 5 * 86_400_000);
     expect(isSidebarInactive(item, 3, now, new Set())).toBe(false);
+    const withStateSince = tree("prog", {
+      sessions: [session("p", {
+        lastActivityAt: new Date(now - 10 * 86_400_000).toISOString(),
+        programStatus: { app: "codex", state: "working", seq: 1, active: true, observedAt: now, stateSince: now - 60_000 },
+      })],
+    });
+    expect(latestSidebarActivity(withStateSince)).toBe(now - 60_000);
+  });
+
+  it("defaults omitted sortBy to recent when grouping by status or none", () => {
+    const older = directory("/older", { sessions: [session("old", { lastActivityAt: new Date(now - 3_600_000).toISOString() })] });
+    const newer = directory("/newer", { sessions: [session("new", { lastActivityAt: new Date(now - 60_000).toISOString() })] });
+    const grouped = groupSidebarView([folder([older, newer])], { groupBy: "status" }, { directories: [], expanded: [] }, new Set());
+    expect(grouped[0].entries.map((entry) => entry.directory.path)).toEqual(["/newer", "/older"]);
+    const flat = groupSidebarView([folder([older, newer])], { groupBy: "none" }, { directories: [], expanded: [] }, new Set());
+    expect(flat[0].entries.map((entry) => entry.directory.path)).toEqual(["/newer", "/older"]);
   });
 
   it("retains and prioritizes active children under idle parents", () => {

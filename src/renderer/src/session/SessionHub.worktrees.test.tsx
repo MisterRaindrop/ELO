@@ -888,6 +888,51 @@ describe("SessionHub worktrees", () => {
     expect(savedSettings()).toEqual([worktree, direct, baseSettings]);
   });
 
+  it("toggles automatic default shared directories in WorktreeSettingsDialog and preserves opt-out on quick launch-mode switches", async () => {
+    let savedDisableAuto = false;
+    invoke.mockImplementation(async (channel: string, payload?: any) => {
+      if (channel === worktreeChannels.overview) return overview;
+      if (channel === worktreeChannels.settingsGet) {
+        return {
+          hostId: "host-1", repo: REPO, sharedDirectories: [], machine: "m-a",
+          ...(savedDisableAuto ? { disableAutoSharedDefaults: true as const } : {}),
+        };
+      }
+      if (channel === worktreeChannels.settingsSave) {
+        savedDisableAuto = payload?.disableAutoSharedDefaults === true;
+        return {
+          ok: true,
+          settings: {
+            hostId: "host-1", repo: REPO, sharedDirectories: payload.sharedDirectories, machine: "m-a",
+            ...(savedDisableAuto ? { disableAutoSharedDefaults: true as const } : {}),
+            ...(payload?.launchMode ? { launchMode: payload.launchMode } : {}),
+          },
+        };
+      }
+      return undefined;
+    });
+
+    render(hub({ worktreeDrivenMode: false }));
+    fireEvent.click(menuItem(openDirectoryMenu(), "worktree 设置…"));
+    const dialog = await screen.findByRole("dialog", { name: "「app」的 worktree 设置" });
+    const checkbox = await within(dialog).findByRole("checkbox", { name: /自动共享主 checkout 已有的 node_modules/u });
+    expect(checkbox).toBeChecked();
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "保存" })); });
+    expect(savedSettings()).toEqual([
+      { hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: [], disableAutoSharedDefaults: true, setupScript: "" },
+    ]);
+
+    const menu = openDirectoryMenu();
+    await act(async () => {
+      fireEvent.click(within(menu).getByRole("menuitemradio", { name: "通过 Worktree 启动" }));
+    });
+    expect(savedSettings().at(-1)).toEqual({
+      hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: [], disableAutoSharedDefaults: true, setupScript: "", launchMode: "worktree",
+    });
+  });
+
   it("clamps a tall repository context menu inside the viewport when opened near the bottom", async () => {
     const previousHeight = window.innerHeight;
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 420 });
@@ -1055,7 +1100,7 @@ describe("SessionHub worktrees", () => {
     for (const groupBy of ["none", "status"] as const) {
       stored.sidebarViewSettings = { groupBy };
       rerender(hub(props));
-      expect(rowTitles(screen.getByRole("region", { name: "核心业务" }))).toEqual(["s-main", "s-wt"]);
+      expect(rowTitles(screen.getByRole("region", { name: "核心业务" }))).toEqual(["s-wt", "s-main"]);
       expect(document.querySelector(".flat-project-group__header")).toBeNull();
     }
     stored.sidebarViewSettings = { groupBy: "project" };
@@ -1354,7 +1399,7 @@ describe("sidebar view settings", () => {
     expect(row("s-wt")).toHaveTextContent(`⎇ ${BRANCH}`);
     stored.sidebarViewSettings = { groupBy: "none" };
     rerender(hub());
-    expect(rowTitles()).toEqual(["s-main", "s-wt"]);
+    expect(rowTitles()).toEqual(["s-wt", "s-main"]);
     expect(document.querySelector(".sidebar-status-group__header, .flat-project-group__header")).toBeNull();
   });
 

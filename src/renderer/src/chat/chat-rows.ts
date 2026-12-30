@@ -41,6 +41,7 @@ export interface ProcessRow {
   toolCount: number;
   running: boolean;
   failedCount: number;
+  lastToolFailed?: boolean;
 }
 
 export interface ArtifactChatRow {
@@ -297,6 +298,7 @@ export function projectTurnProcess(id: string, items: ProcessItem[], options: Pr
   let current: ToolChatRow | undefined;
   let toolCount = 0;
   let failedCount = 0;
+  let lastToolFailed = false;
   let startedAt: number | undefined;
   let endedAt: number | undefined;
   for (const item of items) {
@@ -310,7 +312,8 @@ export function projectTurnProcess(id: string, items: ProcessItem[], options: Pr
     const status = item.event.toolStatus ?? item.result?.toolStatus;
     item.running = active && (status ? status === "running" : !item.result);
     if (item.running) current = item;
-    if (isToolRowFailed(item)) failedCount++;
+    lastToolFailed = isToolRowFailed(item);
+    if (lastToolFailed) failedCount++;
   }
   const target = current ?? lastTool;
   const thinkingCount = items.length - toolCount;
@@ -320,6 +323,7 @@ export function projectTurnProcess(id: string, items: ProcessItem[], options: Pr
   const finish = last && Date.parse(last.endedAt);
   return {
     kind: "process", id, items, toolCount, thinkingCount, failedCount, running, waiting,
+    ...(lastToolFailed ? { lastToolFailed: true } : {}),
     placeholder: !items.length, phase,
     activeDetail: target && clip(toolSummary(target.event.name, target.event.text, "en").target, 48),
     startedAt: turn?.startedAt ?? startedAt,

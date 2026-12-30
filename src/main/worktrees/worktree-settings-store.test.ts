@@ -67,6 +67,19 @@ describe("WorktreeSettingsStore", () => {
     expect(JSON.parse(await readFile(join(directory, "worktree-settings.json"), "utf8"))).toEqual({ version: 1, repos: [] });
   });
 
+  it("persists disableAutoSharedDefaults on its own and forgets it once re-enabled", async () => {
+    const store = new WorktreeSettingsStore({ dataDirectory: directory });
+    const token = machineToken(machine("h1"));
+    expect(await store.save(machine("h1"), "/srv/no-auto", { sharedDirectories: [], disableAutoSharedDefaults: true }))
+      .toEqual({ hostId: "h1", repo: "/srv/no-auto", sharedDirectories: [], disableAutoSharedDefaults: true, machine: token });
+    const reread = new WorktreeSettingsStore({ dataDirectory: directory });
+    expect(await reread.get(machine("h1"), "/srv/no-auto"))
+      .toEqual({ hostId: "h1", repo: "/srv/no-auto", sharedDirectories: [], disableAutoSharedDefaults: true, machine: token });
+
+    await reread.save(machine("h1"), "/srv/no-auto", { sharedDirectories: [] });
+    expect(JSON.parse(await readFile(join(directory, "worktree-settings.json"), "utf8"))).toEqual({ version: 1, repos: [] });
+  });
+
   it("refuses a script past the limit, and sets a damaged file aside", async () => {
     const store = new WorktreeSettingsStore({ dataDirectory: directory });
     await expect(store.save(machine("h"), "/r", { setupScript: "x".repeat(70_000) })).rejects.toThrow("太长");

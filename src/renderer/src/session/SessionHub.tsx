@@ -1205,6 +1205,7 @@ export function SessionHub({
         repo,
         ...(base.machine ? { machine: base.machine } : {}),
         sharedDirectories: base.sharedDirectories ?? [],
+        ...(base.disableAutoSharedDefaults ? { disableAutoSharedDefaults: true as const } : {}),
         setupScript: base.setupScript ?? "",
         ...(launchMode !== "inherit" ? { launchMode } : {}),
       }).then((result) => {
@@ -1217,6 +1218,7 @@ export function SessionHub({
           hostId,
           repo,
           sharedDirectories: base.sharedDirectories ?? [],
+          ...(base.disableAutoSharedDefaults ? { disableAutoSharedDefaults: true as const } : {}),
           ...(base.setupScript ? { setupScript: base.setupScript } : {}),
           ...(base.machine ? { machine: base.machine } : {}),
           ...(launchMode !== "inherit" ? { launchMode } : {}),
@@ -2397,6 +2399,7 @@ export function SessionHub({
                   machines={visibleFolders}
                   onMoveHost={moveHost}
                   onFolderMenu={(id, x, y) => openMenu({ kind: "folder", id, x, y })}
+                  showHost={viewSettings.showHost}
                   hideWorktrees={viewSettings.hideWorktrees}
                   hideMainCheckout={viewSettings.hideMainCheckout}
                   sessionState={(session) => runtimeLabel(session, language, connectedSessionIds.has(session.id))}

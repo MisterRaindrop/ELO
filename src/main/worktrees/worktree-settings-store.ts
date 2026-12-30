@@ -79,7 +79,10 @@ export class WorktreeSettingsStore {
   private async write(host: Machine, repo: string, value: unknown): Promise<WorktreeRepoSettings> {
     const clean: WorktreeRepoSettings = { hostId: host.id, repo, ...sanitizeWorktreeRepoSettings(value) };
     const others = (await this.load()).filter((entry) => !(entry.hostId === host.id && entry.repo === repo));
-    const keep = clean.sharedDirectories.length > 0 || clean.setupScript !== undefined || clean.launchMode !== undefined;
+    const keep = clean.sharedDirectories.length > 0
+      || clean.disableAutoSharedDefaults === true
+      || clean.setupScript !== undefined
+      || clean.launchMode !== undefined;
     await this.persist((keep ? [...others, { ...clean, machine: machineIdentity(host) }] : others).slice(-MAX_REPOS));
     return { ...structuredClone(clean), machine: machineToken(host) };
   }

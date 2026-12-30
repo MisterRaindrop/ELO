@@ -200,6 +200,8 @@ describe("FlatProjectList", () => {
     const input = props();
     const { container, rerender } = render(<FlatProjectList {...input} selectedSessionId="run" />);
     expect(screen.getAllByText("cloudberry")).toHaveLength(3);
+    expect(container.querySelectorAll(".flat-project-group__host")).toHaveLength(0);
+    rerender(<FlatProjectList {...input} selectedSessionId="run" showHost />);
     expect([...container.querySelectorAll(".flat-project-group__host")].map((node) => node.textContent))
       .toEqual(["☁ test-245", "☁ test-169", "· local"]);
     const build = row("Build");
@@ -230,28 +232,30 @@ describe("FlatProjectList", () => {
     const icon = (open: boolean) => renderToStaticMarkup(<FolderIcon size={16} open={open} />);
     expect(icon(true)).not.toBe(icon(false));
     expect(toggle.firstElementChild).toContainHTML(icon(true));
-    expect(toggle.textContent).toBe("cloudberry· local");
+    expect(toggle.textContent).toBe("cloudberry");
     fireEvent.click(toggle);
     expect(toggle.firstElementChild).toContainHTML(icon(false));
-    expect(toggle.textContent).toBe("cloudberry· local");
+    expect(toggle.textContent).toBe("cloudberry");
   });
 
-  it("labels a local project with its host only in a list it shares with other hosts", () => {
+  it("hides host badges by default and labels a local project with its host only in a mixed list when showHost is enabled", () => {
     const { groups: all, machines } = workspace();
     const active = all.filter((group) => group.active);
     const local = active.filter((group) => group.isLocal);
     const hosts = () => [...document.querySelectorAll(".flat-project-group__host")].map((node) => node.textContent);
     const filed = (list: FlatProjectGroup[]) => [{ key: "folder", name: "Filed", groups: list, items: [] }];
     const { rerender } = render(<FlatProjectList {...props()} machines={machines} />);
+    expect(hosts()).toEqual([]);
+    rerender(<FlatProjectList {...props()} machines={machines} showHost />);
     expect(hosts()).toEqual(["☁ test-245", "☁ test-169"]);
     const toggle = screen.getByRole("button", { name: "cloudberry · local" });
     expect(toggle.textContent).toBe("cloudberry");
     expect(within(toggle.parentElement!).getByRole("button", { name: "New session here · cloudberry · local" })).toBeInTheDocument();
-    rerender(<FlatProjectList {...props()} groups={local} />);
+    rerender(<FlatProjectList {...props()} groups={local} showHost />);
     expect(hosts()).toEqual([]);
-    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(local)} />);
+    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(local)} showHost />);
     expect(hosts()).toEqual([]);
-    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(active)} />);
+    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(active)} showHost />);
     expect(hosts()).toEqual(["☁ test-245", "☁ test-169", "· local"]);
   });
 
@@ -331,7 +335,7 @@ describe("FlatProjectList", () => {
   it("passes the original records, correct new-session paths and exact menu targets and coordinates", () => {
     const input = props();
     render(<FlatProjectList {...input} />);
-    const header = screen.getByText("☁ test-245").closest<HTMLElement>(".flat-project-group__header")!;
+    const header = screen.getByRole("button", { name: "cloudberry ☁ test-245" }).closest<HTMLElement>(".flat-project-group__header")!;
     fireEvent.mouseEnter(header);
     const add = within(header).getByRole("button", { name: /New session here/ });
     expect(add).toHaveClass("flat-project-group__add");

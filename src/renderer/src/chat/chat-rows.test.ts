@@ -48,7 +48,10 @@ describe("chat rows", () => {
     expect(chatRows([tool, { ...result, turnId: "other" }].map((e) => ({ turnId: "first", ...e })))).toHaveLength(2);
     expect(chatRows([user, { ...tool, toolStatus: "running" }, result], working)[1]).toMatchObject({ items: [{ running: true }] });
     expect(chatRows([user, { ...tool, toolStatus: "completed" }], working)[1]).toMatchObject({ items: [{ running: false }], phase: "processing" });
-    expect(chatRows([user, { ...tool, toolStatus: "failed" }])[1]).toMatchObject({ failedCount: 1 });
+    expect(chatRows([user, { ...tool, toolStatus: "failed" }])[1]).toMatchObject({ failedCount: 1, lastToolFailed: true });
+    const recovered = chatRows([user, { ...tool, toolStatus: "failed" }, { ...tool, id: "t2", callID: "y", toolStatus: "completed" }])[1];
+    expect(recovered).toMatchObject({ failedCount: 1 });
+    expect(recovered).not.toHaveProperty("lastToolFailed");
     expect(chatRows([user, tool], { status: "waiting" })[1]).toMatchObject({ waiting: true, running: false });
   });
 
