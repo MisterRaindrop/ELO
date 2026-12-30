@@ -140,6 +140,8 @@ export interface WorktreeCleanupSession {
   agent?: string;
   /** From the Agent's hook (or the chat's own status). */
   state?: "working" | "waiting" | "idle";
+  /** Present when this terminal hosts a managed cloud session (closing only ends the local PTY). */
+  cloud?: import("./cloud-sessions").CloudSessionRef;
 }
 
 export interface WorktreeCleanupCandidate {

@@ -64,6 +64,8 @@ export type DaemonEndpoint = DaemonEndpointPaths & Pick<DaemonClientOptions, "wi
 
 /** Discovers and launches daemons for one host/profile, forwarding sockets when needed. */
 export interface DaemonEndpointSource {
+  /** A host constraint confirmed by discovery or launch, independent of the user's preference. */
+  forcedEngine?(): DaemonEngine | undefined;
   /** The configured build, started if needed (legacy single-engine sources). */
   own(): Promise<DaemonEndpoint>;
   /** Initial discovery, including the configured build if running. Must not start daemons. */
@@ -317,6 +319,14 @@ export class DaemonManager {
   setNewSessionTargetEngine(engine: DaemonEngine): void {
     this.newSessionTargetEngine = engine;
     this.routingBlock = null;
+  }
+
+  private resolveEngine(requested: DaemonEngine): DaemonEngine {
+    return this.options.endpoints?.forcedEngine?.() ?? requested;
+  }
+
+  private get targetEngine(): DaemonEngine {
+    return this.resolveEngine(this.newSessionTargetEngine);
   }
 
   /** The paths of the daemon in use: this build's, or an adopted daemon of another build. */
@@ -961,12 +971,12 @@ export class DaemonManager {
   private async ownForNewTerminal(): Promise<Connected> {
     await this.ready();
     for (;;) {
-      const requested = this.newSessionTargetEngine;
+      const requested = this.targetEngine;
       try {
         const target = await this.resolveNewSessionTarget(true);
-        if (requested === this.newSessionTargetEngine) return target;
+        if (requested === this.targetEngine) return target;
       } catch (error) {
-        if (requested === this.newSessionTargetEngine) throw error;
+        if (requested === this.targetEngine) throw error;
       }
     }
   }
@@ -980,7 +990,7 @@ export class DaemonManager {
       if (!state) return null;
       const { engine, buildId: daemonVersion, pid, protocol: protocolVersion } = endpoint.id;
       const routingBlock = this.routingBlock?.endpoint === endpoint
-        && this.routingBlock.endpoint.id.engine !== this.newSessionTargetEngine
+        && this.routingBlock.endpoint.id.engine !== this.targetEngine
         ? this.routingBlock.reason : undefined;
       return {
         engine, daemonVersion, pid, protocolVersion,
@@ -1102,9 +1112,9 @@ export class DaemonManager {
   }
 
   private resolveNewSessionTarget(forCreate: boolean): Promise<Connected> {
-    const engine = this.newSessionTargetEngine;
+    const engine = this.targetEngine;
     if (this.ensuring) {
-      if (this.ensuring.engine === engine) return this.ensuring.promise;
+      if (this.resolveEngine(this.ensuring.engine) === engine) return this.ensuring.promise;
       // Keep one launch/retirement decision in flight, then resolve the latest preference.
       const retry = () => this.resolveNewSessionTarget(forCreate);
       return this.ensuring.promise.then(retry, retry);
@@ -1116,13 +1126,13 @@ export class DaemonManager {
     return promise;
   }
 
-  private async selectNewSessionTarget(target: DaemonEngine, forCreate: boolean): Promise<Connected> {
+  private async selectNewSessionTarget(requested: DaemonEngine, forCreate: boolean): Promise<Connected> {
     const { appVersion, endpoints: source } = this.options;
     const incumbent = this.own;
-    if (incumbent?.client.connected && incumbent.id.engine === target
+    if (incumbent?.client.connected && incumbent.id.engine === requested
       && incumbent.acceptingTerminals !== false
       && !(appVersion !== undefined && [...this.daemons.values()].some((peer) =>
-        peer.id.engine === target && peer.client.connected && peer.acceptingTerminals !== false
+        peer.id.engine === requested && peer.client.connected && peer.acceptingTerminals !== false
         && compareAppVersions(this.endpointAppVersion(peer), this.endpointAppVersion(incumbent)) === 1))) {
       if (!forCreate || this.isCurrentBuild(incumbent.id)) return incumbent;
       const state = await this.ping(incumbent);
@@ -1130,6 +1140,8 @@ export class DaemonManager {
     }
     const candidates = await this.connectOthers(!this.adoptionLooked);
     this.adoptionLooked = true;
+    // Initial discovery can establish a host constraint before we classify or retire peers.
+    const target = this.resolveEngine(requested);
     const endpoints = [...this.daemons.values()];
     const states = await Promise.all(endpoints.map(async (endpoint) => ({
       endpoint, state: await this.ping(endpoint),
@@ -1250,7 +1262,7 @@ export class DaemonManager {
   private async mayBeRunning(paths: DaemonEndpoint): Promise<boolean> {
     const source = this.options.endpoints;
     if (source && !source.local) return paths.engine !== undefined;
-    if (!source && paths.name === this.buildPaths.name && this.engine === "node" && this.newSessionTargetEngine === "node") return false;
+    if (!source && paths.name === this.buildPaths.name && this.engine === "node" && this.targetEngine === "node") return false;
     return !endpointIsProvenDead(await probeSocketConnect(paths.socketPath));
   }
 
@@ -1277,7 +1289,7 @@ export class DaemonManager {
 
   private async retireOtherEngines(target: DaemonEngine, others: { endpoint: Connected; state: DaemonState | null }[]): Promise<void> {
     for (const { endpoint, state } of others) {
-      if (target !== this.newSessionTargetEngine) return;
+      if (target !== this.targetEngine) return;
       if (!state || state.acceptingTerminals === false) continue;
       if (state.terminals > 0 && this.options.endpoints?.preserveBusyAcrossEngines) continue;
       await this.retire(endpoint);
@@ -1303,9 +1315,10 @@ export class DaemonManager {
 
   private async launchTarget(engine: DaemonEngine): Promise<Connected> {
     const source = this.options.endpoints;
-    const builtIn = !source && engine === "node" && this.engine === "node";
-    if (!source?.launchEngine && !(source ? engine === this.engine : builtIn)) {
-      throw new DaemonConnectionError(`No launcher configured for the ${engine} daemon`);
+    const requestedEngine = this.resolveEngine(engine);
+    const builtIn = !source && requestedEngine === "node" && this.engine === "node";
+    if (!source?.launchEngine && !(source ? requestedEngine === this.resolveEngine(this.engine) : builtIn)) {
+      throw new DaemonConnectionError(`No launcher configured for the ${requestedEngine} daemon`);
     }
     const fixedEndpoint = this.buildPaths;
     if (builtIn && this.daemons.has(fixedEndpoint.name)) {
@@ -1315,10 +1328,13 @@ export class DaemonManager {
     this.recordLaunch();
     let paths: DaemonEndpoint;
     if (source) {
-      paths = source.launchEngine ? await source.launchEngine(engine) : { ...await source.own(), engine };
+      paths = source.launchEngine
+        ? await source.launchEngine(requestedEngine)
+        : { ...await source.own(), engine: requestedEngine };
       if (this.stopped) source.close();
       this.assertRunning();
-      if (paths.engine !== engine) throw new DaemonConnectionError("Daemon launcher returned the wrong engine");
+      const expectedEngine = this.resolveEngine(requestedEngine);
+      if (paths.engine !== expectedEngine) throw new DaemonConnectionError("Daemon launcher returned the wrong engine");
     } else {
       paths = fixedEndpoint;
       const target = await this.options.prepareLaunch?.();

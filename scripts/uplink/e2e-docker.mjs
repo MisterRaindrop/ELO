@@ -81,9 +81,11 @@ function linuxArtifacts(dir, skipBuild) {
     buildUplink(source);
   }
   const manifest = JSON.parse(readOutput(source, manifestName));
-  // Recompute from the two fixed filenames and ELF machine IDs before trusting any path/hash.
+  // Validate the full manifest, then select only Ubuntu's archives for the arch-keyed upload.
   assert.deepEqual(manifest, createManifest(source), "Invalid Linux archive or manifest");
-  return manifest.artifacts.map((artifact) => ({ ...artifact, bytes: readOutput(source, artifact.file) }));
+  const linux = manifest.artifacts.filter((artifact) => artifact.platform === "linux");
+  assert.deepEqual(linux.map(({ arch }) => arch).sort(), ["arm64", "x64"], "Expected both Linux Uplink architectures");
+  return linux.map((artifact) => ({ ...artifact, bytes: readOutput(source, artifact.file) }));
 }
 
 // As in uplink-bootstrap.ts, authenticate the exact leaf before sending any HTTP data.

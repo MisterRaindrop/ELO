@@ -1,13 +1,14 @@
 import { isAbsolute } from "node:path";
 import { ipcMain } from "electron";
 import { z } from "zod";
+import { cloudChannels } from "../../shared/cloud-sessions";
 import {
   sandboxChannels,
-  sandboxInvokeChannels,
   type ProjectContractInspection,
   type SandboxCapabilitiesSummary,
 } from "../../shared/sandbox-contracts";
 import { findProjectContract, loadProjectContract, ProjectContractError } from "../project-contract/ProjectContractLoader";
+import type { CloudExecutionPolicyStore } from "./CloudExecutionPolicyStore";
 import { detectCapabilitiesAsync } from "./SandboxManager";
 import type { SandboxSettingsStore } from "./SandboxSettingsStore";
 
@@ -41,12 +42,17 @@ async function sandboxCapabilities(): Promise<SandboxCapabilitiesSummary> {
 export function registerSandboxIpc(
   store: Pick<SandboxSettingsStore, "get" | "set">,
   trustedSender: (event: Electron.IpcMainInvokeEvent) => boolean,
+  cloudPolicyStore?: Pick<CloudExecutionPolicyStore, "get" | "set">,
 ): () => void {
   const handlers = {
     [sandboxChannels.get]: () => store.get(),
     [sandboxChannels.set]: (value: unknown) => store.set(value),
     [sandboxChannels.capabilities]: sandboxCapabilities,
     [sandboxChannels.inspectProjectContract]: inspectProjectContract,
+    ...(cloudPolicyStore ? {
+      [cloudChannels.policyGet]: () => cloudPolicyStore.get(),
+      [cloudChannels.policySet]: (value: unknown) => cloudPolicyStore.set(value),
+    } : {}),
   };
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (event, input) => {
@@ -54,5 +60,5 @@ export function registerSandboxIpc(
       return handler(input);
     });
   }
-  return () => sandboxInvokeChannels.forEach((channel) => ipcMain.removeHandler(channel));
+  return () => Object.keys(handlers).forEach((channel) => ipcMain.removeHandler(channel));
 }

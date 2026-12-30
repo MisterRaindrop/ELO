@@ -62,7 +62,7 @@ const zh = {
   instructionsUnknown: "尚未读取到指令文件的状态",
   provision: "装配主机…",
   provisionOffline: "主机离线，连接 SSH 后才能装配",
-  noRemote: "在「远程主机 › SSH 主机」添加的 Linux 服务器会出现在这里。",
+  noRemote: "在「远程主机 › SSH 主机」添加的远程主机会出现在这里。",
 };
 
 type MatrixCopy = typeof zh;
@@ -113,7 +113,7 @@ const en: MatrixCopy = {
   instructionsUnknown: "Instruction file status has not been read yet",
   provision: "Provision…",
   provisionOffline: "This host is offline. Connect it over SSH to provision it.",
-  noRemote: "Linux servers you add under Remote hosts › SSH hosts appear here.",
+  noRemote: "Remote hosts you add under Remote hosts › SSH hosts appear here.",
 };
 
 const copy: Record<Language, MatrixCopy> = { "zh-CN": zh, en };

@@ -11,7 +11,7 @@ use std::{
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_elo-uplink"));
-    // Never invoke the test machine's systemctl, loginctl or use its HOME.
+    // Never invoke the test machine's service managers or use its HOME.
     cmd.env_clear()
         .env("HOME", home)
         .env("PATH", home.join("bin"));
@@ -119,6 +119,31 @@ fn proxy_diagnostics_do_not_contaminate_stdout() {
 }
 
 #[test]
+fn only_launchd_treats_a_permanent_serve_stop_as_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let state = home.join(".config/elo-uplink");
+    fs::create_dir_all(&state).unwrap();
+    let status = state.join("status.json");
+    let diagnostic = br#"{"state":"identity_conflict"}"#;
+    fs::write(&status, diagnostic).unwrap();
+    for (args, code) in [(&["serve"][..], 78), (&["serve", "--launchd"], 0)] {
+        let out = command(home).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not initialized"));
+        assert_eq!(fs::read(&status).unwrap(), diagnostic);
+    }
+    let help = command(home).args(["serve", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--launchd"));
+
+    fs::write(state.join("config.json"), "{").unwrap();
+    let out = command(home).args(["serve", "--launchd"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn refuses_downgrade_and_does_not_run_install_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -134,6 +159,14 @@ fn refuses_downgrade_and_does_not_run_install_commands() {
     assert!(!home.join(".config/systemd").exists());
 }
 
+fn script(home: &Path, name: &str, body: &str) {
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join(name);
+    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn service_install_checks_linger_and_promotes_only_ready_binary() {
     // An isolated stand-in for systemd publishes the same locked pidfile
@@ -141,15 +174,9 @@ fn service_install_checks_linger_and_promotes_only_ready_binary() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     registered(home);
-    let bin = home.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let script = |name: &str, body: &str| {
-        let path = bin.join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    };
-    script("id", "echo fake-user");
+    script(home, "id", "echo fake-user");
     script(
+        home,
         "loginctl",
         r#"
 case "$*" in
@@ -159,8 +186,10 @@ case "$*" in
 esac"#,
     );
     script(
+        home,
         "systemctl",
         r#"
+[ -f "$HOME/linger" ] || exit 1
 if [ "$*" = "--user restart elo-uplink.service" ]; then
     if [ -e "$HOME/.moshi/uplink/current" ]; then exit 1; fi
     echo '{"pid":42,"boot_instance_id":"abc","state":"online"}' > "$HOME/.config/elo-uplink/status.json"
@@ -200,15 +229,348 @@ fi"#,
 }
 
 fn systemctl(home: &Path, body: &str) {
-    let bin = home.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let path = bin.join("systemctl");
-    fs::write(
-        &path,
-        format!("#!/bin/sh\nset -eu\necho \"$*\" >> \"$HOME/calls\"\n{body}\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    script(
+        home,
+        "systemctl",
+        &format!("echo \"$*\" >> \"$HOME/calls\"\n{body}"),
+    );
+}
+
+const PLIST: &str = "Library/LaunchAgents/com.misterraindrop.elo.uplink.plist";
+const BOOTOUT: &str = "bootout gui/501/com.misterraindrop.elo.uplink";
+
+fn launchctl(home: &Path) -> fs::File {
+    registered(home);
+    script(
+        home,
+        "id",
+        r#"case "$1" in -u) echo 501 ;; -un) echo fake-user ;; *) exit 1 ;; esac"#,
+    );
+    // Move a locked inode into and out of the service directory to model
+    // launchd acquiring and releasing the lifetime lock without a subprocess.
+    let guard = fs::File::create(home.join("guard")).unwrap();
+    guard.lock().unwrap();
+    script(
+        home,
+        "launchctl",
+        r#"
+echo "$*" >> "$HOME/calls"
+state="$HOME/.config/elo-uplink"
+label=com.misterraindrop.elo.uplink
+plist="$HOME/Library/LaunchAgents/$label.plist"
+case "$*" in
+    "print gui/501") [ ! -e "$HOME/no-gui" ] ;;
+    "print gui/501/$label")
+        [ ! -e "$HOME/job-gone" ] || exit 113
+        if [ -e "$HOME/settling" ]; then
+            /bin/mv "$HOME/settling" "$HOME/settled"
+            echo "state = exiting"
+            exit 0
+        fi
+        [ -e "$state/.serve.lock" ] || exit 113
+        echo "inherited environment = {"
+        echo "    EXAMPLE => private"
+        echo "}"
+        echo "environment = {"
+        echo "    HTTPS_PROXY => http://proxy.test:8080"
+        echo "}"
+        echo "state = running" ;;
+    "bootout gui/501/$label")
+        [ -e "$state/.serve.lock" ] || exit 113
+        [ ! -e "$HOME/refuse-bootout" ] || exit 1
+        if [ -e "$HOME/hold-lock" ]; then
+            /bin/mv "$HOME/hold-lock" "$HOME/job-gone"
+            exit 0
+        fi
+        if [ -e "$HOME/delay-bootout" ]; then
+            /bin/mv "$HOME/delay-bootout" "$HOME/settling"
+        fi
+        /bin/mv "$state/.serve.lock" "$HOME/guard" ;;
+    "bootstrap gui/501 $plist")
+        [ ! -e "$state/.serve.lock" ] || exit 1
+        [ ! -e "$HOME/settling" ] || exit 1
+        if [ -L "$HOME/.moshi/uplink/current" ]; then echo yes > "$HOME/saw-current"; fi
+        /bin/cat "$plist" > "$HOME/bootstrapped"
+        if [ -e "$HOME/fail-twice" ]; then
+            /bin/mv "$HOME/fail-twice" "$HOME/fail-once"
+            exit 1
+        fi
+        if [ -e "$HOME/fail-once" ] && [ ! -e "$HOME/failed" ]; then
+            /bin/mv "$HOME/bootstrapped" "$HOME/failed"
+            exit 1
+        fi
+        [ ! -e "$HOME/exit-early" ] || exit 0
+        echo "{\"pid\":42,\"boot_instance_id\":\"$$\",\"state\":\"online\"}" > "$state/status.json"
+        printf 42 > "$state/serve.pid"
+        /bin/mv "$HOME/guard" "$state/.serve.lock" ;;
+    *) exit 1 ;;
+esac"#,
+    );
+    guard
+}
+
+#[test]
+fn launchd_install_bootstraps_staged_binary_then_promotes_without_reloading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let out = command(home)
+        .args(["service", "install"])
+        .env("HTTPS_PROXY", "http://proxy.test:8080")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["systemd"], false);
+    assert_eq!(report["launchd"], true);
+    assert_eq!(report["launchd_active"], true);
+    assert_eq!(report["persistence"], "launchd");
+    assert_eq!(report["service_diagnostics"], "state = running");
+    assert_eq!(report["running"], true);
+    assert_eq!(report["installed_version"], env!("CARGO_PKG_VERSION"));
+    assert!(!home.join(".config/systemd").exists());
+    assert!(!home.join("saw-current").exists());
+    assert!(home.join(".moshi/uplink/current/elo-uplink").is_file());
+    let path = home.join(PLIST);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    if Path::new("/usr/bin/plutil").is_file() {
+        let lint = Command::new("/usr/bin/plutil")
+            .env_clear()
+            .env("HOME", home)
+            .args(["-lint", "--"])
+            .arg(home.join("bootstrapped"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(lint.status.success(), "{lint:?}");
+    }
+    let staged = fs::read_to_string(home.join("bootstrapped")).unwrap();
+    let promoted = fs::read_to_string(path).unwrap();
+    assert!(staged.contains(&format!(
+        "/versions/{}/elo-uplink</string>",
+        candidate_dir()
+    )));
+    assert!(promoted.contains("/current/elo-uplink</string>"));
+    for plist in [staged, promoted] {
+        assert!(plist.contains("<string>serve</string>\n    <string>--launchd</string>"));
+        assert!(plist.contains("<key>EnvironmentVariables</key>"));
+        assert!(plist.contains("<key>HTTPS_PROXY</key><string>http://proxy.test:8080</string>"));
+        assert!(plist.contains("/.config/elo-uplink/launchd.log</string>"));
+    }
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    assert_eq!(calls.matches("bootstrap gui/501 ").count(), 1);
+    assert!(!calls.contains(BOOTOUT));
+}
+
+#[test]
+fn launchd_up_restarts_and_down_unloads_and_removes_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let first = read(home, &["up", "--with-core"]);
+    let second = read(home, &["up"]);
+    let config: Value =
+        serde_json::from_slice(&fs::read(home.join(".config/elo-uplink/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        config["core_uds_path"],
+        json!(home.join(".moshi/run/mobile.sock"))
+    );
+    assert_eq!(second["controlState"], "online");
+    assert_eq!(second["persistence"], "launchd");
+    assert_ne!(
+        first["process"]["boot_instance_id"],
+        second["process"]["boot_instance_id"]
+    );
+    assert!(
+        !fs::read_to_string(home.join(PLIST))
+            .unwrap()
+            .contains("EnvironmentVariables")
+    );
+    assert_eq!(read(home, &["down"])["processState"], "stopped");
+    assert!(!home.join(PLIST).exists());
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    assert_eq!(calls.matches("bootstrap gui/501 ").count(), 2);
+    assert_eq!(calls.matches(BOOTOUT).count(), 2);
+    assert!(
+        calls
+            .trim_end()
+            .ends_with("print gui/501/com.misterraindrop.elo.uplink")
+    );
+    let stopped = read(home, &["service", "status"]);
+    assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["launchd_active"], false);
+    assert_eq!(stopped["persistence"], "unknown");
+}
+
+#[test]
+fn launchd_restart_waits_for_job_removal_then_retries_bootstrap_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    read(home, &["up"]);
+    fs::write(home.join("delay-bootout"), "").unwrap();
+    fs::write(home.join("fail-once"), "").unwrap();
+    let report = read(home, &["service", "restart"]);
+    assert_eq!(report["running"], true);
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    let print = "print gui/501/com.misterraindrop.elo.uplink";
+    assert!(calls.contains(&format!("{BOOTOUT}\n{print}\n{print}\nbootstrap ")));
+    assert_eq!(calls.matches("bootstrap gui/501 ").count(), 3);
+}
+
+#[test]
+fn launchd_restart_times_out_when_the_unloaded_process_keeps_its_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    read(home, &["up"]);
+    let previous = fs::read(home.join(PLIST)).unwrap();
+    fs::write(home.join("hold-lock"), "").unwrap();
+    let out = command(home).args(["service", "restart"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("previous launchd agent did not unload in time")
+    );
+    assert_eq!(fs::read(home.join(PLIST)).unwrap(), previous);
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    assert_eq!(calls.matches("bootstrap gui/501 ").count(), 1);
+}
+
+#[test]
+fn launchd_down_without_gui_removes_the_login_plist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let plist = home.join(PLIST);
+    fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    fs::write(&plist, "installed before logout").unwrap();
+    fs::write(home.join("no-gui"), "").unwrap();
+    assert_eq!(read(home, &["down"])["processState"], "stopped");
+    assert!(!plist.exists());
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "print gui/501\n"
+    );
+}
+
+#[test]
+fn launchd_failed_upgrade_restarts_previous_program_with_saved_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let root = home.join(".moshi/uplink");
+    let old = root.join("versions/0.0.1");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("elo-uplink"), "old binary").unwrap();
+    symlink(&old, root.join("current")).unwrap();
+    let env = home.join(".config/elo-uplink/service.env");
+    let saved = "HTTPS_PROXY=\"old\\$proxy\"\n";
+    fs::write(&env, saved).unwrap();
+    let first = read(home, &["service", "restart"]);
+    fs::write(home.join("fail-twice"), "").unwrap();
+    let out = command(home)
+        .args(["service", "install"])
+        .env("HTTPS_PROXY", "new")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("restored previous version"), "{error}");
+    let failed = fs::read_to_string(home.join("failed")).unwrap();
+    assert!(failed.contains(&format!(
+        "/versions/{}/elo-uplink</string>",
+        candidate_dir()
+    )));
+    assert!(failed.contains("<key>HTTPS_PROXY</key><string>new</string>"));
+    assert_eq!(fs::read_link(root.join("current")).unwrap(), old);
+    assert_eq!(fs::read_to_string(env).unwrap(), saved);
+    let restored = fs::read_to_string(home.join("bootstrapped")).unwrap();
+    let promoted = fs::read_to_string(home.join(PLIST)).unwrap();
+    assert!(restored.contains("/versions/0.0.1/elo-uplink</string>"));
+    assert!(promoted.contains("/current/elo-uplink</string>"));
+    for plist in [restored, promoted] {
+        assert!(plist.contains("<key>HTTPS_PROXY</key><string>old$proxy</string>"));
+        assert!(!plist.contains("<string>new</string>"));
+    }
+    let status = read(home, &["service", "status"]);
+    assert_eq!(status["process"]["state"], "online");
+    assert_ne!(
+        first["process"]["boot_instance_id"],
+        status["process"]["boot_instance_id"]
+    );
+    assert_eq!(status["installed_version"], "0.0.1");
+}
+
+#[test]
+fn launchd_first_up_cleans_up_after_failed_bootstrap_or_unloaded_job() {
+    for (marker, message) in [
+        ("fail-twice", "cannot bootstrap launchd user agent"),
+        ("exit-early", "exited before becoming ready"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let _guard = launchctl(home);
+        fs::write(home.join(marker), "").unwrap();
+        let out = command(home).arg("up").output().unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{error}");
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        let attempts = if marker == "fail-twice" { 2 } else { 1 };
+        assert_eq!(calls.matches("bootstrap gui/501 ").count(), attempts);
+        assert!(!calls.contains(BOOTOUT));
+        assert!(!home.join(PLIST).exists());
+        assert!(!home.join(".config/elo-uplink/service.env").exists());
+        assert!(!home.join(".moshi/uplink/current").is_symlink());
+        assert!(!home.join(".local/bin/elo-uplink").is_symlink());
+    }
+}
+
+#[test]
+fn launchd_down_preserves_plist_if_bootout_fails_and_job_is_still_loaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    read(home, &["up"]);
+    fs::write(home.join("refuse-bootout"), "").unwrap();
+    let out = command(home).args(["service", "restart"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot unload launchd"));
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    assert_eq!(calls.matches("bootstrap gui/501 ").count(), 1);
+    let out = command(home).arg("down").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot unload launchd"));
+    assert!(home.join(PLIST).is_file());
+    assert_eq!(read(home, &["service", "status"])["launchd_active"], true);
+}
+
+#[test]
+fn systemd_is_preferred_even_when_the_launchd_domain_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    systemctl(
+        home,
+        r#"
+if [ "$*" = "--user restart elo-uplink.service" ]; then
+    state="$HOME/.config/elo-uplink"
+    echo '{"pid":42,"boot_instance_id":"systemd","state":"online"}' > "$state/status.json"
+    printf 42 > "$state/serve.pid"
+    /bin/mv "$HOME/guard" "$state/.serve.lock"
+fi"#,
+    );
+    let report = read(home, &["service", "install"]);
+    assert_eq!(report["persistence"], "systemd-no-linger");
+    assert_eq!(report["process"]["boot_instance_id"], "systemd");
+    assert!(!home.join(PLIST).exists());
+    assert!(!home.join("bootstrapped").exists());
 }
 
 #[test]
@@ -216,7 +578,9 @@ fn up_first_install_keeps_a_real_detached_process_until_down() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let state = home.join(".config/elo-uplink");
-    registered(home);
+    // An SSH-only Mac has launchctl but no logged-in GUI domain.
+    let _guard = launchctl(home);
+    fs::write(home.join("no-gui"), "").unwrap();
     // No external DNS, certificates, proxy or listening socket required.
     fs::write(
         state.join("config.json"),
@@ -267,6 +631,12 @@ fn up_first_install_keeps_a_real_detached_process_until_down() {
     assert_eq!(report["ssh_loopback_port"], 2022);
     assert_eq!(live["running"], true);
     assert_eq!(live["persistence"], "ephemeral-nohup");
+    assert_eq!(live["launchd"], false);
+    assert!(!home.join(PLIST).exists());
+    assert!(
+        home.join(".config/systemd/user/elo-uplink.service")
+            .is_file()
+    );
     assert_eq!(down["processState"], "stopped");
     assert_eq!(read(home, &["service", "status"])["running"], false);
     assert!(!state.join("serve.pid").exists());
@@ -591,10 +961,39 @@ fi"#,
 }
 
 #[test]
-fn up_rejects_overlong_core_socket_before_persisting_or_starting() {
+fn up_pins_the_default_core_socket_across_service_environments() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
-    registered(home);
+    let _guard = launchctl(home);
+    let out = command(home)
+        .args(["up", "--with-core"])
+        .env("XDG_RUNTIME_DIR", "/run/user/501")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let path = home.join(".config/elo-uplink/config.json");
+    let config = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        config()["core_uds_path"],
+        "/run/user/501/elo-core/mobile.sock"
+    );
+    read(home, &["up", "--with-core"]);
+    assert_eq!(
+        config()["core_uds_path"],
+        "/run/user/501/elo-core/mobile.sock"
+    );
+}
+
+#[test]
+fn up_validates_the_platform_core_socket_limit_before_persisting_or_starting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let max = if cfg!(target_vendor = "apple") {
+        103
+    } else {
+        107
+    };
     let path = home.join(".config/elo-uplink/config.json");
     let original = fs::read(&path).unwrap();
     let out = command(home)
@@ -602,14 +1001,18 @@ fn up_rejects_overlong_core_socket_before_persisting_or_starting() {
             "up",
             "--with-core",
             "--core-uds",
-            &format!("/{}", "x".repeat(107)),
+            &format!("/{}", "x".repeat(max)),
         ])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("107"));
-    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("core UDS path"));
+    assert_eq!(fs::read(&path).unwrap(), original);
     assert!(!home.join(".moshi/uplink").exists());
+    let socket = format!("/{}", "x".repeat(max - 1));
+    read(home, &["up", "--with-core", "--core-uds", &socket]);
+    let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(config["core_uds_path"], socket);
 }
 
 #[test]

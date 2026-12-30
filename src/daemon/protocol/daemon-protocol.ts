@@ -81,8 +81,10 @@ export type PendingOutputRecord =
 export type TerminalOptions = Record<string, string>
 
 export type TerminalInfo = {
-  /** Snapshot time on the PTY host, for elapsed-time decisions without client/host clock skew. */
+  /** Roster observation time. May stay unchanged across several terminal snapshots. */
   observedAtMs?: number
+  /** Wall clock on the PTY host when this snapshot was taken. */
+  daemonNowMs?: number
   /** Live OSC 7501 evidence; never reconstructed from history. */
   programStatus?: ProgramStatusSnapshot
   /** Active child/nested subagents recorded by this daemon terminal. */
@@ -104,6 +106,8 @@ export type TerminalInfo = {
   mouseTracking: boolean
   /** True for a terminal rebuilt from disk after the daemon that ran it died. */
   coldRestored: boolean
+  /** True once Moshi's shell integration reported OSC 133;A and no user input followed it. */
+  shellPromptReady?: boolean
   /** Daemon-owned terminal continuity and Agent resume progress, never pane options. */
   daemon?: DaemonTerminalState
   options: TerminalOptions

@@ -7,6 +7,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HostRecord } from "../../shared/contracts";
+import { DaemonManager } from "../daemon/daemon-manager";
 import { BRIDGE_READY_LINE, BRIDGE_SCRIPT, pipeBridge, RemoteDaemonEndpoints, RemoteEndpointsClosedError, type RemoteDaemonEndpointsOptions, type RemoteSocketTransport } from "./remote-daemon-endpoints";
 
 const host = { id: "h1", address: "10.0.0.7", sshPort: 22, username: "dev" } as HostRecord;
@@ -43,7 +44,9 @@ function fakeTransport(log: string[], options: { cancelDelayMs?: number; failFor
       log.push(`forward ${local.slice(-8)}`);
       if (options.failForward) throw new Error("forwarding refused");
       const server = createServer((socket) => socket.end());
-      await new Promise<void>((done) => server.listen(local, done));
+      const listening = once(server, "listening");
+      server.listen(local);
+      await listening;
       servers.set(local, server);
     },
     cancelUnixForward: async (_host, local) => {
@@ -90,6 +93,34 @@ function endpoints(transport: RemoteSocketTransport, overrides: Partial<RemoteDa
 }
 
 describe("RemoteDaemonEndpoints", () => {
+  it.each(["Darwin", "Linux"])("only accepts a launcher engine override after confirming Darwin (%s)", async (os) => {
+    const ensure = vi.fn(async () => ({
+      probe: { os },
+      installation: { endpointName: "moshi-v1-1.0.0", engine: "rust", bridge: { kind: "rust", executable: "/moshi-daemon" } },
+      start: { ready, runtimeDir },
+    }) as never);
+    const source = endpoints({ ...fakeTransport([]), forwardUnixSocket: async () => {}, cancelUnixForward: async () => {} }, {
+      installer: { ensure, endpoints: async () => [], cleanup: async () => [], readToken: async () => "token" },
+    });
+    const manager = new DaemonManager({ endpoints: source, runtimeDir, daemonVersion: "1.0.0", entryPath: "" });
+    try {
+      expect(source.forcedEngine()).toBeUndefined();
+      if (os === "Linux") {
+        await expect(manager.start()).rejects.toThrow("Daemon launcher returned the wrong engine");
+        expect(source.forcedEngine()).toBeUndefined();
+      } else {
+        await source.own();
+        expect(source.forcedEngine()).toBe("rust");
+        source.close();
+        await source.launchEngine("node");
+        expect(ensure).toHaveBeenLastCalledWith(host, "p", "rust");
+      }
+      expect(ensure).toHaveBeenNthCalledWith(1, host, "p", "node");
+    } finally {
+      manager.stop();
+    }
+  });
+
   it("does not reuse a retired generation or let an old disconnect cancel its replacement", async () => {
     const direct = new AbortController();
     const cancel = vi.fn(async () => {});

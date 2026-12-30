@@ -1,5 +1,20 @@
 import Foundation
 
+/// The compact drawer receives a navigation label in place of the Git worktree for cloud sessions.
+public enum CloudSessionLabel: String, Sendable {
+    case codex = "☁︎ Codex 云端"
+    case agy = "☁︎ AGY 云端"
+    case unknown = "☁︎ 云端"
+
+    public init(provider: String) {
+        switch provider {
+        case "codex": self = .codex
+        case "agy": self = .agy
+        default: self = .unknown
+        }
+    }
+}
+
 /// A worktree derived for a specific host. IDs always include `hostID` so
 /// identical project/worktree names on different servers never collide.
 public struct DerivedWorktree: Identifiable, Hashable, Sendable {
@@ -28,12 +43,14 @@ public struct DerivedProject: Identifiable, Hashable, Sendable {
     public let hostID: String
     public let name: String
     public let worktrees: [DerivedWorktree]
+    public let isCloudProject: Bool
 
-    public init(id: String, hostID: String, name: String, worktrees: [DerivedWorktree]) {
+    public init(id: String, hostID: String, name: String, worktrees: [DerivedWorktree], isCloudProject: Bool = false) {
         self.id = id
         self.hostID = hostID
         self.name = name
         self.worktrees = worktrees
+        self.isCloudProject = isCloudProject
     }
 }
 
@@ -99,6 +116,7 @@ public struct ResolvedSession: Identifiable, Equatable, Sendable {
 
     public var locationLabel: String {
         let hostText = host?.name ?? "主机待确认"
+        if let project, project.isCloudProject { return "\(hostText) · \(project.name)" }
         if let project, let worktree {
             return "\(hostText) · \(project.name) / \(worktree.name)"
         }
@@ -107,6 +125,7 @@ public struct ResolvedSession: Identifiable, Equatable, Sendable {
 
     public var locationLabelWithHostNumber: String {
         let hostText = host.map { "\($0.name) (#\(hostNumber))" } ?? "主机待确认"
+        if let project, project.isCloudProject { return "\(hostText) · \(project.name)" }
         if let project, let worktree {
             return "\(hostText) · \(project.name) / \(worktree.name)"
         }
@@ -171,6 +190,28 @@ public struct WorkspaceTopology: Sendable {
         Dictionary((ids ?? []).enumerated().lazy.map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
     }
 
+    /// Use one label even if older session references only contain some project fields.
+    private static func cloudProjectNames(_ snapshot: WorkspaceSnapshot) -> [String: String] {
+        var metadata: [String: (name: String?, repo: String?, project: String?)] = [:]
+        for record in snapshot.cloudProjects ?? [] {
+            metadata[record.id] = (record.name, record.repo, record.agyProject)
+        }
+        for session in snapshot.sessions where session.cloudProvider != nil {
+            guard let id = session.cloudProjectId else { continue }
+            let existing = metadata[id]
+            metadata[id] = (existing?.name ?? session.cloudProjectName, existing?.repo ?? session.cloudRepo,
+                            existing?.project ?? session.cloudProject)
+        }
+        var names = metadata.mapValues { $0.name ?? $0.repo ?? $0.project ?? "Cloud" }
+        // Name-based views must not merge two different owners' repositories named alike.
+        for group in Dictionary(grouping: names, by: \.value).values where group.count > 1 {
+            for (id, name) in group {
+                names[id] = metadata[id]?.repo ?? "\(name) · \(id)"
+            }
+        }
+        return names
+    }
+
     public init(snapshot: WorkspaceSnapshot, preferences: Preferences, lastSessionID: String? = nil) {
         let hostOrderRank = Self.ranks(preferences.hostOrder)
         let orderedHosts: [Host] = if hostOrderRank.isEmpty {
@@ -209,6 +250,8 @@ public struct WorkspaceTopology: Sendable {
         var worktreeMap: [String: DerivedWorktree] = [:]
         var hostBySessionID: [String: String] = [:]
         var sessionWorktreeID: [String: (worktreeID: String, manual: Bool)] = [:]
+        var cloudProjectIDs = Set<String>()
+        let cloudNames = Self.cloudProjectNames(snapshot)
 
         func registerWorktree(hostID: String, projectName: String, worktreeName: String, branch: String, path: String) -> DerivedWorktree {
             let cleanProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "工作区" : projectName
@@ -230,6 +273,25 @@ public struct WorkspaceTopology: Sendable {
 
         for session in snapshot.sessions {
             guard hostsByID[session.hostID] != nil else { continue }
+            if let provider = session.cloudProvider {
+                // Keep the host's cwd out of Git navigation. The two providers are labels
+                // within the same project and share its session switcher.
+                let name = session.cloudProjectId.flatMap { cloudNames[$0] }
+                    ?? session.cloudProjectName ?? session.cloudRepo ?? session.cloudProject ?? "Cloud"
+                let key = session.cloudProjectId.map { "id:\($0)" }
+                    ?? "name:\((session.cloudRepo ?? name).lowercased())"
+                let projectID = "\(session.hostID)::cloud::\(key)"
+                let wtID = "\(projectID)::sessions::\(provider)"
+                cloudProjectIDs.insert(projectID)
+                if worktreeMap[wtID] == nil {
+                    worktreeMap[wtID] = DerivedWorktree(
+                        id: wtID, hostID: session.hostID, projectID: projectID, projectName: name,
+                        name: CloudSessionLabel(provider: provider).rawValue, branch: "", path: ""
+                    )
+                }
+                sessionWorktreeID[session.id] = (wtID, false)
+                continue
+            }
             hostBySessionID[session.id] = session.hostID
             if let link = manualLinks[session.id], link.hostID == session.hostID {
                 let wt = registerWorktree(hostID: session.hostID, projectName: link.projectName,
@@ -278,7 +340,8 @@ public struct WorkspaceTopology: Sendable {
                         return Self.orderedByName(left.name, right.name, ids: (left.id, right.id))
                     }
                 }
-                return DerivedProject(id: projectID, hostID: host.id, name: first.projectName, worktrees: sortedWTs)
+                return DerivedProject(id: projectID, hostID: host.id, name: first.projectName,
+                                      worktrees: sortedWTs, isCloudProject: cloudProjectIDs.contains(projectID))
             }.sorted { left, right in
                 switch (folderRank[left.id], folderRank[right.id]) {
                 case let (l?, r?): return l < r
@@ -347,6 +410,8 @@ public struct WorkspaceTopology: Sendable {
                 case .missingDirectory: summary = "未上报工作目录，可手动选择同主机 Worktree。"
                 case .unmatchedWorktree: summary = "目录 \(trimmedDir) 未匹配到 Worktree。"
                 }
+            } else if let proj, proj.isCloudProject {
+                summary = session.cloudRepo ?? proj.name
             } else {
                 summary = trimmedDir.isEmpty ? "会话就绪" : trimmedDir
             }
@@ -416,10 +481,15 @@ public struct WorkspaceTopology: Sendable {
         return byWorktree[worktreeID]?.map { sessions[$0] } ?? []
     }
 
+    public func sessions(inProject project: DerivedProject) -> [ResolvedSession] {
+        project.worktrees.flatMap { byWorktree[$0.id] ?? [] }.sorted().map { sessions[$0] }
+    }
+
     public func siblings(for sessionID: String) -> [ResolvedSession] {
         guard let item = sessionsByID[sessionID], let wt = item.worktree else {
             return sessionsByID[sessionID].map { [$0] } ?? []
         }
+        if let project = item.project, project.isCloudProject { return sessions(inProject: project) }
         return sessions(inWorktree: wt.id, hostID: item.session.hostID)
     }
 
@@ -438,6 +508,9 @@ public struct WorkspaceTopology: Sendable {
                 item.host?.name ?? "主机待确认",
                 item.hostNumber,
                 item.project?.name,
+                item.session.cloudRepo,
+                item.session.cloudProvider,
+                item.session.cloudProject,
                 item.worktree?.name,
                 item.worktree?.branch,
                 item.originalDirectory,

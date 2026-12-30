@@ -5,7 +5,8 @@ extension ResolvedSession {
     func detailLine(request: String? = nil, includeHost: Bool = false) -> String {
         var parts: [String] = []
         if includeHost { parts.append(host?.name ?? "主机待确认") }
-        if let worktree { parts.append(worktree.branch.isEmpty ? worktree.name : worktree.branch) }
+        if session.cloudProvider != nil, let project { parts.append(session.cloudRepo ?? project.name) }
+        else if let worktree { parts.append(worktree.branch.isEmpty ? worktree.name : worktree.branch) }
         else if !originalDirectory.isEmpty { parts.append(SessionNaming.shortPath(originalDirectory)) }
 
         let live = [request, session.pendingTool, session.programStatusLabel, session.preview, task?.note, task?.title]
@@ -13,6 +14,21 @@ extension ResolvedSession {
             .first { !$0.isEmpty && $0 != session.name && $0 != session.displayTitle }
         if let live { parts.append(live) }
         return parts.isEmpty ? (session.kind == .tmux ? "tmux 会话" : "普通终端") : parts.joined(separator: " · ")
+    }
+}
+
+struct CloudSessionBadge: View {
+    let provider: String
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        Text(WorkCloudProvider(rawValue: provider)?.label ?? "云端")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.fill, in: Capsule())
+            .fixedSize()
     }
 }
 
@@ -59,7 +75,9 @@ struct SessionListRow: View {
                                palette: palette).equatable()
                 HStack(spacing: 6) {
                     Text(subtitle).font(.caption).foregroundStyle(palette.secondary).lineLimit(1)
-                    if let envState = WorktreeEnvironmentState.resolve(host: item.host, session: item.session) {
+                    if let provider = item.session.cloudProvider {
+                        CloudSessionBadge(provider: provider)
+                    } else if let envState = WorktreeEnvironmentState.resolve(host: item.host, session: item.session) {
                         WorktreeEnvironmentBadge(
                             state: envState,
                             onWake: envState.isHibernated ? onWake : nil

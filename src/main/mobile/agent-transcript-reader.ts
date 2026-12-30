@@ -1,4 +1,15 @@
+import { sessionCapabilities } from "../../shared/cloud-sessions";
+import type { SessionRecord } from "../../shared/contracts";
 import { PYTHON_MOSHI_HOME } from "../../shared/moshi-paths";
+
+const CLOUD_TRANSCRIPT_REASON = "云端会话无本地记录 / Cloud sessions do not have local transcript files";
+
+/** Check the session on the main process before invoking the host script, which only sees pane IDs. */
+export function localTranscriptUnavailable(session: Pick<SessionRecord, "cloud">): { available: false; reason: string } | undefined {
+  if (!sessionCapabilities(session).canUseLocalTranscript) {
+    return { available: false, reason: CLOUD_TRANSCRIPT_REASON };
+  }
+}
 
 /**
  * For an Agent started before Moshi Hooks were installed: finds Claude Code, Codex or Antigravity among the
@@ -49,6 +60,16 @@ def agent_kind(args):
     return None
 def hook_agent(agent):
     return "antigravity" if agent=="agy" else agent
+def local_agent_words(kind,args):
+    # A remote CLI may share both cwd and start time with a local conversation.
+    # Check before trusting even a cached process hint or a pane's previous hook.
+    words=args.split()
+    flag={"codex":"--cloud","antigravity":"--remote-agent"}.get(kind)
+    if flag:
+        for word in words[1:]:
+            if word=="--": break
+            if word.split("=",1)[0]==flag: fail(${JSON.stringify(CLOUD_TRANSCRIPT_REASON)})
+    return words
 def session_arg(kind,words):
     if kind=="antigravity":
         flags=("--conversation","-r","--resume")
@@ -226,9 +247,11 @@ def from_hint(hint):
     if not isinstance(h,dict): return None
     p=h.get("pid"); kind=h.get("agent"); sid=h.get("sid"); path=h.get("path"); was=h.get("started")
     if not (isinstance(p,int) and kind in ("claude","codex","antigravity") and isinstance(sid,str) and re.fullmatch(SID,sid)
-            and isinstance(path,str) and isinstance(was,int) and os.path.isfile(path)): return None
-    parts=run(["ps","-o","etime=,args=","-p",str(p)]).strip().split(None,1)
+            and isinstance(path,str) and isinstance(was,int)): return None
+    parts=run(["ps","-o","etime=,args=","-ww","-p",str(p)]).strip().split(None,1)
     if len(parts)<2 or agent_kind(parts[1])!=kind or abs(time.time()-seconds(parts[0])-was)>SLACK+1: return None
+    local_agent_words(kind,parts[1])
+    if not os.path.isfile(path): return None
     box=h.get("container")
     if box is not None:
         tool=h.get("tool")
@@ -247,7 +270,7 @@ def read_procs():
     global PROCS_CACHE
     if PROCS_CACHE is not None: return PROCS_CACHE
     procs={}; children={}; parent={}
-    for line in run(["ps","-A","-o","pid=,ppid=,etime=,args="]).splitlines():
+    for line in run(["ps","-A","-ww","-o","pid=,ppid=,etime=,args="]).splitlines():
         parts=line.split(None,3)
         if len(parts)<4 or not parts[0].isdigit() or not parts[1].isdigit(): continue
         procs[int(parts[0])]=(parts[2],parts[3]); children.setdefault(int(parts[1]),[]).append(int(parts[0])); parent[int(parts[0])]=int(parts[1])
@@ -273,7 +296,7 @@ def meta_is_stale(pane_pid,meta,meta_mtime):
     agents=[(q,agent_kind(procs[q][1])) for q in order if q in procs and agent_kind(procs[q][1])]
     if not agents:
         return any(q in procs and exec_target(procs[q][1]) for q in order)
-    p,kind=agents[0]; words=procs[p][1].split(); started=now-seconds(procs[p][0])
+    p,kind=agents[0]; words=local_agent_words(kind,procs[p][1]); started=now-seconds(procs[p][0])
     if hook_agent(meta.get("agent"))!=kind: return True
     if meta_mtime is not None and meta_mtime<started-SLACK: return True
     payload=meta.get("payload") if isinstance(meta.get("payload"),dict) else {}
@@ -319,7 +342,7 @@ def by_agent_process(pane_pid,hint,incomplete_hook=False):
         CONTAINER={"name":box,"tool":tool,"top":top}
         agents=[(mine[0],agent_kind(procs[mine[0]][1]))]
     if not agents: fail("Agent 尚未提供可识别的会话记录" if incomplete_hook else "此会话没有 Moshi Hooks 记录，进程里也没找到 Claude Code、Codex 或 Antigravity")
-    p,kind=agents[0]; words=procs[p][1].split()
+    p,kind=agents[0]; words=local_agent_words(kind,procs[p][1])
     started=int(time.time()-seconds(procs[p][0])); sid=session_arg(kind,words); path=None
     root=config_root(p,kind); continued=continues(kind,words)
     if kind=="claude":

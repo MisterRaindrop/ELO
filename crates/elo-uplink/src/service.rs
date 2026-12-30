@@ -3,13 +3,16 @@ use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
+    collections::BTreeMap,
+    env,
+    fmt::Write as _,
+    fs, io,
     os::unix::{
         fs::{PermissionsExt, symlink},
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
@@ -23,6 +26,7 @@ use crate::{
 };
 
 const NAME: &str = "elo-uplink.service";
+const LAUNCHD_LABEL: &str = "com.misterraindrop.elo.uplink";
 const ENV: &[&str] = &[
     "http_proxy",
     "https_proxy",
@@ -49,6 +53,57 @@ pub(crate) fn query(cmd: &str, args: &[&str]) -> Option<String> {
 
 fn systemd() -> bool {
     query("systemctl", &["--user", "show-environment"]).is_some()
+}
+
+fn systemd_failed() -> bool {
+    query(
+        "systemctl",
+        &[
+            "--user",
+            "show",
+            NAME,
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+        ],
+    )
+    .is_some_and(|text| {
+        text.lines().any(|line| {
+            matches!(
+                line,
+                "ActiveState=failed" | "ActiveState=inactive" | "SubState=auto-restart"
+            )
+        })
+    })
+}
+
+fn launchd(domain: &str) -> bool {
+    query("launchctl", &["print", domain]).is_some()
+}
+
+// launchctl print includes the job's proxy credentials and inherited environment.
+// Keep those blocks out of status, inspect and the installation report.
+fn launchd_diagnostics(job: &str) -> String {
+    let mut in_env = false;
+    job.lines()
+        .filter(|line| {
+            if in_env {
+                in_env = line.trim() != "}";
+                return false;
+            }
+            in_env = line.trim_end().ends_with("environment = {");
+            !in_env
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Systemd,
+    Launchd,
+    Ephemeral,
 }
 
 fn linger(user: &str) -> Option<bool> {
@@ -112,12 +167,9 @@ fn environment() -> Result<String> {
     Ok(out)
 }
 
-// Detached children inherit the installer's environment. On rollback apply the
-// previous service.env instead, decoding only the assignments emitted above.
-fn restore_child_env(cmd: &mut Command, saved: &[u8]) -> Result<()> {
-    for key in ENV {
-        cmd.env_remove(key);
-    }
+// Only decode the allowlisted assignments written by environment().
+fn decoded_env(saved: &[u8]) -> Result<BTreeMap<&str, String>> {
+    let mut vars = BTreeMap::new();
     for line in std::str::from_utf8(saved)?.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -126,11 +178,13 @@ fn restore_child_env(cmd: &mut Command, saved: &[u8]) -> Result<()> {
             continue;
         }
         let mut decoded = String::new();
-        let mut chars = value
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(value)
-            .chars();
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted
+                .strip_suffix('"')
+                .ok_or("unterminated saved environment value")?,
+            None => value,
+        };
+        let mut chars = value.chars();
         while let Some(c) = chars.next() {
             decoded.push(if c == '\\' {
                 chars.next().ok_or("invalid saved environment escape")?
@@ -138,9 +192,71 @@ fn restore_child_env(cmd: &mut Command, saved: &[u8]) -> Result<()> {
                 c
             });
         }
-        cmd.env(key, decoded);
+        vars.insert(key, decoded);
     }
+    Ok(vars)
+}
+
+// Detached children inherit the installer's environment. Replace it on rollback.
+fn restore_child_env(cmd: &mut Command, saved: &[u8]) -> Result<()> {
+    for key in ENV {
+        cmd.env_remove(key);
+    }
+    cmd.envs(decoded_env(saved)?);
     Ok(())
+}
+
+fn xml(value: &str) -> Result<String> {
+    if value.chars().any(char::is_control) {
+        return Err("control characters are invalid in launchd service values".into());
+    }
+    Ok(value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;"))
+}
+
+fn launchd_plist(program: &Path, env_bytes: &[u8], log_path: &Path) -> Result<String> {
+    let program = xml(program.to_str().ok_or("invalid executable path")?)?;
+    let log = xml(log_path.to_str().ok_or("invalid launchd log path")?)?;
+    let vars = decoded_env(env_bytes)?;
+    let mut environment = String::new();
+    if !vars.is_empty() {
+        environment.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        for (key, value) in vars {
+            writeln!(
+                environment,
+                "    <key>{key}</key><string>{}</string>",
+                xml(&value)?
+            )?;
+        }
+        environment.push_str("  </dict>\n");
+    }
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{program}</string>
+    <string>serve</string>
+    <string>--launchd</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+{environment}</dict>
+</plist>
+"#
+    ))
 }
 
 fn installed_version(dir: &Path) -> Result<Version> {
@@ -228,6 +344,7 @@ pub struct RemoteServiceManager {
     store: Store,
     pub(crate) home: PathBuf,
     pub(crate) user: String,
+    domain: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -240,8 +357,36 @@ enum Start {
 impl RemoteServiceManager {
     pub fn new(store: Store) -> Result<Self> {
         let home = store.home()?.to_owned();
-        let user = query("id", &["-un"]).unwrap_or_else(|| unsafe { libc::getuid() }.to_string());
-        Ok(Self { store, home, user })
+        let uid = query("id", &["-u"]).unwrap_or_else(|| unsafe { libc::getuid() }.to_string());
+        let user = query("id", &["-un"]).unwrap_or_else(|| uid.clone());
+        Ok(Self {
+            store,
+            home,
+            user,
+            domain: format!("gui/{uid}"),
+        })
+    }
+
+    fn plist_path(&self) -> PathBuf {
+        self.home
+            .join("Library/LaunchAgents")
+            .join(format!("{LAUNCHD_LABEL}.plist"))
+    }
+
+    fn launchd_target(&self) -> String {
+        format!("{}/{LAUNCHD_LABEL}", self.domain)
+    }
+
+    fn launchd_job(&self) -> Option<String> {
+        query("launchctl", &["print", &self.launchd_target()])
+    }
+
+    fn service_env(&self) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.store.path("service.env")) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     // A process can hold the lifetime lock before its first status write.
@@ -267,28 +412,32 @@ impl RemoteServiceManager {
     }
 
     pub fn status(&self) -> Value {
-        let manager = systemd();
+        let systemd = systemd();
+        let launchd = launchd(&self.domain);
         let linger = linger(&self.user);
-        let active = manager && query("systemctl", &["--user", "is-active", NAME]).is_some();
+        let systemd_active =
+            systemd && query("systemctl", &["--user", "is-active", NAME]).is_some();
+        let job = launchd.then(|| self.launchd_job()).flatten();
+        let launchd_active = job.is_some();
         let state = self.running();
-        let diagnostics = manager
-            .then(|| {
-                query(
-                    "systemctl",
-                    &[
-                        "--user",
-                        "show",
-                        NAME,
-                        "-p",
-                        "Result",
-                        "-p",
-                        "NRestarts",
-                        "-p",
-                        "ExecMainStatus",
-                    ],
-                )
-            })
-            .flatten();
+        let diagnostics = if systemd {
+            query(
+                "systemctl",
+                &[
+                    "--user",
+                    "show",
+                    NAME,
+                    "-p",
+                    "Result",
+                    "-p",
+                    "NRestarts",
+                    "-p",
+                    "ExecMainStatus",
+                ],
+            )
+        } else {
+            job.as_deref().map(launchd_diagnostics)
+        };
         let installed_version = self
             .root()
             .join("current")
@@ -297,18 +446,21 @@ impl RemoteServiceManager {
             .and_then(|dir| installed_version(&dir).ok())
             .map(|v| v.to_string());
         let last_status = json_file::<Value>(&self.store.path("status.json")).ok();
-        let persistence = if active {
+        let persistence = if systemd_active {
             if linger == Some(true) {
                 "systemd-linger"
             } else {
                 "systemd-no-linger"
             }
-        } else if !manager || state.is_some() {
+        } else if launchd_active {
+            "launchd"
+        } else if (!systemd && !launchd) || state.is_some() {
             "ephemeral-nohup"
         } else {
             "unknown"
         };
-        json!({"systemd":manager,"systemd_active":active,"linger":linger,"persistence":persistence,
+        json!({"systemd":systemd,"systemd_active":systemd_active,"linger":linger,"persistence":persistence,
+            "launchd":launchd,"launchd_active":launchd_active,
             "running":self.alive(),"process":state,"last_status":last_status,"version":env!("CARGO_PKG_VERSION"),
             "installed_version":installed_version,"service_diagnostics":diagnostics})
     }
@@ -405,11 +557,46 @@ impl RemoteServiceManager {
         Err("old background service did not stop".into())
     }
 
-    fn disable(&self) -> Result<()> {
-        // disable alone would leave Restart=always in effect for a running unit.
-        let stopped = query("systemctl", &["--user", "stop", NAME]);
-        query("systemctl", &["--user", "disable", NAME]).ok_or("cannot disable user service")?;
-        stopped.ok_or("cannot stop user service")?;
+    async fn unload_launchd(&self) -> Result<()> {
+        if self.launchd_job().is_some() {
+            if query("launchctl", &["bootout", &self.launchd_target()]).is_none()
+                && self.launchd_job().is_some()
+            {
+                return Err("cannot unload launchd user agent".into());
+            }
+        } else if !self.alive() {
+            return Ok(());
+        } else if self.running().is_some() {
+            // A previous SSH-only install may still be running detached.
+            self.stop_background().await?;
+        }
+        // launchd can release the job name and the process lock in either order.
+        for attempt in 0..=50 {
+            if self.launchd_job().is_none() && !self.alive() {
+                return Ok(());
+            }
+            if attempt < 50 {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Err("previous launchd agent did not unload in time".into())
+    }
+
+    async fn disable(&self, backend: Backend) -> Result<()> {
+        match backend {
+            Backend::Systemd => {
+                // disable alone would leave Restart=always in effect for a running unit.
+                let stopped = query("systemctl", &["--user", "stop", NAME]);
+                query("systemctl", &["--user", "disable", NAME])
+                    .ok_or("cannot disable user service")?;
+                stopped.ok_or("cannot stop user service")?;
+            }
+            Backend::Launchd => {
+                self.unload_launchd().await?;
+                remove(&self.plist_path())?;
+            }
+            Backend::Ephemeral => {}
+        }
         Ok(())
     }
 
@@ -425,7 +612,15 @@ impl RemoteServiceManager {
             .try_exists()?
             && systemd()
         {
-            self.disable()?;
+            self.disable(Backend::Systemd).await?;
+        }
+        if self.plist_path().try_exists()? {
+            if launchd(&self.domain) {
+                self.disable(Backend::Launchd).await?;
+            } else {
+                // Prevent the next GUI login from resurrecting the agent.
+                remove(&self.plist_path())?;
+            }
         }
         self.stop_background().await
     }
@@ -433,45 +628,89 @@ impl RemoteServiceManager {
     async fn launch(
         &self,
         dir: &Path,
-        managed: bool,
+        backend: Backend,
         allow_connecting: bool,
         rollback_env: Option<&[u8]>,
     ) -> Result<&'static str> {
         let program = dir.join("elo-uplink");
         let old = self.running();
-        let mut child = if managed {
-            if old.is_some() && query("systemctl", &["--user", "is-active", NAME]).is_none() {
-                self.stop_background().await?;
-            }
-            self.write_unit(&program, managed)?;
-            query("systemctl", &["--user", "enable", NAME]).ok_or("cannot enable user service")?;
-            query("systemctl", &["--user", "restart", NAME])
-                .ok_or("cannot restart user service")?;
-            None
-        } else {
-            self.stop_background().await?;
-            let mut cmd = Command::new(program);
-            if let Some(saved) = rollback_env {
-                restore_child_env(&mut cmd, saved)?;
-            }
-            cmd.arg("serve")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // Only async-signal-safe libc calls between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
-            Some(cmd.spawn()?)
+        // Use the same snapshot for bootstrap and the post-readiness plist.
+        let env_bytes = match rollback_env {
+            Some(saved) => saved,
+            None if backend == Backend::Launchd => &self.service_env()?.unwrap_or_default(),
+            None => &[],
         };
+        let child = match backend {
+            Backend::Systemd => {
+                if old.is_some() && query("systemctl", &["--user", "is-active", NAME]).is_none() {
+                    self.stop_background().await?;
+                }
+                self.write_unit(&program, backend, env_bytes)?;
+                query("systemctl", &["--user", "enable", NAME])
+                    .ok_or("cannot enable user service")?;
+                query("systemctl", &["--user", "restart", NAME])
+                    .ok_or("cannot restart user service")?;
+                None
+            }
+            Backend::Launchd => {
+                self.unload_launchd().await?;
+                self.write_unit(&program, backend, env_bytes)?;
+                let plist = self.plist_path();
+                let path = plist.to_str().ok_or("invalid launchd plist path")?;
+                let args = ["bootstrap", &self.domain, path];
+                if query("launchctl", &args).is_none() {
+                    if self.launchd_job().is_some() {
+                        return Err("cannot bootstrap launchd user agent".into());
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                    query("launchctl", &args).ok_or("cannot bootstrap launchd user agent")?;
+                }
+                None
+            }
+            Backend::Ephemeral => {
+                self.stop_background().await?;
+                let mut cmd = Command::new(program);
+                if let Some(saved) = rollback_env {
+                    restore_child_env(&mut cmd, saved)?;
+                }
+                cmd.arg("serve")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                // Only async-signal-safe libc calls between fork and exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+                Some(cmd.spawn()?)
+            }
+        };
+        let control = self
+            .wait_ready(backend, old.as_ref(), child, allow_connecting)
+            .await?;
+        // Future logins should follow current without restarting the verified process.
+        self.write_unit(&self.root().join("current/elo-uplink"), backend, env_bytes)?;
+        Ok(control)
+    }
+
+    async fn wait_ready(
+        &self,
+        backend: Backend,
+        old: Option<&Value>,
+        mut child: Option<Child>,
+        allow_connecting: bool,
+    ) -> Result<&'static str> {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let check_interval = Duration::from_millis(500);
         let mut next_check = Instant::now();
+        if backend == Backend::Launchd {
+            next_check += check_interval;
+        }
         loop {
             if let Some(proc) = child.as_mut()
                 && proc.try_wait()?.is_some()
@@ -479,7 +718,7 @@ impl RemoteServiceManager {
                 return Err("background service exited before becoming ready".into());
             }
             let state = self.running();
-            let fresh = old.as_ref().is_none_or(|s| {
+            let fresh = old.is_none_or(|s| {
                 state
                     .as_ref()
                     .is_some_and(|new| s["boot_instance_id"] != new["boot_instance_id"])
@@ -493,31 +732,21 @@ impl RemoteServiceManager {
                 }
                 break;
             }
-            // Type=simple may report a successful restart before exec fails.
-            // Catch the failure during RestartSec instead of waiting for a loop.
-            if allow_connecting && managed && Instant::now() >= next_check && !self.alive() {
-                next_check = Instant::now() + Duration::from_millis(500);
-                let state = query(
-                    "systemctl",
-                    &[
-                        "--user",
-                        "show",
-                        NAME,
-                        "-p",
-                        "ActiveState",
-                        "-p",
-                        "SubState",
-                    ],
-                );
-                if state.is_some_and(|text| {
-                    text.lines().any(|line| {
-                        matches!(
-                            line,
-                            "ActiveState=failed" | "ActiveState=inactive" | "SubState=auto-restart"
-                        )
-                    })
-                }) {
-                    return Err("systemd user service exited before becoming ready".into());
+            // A service manager may accept the request before exec fails.
+            if allow_connecting
+                && backend != Backend::Ephemeral
+                && Instant::now() >= next_check
+                && !self.alive()
+            {
+                next_check = Instant::now() + check_interval;
+                match backend {
+                    Backend::Launchd if self.launchd_job().is_none() => {
+                        return Err("launchd user agent exited before becoming ready".into());
+                    }
+                    Backend::Systemd if systemd_failed() => {
+                        return Err("systemd user service exited before becoming ready".into());
+                    }
+                    _ => {}
                 }
             }
             sleep(Duration::from_millis(100)).await;
@@ -529,11 +758,17 @@ impl RemoteServiceManager {
         Err("service failed to become ready in 15s".into())
     }
 
-    fn write_unit(&self, program: &Path, managed: bool) -> Result<()> {
+    fn write_unit(&self, program: &Path, backend: Backend, env_bytes: &[u8]) -> Result<()> {
+        if backend == Backend::Launchd {
+            let plist = launchd_plist(program, env_bytes, &self.store.path("launchd.log"))?;
+            let path = self.plist_path();
+            fs::create_dir_all(path.parent().expect("LaunchAgents directory"))?;
+            return atomic(&path, plist.as_bytes());
+        }
         let dir = self.home.join(".config/systemd/user");
         fs::create_dir_all(&dir)?;
         atomic(&dir.join(NAME), unit(program)?.as_bytes())?;
-        if managed {
+        if backend == Backend::Systemd {
             query("systemctl", &["--user", "daemon-reload"])
                 .ok_or("cannot reload systemd user manager")?;
         }
@@ -578,11 +813,7 @@ impl RemoteServiceManager {
             }
         }
         let env_file = self.store.path("service.env");
-        let previous_env = if install && env_file.try_exists()? {
-            Some(fs::read(&env_file)?)
-        } else {
-            None
-        };
+        let previous_env = if install { self.service_env()? } else { None };
         let restore_env = || match &previous_env {
             Some(bytes) => atomic(&env_file, bytes),
             None => remove(&env_file),
@@ -599,13 +830,21 @@ impl RemoteServiceManager {
             old.clone().ok_or("service not installed")?
         };
         drop(lock);
-        let _ = ensure_linger(&self.user);
-        let managed = systemd();
+        // On logind hosts enabling linger can start the user manager itself.
+        if linger(&self.user).is_some() {
+            let _ = ensure_linger(&self.user);
+        }
+        let backend = if systemd() {
+            Backend::Systemd
+        } else if launchd(&self.domain) {
+            Backend::Launchd
+        } else {
+            Backend::Ephemeral
+        };
         let first_up = mode == Start::Up && old.is_none();
         let program = current.join("elo-uplink");
         let attempt: Result<_> = async {
-            let control = self.launch(&dir, managed, first_up, None).await?;
-            self.write_unit(&program, managed)?;
+            let control = self.launch(&dir, backend, first_up, None).await?;
             if install {
                 let previous = root.join("previous");
                 let mut links = Vec::new();
@@ -632,17 +871,15 @@ impl RemoteServiceManager {
                     // Even the identical executable may have failed with a new
                     // proxy or CA. Always restart with the restored environment.
                     let saved = previous_env.as_deref().unwrap_or_default();
-                    self.launch(prev, managed, true, Some(saved))
+                    self.launch(prev, backend, true, Some(saved))
                         .await
                         .map_err(|e| format!("{err}, rollback also failed: {e}"))?;
-                    self.write_unit(&program, managed)
-                        .map_err(|e| format!("{err}, restoring user unit failed: {e}"))?;
                     return Err(format!("{err}, restored previous version").into());
                 }
-                if managed {
-                    self.disable()
-                        .map_err(|e| format!("{err}, cleanup failed: {e}"))?;
-                } else {
+                self.disable(backend)
+                    .await
+                    .map_err(|e| format!("{err}, cleanup failed: {e}"))?;
+                if backend != Backend::Systemd {
                     self.stop_background().await?;
                 }
                 return Err(err);
@@ -679,6 +916,49 @@ mod tests {
             r#"old$proxy\path""#
         );
         assert_eq!(vars[std::ffi::OsStr::new("SSL_CERT_FILE")], None);
+    }
+
+    #[test]
+    fn launchd_plist_escapes_paths_and_decodes_only_saved_service_variables() {
+        let program = Path::new("/Users/a & <b>/elo-uplink");
+        let log = Path::new("/Users/\"log's\"/launchd.log");
+        let plist = launchd_plist(
+            program,
+            br#"HTTPS_PROXY="https://p\$a\\ss\"@host/?x=1&y=2"
+SSL_CERT_FILE="/certs/ca.pem"
+OTHER="ignore"
+"#,
+            log,
+        )
+        .unwrap();
+        for field in [
+            "<key>Label</key><string>com.misterraindrop.elo.uplink</string>",
+            "<string>/Users/a &amp; &lt;b&gt;/elo-uplink</string>",
+            "<string>serve</string>",
+            "<string>--launchd</string>",
+            "<key>RunAtLoad</key><true/>",
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>",
+            "<key>ThrottleInterval</key><integer>2</integer>",
+            "<key>ProcessType</key><string>Background</string>",
+            "<key>Umask</key><integer>63</integer>",
+            "<key>StandardOutPath</key><string>/Users/&quot;log&apos;s&quot;/launchd.log</string>",
+            "<key>StandardErrorPath</key><string>/Users/&quot;log&apos;s&quot;/launchd.log</string>",
+            "<key>EnvironmentVariables</key>",
+            r#"<key>HTTPS_PROXY</key><string>https://p$a\ss&quot;@host/?x=1&amp;y=2</string>"#,
+            "<key>SSL_CERT_FILE</key><string>/certs/ca.pem</string>",
+        ] {
+            assert!(plist.contains(field), "{field}");
+        }
+        assert!(!plist.contains("OTHER"));
+        assert!(
+            !launchd_plist(program, b"OTHER=ignore\n", log)
+                .unwrap()
+                .contains("EnvironmentVariables")
+        );
+        assert!(launchd_plist(Path::new("bad\nprogram"), b"", log).is_err());
+        assert!(launchd_plist(program, b"", Path::new("bad\rlog")).is_err());
+        assert!(launchd_plist(program, b"HTTPS_PROXY=\"bad\0proxy\"", log).is_err());
+        assert!(launchd_plist(program, b"HTTPS_PROXY=\"bad\nproxy\"", log).is_err());
     }
 
     #[test]

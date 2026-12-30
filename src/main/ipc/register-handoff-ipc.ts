@@ -2,6 +2,7 @@ import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isStructuredChatAgentId, isTerminalAgentId, structuredChatPermissions, terminalAgent, type StructuredChatAgentId, type TerminalAgentId } from "../../shared/agent-catalog";
 import { resolveAgentPermission } from "../../shared/agent-launch-defaults";
 import { sessionAgent } from "../../shared/activity-session";
+import { sessionCapabilities } from "../../shared/cloud-sessions";
 import { NEW_SESSION_EFFORTS, type AppSnapshot, type HostRecord, type RemoteGitStatus, type StartSessionResult } from "../../shared/contracts";
 import {
   handoffChannels,
@@ -189,6 +190,10 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
     const hostEntry = deps.getSnapshot().hosts.find((entry) => entry.sessions.some((session) => session.id === source.id));
     const session = hostEntry?.sessions.find((candidate) => candidate.id === source.id);
     if (!hostEntry || !session) throw new Error("Session not found");
+    // All three terminal handoffs pass here, including the launch-prompt fallback.
+    if (!sessionCapabilities(session).canHandoffToChat) {
+      throw new Error("云端会话暂不支持切回本地对话或侧聊 / Cloud sessions cannot hand off to local chat");
+    }
     const directory = session.cwd || session.worktree?.path || "";
     const [transcript, git] = await Promise.all([
       deps.readTerminalTranscript

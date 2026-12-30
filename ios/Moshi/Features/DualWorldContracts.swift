@@ -88,6 +88,23 @@ struct SidebarSessionRowItem: Identifiable, Equatable, Hashable, Sendable {
     let isWorktree: Bool
     let column: SessionBoardColumn
     let lastActiveAt: Date
+
+    init(id: String, title: String, worktreeLabel: String, projectName: String, hostID: String,
+         hostLabel: String, hostKind: WorkHostKind, isWorktree: Bool, column: SessionBoardColumn, lastActiveAt: Date) {
+        // The compact drawer renders just the title, and uses projectName + hostID as
+        // its grouping key. Keep a cloud group distinct from a local clone of the same name.
+        let cloud = worktreeLabel == title ? nil : CloudSessionLabel(rawValue: worktreeLabel)
+        self.id = id
+        self.title = cloud.map { "\($0.rawValue) · \(title)" } ?? title
+        self.worktreeLabel = worktreeLabel
+        self.projectName = cloud == nil ? projectName : "☁︎ \(projectName)"
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.hostKind = hostKind
+        self.isWorktree = cloud == nil && isWorktree
+        self.column = column
+        self.lastActiveAt = lastActiveAt
+    }
 }
 
 struct SidebarGroupModel: Identifiable, Equatable, Sendable {
@@ -281,10 +298,33 @@ struct MinimalBotTemplate: Identifiable, Equatable, Hashable, Sendable {
 
 // MARK: - New Work & Host Directory Browser Contracts
 
+/// Cloud agents launch through the paired Mac. WorkHostKind.cloud remains a VM.
+enum WorkCloudProvider: String, CaseIterable, Identifiable, Sendable {
+    case codex
+    case agy
+
+    var id: String { rawValue }
+    var name: String { self == .codex ? "Codex" : "AGY" }
+    var label: String { "\(name) 云端" }
+
+    var agent: MinimalAgentOption {
+        let cli = self == .codex ? "codex" : "antigravity"
+        return MinimalAgentOption(id: rawValue, brand: cli, provider: name, model: "", shortLabel: name,
+                                  isClaude: false, agentCLI: cli, dailyChatModelID: nil)
+    }
+
+    func target(for project: CloudProjectRecord?) -> CloudLaunchTarget {
+        CloudLaunchTarget(provider: rawValue, projectId: project?.id,
+                          envId: self == .codex ? project?.codexEnvId : nil,
+                          project: self == .agy ? project?.agyProject : nil)
+    }
+}
+
 struct WorkEnvSelection: Equatable, Hashable, Sendable {
     var kind: WorkHostKind
     var label: String
     var hostID: String
+    var cloudProvider: WorkCloudProvider? = nil
 
     static let localDefault = WorkEnvSelection(kind: .local, label: "此计算机", hostID: "local")
 }

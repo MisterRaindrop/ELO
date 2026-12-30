@@ -90,7 +90,10 @@ enum Command {
         #[command(subcommand)]
         action: Service,
     },
-    Serve,
+    Serve {
+        #[arg(long, hide = true)]
+        launchd: bool,
+    },
     Daemon {
         #[arg(long)]
         socket: PathBuf,
@@ -191,7 +194,7 @@ async fn execute(args: Args, parent: libc::pid_t) -> Result<Option<Value>> {
                 Service::Status => manager.status(),
             }
         }
-        Command::Serve => {
+        Command::Serve { .. } => {
             host::Host::load(Store::remote()?, ca)
                 .await?
                 .serve()
@@ -205,6 +208,7 @@ async fn execute(args: Args, parent: libc::pid_t) -> Result<Option<Value>> {
 fn main() -> ExitCode {
     let parent = unsafe { libc::getppid() };
     let args = Args::parse();
+    let launchd = matches!(args.command, Command::Serve { launchd: true });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -223,10 +227,13 @@ fn main() -> ExitCode {
         }
         Err(err) => {
             eprintln!("elo-uplink: {err}");
-            if err.is::<relay::Stop>() {
-                ExitCode::from(78)
-            } else {
+            // launchd retries every nonzero exit. systemd exempts status 78.
+            if !err.is::<relay::Stop>() {
                 ExitCode::FAILURE
+            } else if launchd {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(78)
             }
         }
     }

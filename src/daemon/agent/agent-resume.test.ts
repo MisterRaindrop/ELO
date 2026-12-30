@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AgentResumeStore } from "../server/agent-resume-store";
+import { createNoopDaemonLog } from "../shared/daemon-log";
 import {
   checkedLaunchRecipe,
   checkedResumeRecord,
   checkedSessionFacts,
   nextResumeRecord,
+  resumeArgv,
   resumeCommand,
   sessionFactsFromPayload,
   type AgentResumeRecord,
@@ -203,6 +209,75 @@ describe("the terminal's Agent record", () => {
     expect(checkedResumeRecord({ ...record, claim: { pid: 4321, nonce: "daemon-a", startedAtMs: 1 }, launchedAt: 5 })).toMatchObject({ claim: { pid: 4321 }, launchedAt: 5 });
     expect(checkedResumeRecord({ ...record, session: { id: "-bad" } })).toBeUndefined();
     expect(checkedResumeRecord({ ...record, launch: { agent: "codex", args: [], env: {} } })).toBeUndefined();
+  });
+});
+
+describe("launch recipe adoption and cold recovery", () => {
+  const terminal = "d0123456789";
+  const launchId = "0123456789abcdef";
+  const facts = sessionFactsFromPayload(codexStop);
+  let home: string;
+  let now: number;
+  const store = () => new AgentResumeStore({ home, log: createNoopDaemonLog(), now: () => now, processAlive: () => false });
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "elo-resume-"));
+    now = 1_000;
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  it.each(["elo-required-os-sandbox", "elo-cloud-session"])("retains %s after a 20-minute delay and refuses cold recovery", (marker) => {
+    const daemon = store();
+    const recipe = { agent: "codex" as const, args: [], env: {}, command: ["/usr/bin/false", marker] };
+    daemon.noteLaunch(terminal, recipe, launchId);
+    expect(store().read(terminal)).toBeUndefined();
+    now += 20 * 60 * 1_000;
+    daemon.onHookEvent(terminal, "codex", "SessionStart", 4242, facts, launchId);
+    daemon.onHookEvent(terminal, "codex", "Stop", 4242, facts, launchId);
+    const restored = store().read(terminal);
+    expect(restored).toMatchObject({ running: true, session: { id: CODEX_ID }, launch: recipe });
+    expect(resumeArgv(restored!)).toBeUndefined();
+    expect(resumeCommand(restored, CWD, launchId, true)).toBeUndefined();
+  });
+
+  it("keeps an unmatched tagged process non-resumable across serialization and later hooks", () => {
+    const hook = { agent: "codex" as const, raw: codexStop };
+    for (const current of [undefined, apply([hook])]) {
+      const unmatched = apply([{ ...hook, launchId }], current);
+      const restored = checkedResumeRecord(JSON.parse(JSON.stringify(unmatched)));
+      expect(restored).toMatchObject({ unmatchedLaunch: true });
+      expect(restored?.session).toBeUndefined();
+      expect(resumeCommand(restored, CWD)).toBeUndefined();
+      expect(resumeCommand(apply([{ ...hook, launchId }, hook], restored), CWD)).toBeUndefined();
+    }
+  });
+
+  it("rejects the right ID for the wrong agent without consuming the pending recipe", () => {
+    const daemon = store();
+    const recipe = { agent: "claude" as const, args: ["--model", "opus"], env: {} };
+    daemon.noteLaunch(terminal, recipe, launchId);
+    daemon.onHookEvent(terminal, "codex", "SessionStart", 4242, facts, launchId);
+    expect(resumeCommand(store().read(terminal), CWD)).toBeUndefined();
+    daemon.onHookEvent(terminal, "claude", "SessionStart", 5252, sessionFactsFromPayload(claudeStop), launchId);
+    expect(store().read(terminal)?.launch).toEqual(recipe);
+  });
+
+  it("still resumes a manual CLI without borrowing the pending recipe", () => {
+    const daemon = store();
+    daemon.noteLaunch(terminal, { agent: "codex", args: [], env: {}, command: ["custom"] }, launchId);
+    daemon.onHookEvent(terminal, "codex", "SessionStart", 4242, facts);
+    expect(resumeCommand(store().read(terminal), CWD)).toBe(`codex resume ${CODEX_ID}`);
+  });
+
+  it("keeps a delayed custom launch's command and unsets after the first hook consumes the recipe", () => {
+    const daemon = store();
+    daemon.noteLaunch(terminal, {
+      agent: "codex", args: [], env: {}, command: ["mise", "exec", "--", "codex"], unset: ["CODEX_ACCESS_TOKEN"],
+    }, launchId);
+    now += 20 * 60 * 1_000;
+    daemon.onHookEvent(terminal, "codex", "SessionStart", 4242, undefined, launchId);
+    daemon.onHookEvent(terminal, "codex", "Stop", 4242, facts, launchId);
+    expect(resumeCommand(store().read(terminal), CWD)).toBe(`env -u CODEX_ACCESS_TOKEN mise exec -- codex resume ${CODEX_ID}`);
   });
 });
 

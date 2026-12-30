@@ -8,6 +8,7 @@ import type { HostRecord, SessionRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import { brainProviders, type BotRecord, type ReasoningEffort } from "../../shared/bot-contracts";
 import { BotRepository } from "../bots/BotRepository";
+import { handToBot } from "../bots/bot-hand-to-bot";
 import { BotRuntimeLogger, exportBotRuntimeDiagnostics } from "../bots/runtime/runtime-logger";
 import { RuntimeOwnerCoordinator } from "../bots/runtime/runtime-owner";
 import { BotRuntimeSwitches } from "../bots/runtime/runtime-switches";
@@ -1062,6 +1063,60 @@ describe("persistent follow-ups and pre-busy routing", () => {
     expect(calls).toEqual([{ provider: "codex", model: "codex-private", effort: "auto" },
       { provider: "claude", model: "claude-private", effort: "auto" }, { provider: "antigravity", model: "agy-host", effort: "high" }]);
     await t.supervisor.stop();
+  });
+});
+
+describe.each(["codex", "agy", "unknown"] as const)("%s cloud terminal guards", (provider) => {
+  const error = "云端会话暂不支持交给 Bot / Cloud sessions cannot be handed to a Bot yet";
+  const target = { hostId: host.id, sessionId: "s-cloud" };
+  const local = { hostId: host.id, sessionId: "s-local" };
+  const cloudSession = { ...session("cloud"), agentType: provider === "agy" ? "antigravity" : "codex", cloud: { provider } };
+
+  it("rejects adoption before consulting the pane or a stale stop hook", async () => {
+    const t = setup();
+    t.sessions.set(target.sessionId, cloudSession);
+    t.bots.setConversationOptions(t.conversationId, { linkedTargets: [target] });
+    await expect(t.supervisor.adoptTerminalSession(t.conversationId, target.sessionId)).rejects.toThrow(error);
+    expect(t.terminal.paneReads).toBe(0);
+    expect(t.bots.getConversation(t.conversationId)?.linkedTargets).toEqual([target]);
+  });
+
+  it("rechecks a queued execution before restarting a local agent in a shell", async () => {
+    const t = setup();
+    const pane = t.addSession("cloud");
+    pane.state = { ...pane.state, currentCommand: "zsh" };
+    const start = vi.spyOn(t.terminal, "startAgent");
+    const [execution] = t.supervisor.createExecutions({
+      conversationId: t.conversationId, clientMessageId: "queued", goal: "continue", targets: [target],
+    });
+    t.sessions.set(target.sessionId, cloudSession);
+    await t.cycle();
+    expect(t.store.get(execution.id)).toMatchObject({ state: "failed", failure: error });
+    expect(start).not.toHaveBeenCalled();
+    expect(pane.sent).toHaveLength(0);
+  });
+
+  it("refuses individual and mixed group handoffs by ID before linking, posting, or waking the Bot", () => {
+    const t = setup({ runtime: true });
+    t.addSession("local");
+    t.sessions.set(target.sessionId, cloudSession);
+    const botId = t.bots.getConversation(t.conversationId)!.memberIds[0];
+    const open = vi.spyOn(t.bots, "openDirect");
+    const add = vi.fn();
+    const wake = vi.fn();
+    const hand = (targets: unknown[]) => handToBot({ bots: t.bots, items: { add }, wake }, { botId, label: "group", targets });
+    expect(() => hand([target])).toThrow(error);
+    expect(() => hand([local, target])).toThrow(error);
+    expect(() => hand([local, { ...local, cloud: { provider } }])).toThrow(error);
+    expect(() => t.supervisor.createExecutions({
+      conversationId: t.conversationId, clientMessageId: "mixed", goal: "continue", targets: [local, target],
+    })).toThrow(error);
+    expect(t.store.active()).toHaveLength(0);
+    expect(open).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+    expect(t.bots.getConversation(t.conversationId)?.linkedTargets).toEqual([]);
+    expect(handToBot({ bots: t.bots }, { botId, label: "local", targets: [local] }).linked).toBe(1);
   });
 });
 

@@ -163,7 +163,7 @@ fn local_directory(dir: &Path) -> io::Result<fs::File> {
 }
 
 pub fn bind_uplink_uds(path: &Path) -> io::Result<UnixListener> {
-    if path.as_os_str().len() >= 108
+    if path.as_os_str().is_empty()
         || path.as_os_str().as_encoded_bytes().contains(&0)
         || path.file_name().is_none()
     {
@@ -172,6 +172,7 @@ pub fn bind_uplink_uds(path: &Path) -> io::Result<UnixListener> {
             "invalid uplink socket path",
         ));
     }
+    std::os::unix::net::SocketAddr::from_pathname(path)?;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

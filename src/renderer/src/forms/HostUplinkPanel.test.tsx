@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { uplinkChannels } from "../../../shared/uplink/channels";
+import type { UplinkServicePersistence } from "../../../shared/uplink/contracts";
 import { HostUplinkPanel, type HostUplinkStatusResponse } from "./HostUplinkPanel";
 
 afterEach(cleanup);
@@ -23,8 +24,8 @@ describe("HostUplinkPanel", () => {
     },
   );
 
-  it("renders capabilities, linger warning, and allows switching route policy", async () => {
-    const response: HostUplinkStatusResponse = {
+  function activeHost(persistence: UplinkServicePersistence) {
+    return {
       spaceConfigured: true,
       binding: {
         bindingId: "b1",
@@ -55,11 +56,71 @@ describe("HostUplinkPanel", () => {
           daemonSocketForward: true,
           previewForward: false,
           autopilotReverseForward: false,
-          persistence: "systemd-no-linger",
+          persistence,
           warnings: [],
         },
       },
-    };
+    } satisfies HostUplinkStatusResponse;
+  }
+
+  it.each([
+    ["en", "Ready · Relay", "Ready · Direct", "Re-verify / Repair", "Direct LAN IP or hostname", "Attach Direct IP"],
+    ["zh-CN", "就绪 · 中继", "就绪 · 直连", "重新校验 / 修复", "局域网直连 IP 或主机名", "绑定直连地址"],
+  ] as const)("only offers relay routing until a direct address is attached in %s", async (language, relay, direct, repair, address, attach) => {
+    const { binding, runtime } = activeHost("launchd");
+    const idle = { ...runtime, activeRoute: "none" as const };
+    const invoke = vi.fn(async (channel: string): Promise<HostUplinkStatusResponse> => {
+      if (channel === uplinkChannels.hostAttachDirectAddress) return { spaceConfigured: true, binding, runtime: idle };
+      return {
+        spaceConfigured: true,
+        binding: {
+          ...binding, routePolicy: "uplink-only",
+          boundTarget: { ...binding.boundTarget, address: "host_1234567890abcdef.uplink.elo.invalid" },
+        },
+        runtime: { ...idle, routePolicy: "uplink-only" },
+      };
+    });
+    render(<HostUplinkPanel hostId="h1" language={language} invoke={invoke as never} />);
+    expect(await screen.findByText(relay)).toBeTruthy();
+    expect(screen.queryByText(direct)).toBeNull();
+    const select = screen.getByRole("combobox") as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(Array.from(select.options, (option) => option.value)).toEqual(["uplink-only"]);
+    expect(screen.queryByRole("button", { name: repair })).toBeNull();
+    expect(screen.getByRole("button", { name: language === "en" ? "Unbind this Mac" : "取消本机授权" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: language === "en" ? "Decommission host" : "彻底退役远端中继" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText(address), { target: { value: binding.boundTarget.address } });
+    fireEvent.click(screen.getByRole("button", { name: attach }));
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.hostAttachDirectAddress, {
+      localHostId: "h1", address: binding.boundTarget.address, routePolicy: "auto",
+    });
+    expect(await screen.findByText(direct)).toBeTruthy();
+    expect(select.disabled).toBe(false);
+    expect(Array.from(select.options, (option) => option.value)).toEqual(["auto", "uplink-only", "ssh-only"]);
+    expect(screen.getByRole("button", { name: repair })).toBeTruthy();
+  });
+
+  it.each(["launchd", "systemd-linger"] as const)("shows no persistence warning for %s", async (persistence) => {
+    const invoke = vi.fn(async () => activeHost(persistence));
+    const { container } = render(<HostUplinkPanel hostId="h1" language="zh-CN" invoke={invoke as never} />);
+
+    await screen.findByRole("list", { name: "中继能力诊断" });
+    expect(screen.getByText(/远端 Linux \/ macOS 主机/)).toBeTruthy();
+    expect(container.querySelector(".uplink-callout--warn")).toBeNull();
+  });
+
+  it.each([
+    ["zh-CN", /未检测到用户态 systemd 或 launchd 会话/],
+    ["en", /No user systemd or launchd session detected/],
+  ] as const)("explains ephemeral mode on both platforms in %s", async (language, warning) => {
+    const invoke = vi.fn(async () => activeHost("ephemeral-nohup"));
+    render(<HostUplinkPanel hostId="h1" language={language} invoke={invoke as never} />);
+    expect(await screen.findByText(warning)).toBeTruthy();
+  });
+
+  it("renders capabilities, linger warning, and allows switching route policy", async () => {
+    const response = activeHost("systemd-no-linger");
     let policy: "auto" | "uplink-only" = "auto";
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === uplinkChannels.hostSetPolicy) {
@@ -70,8 +131,8 @@ describe("HostUplinkPanel", () => {
       expect(payload).toEqual({ hostId: "h1" });
       return {
         ...response,
-        binding: { ...response.binding!, routePolicy: policy },
-        runtime: { ...response.runtime!, routePolicy: policy },
+        binding: { ...response.binding, routePolicy: policy },
+        runtime: { ...response.runtime, routePolicy: policy },
       };
     });
 
@@ -101,6 +162,7 @@ describe("HostUplinkPanel", () => {
     }));
     const { container } = render(<HostUplinkPanel hostId="h1" language="en" invoke={invoke as never} />);
     expect(await screen.findByText(/Host identity conflict detected/)).toBeTruthy();
+    expect(screen.getByText(/remote Linux or macOS host/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Enable relay backup" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/u);
   });

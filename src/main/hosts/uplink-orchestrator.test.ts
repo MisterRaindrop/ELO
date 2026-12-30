@@ -189,7 +189,7 @@ describe("up verification", () => {
       expect(context.binding).toEqual(saved);
       expect((await store.getOperation("up"))?.stage).toBe("control-online");
       expect(progress).toEqual(["relay-online"]);
-      return { sshLogin: true, probe, close };
+      return { sshLogin: true, probe, probePersistence: async () => "launchd" as const, close };
     });
     probe.mockImplementationOnce(async () => {
       expect(progress).toEqual(["relay-online", "ssh-ready"]);
@@ -205,7 +205,8 @@ describe("up verification", () => {
       progress.push(stage);
     }, new AbortController().signal);
     expect(stages).toEqual(["service-started", "control-online", "ssh-verified", "committed"]);
-    expect(report).toMatchObject({ controlOnline: true, sshLogin: true, previewForward: false });
+    expect(report).toMatchObject({ controlOnline: true, sshLogin: true, previewForward: false, persistence: "launchd" });
+    expect(report.warnings).toEqual([expect.stringContaining("AllowTcpForwarding")]);
     expect((await store.getBinding(host.id))?.capabilities).toEqual(report);
     expect(ssh.inspect).not.toHaveBeenCalled();
     expect(ssh.issueJoinToken).not.toHaveBeenCalled();
@@ -287,6 +288,50 @@ describe("C3 onboarding", () => {
     expect(probe).toHaveBeenCalledTimes(stop === "ssh-verified" ? 10 : 5);
     expect(close).toHaveBeenCalledTimes(stop === "ssh-verified" ? 2 : 1);
     expect(JSON.stringify(after)).not.toContain("temporary-ticket");
+  });
+
+  it.each([undefined, 2])("repairs a stopped committed service and persists fresh capabilities (roster %s)", async (rosterVersion) => {
+    const { ssh, remote, probe } = installation();
+    const { orchestrator } = fixture({ onboarding: ssh });
+    const first = await orchestrator.enableHost(host);
+    expect(first.capabilities.previewForward).toBe(false);
+    expect((await orchestrator.enableHost(host)).operationId).toBe(first.operationId);
+    remote.running = false;
+    remote.rosterVersion = rosterVersion;
+    now += 60_000;
+    ssh.startService.mockImplementationOnce(async () => {
+      remote.running = true;
+      return "launchd";
+    });
+    probe.mockResolvedValue(true);
+    const checkpoints = vi.spyOn(store, "saveOperation");
+    const repaired = await orchestrator.enableHost(host);
+    expect(repaired.operationId).not.toBe(first.operationId);
+    expect(checkpoints.mock.calls.map(([op]) => op.stage)).toEqual(["preflight", ...stages.slice(4)]);
+    expect(ssh.startService).toHaveBeenCalledTimes(2);
+    expect(ssh.waitForActive).toHaveBeenCalledTimes(2);
+    expect(ssh.openVerification).toHaveBeenCalledTimes(2);
+    expect(ssh.register).toHaveBeenCalledOnce();
+    expect(ssh.authorize).toHaveBeenCalledTimes(rosterVersion === undefined ? 2 : 1);
+    expect(probe).toHaveBeenCalledTimes(10);
+    expect(repaired.capabilities).toMatchObject({
+      persistence: "launchd", warnings: [], previewForward: true, checkedAt: new Date(now).toISOString(),
+    });
+    expect(await reopen().getBinding(host.id)).toEqual({ ...first.binding, capabilities: repaired.capabilities });
+    expect((await reopen().read()).operations.map((op) => [op.operationId, op.stage])).toEqual([
+      [first.operationId, "committed"], [repaired.operationId, "committed"],
+    ]);
+  });
+
+  it("treats a newly installed launchd service as persistent and keeps unrelated warnings", async () => {
+    const { ssh } = installation();
+    ssh.startService.mockResolvedValueOnce("launchd");
+    const { capabilities } = await fixture({ onboarding: ssh }).orchestrator.enableHost(host);
+    expect(ssh.startService).toHaveBeenCalledOnce();
+    expect(capabilities.persistence).toBe("launchd");
+    expect(capabilities.warnings.join(" ")).not.toContain("Service persistence");
+    expect(capabilities.warnings).toEqual([expect.stringContaining("AllowTcpForwarding")]);
+    expect((await reopen().getBinding(host.id))?.capabilities).toEqual(capabilities);
   });
 
   it("authorizes only this Mac on a ready same-Space instance and single-flights concurrent clicks", async () => {

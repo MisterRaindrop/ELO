@@ -6,7 +6,8 @@
 import type { BotConversationRecord, BotRecord } from "../../shared/bot-contracts";
 import { HAND_TO_BOT_GOAL_MAX, type HandToBotInput, type HandToBotResult } from "../../shared/bot-views";
 import { formatBotItemNumber } from "../../shared/bot-items";
-import type { Language } from "../../shared/contracts";
+import { parseCloudSessionRef, sessionCapabilities } from "../../shared/cloud-sessions";
+import type { Language, SessionRecord } from "../../shared/contracts";
 import type { TakeoverTarget } from "../../shared/execution-contracts";
 import type { BotItemAddInput, BotItemBotActor, BotItemWriteOutcome } from "./BotItemStore";
 
@@ -26,6 +27,15 @@ export interface HandToBotDeps {
 /** A conversation keeps at most this many linked sessions (as the repository allows). */
 const MAX_LINKED = 50;
 const LABEL_MAX = 200;
+export const CLOUD_BOT_HANDOFF_ERROR = "云端会话暂不支持交给 Bot / Cloud sessions cannot be handed to a Bot yet";
+
+// Bot views forward only the repository and target IDs. Share the supervisor's live
+// session lookup per repository, without caching session records or trusting the window.
+type SessionLookup = (hostId: string, sessionId: string) => SessionRecord | undefined;
+const handoffSessions = new WeakMap<HandToBotDeps["bots"], SessionLookup>();
+export function bindHandToBotSessions(bots: HandToBotDeps["bots"], lookup: SessionLookup): void {
+  handoffSessions.set(bots, lookup);
+}
 
 const targetKey = (target: Pick<TakeoverTarget, "hostId" | "sessionId">): string => `${target.hostId}\n${target.sessionId}`;
 
@@ -47,6 +57,7 @@ export function parseHandToBot(value: unknown): HandToBotInput {
     const hostId = typeof target.hostId === "string" ? target.hostId.trim() : "";
     const sessionId = typeof target.sessionId === "string" ? target.sessionId.trim() : "";
     if (!hostId || !sessionId || hostId.length > 200 || sessionId.length > 300) throw new Error("无效的会话");
+    if (!sessionCapabilities({ cloud: parseCloudSessionRef(target.cloud) }).canAdoptByBot) throw new Error(CLOUD_BOT_HANDOFF_ERROR);
     const key = targetKey({ hostId, sessionId });
     if (seen.has(key)) continue;
     seen.add(key);
@@ -63,6 +74,14 @@ export function handToBot(deps: HandToBotDeps, value: unknown): HandToBotResult 
   const input = parseHandToBot(value);
   const bot = deps.bots.getBot(input.botId);
   if (!bot) throw new Error("Bot 不存在");
+  const lookup = handoffSessions.get(deps.bots);
+  if (lookup) {
+    for (const { hostId, sessionId } of input.targets) {
+      const session = lookup(hostId, sessionId);
+      if (!session) throw new Error("所选会话不存在，请刷新主机后重试 / Session not found. Refresh the host and try again.");
+      if (!sessionCapabilities(session).canAdoptByBot) throw new Error(CLOUD_BOT_HANDOFF_ERROR);
+    }
+  }
   const conversation = deps.bots.openDirect(bot.id);
   const linkedKeys = new Set(conversation.linkedTargets.map(targetKey));
   const fresh = input.targets.filter((target) => !linkedKeys.has(targetKey(target)));

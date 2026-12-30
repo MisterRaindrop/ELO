@@ -166,6 +166,38 @@ describe("WorktreeCleanupDialog", () => {
     expect(onRemoved).toHaveBeenCalledWith([{ hostId: "h1", path: "/srv/wt/busy" }]);
   });
 
+  it.each([
+    { language: "zh-CN", expand: "展开详情", remove: "删除 cloud", confirm: "删除", tag: "Codex 云端", note: "只会关闭本机终端连接，不会停止远端云任务" },
+    { language: "en", expand: "Expand details", remove: "Remove cloud", confirm: "Delete", tag: "Codex Cloud", note: "only closes the local terminal connection. It does not stop the remote cloud task" },
+  ] as const)("marks cloud terminals without promising to stop remote tasks in $language", async ({ language, expand, remove, confirm, tag, note }) => {
+    const invoke = backend({ scans: { h1: hostScan([candidate("cloud", {
+      flags: ["dirty-files"],
+      running: { sessions: [
+        { id: "s1", kind: "daemon", name: "build", agent: "codex", cloud: { provider: "codex" } },
+        { id: "s2", kind: "tmux", name: "review", agent: "antigravity", cloud: { provider: "agy" } },
+      ] },
+    })]) } });
+    render(<WorktreeCleanupDialog language={language} invoke={invoke} />);
+    const checkRow = () => {
+      const cloudRow = within(screen.getByRole("listitem", { name: "cloud" }));
+      expect(cloudRow.getByText(tag).parentElement).toHaveTextContent("build");
+      expect(cloudRow.getByText(language === "en" ? "AGY Cloud" : "AGY 云端").parentElement).toHaveTextContent("review");
+      expect(cloudRow.getByText(note, { exact: false })).toBeInTheDocument();
+    };
+    await screen.findByRole("listitem", { name: "cloud" });
+    checkRow();
+    fireEvent.click(screen.getByRole("button", { name: expand }));
+    expect(screen.getAllByText(tag)).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: remove }));
+    checkRow();
+    fireEvent.click(screen.getByRole("button", { name: confirm }));
+    checkRow();
+    expect(screen.queryByText(/删除将停止|Deleting will stop/u)).toBeNull();
+    expect(removeCalls(invoke)).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: confirm }));
+    await waitFor(() => expect(removeCalls(invoke)).toEqual([expect.objectContaining({ id: "id-cloud", endSessions: true })]));
+  });
+
   it("shows progress while deleting and cannot be closed until it is done", async () => {
     let finish!: (result: WorktreeCleanupRemoveResult) => void;
     const onClose = vi.fn();

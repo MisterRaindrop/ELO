@@ -119,6 +119,19 @@ describe("HostUplinkStore recovery", () => {
 });
 
 describe("HostUplinkStore binding lifecycle", () => {
+  it("preserves launchd persistence when reopening a saved binding", async () => {
+    const mac: HostBinding = {
+      ...binding,
+      capabilities: {
+        checkedAt: now, controlOnline: true, sshLogin: true, remoteExec: true, interactiveTerminal: true,
+        daemonSocketForward: true, previewForward: true, autopilotReverseForward: true,
+        persistence: "launchd", warnings: [],
+      },
+    };
+    await store.saveBinding(mac);
+    expect(await reopen().getBinding(host.id)).toEqual(mac);
+  });
+
   it("invalidates Main's default registry even for direct-only hosts without creating configuration", async () => {
     const mainStore = new HostUplinkStore(dir);
     const direct = { ...host, id: "direct-only" };

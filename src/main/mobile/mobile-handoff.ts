@@ -1,4 +1,5 @@
 import { isTerminalAgentId } from "../../shared/agent-catalog";
+import { sessionCapabilities, type CloudSessionRef } from "../../shared/cloud-sessions";
 import { createTrackerTextRedactor, trackerLabels, type TrackerProvider } from "./mobile-issue-trackers";
 
 export interface ThreadSummaryResponse {
@@ -36,6 +37,7 @@ interface HandoffSession {
   name: string;
   directory?: string;
   agentType?: string;
+  cloud?: CloudSessionRef;
 }
 
 export interface TranscriptEntry {
@@ -388,6 +390,9 @@ export class MobileHandoff {
   private session(sessionId: string): HandoffSession {
     const session = this.options.snapshot().sessions?.find(({ id }) => id === sessionId);
     if (!session) throw new MobileThreadRequestError(404, "Session not found", "session_missing");
+    if (!sessionCapabilities(session).canHandoffToChat) {
+      throw new MobileThreadRequestError(403, "Cloud sessions are read-only on mobile. Local summaries and handoff are unavailable.", "cloud_session_read_only");
+    }
     return session;
   }
 

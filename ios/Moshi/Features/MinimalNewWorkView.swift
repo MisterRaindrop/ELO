@@ -37,8 +37,16 @@ struct MinimalNewWorkView: View {
 
     // MARK: Derived Choices
 
+    private var isCloudAgent: Bool { flow.env.cloudProvider != nil }
+    private var cloudProject: CloudProjectRecord? { flow.selectedCloudProject(in: store) }
+    private var contextName: String {
+        if !isCloudAgent { return flow.dir.name }
+        return cloudProject?.name ?? (flow.cloudProjectID == nil ? "默认项目" : "重新选择项目")
+    }
+
     private var envIconKind: EloLineIconKind {
-        switch flow.env.kind {
+        if isCloudAgent { return .cloud }
+        return switch flow.env.kind {
         case .local: .laptop
         case .cloud: .cloud
         case .ssh: .server
@@ -95,6 +103,20 @@ struct MinimalNewWorkView: View {
         .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
             if talkBar != newValue { talkBar = newValue }
         }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            flow.cloudProjectID = nil
+            guard let provider = flow.env.cloudProvider else { return }
+            activeSheet = nil
+            flow.selectCloudProvider(provider, store: store)
+        }
+        .onChange(of: store.supportsCloudSessionStart) { _, supported in
+            guard let provider = flow.env.cloudProvider else { return }
+            if supported {
+                flow.selectCloudProvider(provider, store: store)
+            } else {
+                activeSheet = nil
+            }
+        }
         .sheet(item: $activeSheet) { sheet in
             sheetContent(for: sheet)
                 .environment(\.moshiPalette, palette)
@@ -135,7 +157,7 @@ struct MinimalNewWorkView: View {
                 .foregroundStyle(palette.ink)
                 .multilineTextAlignment(.center)
 
-            Text(flow.subtitlePathLine)
+            Text("\(flow.env.label) · \(isCloudAgent ? (cloudProject?.repo ?? contextName) : flow.dir.path)")
                 .font(EloTypography.monoMeta)
                 .foregroundStyle(palette.muted)
                 .lineLimit(1)
@@ -187,12 +209,17 @@ struct MinimalNewWorkView: View {
                 contextChip(
                     icon: .folder,
                     iconLineWidth: 2.0,
-                    label: flow.dir.name,
-                    accessibilityLabel: "目录：\(flow.dir.name)",
-                    accessibilityID: "newWork.chip.dir"
+                    label: contextName,
+                    accessibilityLabel: isCloudAgent ? "云端项目：\(contextName)" : "目录：\(contextName)",
+                    accessibilityID: isCloudAgent ? "newWork.chip.cloudProject" : "newWork.chip.dir"
                 ) {
                     Haptics.tap()
-                    showDirPicker = true
+                    if isCloudAgent {
+                        if !flow.isLoadingCloudProjects { flow.refreshCloudProjects(store: store) }
+                        activeSheet = .cloudProjects
+                    } else {
+                        showDirPicker = true
+                    }
                 }
 
                 if flow.showsBranchChip {
@@ -211,6 +238,7 @@ struct MinimalNewWorkView: View {
             }
             .padding(.horizontal, 6)
         }
+        .disabled(flow.isSubmitting)
         .animation(.easeOut(duration: 0.16), value: flow.showsBranchChip)
     }
 
@@ -241,7 +269,7 @@ struct MinimalNewWorkView: View {
 
     private var voiceContext: VoiceContext {
         VoiceContext(
-            names: [flow.env.label, flow.dir.name, flow.selectedAgent.displayName],
+            names: [flow.env.label, contextName, flow.selectedAgent.displayName],
             recentText: flow.draftText,
             agentLine: nil
         )
@@ -326,10 +354,10 @@ struct MinimalNewWorkView: View {
                 text: $flow.draftText,
                 placeholder: "描述任务，直接开始…",
                 context: .work,
-                models: MinimalAgentOption.defaults,
+                models: isCloudAgent ? [flow.selectedAgent] : MinimalAgentOption.defaults,
                 selectedModelID: $flow.selectedAgentID,
                 effort: $flow.effort,
-                permissionLabel: flow.permission.rawValue,
+                permissionLabel: isCloudAgent ? nil : flow.permission.rawValue,
                 playsSendHaptic: false,
                 canSend: flow.canSubmit,
                 isSendingOrRunning: flow.isSubmitting,
@@ -348,9 +376,7 @@ struct MinimalNewWorkView: View {
                         talkBar = true
                         VoiceSettings.shared.preferences.talkBar = true
                     },
-                    onPermission: {
-                        activeSheet = .permission
-                    }
+                    onPermission: isCloudAgent ? nil : { activeSheet = .permission }
                 ),
                 onSend: submitWork
             )
@@ -364,6 +390,8 @@ struct MinimalNewWorkView: View {
         switch sheet {
         case .env:
             environmentSheet
+        case .cloudProjects:
+            NewWorkCloudProjectPicker(flow: flow) { activeSheet = nil }
         case .branch:
             branchSheet
         case .permission:
@@ -374,7 +402,9 @@ struct MinimalNewWorkView: View {
     private func detents(for sheet: NewWorkSheet) -> Set<PresentationDetent> {
         switch sheet {
         case .env:
-            [.height(320), .medium]
+            [.height(360), .medium, .large]
+        case .cloudProjects:
+            [.medium, .large]
         case .branch:
             [.height(330), .medium, .large]
         case .permission:
@@ -387,7 +417,7 @@ struct MinimalNewWorkView: View {
     private var envSheetTitle: String {
         switch envSheetPage {
         case .root: "运行环境"
-        case .cloud: "云端环境"
+        case .cloud: "Cloud VM"
         case .ssh: "SSH 远端主机"
         }
     }
@@ -438,10 +468,28 @@ struct MinimalNewWorkView: View {
                     .tracking(-0.15)
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
-                if flow.env.kind == .local {
+                if flow.env.kind == .local && !isCloudAgent {
                     Text("当前")
                         .font(.system(.footnote, weight: .semibold))
                         .foregroundStyle(palette.ink)
+                }
+            }
+
+            ForEach(store.supportsCloudSessionStart ? WorkCloudProvider.allCases : []) { provider in
+                NewWorkInsetRow(showDivider: true, accessibilityID: "newWork.env.\(provider.id)Cloud") {
+                    Haptics.select()
+                    flow.selectCloudProvider(provider, store: store)
+                    activeSheet = nil
+                } content: {
+                    Text(provider.label)
+                        .font(.system(.subheadline, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                    Spacer(minLength: 8)
+                    if flow.env.cloudProvider == provider {
+                        Text("当前")
+                            .font(.system(.footnote, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                    }
                 }
             }
 
@@ -451,7 +499,7 @@ struct MinimalNewWorkView: View {
                     envSheetPage = .cloud
                 }
             } content: {
-                Text("云端")
+                Text("Cloud VM")
                     .font(.system(.subheadline, weight: .medium))
                     .tracking(-0.15)
                     .foregroundStyle(palette.ink)
@@ -498,10 +546,10 @@ struct MinimalNewWorkView: View {
         return NewWorkInsetGroup {
             if choices.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("暂无可用云端环境")
+                    Text("暂无可用 Cloud VM")
                         .font(.system(.subheadline, weight: .medium))
                         .foregroundStyle(palette.secondary)
-                    Text("在 Mac 端启用云端沙箱或 Cloud VM 后将自动同步。")
+                    Text("在 Mac 端启用 Cloud VM 后将自动同步。")
                         .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
@@ -533,7 +581,7 @@ struct MinimalNewWorkView: View {
                                 .font(.system(.footnote, weight: .semibold))
                                 .foregroundStyle(palette.ink)
                         } else {
-                            Text("云端")
+                            Text("Cloud VM")
                                 .font(.caption)
                                 .foregroundStyle(palette.secondary)
                         }
@@ -702,10 +750,157 @@ struct MinimalNewWorkView: View {
     }
 }
 
+// MARK: - Shared Cloud Projects
+
+private struct NewWorkCloudProjectPicker: View {
+    let flow: NewWorkFlowModel
+    let close: () -> Void
+
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.moshiPalette) private var palette
+    @State private var adding = false
+    @State private var repository = ""
+    @State private var name = ""
+    @State private var codexEnvId = ""
+    @State private var agyProject = ""
+    @State private var saving = false
+    @State private var saveError: String?
+
+    var body: some View {
+        NewWorkInsetSheetContainer(
+            title: adding ? "添加项目" : "云端项目", showBack: adding,
+            onBack: { adding = false }, onClose: close
+        ) {
+            if adding { form } else { projectList }
+        }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private var projectList: some View {
+        VStack(spacing: 12) {
+            NewWorkInsetGroup {
+                NewWorkInsetRow(showDivider: true, accessibilityID: "newWork.cloudProject.add") {
+                    adding = true
+                } content: {
+                    Label("添加项目", systemImage: "plus")
+                        .foregroundStyle(palette.link)
+                    Spacer()
+                    if flow.isLoadingCloudProjects { ProgressView().controlSize(.small) }
+                }
+                projectRow(nil)
+                ForEach(store.cloudProjects) { project in
+                    projectRow(project)
+                }
+            }
+            if let message = flow.cloudProjectsError {
+                Text(message).font(.caption).foregroundStyle(palette.bad)
+                Button("重试") { flow.refreshCloudProjects(store: store) }
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private func projectRow(_ project: CloudProjectRecord?) -> some View {
+        NewWorkInsetRow(
+            showDivider: project?.id != store.cloudProjects.last?.id,
+            accessibilityID: "newWork.cloudProject.\(project?.id ?? "default")"
+        ) {
+            select(project)
+        } content: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(project?.name ?? "默认项目")
+                    .fontWeight(.medium).foregroundStyle(palette.ink)
+                if let project {
+                    Text(project.repo).font(.caption).foregroundStyle(palette.secondary)
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            Spacer(minLength: 8)
+            if flow.cloudProjectID == project?.id {
+                EloLineIcon(kind: .check, size: 14, lineWidth: 2.2).foregroundStyle(palette.ink)
+            }
+        }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("GitHub 仓库").font(.caption).foregroundStyle(palette.secondary)
+            TextField("owner/repo", text: $repository)
+                .keyboardType(.asciiCapable)
+                .accessibilityIdentifier("newWork.cloudProject.repo")
+            TextField("项目名称（可选）", text: $name)
+            DisclosureGroup("云端配置（可选）") {
+                TextField("Codex 环境 ID", text: $codexEnvId).padding(.top, 8)
+                TextField("AGY 项目名称或 ID", text: $agyProject).padding(.top, 8)
+            }
+            if let saveError {
+                Text(saveError).font(.caption).foregroundStyle(palette.bad)
+            }
+            Button {
+                Task { await save() }
+            } label: {
+                HStack {
+                    if saving { ProgressView().controlSize(.small) }
+                    Text("保存并选择").fontWeight(.medium)
+                }
+                .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || flow.isLoadingCloudProjects)
+            .accessibilityIdentifier("newWork.cloudProject.save")
+        }
+        .font(.subheadline)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .textFieldStyle(.roundedBorder)
+        .padding(.vertical, 6)
+    }
+
+    private func select(_ project: CloudProjectRecord?) {
+        flow.cloudProjectID = project?.id
+        flow.errorMessage = nil
+        Haptics.select()
+        close()
+    }
+
+    private func save() async {
+        guard !saving else { return }
+        var repo = repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        if repo.lowercased().hasSuffix(".git") { repo.removeLast(4) }
+        guard repo.range(of: #"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"#, options: .regularExpression) != nil,
+              !repo.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+            saveError = "请输入 owner/repo 格式的 GitHub 仓库。"
+            return
+        }
+        // Saving the same repository again would replace the Mac's existing provider settings.
+        if let existing = store.cloudProjects.first(where: { $0.repo.caseInsensitiveCompare(repo) == .orderedSame }) {
+            select(existing)
+            return
+        }
+        saving = true
+        defer { saving = false }
+        saveError = nil
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let project = try await store.saveCloudProject(
+                name: title.isEmpty ? (repo as NSString).lastPathComponent : title, repo: repo,
+                codexEnvId: codexEnvId.trimmingCharacters(in: .whitespacesAndNewlines),
+                agyProject: agyProject.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            select(project)
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+}
+
 // MARK: - Private Supporting Types
 
 private enum NewWorkSheet: String, Identifiable, Hashable {
     case env
+    case cloudProjects
     case branch
     case permission
 

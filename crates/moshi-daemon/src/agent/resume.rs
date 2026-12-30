@@ -54,6 +54,8 @@ pub struct Record {
     session: Option<Conversation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<Recipe>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unmatched_launch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim: Option<Claimant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,7 +67,6 @@ pub struct Record {
 pub struct Noted {
     recipe: Recipe,
     id: String,
-    at: u64,
 }
 
 pub struct Resume {
@@ -137,11 +138,7 @@ pub fn launch_id(id: &str) -> bool {
 
 impl Noted {
     pub fn new(recipe: Recipe, id: String) -> Self {
-        Self {
-            recipe,
-            id,
-            at: now_ms(),
-        }
+        Self { recipe, id }
     }
 }
 
@@ -266,6 +263,7 @@ impl Record {
         let mut record: Self = serde_json::from_value(raw.clone()).ok()?;
         if record.version != 2
             || !resumable(&record.agent)
+            || record.unmatched_launch && (record.session.is_some() || record.launch.is_some())
             || raw.get("claim").is_some_and(Value::is_null)
             || raw
                 .get("launch")
@@ -365,6 +363,18 @@ pub fn on_hook(
     resume: &mut Option<Resume>,
     hook: HookReport<'_>,
 ) {
+    on_hook_at(home, id, record, pending, resume, hook, now_ms());
+}
+
+fn on_hook_at(
+    home: &Path,
+    id: &str,
+    record: &mut Option<Record>,
+    pending: &mut Option<Noted>,
+    resume: &mut Option<Resume>,
+    hook: HookReport<'_>,
+    now: u64,
+) {
     let HookReport {
         agent,
         event,
@@ -382,8 +392,14 @@ pub fn on_hook(
     let owner = record
         .as_ref()
         .filter(|r| r.running && r.pid == pid && r.agent == agent);
-    let session = conversation(agent, facts);
-    let now = now_ms();
+    // A pending recipe belongs to this exact launch, however late its first hook arrives.
+    let matched = pending.as_ref().filter(|note| {
+        event != "SessionEnd" && Some(note.id.as_str()) == launch_id && note.recipe.agent == agent
+    });
+    // Later hooks of a process that already adopted its recipe keep it.
+    let unmatched_launch = launch_id.is_some()
+        && matched.is_none()
+        && owner.is_none_or(|owner| owner.launch.is_none());
     let next = if event == "SessionEnd" {
         let Some(owner) = owner else { return };
         if !matches!(
@@ -397,8 +413,16 @@ pub fn on_hook(
             updated_at: now,
             ..owner.clone()
         }
-    } else if let Some(owner) = owner {
-        let Some(mut session) = session else { return };
+    } else if matched.is_none() && owner.is_some_and(|owner| owner.unmatched_launch) {
+        // Even an ID-less follow-up cannot turn this process into a manual launch.
+        return;
+    } else if let Some(owner) = owner
+        && matched.is_none()
+        && !unmatched_launch
+    {
+        let Some(mut session) = conversation(agent, facts) else {
+            return;
+        };
         if let Some(previous) = owner.session.as_ref().filter(|old| old.id == session.id) {
             session.cwd = session.cwd.or_else(|| previous.cwd.clone());
             session.transcript_path = session
@@ -415,32 +439,27 @@ pub fn on_hook(
             ..owner.clone()
         }
     } else {
-        if record
-            .as_ref()
-            .is_some_and(|r| r.running && r.pid > 1 && process::alive(r.pid))
+        if owner.is_none()
+            && record
+                .as_ref()
+                .is_some_and(|r| r.running && r.pid > 1 && process::alive(r.pid))
         {
             return;
         }
-        // The hook may identify a launch already noted by Main. Its payload never
-        // supplies the command, flags or environment, even for the owning process.
-        let launch = pending
-            .as_ref()
-            .filter(|note| {
-                Some(note.id.as_str()) == launch_id
-                    && note.recipe.agent == agent
-                    && now.saturating_sub(note.at) <= 600_000
-            })
-            .map(|note| note.recipe.clone());
-        if launch.is_some() {
-            *pending = None;
-        }
+        // Omit the conversation for unregistered launches so even older daemons cannot
+        // mistake one for a manual CLI launch and replay it without its recipe.
         Record {
             version: 2,
             agent: agent.to_owned(),
             pid,
             running: true,
-            session,
-            launch,
+            session: if unmatched_launch {
+                None
+            } else {
+                conversation(agent, facts)
+            },
+            launch: matched.map(|note| note.recipe.clone()),
+            unmatched_launch,
             claim: None,
             launched_at: None,
             updated_at: now,
@@ -448,6 +467,9 @@ pub fn on_hook(
     };
     if next.write(home, id).is_err() {
         return;
+    }
+    if matched.is_some() {
+        *pending = None;
     }
     if let Some(attempt) = resume
         .as_mut()
@@ -617,13 +639,19 @@ fn without_flags(mut args: Vec<String>, flags: &[&str], takes_value: bool) -> Ve
 
 fn command(record: &Record, cwd: &str, launch_id: Option<&str>) -> Option<String> {
     let session = record.session.as_ref()?;
+    let launch = record.launch.as_ref();
     if record.launched_at.is_some()
         || !record.running
+        || record.unmatched_launch
+        // Cloud and required OS sandbox placeholders must never start a local command.
+        || launch.is_some_and(|recipe| {
+            recipe.agent != record.agent
+                || matches!(recipe.command.as_deref(), Some([program, ..]) if program == "/usr/bin/false")
+        })
         || record.agent == "codex" && session.transcript_path.is_none()
     {
         return None;
     }
-    let launch = record.launch.as_ref();
     let mut args = launch.map(|recipe| recipe.args.clone()).unwrap_or_default();
     if record.agent == "codex" {
         args = without_flags(args, &["--sandbox", "-s", "--ask-for-approval", "-a"], true);
@@ -676,6 +704,127 @@ fn command(record: &Record, cwd: &str, launch_id: Option<&str>) -> Option<String
             command
         },
     )
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    const LAUNCH: &str = "0123456789abcdef";
+    const SESSION: &str = "01a20b20-4795-7b01-ae7f-daa9a38519c5";
+
+    fn codex_hook<'a>(facts: &'a Value, launch_id: Option<&'a str>) -> HookReport<'a> {
+        HookReport {
+            agent: "codex",
+            event: "SessionStart",
+            pid: 4242,
+            facts,
+            launch_id,
+        }
+    }
+
+    fn noted(agent: &str, command: &[&str]) -> Noted {
+        let recipe = Recipe::from_wire(&json!({
+            "agent": agent, "command": command, "args": [], "env": {}
+        }))
+        .unwrap();
+        Noted::new(recipe, LAUNCH.to_owned())
+    }
+
+    #[test]
+    fn delayed_first_hook_keeps_non_resumable_placeholders_on_disk() {
+        let facts = json!({"sessionId": SESSION, "transcriptPath": "/rollout.jsonl"});
+        for marker in ["elo-required-os-sandbox", "elo-cloud-session"] {
+            let home = tempfile::tempdir().unwrap();
+            let mut pending = Some(noted("codex", &["/usr/bin/false", marker]));
+            let mut record = None;
+            let later = now_ms() + 20 * 60 * 1000;
+            on_hook_at(
+                home.path(),
+                "term",
+                &mut record,
+                &mut pending,
+                &mut None,
+                codex_hook(&facts, Some(LAUNCH)),
+                later,
+            );
+            assert!(pending.is_none());
+            let restored = Record::read(home.path(), "term").unwrap();
+            assert_eq!(restored.updated_at, later);
+            assert_eq!(restored.session.as_ref().unwrap().id, SESSION);
+            let launch = restored.launch.as_ref().unwrap();
+            assert_eq!(
+                launch.command.as_ref().unwrap(),
+                &["/usr/bin/false", marker]
+            );
+            assert!(command(&restored, "/", Some(LAUNCH)).is_none());
+        }
+    }
+
+    #[test]
+    fn unmatched_launch_cannot_become_a_manual_resume_or_consume_another_recipe() {
+        let facts = json!({"sessionId": SESSION, "transcriptPath": "/rollout.jsonl"});
+        for (mut pending, reported) in [
+            (None, LAUNCH),
+            (Some(noted("codex", &["custom"])), "ffffffffffffffff"),
+            (Some(noted("claude", &["custom"])), LAUNCH),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut record = None;
+            let had_pending = pending.is_some();
+            for id in [Some(reported), Some(reported), None] {
+                on_hook(
+                    home.path(),
+                    "term",
+                    &mut record,
+                    &mut pending,
+                    &mut None,
+                    codex_hook(&facts, id),
+                );
+                let restored = Record::read(home.path(), "term").unwrap();
+                assert!(restored.unmatched_launch);
+                assert!(restored.session.is_none());
+                assert!(command(&restored, "/", None).is_none());
+                assert_eq!(pending.is_some(), had_pending);
+            }
+        }
+    }
+
+    #[test]
+    fn manual_cli_and_recognized_launch_keep_their_own_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let facts = json!({"sessionId": SESSION, "transcriptPath": "/rollout.jsonl"});
+        let mut pending = Some(noted("codex", &["mise", "exec", "--", "codex"]));
+        let mut record = None;
+        on_hook(
+            home.path(),
+            "term",
+            &mut record,
+            &mut pending,
+            &mut None,
+            codex_hook(&facts, None),
+        );
+        assert_eq!(
+            command(record.as_ref().unwrap(), "/", None),
+            Some(format!("codex resume {SESSION}"))
+        );
+        assert!(pending.is_some());
+        for _ in 0..2 {
+            on_hook(
+                home.path(),
+                "term",
+                &mut record,
+                &mut pending,
+                &mut None,
+                codex_hook(&facts, Some(LAUNCH)),
+            );
+            assert!(pending.is_none());
+            assert_eq!(
+                command(record.as_ref().unwrap(), "/", None),
+                Some(format!("mise exec -- codex resume {SESSION}"))
+            );
+        }
+    }
 }
 
 #[cfg(test)]

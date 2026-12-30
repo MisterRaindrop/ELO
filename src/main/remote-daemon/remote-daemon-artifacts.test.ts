@@ -37,6 +37,16 @@ describe("remote artifact manifests", () => {
       .toThrow(/archive/u);
   });
 
+  it("resolves the Darwin Rust installId without a Node runtime in schema 2", () => {
+    const installId = "rust-7c83c0086ff08e3f3019cb9b992a5841f03dd79468207bb6b7dcc6542300261c";
+    const parsed = parseRemoteDaemonManifest(JSON.stringify({
+      ...manifest, targets: { "darwin-arm64": { rust: { ...rust, installId } } },
+    }));
+    expect(remoteDaemonVersion(parsed, "darwin-arm64", "rust")).toBe(installId);
+    expect(() => remoteDaemonVersion(parsed, "darwin-arm64", "node")).toThrow(/no darwin-arm64 node daemon/u);
+    expect(() => remoteDaemonVersion(parsed)).toThrow(/A remote target is required/u);
+  });
+
   it("defaults to Node and supports an explicit Rust opt-in and Node rollback", () => {
     vi.stubEnv("MOSHI_REMOTE_DAEMON_ENGINE", undefined);
     expect(remoteDaemonEngine()).toBe("node");

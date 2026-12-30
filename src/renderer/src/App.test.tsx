@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { Profiler, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  cloudChannels,
   defaultBoardStages,
   ipcChannels,
   type AppSnapshot,
   type HostWorkbenchState,
+  type SessionRecord,
   type SidebarProjectsState,
   type TerminalShellEvent,
   type TerminalChunk,
@@ -33,7 +35,7 @@ import { voiceChannels } from "../../shared/voice";
 import { VOICE_COMPANION_DEFAULT_SHORTCUT, voiceCompanionChannels, type VoiceCompanionState } from "../../shared/voice-companion";
 import { CODE_EDITOR_SETTINGS_STORAGE_KEY } from "../../shared/code-editor-settings";
 import { DISPLAY_SETTINGS_STORAGE_KEY, loadDisplaySettings, type DisplaySettings } from "./display-settings";
-import { chatSettings, defaultChatSettings, setAgentSurface, setChatSettings, setGlobalChatSurface } from "./chat/chat-settings";
+import { chatSettings, defaultChatSettings, newSessionView, setAgentSurface, setChatSettings, setGlobalChatSurface } from "./chat/chat-settings";
 import { agentCatalogChannels } from "../../shared/agent-launch-defaults";
 import { handoffChannels } from "../../shared/handoff";
 import { worktreeChannels, type WorktreeOverview } from "../../shared/worktrees";
@@ -93,6 +95,7 @@ vi.mock("./terminal", async () => {
       skinAppearance?: { base: string };
       onContextReader?: (reader: (() => string) | undefined) => void;
       onPasteCapability?: (reader: (() => boolean) | undefined) => void;
+      onBeforePasteImage?: () => boolean;
     }) => {
       terminalProbe.rendered?.(props.connectionId);
       React.useEffect(() => {
@@ -125,7 +128,8 @@ vi.mock("./terminal", async () => {
           <button aria-label="test-exit" onClick={() => props.onExit?.(props.connectionId!)} />
           <div data-testid="terminal-connection">{props.connectionId ?? "opening"}</div>
           {/* Where xterm takes the keyboard. */}
-          <textarea className="xterm-helper-textarea" aria-hidden="true" tabIndex={-1} />
+          <textarea className="xterm-helper-textarea" aria-hidden="true" tabIndex={-1}
+            onPaste={(event) => { if (props.onBeforePasteImage?.() === false) event.preventDefault(); }} />
           {props.connectionId ? (
             <>
               <button
@@ -160,6 +164,7 @@ import { SESSION_DRAG_TYPE } from "./terminal/session-drag";
 import { TerminalActivityTracker } from "./session/TerminalActivityTracker";
 import { NEW_SESSION_DRAFT_KEY } from "./session/new-session-draft";
 import { worktreeKey } from "./session/worktree-groups";
+import { sessionBoardKey } from "./workspace-board/board-projection";
 
 const sidebar = () => within(screen.getByRole("region", { name: "侧栏" }));
 const accountButton = () => document.querySelector<HTMLButtonElement>(".sidebar-footer__account")!;
@@ -336,6 +341,7 @@ afterEach(() => {
   if (typeof window.sessionStorage?.clear === "function") window.sessionStorage.clear();
   vi.unstubAllGlobals();
   delete document.documentElement.dataset.theme;
+  document.documentElement.removeAttribute("lang");
   document.documentElement.style.removeProperty("color-scheme");
 });
 
@@ -4469,6 +4475,328 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     const local = { host, runtimeState: "online" as const, sessions: [] };
     const directory = "/Users/alex/work/demo";
 
+    describe("cloud sessions", () => {
+      const mac = { ...local, host: { ...host, displayName: "My Mac" } };
+      const project = { id: "cp_elo", name: "ELO", repo: "org/ELO", codexEnvId: "env-42", agyProject: "project-7", createdAt: "", updatedAt: "" };
+      const identity = { projectId: project.id, projectName: project.name, repo: project.repo };
+      const codex: SessionRecord = {
+        id: "cloud-codex", hostId: host.id, provider: "moshi", agentType: "codex", cwd: directory,
+        displayName: "Build", remoteSessionId: "local-pty", runtimeState: "working",
+        cloud: { provider: "codex", envId: "env-42", threadId: "thread-01" },
+      };
+      const agy: SessionRecord = {
+        ...codex, id: "cloud-agy", agentType: "antigravity", displayName: "Review", remoteSessionId: "local-pty-2",
+        cloud: { provider: "agy", requestedProject: "project-7" },
+      };
+      const overview: WorktreeOverview = {
+        hostId: host.id, checkedAt: 1, directories: { [directory]: { repo: directory, worktree: directory } },
+        repos: [{ path: directory, worktrees: [{
+          path: directory, branch: "local-only", main: true, bare: false, locked: false, prunable: false, moshi: false,
+        }] }],
+      };
+
+      afterEach(() => {
+        act(() => {
+          resetToasts();
+          setChatSettings({ ...defaultChatSettings, agents: {} });
+        });
+      });
+
+      async function chooseCloud(provider: "Codex" | "AGY") {
+        const page = await expectHomeComposer();
+        fireEvent.click(within(page).getByRole("button", { name: /此计算机/ }));
+        fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
+        fireEvent.click(screen.getByRole("menuitemradio", { name: `${provider} 云端` }));
+        return within(page);
+      }
+
+      it.each(["Codex", "AGY"] as const)("opens %s Cloud in a terminal even when chat is the default", async (provider) => {
+        const isCodex = provider === "Codex";
+        const session: SessionRecord = {
+          ...(isCodex ? codex : agy), cwd: undefined,
+          cloud: isCodex ? { ...identity, provider: "codex", envId: "env-42", threadId: "thread-01" } : { ...identity, provider: "agy", requestedProject: "project-7" },
+        };
+        const agent = isCodex ? "codex" : "antigravity";
+        const cloud = isCodex ? { provider: "codex", projectId: project.id } : { provider: "agy", projectId: project.id, project: "project-7" };
+        const prompt = "Review this change\nKeep the test cases.";
+        const launchError = isCodex ? "Waiting for setup confirmation" : "Project Not Found";
+        const path = "/Users/alex/staged/my shot.png";
+        setGlobalChatSurface("chat");
+        expect(newSessionView(agent)).toBe("chat");
+        let reconnectLaunch = "busy";
+        const invoke = stubBridge((channel) => {
+          if (channel === cloudChannels.reconnect) return { sessionId: session.id, launch: reconnectLaunch };
+          if (channel === cloudChannels.projectsList) return [project];
+          if (channel === cloudChannels.codexStatus) return { ready: true, cliInstalled: true, supportsCloudFlag: true, authKind: "chatgpt" };
+          if (channel === cloudChannels.agyStatus) return { ready: true, cliInstalled: true, supportsRemoteAgentFlag: true, authKind: "google-account" };
+          if (channel === ipcChannels.sessionStageImage) return path;
+          if (channel === ipcChannels.sessionStart) return {
+            ...snapshot, hosts: [{ ...mac, sessions: [session] }], startedSessionId: session.id, launch: "sent", launchError,
+          };
+          if (channel === worktreeChannels.overview) return overview;
+        }, { ...snapshot, hosts: [mac] });
+        Object.assign(window.moshi, { localUser: host.username });
+        render(<App />);
+        const page = await chooseCloud(provider);
+        await page.findByText("已就绪");
+        fireEvent.click(page.getByRole("button", { name: isCodex ? "默认环境" : "默认项目" }));
+        fireEvent.click(await page.findByRole("menuitemradio", { name: /ELO org\/ELO/ }));
+        const box = page.getByRole("textbox", { name: /第一条消息/ });
+        fireEvent.change(box, { target: { value: prompt } });
+        if (isCodex) {
+          vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: () => "blob:cloud", revokeObjectURL: vi.fn() }));
+          const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", { type: "image/png" });
+          fireEvent.paste(box, { clipboardData: { files: [image], types: ["Files"], getData: () => "" } });
+          await page.findByAltText("shot.png");
+        }
+        fireEvent.click(page.getByRole("button", { name: "开始任务" }));
+        await screen.findByText(`connection-${session.id}`);
+        expect(invoke).not.toHaveBeenCalledWith(ipcChannels.structuredChatCreate, expect.anything());
+        expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionStart, expect.objectContaining({
+          hostId: host.id, agent, prompt, directory: undefined, cloud, ...(isCodex ? { imagePaths: [path] } : {}),
+        }));
+        if (isCodex) expect(invoke).toHaveBeenCalledWith(ipcChannels.sessionStageImage, { hostId: host.id, data: "iVBORw==" });
+        else expect(invoke).not.toHaveBeenCalledWith(ipcChannels.sessionStageImage, expect.anything());
+        const bar = within(document.querySelector<HTMLElement>(".workspace .workspace__titlebar")!);
+        expect(bar.getByText(`My Mac · ${provider} 云端`)).toBeTruthy();
+        expect(bar.getByText("ELO").className).toBe("workspace-breadcrumb__repo");
+        expect(bar.getByText(isCodex ? "env-42" : /目标 project-7/)).toBeTruthy();
+        expect(bar.queryByText(/local-only/)).toBeNull();
+        expect(bar.queryByRole("button", { name: "切回对话" })).toBeNull();
+        const notice = await screen.findByRole("alert");
+        expect(notice.textContent).toContain("终端已启动，但首条消息未发送");
+        expect(notice.textContent).toContain(launchError);
+        if (!isCodex) expect(notice.textContent).toContain("确认云端项目");
+        fireEvent.click(within(notice).getByRole("button", { name: "复制首条消息" }));
+        expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: prompt });
+        expect(window.moshi.send).not.toHaveBeenCalledWith(ipcChannels.terminalWrite, expect.anything());
+        if (isCodex) {
+          const reconnect = () => fireEvent.click(screen.getByRole("button", { name: "重新连接云端" }));
+          reconnect();
+          await screen.findByText("云端重连未完成");
+          expect(notice.isConnected).toBe(true);
+          reconnectLaunch = "sent";
+          reconnect();
+          await screen.findByText("已发送云端重连请求，请查看终端");
+        } else {
+          fireEvent.click(within(notice).getByRole("button", { name: "关闭提示" }));
+        }
+        expect(notice.isConnected).toBe(false);
+      });
+
+      it("groups desktop and mobile sessions by cloud ID regardless of provider or cwd, separate from the linked checkout", async () => {
+        const sessions: SessionRecord[] = [
+          { ...codex, cloud: { provider: "codex", ...identity } },
+          { ...agy, cwd: undefined, cloud: { provider: "agy", projectId: project.id, repo: project.repo } },
+          { ...agy, id: "other", cwd: undefined, displayName: "Other", remoteSessionId: "other-pty",
+            cloud: { provider: "agy", projectId: "cp_other", repo: "apache/cloudberry" } },
+          { ...codex, id: "local", displayName: "Local", remoteSessionId: "local", cloud: undefined },
+        ];
+        stubBridge((channel) => {
+          if (channel === ipcChannels.sidebarProjectsGet) return { directories: [], expanded: [] };
+          if (channel === worktreeChannels.overview) return overview;
+        }, { ...snapshot, hosts: [{ ...mac, sessions }] });
+        Object.assign(window.moshi, { localUser: host.username });
+        render(<App />);
+        const toggle = await sidebar().findByRole("button", { name: "ELO · 云端项目" });
+        const group = toggle.closest(".flat-project-group")!;
+        expect(group.querySelectorAll(".flat-project-row")).toHaveLength(2);
+        expect(group.contains(sidebarSession("Build"))).toBe(true);
+        expect(group.contains(sidebarSession("Review"))).toBe(true);
+        expect(group.contains(sidebarSession("Other"))).toBe(false);
+        expect(group.contains(sidebarSession("Local"))).toBe(false);
+        expect(group.querySelector(".flat-project-group__add, .flat-project-row__branch")).toBeNull();
+        expect(toggle.draggable).toBe(false);
+        fireEvent.contextMenu(toggle);
+        expect(screen.queryByRole("menuitem", { name: /在这里新建会话|移除项目/ })).toBeNull();
+        fireEvent.click(toggle);
+        expect(group.querySelector(".flat-project-row")).toBeNull();
+        fireEvent.click(toggle);
+        fireEvent.click(sidebarSession("Build"));
+        await screen.findByText("connection-cloud-codex");
+        const crumb = document.querySelector(".workspace-breadcrumb")!;
+        expect(crumb.querySelector(".workspace-breadcrumb__repo")?.textContent).toBe("ELO");
+        expect(crumb.querySelector(".workspace-breadcrumb__branch")).toBeNull();
+        fireEvent.click(sidebarSession("Other"));
+        await screen.findByText("connection-other");
+        expect(crumb.querySelector(".workspace-breadcrumb__repo")?.textContent).toBe("apache/cloudberry");
+        expect(crumb.textContent).toContain("My Mac · AGY 云端");
+      });
+
+      it("gates cloud pane actions and image paste by the focused session, retaining local actions", async () => {
+        const native = { ...codex, id: "native", remoteSessionId: "native-pty", displayName: "Local", cloud: undefined };
+        const linked: SessionRecord = { ...codex, cloud: { provider: "codex", ...identity, threadId: "thread-01" } };
+        const invoke = stubBridge((channel) => {
+          if (channel === ipcChannels.terminalLayoutsGet) return { [native.id]: {
+            root: { type: "split", direction: "vertical", first: { type: "leaf", leafId: native.id }, second: { type: "leaf", leafId: codex.id } },
+            activeLeafId: native.id,
+          } };
+          if (channel === worktreeChannels.overview) return overview;
+          if (channel === cloudChannels.reconnect) return { sessionId: codex.id, launch: "sent" };
+        }, { ...snapshot, hosts: [{ ...mac, sessions: [native, linked] }] });
+        Object.assign(window.moshi, { localUser: host.username });
+        render(<App />);
+        fireEvent.click(await findSidebarSession("Local"));
+        const nativePane = (await screen.findByText("connection-native")).closest("section")!;
+        const cloudPane = (await screen.findByText("connection-cloud-codex")).closest("section")!;
+        const crumb = document.querySelector(".workspace-breadcrumb")!;
+        await waitFor(() => expect(crumb.textContent).toContain("⎇ local-only"));
+        expect(within(nativePane).getByRole("button", { name: "在聊天里继续" })).toBeTruthy();
+        expect(within(cloudPane).queryByRole("button", { name: "在聊天里继续" })).toBeNull();
+        expect(within(cloudPane).getByText("Codex 云端")).toBeTruthy();
+        fireEvent.mouseDown(cloudPane);
+        expect(crumb.textContent).toContain("My Mac · Codex 云端");
+        expect(crumb.querySelector(".workspace-breadcrumb__branch")).toBeNull();
+        expect(screen.queryByRole("button", { name: "切回对话" })).toBeNull();
+        const input = cloudPane.querySelector("textarea")!;
+        fireEvent.keyDown(input, { key: "J", code: "KeyJ", shiftKey: true, metaKey: true });
+        expect(invoke).not.toHaveBeenCalledWith(handoffChannels.handoff, expect.anything());
+        expect(fireEvent.paste(input)).toBe(false);
+        expect(await screen.findByText(/云端沙箱无法读取本机图片路径/)).toBeTruthy();
+        expect(fireEvent.paste(nativePane.querySelector("textarea")!)).toBe(true);
+        fireEvent.click(within(cloudPane).getByRole("button", { name: "重新连接云端" }));
+        expect(invoke).toHaveBeenCalledWith(cloudChannels.reconnect, { sessionId: codex.id });
+        fireEvent.keyDown(window, { key: ";", code: "Semicolon", metaKey: true });
+        const floating = await screen.findByRole("dialog", { name: "Chat" });
+        expect(floating.querySelector(".floating-chat__context-pill")?.textContent).toBe("ELO");
+      });
+
+      it("shows the cloud actions, asks for a missing conversation ID, and warns before deleting", async () => {
+        const invoke = stubBridge((channel) => {
+          if (channel === cloudChannels.reconnect) return { sessionId: agy.id, launch: "busy", launchError: "Terminal busy" };
+        }, { ...snapshot, hosts: [{ ...mac, sessions: [agy] }] });
+        Object.assign(window.moshi, { localUser: host.username });
+        render(<App />);
+        const row = await findSidebarSession("Review");
+        expect(within(row).getByText("AGY 云端")).toBeTruthy();
+        fireEvent.contextMenu(row);
+        expect(screen.queryByRole("menuitem", { name: /交给 Bot|在聊天里继续|删除会话和工作树/ })).toBeNull();
+        fireEvent.click(screen.getByRole("menuitem", { name: "在网页端打开" }));
+        expect(invoke).toHaveBeenCalledWith(ipcChannels.externalOpen, { url: "https://antigravity.google.com" });
+        fireEvent.contextMenu(row);
+        fireEvent.click(screen.getByRole("menuitem", { name: "重新连接云端" }));
+        const dialog = within(screen.getByRole("dialog", { name: "重新连接云端" }));
+        const id = dialog.getByRole("textbox", { name: "AGY 对话 ID" });
+        fireEvent.change(id, { target: { value: "-invalid" } });
+        expect(dialog.getByRole("button", { name: "重新连接" }).hasAttribute("disabled")).toBe(true);
+        expect(invoke).not.toHaveBeenCalledWith(cloudChannels.reconnect, expect.anything());
+        fireEvent.change(id, { target: { value: "conv-73" } });
+        fireEvent.click(dialog.getByRole("button", { name: "重新连接" }));
+        expect(invoke).toHaveBeenCalledWith(cloudChannels.reconnect, { sessionId: agy.id, remoteId: "conv-73" });
+        expect(await screen.findByText("Terminal busy")).toBeTruthy();
+        fireEvent.contextMenu(await findSidebarSession("Review"));
+        fireEvent.click(screen.getByRole("menuitem", { name: "删除会话" }));
+        const warning = screen.getByRole("dialog").textContent;
+        expect(warning).toContain("只会关闭本机终端连接，不会停止远端云任务");
+        expect(warning).toContain("官方网页端或移动端");
+      });
+
+      it("retains cloud restrictions and the English deletion warning for an unknown provider", async () => {
+        const session: SessionRecord = { ...codex, cloud: { provider: "unknown" } };
+        stubBridge(undefined, { ...snapshot, language: "en", hosts: [{ ...mac, sessions: [session] }] });
+        render(<App />);
+        const row = await findSidebarSession("Build");
+        expect(within(row).getByText("Cloud")).toBeTruthy();
+        fireEvent.contextMenu(row);
+        expect(screen.queryByRole("menuitem", { name: /Continue in chat|Hand to Bot|Open on the web/ })).toBeNull();
+        expect(screen.getByRole("menuitem", { name: "Reconnect to cloud" }).hasAttribute("disabled")).toBe(true);
+        fireEvent.click(screen.getByRole("menuitem", { name: "Delete session" }));
+        const warning = screen.getByRole("dialog").textContent;
+        expect(warning).toContain("does not stop the remote cloud task");
+        expect(warning).toContain("official web or mobile app");
+      });
+
+      it("badges both an individual cloud card and a cloud session nested in a workspace card", async () => {
+        stubBridge((channel) => {
+          if (channel === worktreeChannels.overview) return overview;
+          if (channel === ipcChannels.sidebarProjectsGet) return {
+            directories: [], expanded: [], workspaceBoardKeys: [worktreeKey(host.id, directory), sessionBoardKey(host.id, codex.id)],
+          };
+        }, { ...snapshot, hosts: [{ ...mac, sessions: [codex, agy] }] });
+        render(<App />);
+        fireEvent.click(await sidebar().findByRole("button", { name: "工作区看板" }));
+        const board = await screen.findByRole("region", { name: "工作区看板" });
+        await waitFor(() => expect(board.querySelector(".wb-card__header .cloud-session-badge")?.textContent).toBe("Codex 云端"));
+        expect(within(board).getByRole("button", { name: "Build" }).textContent).not.toContain("local-only");
+        expect(within(board).getByText("AGY 云端").closest(".wb-subrow")?.textContent).toContain("Review");
+      });
+
+      it("rejects a browser screenshot before staging or pasting into the cloud terminal", async () => {
+        const listeners = new Set<(event: SurfaceWorkbenchEvent) => void>();
+        const url = "https://example.com/preview";
+        const invoke = stubBridge((channel) => {
+          if (channel === surfaceChannels.tunnelResolve) return { originalUrl: url, targetUrl: url, tunneled: false, hostId: host.id };
+          if (channel === surfaceChannels.codePopoutState) return { open: false };
+          if (channel === ipcChannels.sessionStageImage) return "/Users/alex/staged/screenshot.png";
+        }, { ...snapshot, hosts: [{ ...mac, sessions: [codex] }] });
+        Object.assign(window.moshi, {
+          localUser: host.username,
+          onSurfaceWorkbench: (listener: (event: SurfaceWorkbenchEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+        });
+        render(<App />);
+        fireEvent.click(await findSidebarSession("Build"));
+        await screen.findByText("connection-cloud-codex");
+        fireEvent.click(screen.getByRole("button", { name: "test-web-link" }));
+        await waitFor(() => expect(document.querySelector("[data-surface-web-id]")).toBeTruthy());
+        const id = document.querySelector<HTMLElement>("[data-surface-web-id]")!.dataset.surfaceWebId!;
+        act(() => {
+          for (const listener of listeners) listener({
+            type: "web-element-picked", id, capture: {
+              url, selector: "#submit", tagName: "button", textSnippet: "Submit", outerHtml: "<button>Submit</button>",
+              computedStyles: {}, boundingBox: { x: 10, y: 10, width: 20, height: 20 },
+              screenshotDataUrl: "data:image/png;base64,iVBORw==", capturedAt: host.createdAt,
+            },
+          });
+        });
+        fireEvent.click(await screen.findByRole("button", { name: "发送给 Agent" }));
+        expect(await screen.findByText(/云端沙箱无法读取本机图片路径/)).toBeTruthy();
+        expect(invoke).not.toHaveBeenCalledWith(ipcChannels.sessionStageImage, expect.anything());
+        expect(invoke).not.toHaveBeenCalledWith(ipcChannels.agentPaste, expect.anything());
+        expect(window.moshi.send).not.toHaveBeenCalledWith(ipcChannels.terminalWrite, expect.anything());
+      });
+
+      it("skips cloud sessions on sleep and explains what removing a mixed project would close", async () => {
+        const linked = `${directory}-linked`;
+        const native = { ...codex, id: "native", remoteSessionId: "native-pty", displayName: "Local", cloud: undefined };
+        const remote = { ...agy, cwd: linked };
+        const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+        const invoke = stubBridge((channel) => {
+          if (channel === worktreeChannels.overview) return {
+            ...overview, directories: { ...overview.directories, [linked]: { repo: directory, worktree: linked } },
+            repos: [{ path: directory, worktrees: [
+              ...overview.repos[0].worktrees,
+              { path: linked, branch: "linked", main: false, bare: false, locked: false, prunable: false, moshi: true },
+            ] }],
+          };
+          if (channel === ipcChannels.sidebarProjectsGet) return { directories: [], expanded: [] };
+          if (channel === ipcChannels.terminalEndSession) return { ...snapshot, hosts: [{ ...mac, sessions: [codex, remote] }] };
+        }, { ...snapshot, hosts: [{ ...mac, sessions: [native, codex, remote] }] });
+        Object.assign(window.moshi, { localUser: host.username });
+        render(<App />);
+        fireEvent.contextMenu(await findSidebarSession("Review"));
+        const linkedMenu = await screen.findByRole("menuitem", { name: "worktree 操作 · linked →" });
+        expect(screen.queryByRole("menuitem", { name: /删除会话和工作树|交给 Bot|在聊天里继续/ })).toBeNull();
+        fireEvent.click(linkedMenu);
+        expect(screen.getByRole("menuitem", { name: "休眠" }).hasAttribute("disabled")).toBe(true);
+        expect(screen.queryByRole("menuitem", { name: /交给 Bot/ })).toBeNull();
+        const mainMenu = () => {
+          fireEvent.contextMenu(sidebarSession("Local"));
+          fireEvent.click(screen.getByRole("menuitem", { name: "worktree 操作 · local-only →" }));
+        };
+        mainMenu();
+        fireEvent.click(screen.getByRole("menuitem", { name: "从 ELO 中移除项目" }));
+        expect(confirm).toHaveBeenCalledWith(expect.stringContaining("只会关闭本机终端连接，不会停止远端云任务"));
+        expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, expect.anything());
+        mainMenu();
+        fireEvent.click(screen.getByRole("menuitem", { name: "休眠" }));
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.sidebarProjectsSave, expect.objectContaining({
+          sleepingWorktrees: [worktreeKey(host.id, directory)],
+        })));
+        expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalEndSession))
+          .toEqual([[ipcChannels.terminalEndSession, { sessionId: native.id }]]);
+      });
+    });
+
     async function chooseWorkspaceAction(name: string): Promise<void> {
       fireEvent.click(await sidebar().findByRole("button", { name: "添加项目或任务" }));
       fireEvent.click(await screen.findByRole("menuitem", { name }));
@@ -5806,7 +6134,7 @@ describe("App activity: session notifications and the Dock badge", () => {
 });
 
 describe("Batch B scoped surfaces and new-session drafts", () => {
-  function bridge() {
+  function bridge(launch: "sent" | "busy" | "failed" | "unavailable" = "sent") {
     const created = { ...snapshot.hosts[0].sessions[0], id: "draft-launched", remoteSessionId: "draft-launched" };
     const invoke = vi.fn(async (channel: string, payload?: unknown): Promise<unknown> => {
       if (channel === ipcChannels.snapshotGet) return snapshot;
@@ -5818,7 +6146,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
       if (channel === ipcChannels.remoteGitInspect) return { directory: (payload as { directory: string }).directory, detached: false, changes: [], commits: [] };
       if (channel === ipcChannels.tmuxList) return [];
       if (channel === ipcChannels.sessionStageImage) return "/tmp/draft-image.png";
-      if (channel === ipcChannels.sessionStart) return { ...snapshot, hosts: [{ ...snapshot.hosts[0], sessions: [...snapshot.hosts[0].sessions, created] }], startedSessionId: created.id, launch: "sent" };
+      if (channel === ipcChannels.sessionStart) return { ...snapshot, hosts: [{ ...snapshot.hosts[0], sessions: [...snapshot.hosts[0].sessions, created] }], startedSessionId: created.id, launch };
     });
     Object.defineProperty(window, "moshi", { configurable: true, value: {
       invoke, send: vi.fn(), onSnapshotChanged: () => () => undefined,
@@ -5918,6 +6246,25 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     toggleBoard();
     expect(document.querySelector(".workspace__workbench")?.getAttribute("aria-hidden")).toBe("true");
     expect(invoke).toHaveBeenCalledWith(surfaceChannels.webSync, []);
+  });
+
+  it.each(["busy", "failed", "unavailable"] as const)("keeps the draft and its image after a %s launch", async (launch) => {
+    bridge(launch);
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: () => "blob:unsent", revokeObjectURL: revoke }));
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    newSession();
+    const box = await screen.findByRole("textbox", { name: /第一条消息/ });
+    fireEvent.change(box, { target: { value: "keep my draft" } });
+    fireEvent.paste(box, { clipboardData: { files: [new File(["image"], "unsent.png", { type: "image/png" })], types: ["Files"], getData: () => "" } });
+    await screen.findByAltText("unsent.png");
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+    await screen.findByText("connection-draft-launched");
+    newSession();
+    expect(await screen.findByRole("textbox", { name: /第一条消息/ })).toHaveProperty("value", "keep my draft");
+    expect(screen.getByAltText("unsent.png").getAttribute("src")).toBe("blob:unsent");
+    expect(revoke).not.toHaveBeenCalledWith("blob:unsent");
   });
 
   it("keeps prompt and images through Back and generic +, retargets project +, and clears on request or success", async () => {

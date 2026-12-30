@@ -72,7 +72,34 @@ it("retains active tickets across restarts regardless of registration expiry, an
   expect(await store.list()).toEqual([two]);
 });
 
+const linux = { x64: "0".repeat(64), arm64: "1".repeat(64) };
+const multiPlatform = { ...linux, darwinArm64: "2".repeat(64), darwinX64: "3".repeat(64) };
+
+it("guards Linux-only archives by OS before matching either CPU", () => {
+  const command = buildUpOneLiner(ticket, linux);
+  expect(command).toMatch(/^\(case "\$\(uname -s\):\$\(uname -m\)" in Darwin:\*\)/u);
+  expect(command).toContain(`*:x86_64) h=${linux.x64};; *:aarch64|*:arm64) h=${linux.arm64};;`);
+  expect(() => buildUpOneLiner(ticket, {})).toThrow(/Missing Uplink archives/);
+});
+
+it.each(["x64", "arm64", "darwinArm64", "darwinX64"])("validates every supplied %s digest", (field) => {
+  for (const value of ["", "0".repeat(64) + "; exit 0"]) {
+    expect(() => buildUpOneLiner(ticket, { ...multiPlatform, [field]: value })).toThrow();
+  }
+});
+
 describe.skipIf(process.platform === "win32")("local OpenSSH and shell compatibility", () => {
+  const program = async (name: string, script: string) =>
+    writeFile(join(dir, name), "#!/bin/sh\n" + script + "\n", { mode: 0o700 });
+  const run = (command: string) => {
+    const result = spawnSync("/bin/sh", ["-c", command], {
+      cwd: dir, encoding: "utf8", timeout: 20_000, env: { HOME: dir, PATH: dir + ":/bin:/usr/bin" },
+    });
+    if (result.error) throw result.error;
+    if (result.signal) throw new Error(`Shell terminated by ${result.signal}`);
+    return result;
+  };
+
   it("publishes one passphrase-free, profile-local OpenSSH key even with concurrent generation", async () => {
     const [first, second] = await Promise.all([ensureUpSshKey(dir), ensureUpSshKey(dir)]);
     expect(first).toEqual(second);
@@ -87,27 +114,28 @@ describe.skipIf(process.platform === "win32")("local OpenSSH and shell compatibi
     expect((await ensureUpSshKey(join(dir, "second"))).publicKey).not.toEqual(first.publicKey);
   });
 
+  const bundles = { linux, darwin: { darwinArm64: multiPlatform.darwinArm64 }, mixed: multiPlatform };
+  // Each case runs the full shell command twice, including the tampered archive check.
   it.each([
-    ["x86_64", "public"], ["arm64", "enterprise"], ["aarch64", "pinned"],
-  ])("runs the %s / %s command with real hashing, tar and isolated stdin", async (machine, trust) => {
-    const program = async (name: string, script: string) =>
-      writeFile(join(dir, name), "#!/bin/sh\n" + script + "\n", { mode: 0o700 });
-    await program("uname", "echo " + machine);
+    ["Linux", "x86_64", "x64", "public", "linux"], ["Linux", "arm64", "arm64", "enterprise", "linux"],
+    ["Linux", "aarch64", "arm64", "pinned", "linux"], ["Darwin", "arm64", "darwinArm64", "public", "darwin"],
+    ["Darwin", "arm64", "darwinArm64", "public", "mixed"], ["Darwin", "x86_64", "darwinX64", "public", "mixed"],
+    ["Linux", "x86_64", "x64", "public", "mixed"], ["Linux", "aarch64", "arm64", "public", "mixed"],
+    ["Linux", "arm64", "arm64", "public", "mixed"],
+  ] as const)("runs %s %s using %s (%s, %s bundle) with real hashing, tar and isolated stdin", { timeout: 45_000 }, async (os, machine, archive, trust, bundle) => {
+    await program("uname", `if [ "$1" = -s ]; then echo ${os}; else echo ${machine}; fi`);
     await program("elo-uplink", 'printf "%s\\n" "$@" > "$HOME/args"; cat > "$HOME/stdin"');
     await program("curl", 'printf "%s\\n" "$@" > "$HOME/request"; while [ "$1" != -o ]; do shift; done; cp "$HOME/archive" "$2"');
     await program("tar", 'touch "$HOME/extracted"; exec /usr/bin/tar "$@"');
     execFileSync("/usr/bin/tar", ["-czf", "archive", "elo-uplink"], { cwd: dir, env: { ...process.env, COPYFILE_DISABLE: "1" } });
     const hash = sha256(await readFile(join(dir, "archive")));
-    const hashes = { x64: machine === "x86_64" ? hash : "0".repeat(64), arm64: machine !== "x86_64" ? hash : "1".repeat(64) };
+    const hashes = { ...bundles[bundle], [archive]: hash };
     const wire = trust === "pinned" ? { ...ticket, fingerprint: "f".repeat(64), relay_url: "https://192.0.2.1" } : ticket;
     const ca = trust === "enterprise" ? "/tmp/ca '$(touch injected).pem" : undefined;
     const command = buildUpOneLiner(wire, hashes, { sshPort: 2222, customCaCertPath: ca });
     expect(command).not.toContain("\n");
     expect(command.includes("-fsSLk")).toBe(trust === "pinned");
-    const run = () => spawnSync("/bin/sh", ["-c", command], {
-      cwd: dir, encoding: "utf8", timeout: 5000, env: { HOME: dir, PATH: dir + ":/bin:/usr/bin" },
-    });
-    const result = run();
+    const result = run(command);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(join(dir, ".moshi/uplink/current/elo-uplink"));
     const request = await readFile(join(dir, "request"), "utf8");
@@ -121,9 +149,24 @@ describe.skipIf(process.platform === "win32")("local OpenSSH and shell compatibi
     expect(JSON.parse(Buffer.from(encoded, "base64url").toString())).toEqual(wire);
     await rm(join(dir, "extracted"));
     await writeFile(join(dir, "archive"), "tampered");
-    expect(run().status).not.toBe(0);
+    expect(run(command).status).not.toBe(0);
     expect(await readdir(dir)).not.toContain("extracted");
   });
+
+  it.each([
+    ["x86_64", linux], ["arm64", linux],
+    ["x86_64", { ...linux, darwinArm64: multiPlatform.darwinArm64 }],
+    ["arm64", { ...linux, darwinX64: multiPlatform.darwinX64 }],
+  ] as const)(
+    "rejects unbundled Darwin %s before calling curl", async (machine, archives) => {
+      await program("uname", `if [ "$1" = -s ]; then echo Darwin; else echo ${machine}; fi`);
+      await program("curl", 'touch "$HOME/request"; exit 2');
+      const result = run(buildUpOneLiner(ticket, archives));
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`Unsupported or unbundled macOS target: Darwin/${machine}`);
+      expect(await readdir(dir)).not.toContain("request");
+    },
+  );
 
   it("includes --with-core in the generated up command when enabled", () => {
     const command = buildUpOneLiner(

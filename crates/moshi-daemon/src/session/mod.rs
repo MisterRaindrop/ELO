@@ -101,6 +101,46 @@ const RESUME_PROMPT_TIMEOUT_MS: u64 = 20_000;
 // shared/program-status/state.ts. Advance once when that deadline passes.
 const HOOK_SILENCE_MS: u64 = 12_000;
 
+#[derive(serde::Serialize)]
+struct TerminalTimes {
+    #[serde(rename = "observedAtMs")]
+    observed_at_ms: u64,
+    #[serde(rename = "daemonNowMs", skip_serializing_if = "Option::is_none")]
+    daemon_now_ms: Option<u64>,
+}
+
+impl TerminalTimes {
+    fn snapshot(observed_at_ms: u64) -> Self {
+        Self {
+            observed_at_ms,
+            daemon_now_ms: Some(now_ms()),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalInfo<'a> {
+    #[serde(flatten)]
+    times: TerminalTimes,
+    id: &'a str,
+    name: &'a str,
+    pid: u32,
+    cols: u16,
+    rows: u16,
+    created_at_ms: u64,
+    last_activity_at_ms: u64,
+    attached_clients: usize,
+    osc_cwd: Option<&'a str>,
+    title: Option<&'a str>,
+    alternate_screen: bool,
+    mouse_tracking: bool,
+    cold_restored: bool,
+    shell_prompt_ready: bool,
+    daemon: Value,
+    options: &'a BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct SubagentObservation {
     at_ms: u64,
@@ -274,11 +314,24 @@ impl Session {
             daemon["resume"] = resume.status.clone();
         }
         let (observed_at, subagents) = self.subagent_snapshot();
-        let mut info = json!({
-            "observedAtMs": observed_at, "id": self.id, "name": self.meta.name, "pid": self.pty.pid,
-            "cols": self.meta.cols, "rows": self.meta.rows, "createdAtMs": self.created_at, "lastActivityAtMs": self.activity_at,
-            "attachedClients": attachments, "oscCwd": cwd, "title": title, "alternateScreen": modes.alternate_screen,
-            "mouseTracking": modes.mouse_tracking, "coldRestored": self.restored, "daemon": daemon, "options": self.options,
+        let mut info = json!(TerminalInfo {
+            times: TerminalTimes::snapshot(observed_at),
+            id: &self.id,
+            name: &self.meta.name,
+            pid: self.pty.pid,
+            cols: self.meta.cols,
+            rows: self.meta.rows,
+            created_at_ms: self.created_at,
+            last_activity_at_ms: self.activity_at,
+            attached_clients: attachments,
+            osc_cwd: cwd.as_deref(),
+            title: title.as_deref(),
+            alternate_screen: modes.alternate_screen,
+            mouse_tracking: modes.mouse_tracking,
+            cold_restored: self.restored,
+            shell_prompt_ready: self.last_mark == Some('A') && self.input_seq < self.prompt_seq,
+            daemon,
+            options: &self.options,
         });
         if let Some(status) = &self.program.snapshot {
             info["programStatus"] = status.clone();
@@ -581,6 +634,19 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_time_is_current_even_when_the_roster_is_unchanged() {
+        let mut clock = SubagentObservation::default();
+        clock.observe(&BTreeMap::new(), None, &BTreeMap::new(), 10);
+        let before = now_ms();
+        clock.observe(&BTreeMap::new(), None, &BTreeMap::new(), before);
+        let info = json!(TerminalTimes::snapshot(clock.at_ms));
+        assert_eq!(info["observedAtMs"], 10);
+        let now = info["daemonNowMs"].as_u64().unwrap();
+        assert!((before..=now_ms()).contains(&now));
+        assert!(now > clock.at_ms);
+    }
 
     #[test]
     fn repeated_process_and_osc_samples_keep_the_roster_clock() {

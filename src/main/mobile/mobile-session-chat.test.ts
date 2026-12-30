@@ -839,6 +839,43 @@ describe("filling a review or conclusion into the session's Agent", () => {
     hosts: [{ host, runtimeState: "connected", sessions: [{ id: "s1", hostId: host.id, remoteSessionId: "work", runtimeState: "idle", ...session }] }] } as unknown as AppSnapshot);
   const pane = { paneId: "%7", sessionName: "work", windowIndex: 0, paneIndex: 0, active: true, windowActive: true, currentCommand: "claude" } as PaneHookState;
 
+  it.each([
+    ["codex", "https://chatgpt.com/codex"],
+    ["agy", "https://antigravity.google.com"],
+    ["unknown", "桌面端"],
+  ])("blocks local transcripts, chat actions and image paths for %s cloud before resolving a pane", async (provider, hint) => {
+    const terminal = { panes: vi.fn(), sendText: vi.fn(), pasteText: vi.fn(), sendApprovalKey: vi.fn() };
+    const run = vi.fn();
+    const chat = new MobileSessionChat(snapshot({ provider: "moshi", cloud: { provider } }), terminal as unknown as AgentTerminal, { run });
+    const input = { hostId: host.id, sessionId: "s1", text: "/tmp/photo.png" };
+    await expect(chat.read(input)).rejects.toThrow(hint);
+    await expect(chat.tail(input)).rejects.toThrow(hint);
+    await expect(chat.chatRead(input)).resolves.toMatchObject({ pane: false, reason: expect.stringContaining(hint) });
+    await expect(chat.send(input)).rejects.toThrow(hint);
+    await expect(chat.chatSend(input)).rejects.toThrow(hint);
+    await expect(chat.paste(input)).rejects.toThrow(hint);
+    await expect(chat.paste({ ...input, text: '"/Users/me/screen shot.JPG"' })).rejects.toThrow(hint);
+    await expect(chat.decide({ ...input, approve: true, permissionSeq: 1 })).rejects.toThrow(hint);
+    if (provider === "unknown") {
+      await expect(chat.paste({ ...input, text: "hello" })).rejects.toThrow(/云端.*只读/u);
+    } else {
+      await expect(chat.read(input)).rejects.toThrow(/云端终端.*网页/u);
+    }
+    expect(run).not.toHaveBeenCalled();
+    for (const operation of Object.values(terminal)) expect(operation).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex", "agy"])("allows checked text paste for %s cloud without reading the local transcript", async (provider) => {
+    const pasteText = vi.fn(async () => "sent" as const);
+    const run = vi.fn();
+    const terminal = { ...tmuxRules, panes: async () => [{ ...pane, currentCommand: provider }], pasteText };
+    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider } }), terminal as unknown as AgentTerminal, { run });
+    const text = "Review the screenshot at https://example.org/screen.png";
+    await expect(chat.paste({ hostId: host.id, sessionId: "s1", text })).resolves.toBe("sent");
+    expect(pasteText).toHaveBeenCalledExactlyOnceWith(host, "%7", text);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("hands the text to the host's checked paste for the session's pane", async () => {
     const pasteText = vi.fn(async () => "sent" as const);
     const chat = new MobileSessionChat(snapshot({ provider: "tmux" }), { panes: async () => [pane], pasteText , ...tmuxRules } as unknown as AgentTerminal, { run: vi.fn() } as never);

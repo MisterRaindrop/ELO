@@ -34,8 +34,16 @@ function elf(machine) {
   return bytes;
 }
 
+function machO(arch, type = 2) {
+  const binary = Buffer.alloc(32);
+  binary.writeUInt32LE(0xfeedfacf);
+  binary.writeUInt32LE(arch === "arm64" ? 0x0100000c : 0x01000007, 4);
+  binary.writeUInt32LE(type, 12);
+  return binary;
+}
+
 function archive(machine, overrides = {}) {
-  const binary = elf(machine);
+  const binary = Buffer.isBuffer(machine) ? machine : elf(machine);
   const header = new Header({
     path: "elo-core", size: binary.length, type: "File", mode: 0o755, mtime: new Date(0), ...overrides,
   });
@@ -51,6 +59,71 @@ function fixture(dir) {
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
+
+test("Core selects Linux by default and accepts Darwin or both platforms with the same arch filter", () => {
+  assert.equal(parseCoreArgs([]).platform, "linux");
+  assert.deepEqual(parseCoreArgs(["--platform", "darwin", "--arch", "arm64", "--force"]), {
+    force: true, arch: "arm64", platform: "darwin",
+  });
+  assert.equal(parseCoreArgs(["--darwin"]).platform, "darwin");
+  assert.equal(parseCoreArgs(["--platform=all"]).platform, "all");
+  assert.equal(parseCoreArgs(["--platform", "linux", "--darwin"]).platform, "all");
+  assert.equal(parseCoreArgs(["--darwin", "--platform=linux"]).platform, "all");
+  assert.throws(() => parseCoreArgs(["--platform"]), /--platform/u);
+  assert.throws(() => parseCoreArgs(["--platform=other"]), /--platform/u);
+});
+
+test("Core verifies Darwin-only, mixed and arch-filtered manifests", isolated((_, dir) => {
+  const native = (stage, arch, platform) => {
+    assert.equal(platform, "darwin");
+    writeFileSync(join(stage, `elo-core-darwin-${arch}.tar.gz`), archive(machO(arch)));
+  };
+  const manifest = buildCore(dir, native, parseCoreArgs(["--darwin", "--arch=arm64"]));
+  assert.deepEqual(manifest.artifacts, [{
+    arch: "arm64", platform: "darwin", target: "aarch64-apple-darwin", file: "elo-core-darwin-arm64.tar.gz",
+    binarySha256: sha256(machO("arm64")), archiveSha256: sha256(archive(machO("arm64"))),
+  }]);
+  assert.deepEqual(createManifest(dir, "arm64", "darwin"), manifest);
+  assert.throws(() => createManifest(dir, undefined, "darwin"), /Missing regular Core file.*darwin-x64/u);
+  assert.throws(() => createManifest(dir), /Missing regular Core file.*linux-x64/u);
+  assert.deepEqual(buildCore(dir, fixture), createManifest(dir));
+  assert.deepEqual(createManifest(dir).artifacts.slice(2), manifest.artifacts);
+  assert.deepEqual(createManifest(dir, "arm64", "all").artifacts.map(({ platform }) => platform), ["linux", "darwin"]);
+  native(dir, "x64", "darwin");
+  const all = createManifest(dir, undefined, "all");
+  assert.equal(all.artifacts.at(-1).target, "x86_64-apple-darwin");
+  assert.deepEqual(createManifest(dir), all);
+  assert.deepEqual(createManifest(dir, undefined, "linux").artifacts, all.artifacts.slice(0, 2));
+}));
+
+test("a Darwin-only Core publication removes all earlier Linux archives after validation", isolated((_, dir) => {
+  const linux = buildCore(dir, fixture);
+  const options = parseCoreArgs(["--platform", "darwin", "--arch", "arm64"]);
+  assert.throws(() => buildCore(dir, () => {}, options), /Missing regular Core file/u);
+  assert.deepEqual(createManifest(dir), linux);
+  const darwin = buildCore(dir, (stage) => {
+    writeFileSync(join(stage, "elo-core-darwin-arm64.tar.gz"), archive(machO("arm64")));
+  }, options);
+  assert.deepEqual(darwin.artifacts.map(({ file }) => file), ["elo-core-darwin-arm64.tar.gz"]);
+  assert.deepEqual(readdirSync(dir).sort(), [manifestName, "SHA256SUMS", ...darwin.artifacts.map(({ file }) => file)].sort());
+  assert.deepEqual(buildCore(dir, fixture, { force: true }), linux);
+  assert.deepEqual(readdirSync(dir).sort(), [manifestName, "SHA256SUMS", ...linux.artifacts.map(({ file }) => file)].sort());
+}));
+
+test("Core rejects swapped, non-executable or incorrectly packed Darwin artifacts", isolated((_, dir) => {
+  const options = { arch: "arm64", platform: "darwin" };
+  const name = "elo-core-darwin-arm64.tar.gz";
+  const publish = (bytes) => buildCore(dir, (stage) => writeFileSync(join(stage, name), bytes), options);
+  const binary = machO("arm64");
+  const original = publish(archive(binary));
+  for (const bad of [
+    archive(machO("x64")), archive(183), archive(machO("arm64", 6)), archive(binary, { path: "elo-uplink" }),
+    archive(binary, { mode: 0o644 }), archive(binary, { mtime: new Date(1000) }),
+  ]) {
+    assert.throws(() => publish(bad), /Mach-O|Expected only executable/u);
+  }
+  assert.deepEqual(createManifest(dir, "arm64", "darwin"), original);
+}));
 
 test("publishes both musl targets, the core manifest and reproducible SHA-256 checksums", isolated((_, dir) => {
   const manifest = buildCore(dir, fixture);

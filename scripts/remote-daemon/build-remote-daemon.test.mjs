@@ -3,10 +3,134 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { beforeEach, describe, it, lock, sourceFixture, temporaryDirectory } from "./test-fixtures.mjs";
 import * as builder from "./build-remote-daemon.mjs";
 import { computeInstallId, daemonBuildInputs, normalizeRemoteDaemonManifest } from "./daemon-build-inputs.mjs";
+
+function machO(cpu, type = 2) {
+  const bytes = Buffer.alloc(32);
+  bytes.writeUInt32LE(0xfeedfacf);
+  bytes.writeUInt32LE(cpu, 4);
+  bytes.writeUInt32LE(type, 12);
+  return bytes;
+}
+
+describe("macOS remote daemon", () => {
+  it("keeps the Linux defaults, selects host or explicit Darwin arches and forces Rust for native-only builds", () => {
+    const host = process.arch === "x64" ? "x64" : "arm64";
+    assert.partialDeepStrictEqual(builder.parseArgs([]), {
+      arches: ["x64", "arm64"], engine: "node", darwinArches: [], darwinOnly: false, merge: false,
+    });
+    assert.equal(builder.parseArgs(["--darwin"]).engine, "node");
+    assert.partialDeepStrictEqual(builder.parseArgs(["--darwin", "--release"]), { darwinArches: [host], engine: "all" });
+    assert.partialDeepStrictEqual(builder.parseArgs(["--darwin-only", "--merge"]), {
+      darwinOnly: true, darwinArches: [host], engine: "rust", merge: true,
+    });
+    assert.partialDeepStrictEqual(builder.parseArgs(["--release", "--darwin-only", "--darwin", "arm64,x64,arm64"]), {
+      engine: "rust", darwinArches: ["arm64", "x64"],
+    });
+    assert.deepEqual(builder.parseArgs(["--darwin", "x64", "--darwin-only"]).darwinArches, ["x64"]);
+    assert.throws(() => builder.parseArgs(["--darwin", "arm64,bad"]), /Unsupported arch/u);
+    assert.throws(() => builder.parseArgs(["--engine", "node", "--darwin-only"]), /--engine node/u);
+    assert.throws(() => builder.parseArgs(["--darwin-only", "--engine", "node"]), /--engine node/u);
+  });
+
+  for (const [arch, cpu, wrong] of [["arm64", 0x0100000c, 0x01000007], ["x64", 0x01000007, 0x0100000c]]) {
+    it(`accepts only thin ${arch} Mach-O executables`, () => {
+      const check = (bytes) => builder.assertMachO64(bytes, arch, "moshi-daemon");
+      assert.doesNotThrow(() => check(machO(cpu)));
+      const elf = Buffer.alloc(64);
+      elf.writeUInt32BE(0x7f454c46);
+      for (const bad of [elf, machO(wrong), machO(cpu, 6), machO(cpu).subarray(0, 31)]) {
+        assert.throws(() => check(bad), /Mach-O.*moshi-daemon/u);
+      }
+      const leaking = Buffer.concat([machO(cpu), Buffer.from("/private/custom-home/crates")]);
+      assert.throws(() => builder.assertRustElfPaths(leaking, "/private/custom-home"), /developer home path audit/u);
+    });
+  }
+
+  it("packs exactly one deterministic ustar executable with zero gzip time and the requested archive clock", () => {
+    for (const size of [32, 512, 513]) {
+      const binary = Buffer.alloc(size, 0x61);
+      const pack = (epoch) => builder.packDeterministicTarGz("moshi-daemon", binary, epoch);
+      const gz = pack("1700000000");
+      assert.deepEqual(gz, pack(1700000000));
+      assert.notDeepEqual(gz, pack(0));
+      assert.equal(gz.readUInt32LE(4), 0);
+      assert.equal(gz[9], 3);
+      const tar = gunzipSync(gz);
+      assert.equal(tar.length, 512 + Math.ceil(size / 512) * 512 + 1024);
+      assert.equal(tar.toString("ascii", 0, 12), "moshi-daemon");
+      assert.equal(tar.toString("ascii", 257, 265), "ustar\x0000");
+      const octal = (start, length) => parseInt(tar.toString("ascii", start, start + length), 8);
+      assert.deepEqual([octal(100, 8), octal(108, 8), octal(116, 8)], [0o755, 0, 0]);
+      assert.equal(octal(124, 12), size);
+      assert.equal(octal(136, 12), 1700000000);
+      assert.equal(tar[156], 0x30);
+      assert.ok(tar.subarray(265, 329).every((byte) => byte === 0));
+      assert.deepEqual(tar.subarray(512, 512 + size), binary);
+      assert.ok(tar.subarray(512 + size).every((byte) => byte === 0));
+    }
+  });
+
+  // Use tiny executables in place of the Rust workspace, but exercise the real
+  // macOS linker, signing tool, native version probe and all three packagers.
+  if (process.platform === "darwin") it("packages signed, path-audited executables without Docker", () => {
+    const dir = temporaryDirectory();
+    const cargo = join(dir, "cargo");
+    writeFileSync(cargo, `#!/bin/sh
+set -eu
+test "$1 $2 $3 $4" = "build --locked --release --package"
+test "$CARGO_PROFILE_RELEASE_STRIP" = symbols
+test "$SOURCE_DATE_EPOCH" = 0
+for mapping in "$HOME=/build-home" "$PWD=/src" "$CARGO_TARGET_DIR=/target"; do
+  case "$CARGO_ENCODED_RUSTFLAGS" in *"--remap-path-prefix=$mapping"*) ;; *) exit 41 ;; esac
+done
+name=$5
+shift 5
+if [ "$name" != moshi-daemon ]; then
+  test "$1 $2" = "--bin $name"
+  shift 2
+fi
+test "$1" = --target
+case "$2" in aarch64-apple-darwin) arch=arm64 ;; x86_64-apple-darwin) arch=x86_64 ;; *) exit 42 ;; esac
+out="$CARGO_TARGET_DIR/$2/release"
+mkdir -p "$out"
+if [ ! -f "$out/fixture" ]; then
+  echo 'int main(int argc, char **argv) { return argc != 2 || __builtin_strcmp(argv[1], "version"); }' |
+    /usr/bin/cc -arch "$arch" -x c - -o "$out/fixture"
+fi
+cp "$out/fixture" "$out/$name"
+`, { mode: 0o755 });
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { join } from "node:path";
+      import { buildAndPublish, parseArgs } from "./scripts/remote-daemon/build-remote-daemon.mjs";
+      import { buildUplink, parseUplinkArgs } from "./scripts/uplink/build-uplink.mjs";
+      import { buildCore, parseCoreArgs } from "./scripts/uplink/build-core.mjs";
+      const dir = process.argv[1];
+      const args = ["--darwin-only", "--darwin", "arm64,x64"];
+      await buildAndPublish(parseArgs([...args, "--out", join(dir, "daemon")]), join(dir, "cache"));
+      buildUplink(join(dir, "uplink"), undefined, parseUplinkArgs(args));
+      buildCore(join(dir, "core"), undefined, parseCoreArgs(["--platform", "darwin"]));
+    `, dir], {
+      cwd: join(import.meta.dirname, "../.."), stdio: "pipe",
+      env: { ...process.env, CARGO: cargo, CARGO_TARGET_DIR: join(dir, "target"), SOURCE_DATE_EPOCH: "0",
+        TMPDIR: dir, CLANG_MODULE_CACHE_PATH: join(dir, "modules") },
+    });
+    for (const [subdir, name] of [["daemon", "moshi-daemon"], ["uplink", "elo-uplink"], ["core", "elo-core"]]) {
+      for (const arch of ["arm64", "x64"]) {
+        const out = join(dir, subdir);
+        const file = readdirSync(out).find((file) => file.endsWith(`-darwin-${arch}.tar.gz`));
+        const binary = execFileSync("tar", ["-xOzf", join(out, file), name]);
+        builder.assertMachO64(binary, arch, name);
+        const staged = join(dir, `${name}-${arch}`);
+        writeFileSync(staged, binary, { mode: 0o755 });
+        execFileSync("/usr/bin/codesign", ["--verify", "--strict", staged]);
+      }
+    }
+  });
+});
 
 describe("release packaging", () => {
   it("persists distinct Cargo targets and remaps them after the parent Cargo home", () => {
@@ -91,6 +215,20 @@ describe("remote daemon publication", () => {
     assert.deepEqual(readdirSync(dirname(out)), [basename(out)]);
   }
 
+  function linuxEngines(arch) {
+    const checkout = join(import.meta.dirname, "../..");
+    const bundle = (name) => {
+      const file = `${name}-${arch}.tar.gz`;
+      writeFileSync(join(out, file), file);
+      return { file, size: file.length, sha256: createHash("sha256").update(file).digest("hex") };
+    };
+    return {
+      node: { ...node, sourceHash: builder.computeDaemonSourceHash(checkout, "node"),
+        daemon: bundle("node-daemon"), runtime: { ...node.runtime, ...bundle("runtime") } },
+      rust: { ...rust, sourceHash: builder.computeDaemonSourceHash(checkout, "rust"), daemon: bundle("rust-daemon") },
+    };
+  }
+
   it("creates the cache before starting a first build", async () => {
     assert.equal(existsSync(cache), false);
     const build = ({ out: artifactsDir }, cacheDir, workDir) => {
@@ -101,6 +239,88 @@ describe("remote daemon publication", () => {
     };
     assert.deepEqual(await builder.buildAndPublish({ out }, cache, build), ["first build"]);
     expectPublished("first build");
+  });
+
+  it("publishes native-only without Docker, then verifies and merges just the previous Linux archives", async () => {
+    const options = builder.parseArgs(["--out", out, "--release", "--darwin-only", "--darwin", "arm64", "--merge"]);
+    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    const native = ({ options, arch, epoch, version, sourceHash }) => {
+      const bytes = machO(0x0100000c);
+      const file = `moshi-daemon-rust-${version}-darwin-${arch}.tar.gz`;
+      const gz = builder.packDeterministicTarGz("moshi-daemon", bytes, epoch);
+      writeFileSync(join(options.out, file), gz);
+      return { daemon: { file, size: gz.length, sha256: hash(gz) }, sourceHash,
+        executableSha256: hash(bytes), executableSize: bytes.length, sourceDateEpoch: Number(epoch) };
+    };
+    const publish = () => builder.buildAndPublish(options, cache,
+      (opts, dir, work) => builder.buildBundles(opts, dir, work, native));
+    const readManifest = () => normalizeRemoteDaemonManifest(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")));
+    await publish();
+    const first = readManifest();
+    assert.deepEqual(Object.keys(first.targets), ["darwin-arm64"]);
+    assert.equal(builder.canReuseReleaseBundles(join(import.meta.dirname, "../.."), options), true);
+    const linux = builder.createBuildManifest({
+      version: first.version, release: true, protocolVersion: first.protocolVersion, epoch: "1",
+      pin: { version: "24.22.3", glibcFloor: "2.28" }, nodePtyVersion: "1.1.0",
+      targets: { "linux-x64": linuxEngines("x64") },
+    });
+    writeFileSync(join(out, "manifest.json"), JSON.stringify(linux));
+    writeFileSync(join(out, "stale.tar.gz"), "unused");
+    const sums = await publish();
+    const merged = readManifest();
+    assert.deepEqual(merged.targets, { ...linux.targets, ...first.targets });
+    assert.equal(merged.nodeVersion, linux.nodeVersion);
+    assert.equal(merged.nodePtyVersion, linux.nodePtyVersion);
+    assert.equal(existsSync(join(out, "stale.tar.gz")), false);
+    assert.equal(readFileSync(join(out, "SHA256SUMS"), "utf8"), sums.join("\n") + "\n");
+    assert.deepEqual(sums.toSorted(), readdirSync(out).filter((file) => file !== "SHA256SUMS")
+      .map((file) => `${hash(readFileSync(join(out, file)))}  ${file}`).sort());
+    const runtime = linux.targets["linux-x64"].node.runtime;
+    writeFileSync(join(out, runtime.file), "x".repeat(runtime.size));
+    await assert.rejects(publish(), /sha256 mismatch/u);
+    assert.deepEqual(readManifest(), merged);
+  });
+
+  for (const engine of ["node", "rust"]) {
+    it(`rejects a stale retained Linux ${engine} sourceHash before --release --darwin-only --merge`, async () => {
+      const options = builder.parseArgs(["--out", out, "--release", "--darwin-only", "--merge"]);
+      mkdirSync(out, { recursive: true });
+      const targets = { "linux-x64": linuxEngines("x64"), "linux-arm64": linuxEngines("arm64") };
+      // Recompute the install ID for the old sources so the manifest and archive checksums are valid.
+      targets["linux-arm64"][engine].sourceHash = "0".repeat(64);
+      const linux = builder.createBuildManifest({
+        version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url))).version,
+        release: true, protocolVersion: 1, epoch: "1", pin: { version: "24.22.3", glibcFloor: "2.28" }, targets,
+      });
+      const path = join(out, "manifest.json");
+      writeFileSync(path, JSON.stringify(linux));
+      await assert.rejects(builder.buildAndPublish(options, cache, () => assert.fail("started native build")),
+        new RegExp(`stale linux-arm64 ${engine} sourceHash.*npm run build:remote-daemon -- --release`, "u"));
+      assert.equal(readFileSync(path, "utf8"), JSON.stringify(linux));
+      assert.deepEqual(readdirSync(cache), []);
+    });
+  }
+
+  it("allows older development sources during a merge while checking archive size and SHA-256", async () => {
+    const options = builder.parseArgs(["--out", out, "--darwin-only", "--merge"]);
+    mkdirSync(out, { recursive: true });
+    const { rust } = linuxEngines("arm64");
+    rust.sourceHash = "0".repeat(64);
+    const linux = builder.createBuildManifest({
+      version: "1.0.0-dev.1", release: false, protocolVersion: 1, epoch: "1", targets: { "linux-arm64": { rust } },
+    });
+    writeFileSync(join(out, "manifest.json"), JSON.stringify(linux));
+    const publish = () => builder.buildAndPublish(options, cache, ({ previous, out: stage }) => {
+      assert.deepEqual(previous, linux);
+      return writeArtifacts(stage, "development");
+    });
+    const path = join(out, rust.daemon.file);
+    writeFileSync(path, "");
+    await assert.rejects(publish(), /missing or invalid/u);
+    writeFileSync(path, "x".repeat(rust.daemon.size));
+    await assert.rejects(publish(), /sha256 mismatch/u);
+    writeFileSync(path, rust.daemon.file);
+    assert.deepEqual(await publish(), ["development"]);
   });
 
   it("only renames within the output filesystem for a custom --out", async () => {
@@ -212,6 +432,19 @@ describe("remote manifest identities", () => {
       targets: { "linux-x64": engines("x64"), "linux-arm64": engines("arm64") } });
     put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
     assert.equal(builder.canReuseReleaseBundles(root, options), true);
+    const both = builder.parseArgs(["--release", "--out", out, "--darwin", "arm64,x64"]);
+    assert.equal(builder.canReuseReleaseBundles(root, both), false);
+    const native = (arch) => builder.parseArgs(["--release", "--out", out, "--darwin-only", "--darwin", arch]);
+    assert.equal(builder.canReuseReleaseBundles(root, native("arm64")), false);
+    for (const arch of ["arm64", "x64"]) {
+      const name = `darwin-${arch}`;
+      const files = { ...manifest.targets["linux-x64"].rust, daemon: bundle(`${name}.tar.gz`) };
+      files.installId = computeInstallId(manifest.version, name, "rust", manifest.protocolVersion, files);
+      manifest.targets[name] = { rust: files };
+      put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
+      assert.equal(builder.canReuseReleaseBundles(root, native(arch)), true);
+      assert.equal(builder.canReuseReleaseBundles(root, both), arch === "x64");
+    }
     for (const args of [["--force"], ["--engine", "node"], ["--arch", "arm64"], ["--version", "0.8.0"]]) {
       assert.equal(builder.canReuseReleaseBundles(root, builder.parseArgs(["--release", "--out", out, ...args])), false);
     }
@@ -261,16 +494,22 @@ describe("remote manifest identities", () => {
 
 function gitFixture() {
   const fixture = sourceFixture();
-  const git = (args, env = {}) => execFileSync("git", args, {
-    cwd: fixture.root, encoding: "utf8",
-    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...env },
+  const git = (args, input) => execFileSync("git", args, {
+    cwd: fixture.root, encoding: "utf8", input,
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_DIR: join(fixture.root, ".git"), GIT_WORK_TREE: fixture.root },
   });
-  git(["init", "-q", "--template="]);
+  git(["init", "-q", "--template=", "--initial-branch=fixture"]);
+  // Import synthetic snapshots into the disposable fixture without invoking hooks.
+  let parent = "";
   const commit = (time) => {
-    const date = `${time} +0000`;
     git(["add", "-f", "--", "."]);
-    git(["-c", "user.name=Builder", "-c", "user.email=builder@example.org", "commit", "-qm", String(time)],
-      { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+    const tree = git(["write-tree"]).trim();
+    git(["fast-import", "--quiet"], [
+      "commit refs/heads/fixture", `committer Builder <builder@example.org> ${time} +0000`,
+      `data ${String(time).length}`, String(time), `${parent}M 040000 ${tree} ""`, "", "",
+    ].join("\n"));
+    parent = "from refs/heads/fixture^0\n";
   };
   commit(1700000000);
   return { ...fixture, commit };

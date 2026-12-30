@@ -1,11 +1,11 @@
+import { execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { duplexPair, PassThrough } from "node:stream";
 import { TLSSocket } from "node:tls";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { IpcMainInvokeEvent } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels, type HostRecord } from "../../shared/contracts";
@@ -77,7 +77,7 @@ const binding: HostBinding = {
 const frame = {};
 const event = { senderFrame: frame, sender: { mainFrame: frame } } as IpcMainInvokeEvent;
 const invoke = (channel: string, payload?: unknown) => mock.handlers.get(channel)!(event, payload);
-const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const installations: Awaited<ReturnType<typeof installUplinkSubsystem>>[] = [];
 const clean = new Set<string>();
 const invalidateHost = vi.fn();
@@ -399,7 +399,10 @@ describe.skipIf(process.platform !== "darwin")("macOS Uplink adapters", () => {
 
 });
 
-async function mockLinuxHost(arch: "x64" | "arm64", broken = false) {
+async function mockSshHost(arch: "x64" | "arm64", {
+  broken = false, system = arch === "x64" ? "x86_64 2200" : "aarch64 2200", persistence = "systemd-linger",
+  decommissionExit = 0,
+} = {}) {
   const inspection: Record<string, unknown> = {};
   const dir = join(mock.root, "out", "uplink");
   await mkdir(dir, { recursive: true });
@@ -430,7 +433,7 @@ async function mockLinuxHost(arch: "x64" | "arm64", broken = false) {
       } else if (args.includes("authorize")) {
         output = '{"authorized":true}';
       } else if (args.includes("install")) {
-        output = '{"running":true,"persistence":"systemd-linger"}';
+        output = JSON.stringify({ running: true, persistence });
       } else if (args.includes("stage")) {
         output = uploadedHash;
       } else if (args.includes("anchor-owner")) {
@@ -440,19 +443,21 @@ async function mockLinuxHost(arch: "x64" | "arm64", broken = false) {
       } else if (args.some((arg) => arg.includes("grep -Fq"))) {
         output = "removed";
       } else {
-        output = (args.includes("inspect") ? "" : (arch === "x64" ? "x86_64" : "aarch64") + " 2200\n") + JSON.stringify({
+        output = (args.includes("inspect") ? "" : system + "\n") + JSON.stringify({
           home_free_kib: 12345, home_executable: true, ca_available: true, proxy_env: [], persistence: "unknown", running: false,
           ...inspection,
         });
       }
       streams.stdout.end(output + "\n");
-      child.emit("close", 0);
+      child.emit("close", args.includes("decommission") ? decommissionExit : 0);
     });
     return child as unknown as ChildProcessWithoutNullStreams;
   });
   mock.execFile.mockImplementation((_exe, args, _options, cb) => {
     const marker = args.at(-1).split(" ").at(-1);
-    queueMicrotask(() => cb(null, args.includes("-W") ? "SSH-2.0-OpenSSH" : marker));
+    const output = args.at(-1).includes("service status") ? JSON.stringify({ persistence: inspection.persistence ?? persistence })
+      : args.includes("-W") ? "SSH-2.0-OpenSSH" : marker;
+    queueMicrotask(() => cb(null, output));
     return { stdin: new PassThrough() };
   });
   credentials.set(`keychain://elo-uplink/${encodeURIComponent(profile + ":team:mac")}`,
@@ -460,11 +465,176 @@ async function mockLinuxHost(arch: "x64" | "arm64", broken = false) {
   return { calls, upload, file, binarySha256, archiveSha256, inspection };
 }
 
+async function addDarwinArchive(dir: string, arch: "x64" | "arm64") {
+  const path = join(dir, "uplink-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  const file = `elo-uplink-darwin-${arch}.tar.gz`;
+  const executable = `#!/bin/sh\n# ${arch}\necho "elo-uplink ${manifest.version}"\n`;
+  await writeFile(join(dir, "elo-uplink"), executable);
+  const archive = execFileSync("/usr/bin/tar", ["-czf", "-", "elo-uplink"], {
+    cwd: dir, env: { ...process.env, COPYFILE_DISABLE: "1" },
+  });
+  await writeFile(join(dir, file), archive);
+  const archiveSha256 = digest(archive);
+  manifest.artifacts.push({ platform: "darwin", arch, file, archiveSha256, binarySha256: digest(executable) });
+  await writeFile(path, JSON.stringify(manifest));
+  return { file, archive, archiveSha256, executable };
+}
+
+// Replay the SSH payload with only the selected tools available in a temporary HOME.
+async function remoteShell(...tools: string[]) {
+  await Promise.all(tools.map((tool) => symlink(tool, join(mock.root, basename(tool)))));
+  return (args: readonly string[]) => execFileSync("/bin/sh", args.slice(1), {
+    cwd: mock.root, encoding: "utf8", stdio: "pipe",
+    env: { HOME: mock.root, PATH: mock.root, SSH_CONNECTION: "192.0.2.1 1234 192.0.2.2 2200" },
+  });
+}
+
 describe.skipIf(process.platform !== "darwin")("SSH enrollment", () => {
+  it("requires a matching macOS archive even when the Linux architecture matches", async () => {
+    const { store } = await install();
+    await store.saveSpace(space);
+    const { upload } = await mockSshHost("arm64", { system: "Darwin arm64 22" });
+    await expect(invoke(ch.hostEnable, { hostId: host.id })).rejects.toThrow(/Missing macOS Uplink artifacts.*--darwin/u);
+    expect(upload).not.toHaveBeenCalled();
+    expect(mock.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["arm64", "arm64", "shasum"], ["x64", "x86_64", "openssl"],
+  ] as const)("enrolls Darwin %s (%s) with launchd and verifies both digests via %s", async (arch, machine, tool) => {
+    const { store } = await install();
+    await store.saveSpace(space);
+    const { calls, upload } = await mockSshHost(arch, { system: `Darwin ${machine} 2200`, persistence: "launchd" });
+    const dir = join(mock.root, "out", "uplink");
+    const { file, archive, archiveSha256, executable } = await addDarwinArchive(dir, arch);
+    mock.fetch.mockResolvedValueOnce(Response.json({ space_id: space.spaceId, join_token: "ticket" }));
+    await invoke(ch.hostEnable, { hostId: host.id });
+    const stage = calls.find(({ args }) => args.includes("stage"))!.args;
+    expect(upload).toHaveBeenCalledWith(host, join(dir, file), stage[4], expect.any(Object));
+    expect(JSON.parse(calls.find(({ args }) => args.includes("init"))!.input).ssh_loopback_port).toBe(2200);
+    expect((await store.getBinding(host.id))?.capabilities).toMatchObject({ persistence: "launchd", warnings: [] });
+
+    const run = await remoteShell("/usr/bin/uname", "/bin/df", "/usr/bin/awk", "/bin/mkdir", "/usr/bin/mktemp",
+      "/usr/bin/tar", "/bin/chmod", "/bin/mv", "/bin/rm", "/usr/bin/" + tool);
+    expect(run(calls[0].args).split("\n")[0]).toMatch(/^Darwin (arm64|x86_64) 2200$/u);
+    const uploaded = join(mock.root, stage[4]);
+    for (const index of [5, 6]) {
+      const invalid = [...stage];
+      invalid[index] = "0".repeat(64);
+      await writeFile(uploaded, archive);
+      expect(() => run(invalid)).toThrow();
+    }
+    await writeFile(uploaded, archive);
+    expect(run(stage).trim()).toBe(archiveSha256);
+    expect(await readFile(join(mock.root, ".moshi/uplink/staged/elo-uplink"), "utf8")).toBe(executable);
+  });
+
+  it("keeps the binding and relay registration when Darwin decommission fails remotely", async () => {
+    const { store } = await install();
+    await store.saveSpace(space);
+    const saved = await store.saveBinding(binding);
+    const { inspection, calls } = await mockSshHost("arm64", { system: "Darwin arm64 22", decommissionExit: 1 });
+    Object.assign(inspection, { host_id: rosterId, noise_pub_key: key, space_id: space.spaceId, relay_url: space.relayUrl,
+      running: true, persistence: "launchd" });
+    mock.dialog.mockResolvedValueOnce({ response: 1 });
+    await expect(invoke(ch.hostDecommission, { hostId: host.id })).rejects.toThrow(/decommission-host failed/);
+    expect(calls.at(-1)?.args).toContain("decommission");
+    expect(mock.fetch).not.toHaveBeenCalled();
+    expect(await store.getBinding(host.id)).toEqual(saved);
+  });
+
+  async function darwinUninstall(persistence: string) {
+    const { store } = await install();
+    await store.saveSpace(space);
+    await store.saveBinding(binding);
+    const { calls, inspection } = await mockSshHost("arm64", { system: "Darwin arm64 22" });
+    Object.assign(inspection, { host_id: rosterId, noise_pub_key: key, space_id: space.spaceId, relay_url: space.relayUrl,
+      running: true, persistence });
+    mock.dialog.mockResolvedValueOnce({ response: 1 });
+    mock.fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await invoke(ch.hostDecommission, { hostId: host.id });
+    const uninstall = calls.find(({ args }) => args.includes("decommission"))!.args;
+    const label = "com.misterraindrop.elo.uplink";
+    const plist = join(mock.root, "Library/LaunchAgents", label + ".plist");
+    const config = join(mock.root, ".config/elo-uplink");
+    const staged = join(mock.root, ".moshi/uplink/staged/elo-uplink");
+    await mkdir(dirname(staged), { recursive: true });
+    await mkdir(config, { recursive: true });
+    if (persistence === "launchd") {
+      await mkdir(dirname(plist), { recursive: true });
+      await writeFile(plist, "fixture");
+    }
+    const run = await remoteShell("/usr/bin/uname", "/usr/bin/id", "/bin/cat", "/bin/rm");
+    return { run: () => run(uninstall), staged, config, plist, label, action: join(mock.root, "action") };
+  }
+
+  it.each(["launchd", "ephemeral-nohup"])("requires down to succeed before resetting a Darwin %s host", async (persistence) => {
+    const { run, staged, config, plist, action } = await darwinUninstall(persistence);
+    const program = '#!/bin/sh\necho "$1" >> "$HOME/action"\n';
+    await writeFile(staged, program + 'if [ "$1" = down ]; then echo "cannot stop" >&2; exit 1; fi\n', { mode: 0o700 });
+    expect(run).toThrow(/cannot stop/);
+    expect(await readFile(action, "utf8")).toBe("down\n");
+    if (persistence === "launchd") expect(await readFile(plist, "utf8")).toBe("fixture");
+    await expect(readFile(join(config, "stop"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    await writeFile(staged, program);
+    run();
+    expect(await readFile(action, "utf8")).toBe("down\ndown\nreset-identity\n");
+    await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["launchd", "ephemeral-nohup"])("keeps identity when a legacy Darwin %s service remains live", async (persistence) => {
+    const { run, staged, config, plist, label, action } = await darwinUninstall(persistence);
+    await writeFile(staged, `#!/bin/sh
+if [ "$1" = down ]; then echo "error: unrecognized subcommand 'down'" >&2; exit 2; fi
+echo "$1" > "$HOME/action"`, { mode: 0o700 });
+    if (persistence === "launchd") {
+      const launchctl = join(mock.root, "launchctl");
+      await writeFile(launchctl, '#!/bin/sh\necho "$*" >> "$HOME/jobs"\n[ "$1" = print ]\n', { mode: 0o700 });
+      expect(run).toThrow(/Cannot unload/);
+      const job = `gui/${process.getuid?.()}/${label}`;
+      expect(await readFile(join(mock.root, "jobs"), "utf8")).toBe(`bootout ${job}\nprint ${job}\n`);
+      expect(await readFile(plist, "utf8")).toBe("fixture");
+      await writeFile(launchctl, "#!/bin/sh\nexit 1\n"); // Already unloaded.
+    } else {
+      const pid = join(config, "serve.pid");
+      await writeFile(pid, String(process.pid));
+      await writeFile(join(mock.root, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      expect(run).toThrow(/still running/);
+      expect(await readFile(join(config, "stop"), "utf8")).toBe("boot");
+      await rm(pid);
+    }
+    await expect(readFile(action)).rejects.toMatchObject({ code: "ENOENT" });
+    run();
+    expect(await readFile(action, "utf8")).toBe("reset-identity\n");
+    await expect(readFile(plist)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refreshes persistence and its warning at the verified binding revision on upgrade", async () => {
+    const { store } = await install();
+    await store.saveSpace(space);
+    const saved = await store.saveBinding({ ...binding, capabilities: {
+      checkedAt: "before", controlOnline: true, sshLogin: true, remoteExec: true, interactiveTerminal: true,
+      daemonSocketForward: true, previewForward: false, autopilotReverseForward: true, persistence: "ephemeral-nohup",
+      warnings: ["Preview unavailable", "Service persistence: ephemeral-nohup"],
+    } });
+    const { inspection } = await mockSshHost("arm64", { system: "Darwin arm64 22", persistence: "launchd" });
+    await addDarwinArchive(join(mock.root, "out", "uplink"), "arm64");
+    Object.assign(inspection, { host_id: rosterId, noise_pub_key: key, space_id: space.spaceId, relay_url: space.relayUrl,
+      running: true, persistence: "ephemeral-nohup", version: "1.0.0" });
+    const save = vi.spyOn(store, "saveBinding");
+    await invoke(ch.hostUpgrade, { hostId: host.id });
+    const expected = { ...saved, capabilities: { ...saved.capabilities, persistence: "launchd", warnings: ["Preview unavailable"] } };
+    expect(save).toHaveBeenCalledExactlyOnceWith(expected, saved.bindingRevision);
+    expect(await store.getBinding(host.id)).toEqual(expected);
+  });
+
   it("rejects an invalid archive before sending any file or requesting a token", async () => {
     const { store } = await install();
     await store.saveSpace(space);
-    const { upload } = await mockLinuxHost("arm64", true);
+    const { upload } = await mockSshHost("arm64", { broken: true });
     await expect(invoke(ch.hostEnable, { hostId: host.id })).rejects.toThrow(/archive checksum/);
     expect(upload).not.toHaveBeenCalled();
     expect(mock.fetch).not.toHaveBeenCalled();
@@ -472,11 +642,13 @@ describe.skipIf(process.platform !== "darwin")("SSH enrollment", () => {
     expect(await store.listBindings()).toEqual([]);
   });
 
-  it.each(["x64", "arm64"] as const)("verifies a %s host through an isolated daemon before committing", async (arch) => {
+  it.each([
+    ["x64", "x86_64 2200"], ["arm64", "aarch64 2200"], ["x64", "Linux x86_64 2200"],
+  ] as const)("verifies a %s host (%s) through an isolated daemon before committing", async (arch, system) => {
     const subsystem = await install();
     await subsystem.store.saveSpace(space);
     if (arch === "x64") rosterId = "0123456789abcdef0123456789abcdef";
-    const { calls, upload, file, binarySha256, archiveSha256 } = await mockLinuxHost(arch);
+    const { calls, upload, file, binarySha256, archiveSha256 } = await mockSshHost(arch, { system });
     mock.fetch.mockResolvedValueOnce(Response.json({ space_id: space.spaceId, join_token: "ticket-only-on-stdin" }));
     await invoke(ch.hostEnable, { hostId: host.id });
     expect(upload).toHaveBeenCalledWith(host, join(mock.root, "out", "uplink", file), expect.any(String), expect.any(Object));
@@ -526,7 +698,7 @@ const remoteKey = "ssh-ed25519 " + Buffer.concat([
 async function setupUp(capabilities = relayCapabilities) {
   const subsystem = await install();
   await subsystem.store.saveSpace(space);
-  const { calls, inspection } = await mockLinuxHost("x64");
+  const { calls, inspection } = await mockSshHost("x64");
   const root = dirname(dirname(binary));
   const artifacts = await Promise.all(["x64", "arm64"].map(async (arch) => {
     const file = "elo-uplink-linux-" + arch + ".tar.gz";
@@ -549,7 +721,7 @@ async function setupUp(capabilities = relayCapabilities) {
       if (init.method === "HEAD") return new Response(null, { status: cache.has(hash) ? 200 : 404 });
       expect(init.method).toBe("PUT");
       expect(init.headers).toMatchObject({ "Content-Type": "application/octet-stream" });
-      expect(Buffer.from(init.body as Uint8Array).toString()).toBe("x64");
+      expect(digest(Buffer.from(init.body as Uint8Array))).toBe(hash);
       cache.add(hash);
       return new Response(null, { status: 201 });
     }
@@ -592,6 +764,47 @@ async function setupUp(capabilities = relayCapabilities) {
 }
 
 describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
+  it("uploads a Darwin-only manifest and issues a command for that target alone", async () => {
+    await setupUp();
+    const dir = dirname(dirname(binary));
+    const path = join(dir, "uplink-manifest.json");
+    await writeFile(path, JSON.stringify({ version: "1.2.3", protocolVersion: 2, artifacts: [] }));
+    await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/Missing Uplink archives/);
+    expect(mock.fetch.mock.calls.every(([url]) => url.endsWith("/healthz"))).toBe(true);
+    const { archive, archiveSha256 } = await addDarwinArchive(dir, "arm64");
+    const { ticket } = await invoke(ch.upCreateCommand, { autoSshKey: false }) as UplinkCreateUpCommandResult;
+    expect(ticket.command).toContain(`Darwin:arm64) h=${archiveSha256};;`);
+    expect(ticket.command).not.toContain("*:arm64)");
+    expect(ticket.command).not.toContain("*:x86_64)");
+    expect(ticket.command).toContain("up --stdin");
+    expect(mock.fetch).toHaveBeenCalledWith(space.relayUrl + "/api/v2/artifacts/" + archiveSha256,
+      expect.objectContaining({ method: "PUT", body: Uint8Array.from(archive) }));
+  });
+
+  it("rejects a damaged optional macOS archive before uploading it or issuing a token", async () => {
+    await setupUp();
+    const dir = dirname(dirname(binary));
+    const { file, archiveSha256 } = await addDarwinArchive(dir, "arm64");
+    await writeFile(join(dir, file), "damaged");
+    await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/archive checksum/);
+    expect(mock.fetch.mock.calls.some(([url]) => url.endsWith(archiveSha256) || url.endsWith("/join-tokens"))).toBe(false);
+  });
+
+  it.each([["arm64", "arm64"], ["x64", "x86_64"]] as const)(
+    "uploads the optional darwin-%s archive once and selects it for Darwin:%s", async (arch, machine) => {
+      const { create } = await setupUp();
+      const { archive, archiveSha256 } = await addDarwinArchive(dirname(dirname(binary)), arch);
+      const url = space.relayUrl + "/api/v2/artifacts/" + archiveSha256;
+      const { ticket } = await create(false);
+      expect(ticket.command).toContain(`Darwin:${machine}) h=${archiveSha256};;`);
+      expect(ticket.command).toContain('Darwin:*) echo "Unsupported or unbundled macOS target:');
+      expect(mock.fetch).toHaveBeenCalledWith(url, expect.objectContaining({ method: "PUT", body: Uint8Array.from(archive) }));
+      await create(false);
+      expect(mock.fetch.mock.calls.filter(([target]) => target === url).map(([, init]) => init.method))
+        .toEqual(["HEAD", "PUT", "HEAD"]);
+    },
+  );
+
   it("requires a matching TLS leaf pin before sending any HTTP request to a self-signed relay", async () => {
     const { cert, key: privateKey, pin } = testCertificate();
     const tls = await vi.importActual<typeof import("node:tls")>("node:tls");
@@ -629,7 +842,7 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
     }
   });
 
-  it("gates commands on all Relay capabilities, both archives and checksums before issuing a token", async () => {
+  it("requires all Relay capabilities and verified archives before issuing a token", async () => {
     const { store } = await install();
     await store.saveSpace(space);
     mock.fetch.mockResolvedValueOnce(Response.json({ ok: true }));
@@ -640,7 +853,7 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
     credentials.set("keychain://elo-uplink/" + encodeURIComponent(profile + ":team:mac"),
       JSON.stringify({ relay_url: relay.relayUrl, client_private: key, client_token: "client-secret" }));
     await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/build-uplink.mjs/);
-    await mockLinuxHost("x64", true);
+    await mockSshHost("x64", { broken: true });
     await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/checksum/);
     expect(mock.fetch.mock.calls.every(([url]) => url.endsWith("/healthz"))).toBe(true);
   });
@@ -713,6 +926,27 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
     expect(await readFile(known, "utf8")).toBe("");
     await expect(reopened.resolveRoute(saved)).rejects.toThrow(/uplink-only/);
   });
+
+  it.each(["launchd", "systemd-linger", "ephemeral-nohup", "invalid"])(
+    "checks service status over the verified master for up (%s)", async (mode) => {
+      const { subsystem, byToken, create, inspection, calls } = await setupUp();
+      inspection.persistence = mode;
+      const { found, poll } = await create(false);
+      byToken.mockResolvedValue(found);
+      const result = await poll();
+      const expected = mode === "invalid" ? "unknown" : mode;
+      expect(result.capabilities).toMatchObject({
+        persistence: expected,
+        warnings: ["launchd", "systemd-linger"].includes(mode) ? [] : [`Service persistence: ${expected}`],
+      });
+      expect((await subsystem.store.getBinding(result.localHostId!))?.capabilities).toEqual(result.capabilities);
+      const master = mock.spawn.mock.calls.find(([exe]) => exe === "/test/ssh")![1];
+      const status = mock.execFile.mock.calls.find(([, args]) => args.at(-1).includes("service status"))![1];
+      expect(status[status.indexOf("-S") + 1]).toBe(master[master.indexOf("-S") + 1]);
+      expect(status).toContain("ProxyCommand=false");
+      expect(calls).toEqual([]);
+    },
+  );
 
   it("checks every SSH capability and reports partial for a restricted ssh-agent login", async () => {
     const { subsystem, byToken, create, hosts } = await setupUp();

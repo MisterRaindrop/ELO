@@ -147,8 +147,8 @@ fi
 # work dir and publishes out/remote-daemon. Voice staging leaves runtime/bin alone.
 start_job app npm run build:app
 start_job rust npm run build:rust-binaries
-start_job remote-daemon npm run build:remote-daemon -- --release
-start_job uplink node scripts/uplink/build-uplink.mjs
+start_job remote-daemon npm run build:remote-daemon -- --release --darwin
+start_job uplink node scripts/uplink/build-uplink.mjs --darwin
 start_job voice node scripts/prepare-local-voice-runtime.cjs
 finish_phase B
 

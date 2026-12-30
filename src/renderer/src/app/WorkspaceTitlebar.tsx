@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { cloudDisplayLabel, sessionCapabilities, type CloudSessionRef } from "../../../shared/cloud-sessions";
 import type {
   HostRecord,
   Language,
@@ -33,6 +34,7 @@ export interface WorkspaceTitlebarProps {
   onSplitTerminalPane(direction: TerminalSplitDirection): void;
   onToggleSurfacePanel(): void;
   activeHostName?: string;
+  activeCloud?: CloudSessionRef;
   activeRepoName?: string;
   activeBranch?: string;
   diffStats?: { added: number; removed: number };
@@ -61,6 +63,22 @@ function buttonClass(active?: boolean): string {
   return `workspace__titlebar-button${active ? " workspace__titlebar-button--on" : ""}`;
 }
 
+const cloudBadgeStyle: CSSProperties = {
+  display: "inline-block", flex: "none", padding: "1px 5px", borderRadius: 5,
+  fontSize: 10.5, lineHeight: "15px", fontWeight: 550, whiteSpace: "nowrap",
+  color: "var(--mac-accent-text)", background: "var(--mac-accent-soft)",
+};
+
+/** Shared by the project rows, board and terminal headers. */
+export function CloudSessionBadge({ cloud, language }: { cloud: CloudSessionRef; language: Language }) {
+  const label = cloudDisplayLabel(cloud.provider, language);
+  return <span className="cloud-session-badge" title={label} style={cloudBadgeStyle}>{label}</span>;
+}
+
+export function cloudProjectLabel(cloud?: CloudSessionRef): string | undefined {
+  return cloud && cloud.provider !== "unknown" ? cloud.projectName ?? cloud.repo : undefined;
+}
+
 export function WorkspaceTitlebar({
   language,
   copy: t,
@@ -82,8 +100,9 @@ export function WorkspaceTitlebar({
   onSplitTerminalPane,
   onToggleSurfacePanel,
   activeHostName,
+  activeCloud,
   activeRepoName,
-  activeBranch,
+  activeBranch: localBranch,
   diffStats,
   surfaceViewMode,
   canFlipSurface,
@@ -117,8 +136,15 @@ export function WorkspaceTitlebar({
   const chat = activeChatId ? structuredChats.find((item) => item.id === activeChatId) : undefined;
   const session = selectedSessionId ? sessionsById.get(selectedSessionId) : undefined;
   const context = chat ?? session;
-  const hostLabel = activeHostName ?? (context && hostsById.get(context.hostId)?.displayName);
-  const repoLabel = activeRepoName ?? (context && (getRuntimePathBasename(context.cwd?.trim() ?? "") || chat?.title));
+  const cloud = chat ? undefined : activeCloud ?? session?.cloud;
+  const activeBranch = cloud ? undefined : localBranch;
+  const host = context && hostsById.get(context.hostId)?.displayName;
+  const hostLabel = activeHostName ?? (cloud ? [host, cloudDisplayLabel(cloud.provider, language)].filter(Boolean).join(" · ") : host);
+  const target = cloud?.provider === "codex" ? cloud.envId
+    : cloud?.provider === "agy" ? cloud.confirmedProject ?? cloud.requestedProject : undefined;
+  const requestedOnly = cloud?.provider === "agy" && !cloud.confirmedProject;
+  const repoLabel = cloud ? cloudProjectLabel(cloud)
+    : activeRepoName ?? (context && (getRuntimePathBasename(context.cwd?.trim() ?? "") || chat?.title));
   const rawSessionLabel = chat || splitActive || !selectedSessionId ? undefined
     : activeSessionName ?? sessionNames.get(selectedSessionId) ?? session?.displayName ?? session?.remoteSessionId;
   const sessionLabel = rawSessionLabel && rawSessionLabel !== repoLabel ? rawSessionLabel : undefined;
@@ -139,7 +165,16 @@ export function WorkspaceTitlebar({
       <div className="workspace__titlebar-left">
         {showSidebarToggle ? sidebarToggle : null}
         <div className="workspace-breadcrumb">
-          {hostLabel ? <span className="workspace-breadcrumb__host" title={hostLabel}>{hostLabel}</span> : null}
+          {hostLabel ? (
+            <span className="workspace-breadcrumb__host" title={hostLabel}
+              style={cloud ? { display: "inline-block", maxWidth: "50%", flexShrink: 0 } : undefined}>{hostLabel}</span>
+          ) : null}
+          {target && target !== repoLabel ? (
+            <span className="workspace-breadcrumb__cloud-target" title={target}
+              style={{ ...cloudBadgeStyle, flex: "0 1 auto", maxWidth: "22%", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {requestedOnly ? (zh ? "目标 " : "Requested ") : null}{target}
+            </span>
+          ) : null}
           {hostLabel && repoLabel ? separator : null}
           {repoLabel ? <span className="workspace-breadcrumb__repo" title={repoLabel}>{repoLabel}</span> : null}
           {(hostLabel || repoLabel) && activeBranch ? separator : null}
@@ -225,17 +260,19 @@ export function WorkspaceTitlebar({
             </div>
           ) : null}
         </div>
-        <button
-          type="button"
-          className="workspace__titlebar-button"
-          aria-label={flipLabel}
-          title={`${flipLabel} (⇧⌘J)`}
-          disabled={!onFlipSurface || canFlipSurface === false || flipBusy}
-          aria-busy={flipBusy || undefined}
-          onClick={() => onFlipSurface?.()}
-        >
-          {isChatView ? <TerminalPromptIcon size={15} /> : <ChatModeIcon size={15} />}
-        </button>
+        {sessionCapabilities({ cloud }).canHandoffToChat ? (
+          <button
+            type="button"
+            className="workspace__titlebar-button"
+            aria-label={flipLabel}
+            title={`${flipLabel} (⇧⌘J)`}
+            disabled={!onFlipSurface || canFlipSurface === false || flipBusy}
+            aria-busy={flipBusy || undefined}
+            onClick={() => onFlipSurface?.()}
+          >
+            {isChatView ? <TerminalPromptIcon size={15} /> : <ChatModeIcon size={15} />}
+          </button>
+        ) : null}
         {!surfacePanelOpen ? (
           <button
             type="button"

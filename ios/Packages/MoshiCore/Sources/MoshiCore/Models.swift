@@ -231,6 +231,31 @@ public struct SessionWorktreeLink: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct CloudProjectRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let repo: String
+    public let codexEnvId: String?
+    public let agyProject: String?
+    public let localDirectory: String?
+    public let createdAt: String
+    public let updatedAt: String
+
+    public init(
+        id: String, name: String, repo: String, codexEnvId: String? = nil,
+        agyProject: String? = nil, localDirectory: String? = nil, createdAt: String, updatedAt: String
+    ) {
+        self.id = id
+        self.name = name
+        self.repo = repo
+        self.codexEnvId = codexEnvId
+        self.agyProject = agyProject
+        self.localDirectory = localDirectory
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
 public enum SessionKind: String, Codable, Sendable { case tmux, shell }
 public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     public var id: String
@@ -255,6 +280,53 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     public var hibernatedAt: String? = nil
     /// Concise semantic title resolved from the conversation (custom / native / AI / opening prompt summary).
     public var title: String? = nil
+    public let cloudProvider: String?
+    public let cloudEnvId: String?
+    public let cloudProject: String?
+    public let cloudProjectId: String?
+    public let cloudProjectName: String?
+    public let cloudRepo: String?
+
+    // Keep defaults on the initializer so synthesized Decodable can populate the immutable fields.
+    public init(
+        id: String, hostID: String, name: String, kind: SessionKind, directory: String,
+        remoteSessionID: String? = nil, state: String? = nil, agentType: String? = nil,
+        attentionType: String? = nil, pendingTool: String? = nil, preview: String? = nil,
+        lastActivityAt: String? = nil, subagentCount: Int? = nil,
+        programStatusState: String? = nil, programStatusKind: String? = nil, programStatusLabel: String? = nil,
+        hookEvent: String? = nil, environmentKind: String? = nil, hibernated: Bool? = nil,
+        hibernatedAt: String? = nil, title: String? = nil,
+        cloudProvider: String? = nil, cloudEnvId: String? = nil, cloudProject: String? = nil,
+        cloudProjectId: String? = nil, cloudProjectName: String? = nil, cloudRepo: String? = nil
+    ) {
+        self.id = id
+        self.hostID = hostID
+        self.name = name
+        self.kind = kind
+        self.directory = directory
+        self.remoteSessionID = remoteSessionID
+        self.state = state
+        self.agentType = agentType
+        self.attentionType = attentionType
+        self.pendingTool = pendingTool
+        self.preview = preview
+        self.lastActivityAt = lastActivityAt
+        self.subagentCount = subagentCount
+        self.programStatusState = programStatusState
+        self.programStatusKind = programStatusKind
+        self.programStatusLabel = programStatusLabel
+        self.hookEvent = hookEvent
+        self.environmentKind = environmentKind
+        self.hibernated = hibernated
+        self.hibernatedAt = hibernatedAt
+        self.title = title
+        self.cloudProvider = cloudProvider
+        self.cloudEnvId = cloudEnvId
+        self.cloudProject = cloudProject
+        self.cloudProjectId = cloudProjectId
+        self.cloudProjectName = cloudProjectName
+        self.cloudRepo = cloudRepo
+    }
 
     /// Preferred user-facing session title: semantic summary title when available, otherwise raw session name.
     public var displayTitle: String {
@@ -301,6 +373,7 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var sessions: [TerminalSession]
     public var bots: [Bot]
     public var messages: [ChatMessage]
+    public var cloudProjects: [CloudProjectRecord]? = nil
 }
 
 public struct WorkspaceDocument: Codable, Equatable, Sendable {

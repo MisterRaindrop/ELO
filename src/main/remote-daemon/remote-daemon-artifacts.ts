@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { normalizeRemoteDaemonManifest } from "../../../scripts/remote-daemon/daemon-build-inputs.mjs";
 import { daemonEndpointName } from "../../daemon/daemon-paths";
 
-export type RemoteDaemonTarget = "linux-x64" | "linux-arm64";
+export type RemoteDaemonTarget = "linux-x64" | "linux-arm64" | "darwin-x64" | "darwin-arm64";
 
 export type RemoteDaemonEngine = "node" | "rust";
 export type RemoteDaemonArchive = { file: string; sha256: string; size: number };
@@ -108,7 +108,7 @@ export function remoteDaemonVersion(manifest: RemoteDaemonManifest | LegacyManif
     const normalized = normalizeRemoteDaemonManifest(manifest) as RemoteDaemonManifest;
     return Object.values(normalized.targets)[0].node!.installId;
   }
-  if (!target) throw new RemoteDaemonArtifactError("A Linux target is required for a schema 2 installId");
+  if (!target) throw new RemoteDaemonArtifactError("A remote target is required for a schema 2 installId");
   const files = manifest.targets[target]?.[engine];
   if (!files) throw new RemoteDaemonArtifactError(`This build has no ${target} ${engine} daemon`);
   return files.installId;

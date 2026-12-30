@@ -1,10 +1,21 @@
 import { useFocusScope } from "../focus-scope";
 import { useRef, useState } from "react";
-import type { Language, SessionRecord } from "../../../shared/contracts";
+import type { CloudSessionRef, Language, SessionRecord } from "../../../shared/contracts";
 import "./worktrees.css";
 
-export function sessionDeleteWarning(provider: SessionRecord["provider"], name: string, language: Language): string {
+export function cloudSessionCloseNote(language: Language): string {
+  return language === "zh-CN"
+    ? "结束云端会话只会关闭本机终端连接，不会停止远端云任务。"
+    : "Closing a cloud session only closes the local terminal connection. It does not stop the remote cloud task.";
+}
+
+export function sessionDeleteWarning(provider: SessionRecord["provider"], name: string, language: Language, cloud?: CloudSessionRef): string {
   const zh = language === "zh-CN";
+  if (cloud) {
+    return zh
+      ? `从 ELO 删除会话「${name}」？${cloudSessionCloseNote(language)}你仍可在官方网页端或移动端查看和管理任务。`
+      : `Delete session “${name}” from ELO? ${cloudSessionCloseNote(language)} You can still view and manage the task in the official web or mobile app.`;
+  }
   if (provider === "moshi") {
     return zh
       ? `删除会话「${name}」？这会结束主机上的后台进程会话，里面运行的程序会一起结束。`

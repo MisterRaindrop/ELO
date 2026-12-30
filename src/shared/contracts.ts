@@ -2,6 +2,8 @@ import { notificationChannels } from "./settings/notification-channels";
 import { appearanceChannels } from "./settings/appearance-channels";
 import { statsChannels } from "./settings/stats-channels";
 import type { TerminalAgentId } from "./agent-catalog";
+import type { CloudExecutionTarget, CloudSessionRef } from "./cloud-sessions";
+export * from "./cloud-sessions";
 export type Language = "zh-CN" | "en";
 export type AppearancePreference = "system" | "dark" | "light";
 export type ColorScheme = "dark" | "light";
@@ -153,6 +155,10 @@ export interface SessionRecord {
   subagents?: import("./subagent-roster").SessionSubagent[];
   /** Worktree metadata captured when launched into a new worktree, so sidebar grouping never flashes ungrouped. */
   worktree?: SessionWorktreeOrigin;
+  /** Managed cloud execution metadata; persisted separately to survive downgrades and never degrade to local. */
+  cloud?: CloudSessionRef;
+  /** Main-process resolved provider account profile id ("system" or managed profile id). */
+  accountId?: string;
 }
 
 export type SessionProvider = "ccmux" | "tmux" | "shell" | "moshi";
@@ -265,6 +271,10 @@ export interface CreateSessionInput {
   agentType?: string;
   /** Worktree origin when launched into a new Moshi worktree. */
   worktree?: SessionWorktreeOrigin;
+  /** Internal main-process cloud metadata (rejected on external session:create IPC). */
+  cloud?: CloudSessionRef;
+  /** Internal main-process resolved account id (rejected on external session:create IPC). */
+  accountId?: string;
 }
 
 /** What starts in a session made on the new-session page: an Agent of the catalog, or only the shell. */
@@ -321,6 +331,10 @@ export interface StartSessionInput {
   prompt?: string;
   /** Optional structured chat id being continued in a terminal; main resolves its pinned account env. */
   continueChatId?: string;
+  /** Managed cloud target (Codex Cloud / AGY Cloud); forces terminal launch on the local host. */
+  cloud?: CloudExecutionTarget;
+  /** Controlled local staged image paths passed to cloud CLIs via `-i` (validated inside localImageDirectory). */
+  imagePaths?: string[];
   taskId?: string;
 }
 

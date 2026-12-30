@@ -774,6 +774,9 @@ export class StructuredChatService {
 
   async create(value: unknown): Promise<CreateStructuredChatResult> {
     if (!isRecord(value)) throw new Error("新建聊天的请求无效");
+    if (value.cloud !== undefined) {
+      throw new Error("Phase 1 云端会话仅支持终端模式，不支持本地结构化聊天 / Cloud sessions run in terminal mode only and cannot start as local structured chat");
+    }
     const { prompt, images, title, accountId: requestedAccountId, deferDelivery, ...rest } = value as Partial<CreateStructuredChatInput> & Record<string, unknown>;
     if (!isStructuredChatAgentId(rest.agent)) throw new Error("不支持这个 Agent 的结构化聊天");
     const input = parseStartSessionInput({ ...rest, prompt: undefined, name: undefined, taskId: undefined });

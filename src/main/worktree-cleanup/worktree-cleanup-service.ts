@@ -31,6 +31,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { posix } from "node:path";
+import { sessionCapabilities } from "../../shared/cloud-sessions";
 import type { AppSnapshot, HostRecord, HostSnapshot, SessionDirectories, SessionRecord, SidebarProjectDirectory } from "../../shared/contracts";
 import { hostConnectionKey } from "../../shared/session-keeper";
 import type { StructuredChatSummary } from "../../shared/structured-chat";
@@ -232,6 +233,9 @@ function chatState(chat: StructuredChatSummary): WorktreeCleanupSession["state"]
 const runningChat = (chat: StructuredChatSummary): boolean =>
   chat.status === "starting" || chat.status === "idle" || chat.status === "working" || chat.status === "waiting";
 
+const requiresSessionReview = (candidate: WorktreeCleanupCandidate): boolean =>
+  candidate.running.sessions.some((session) => !sessionCapabilities(session).canQuickDeleteWorktree);
+
 export class WorktreeCleanupService {
   private readonly hostsState = new Map<string, HostState>();
   /** Monotonic per-host scan generation so an older abandoned scan never overwrites a newer one's tokens. */
@@ -348,6 +352,12 @@ export class WorktreeCleanupService {
     for (const [id, record] of this.inspected) if (record.candidate.hostId === hostId && record.candidate.path === path) this.inspected.delete(id);
     this.inspected.set(stored.candidate.id, stored);
     while (this.inspected.size > 50) this.inspected.delete(this.inspected.keys().next().value!);
+    // Older sidebars send identical remove requests for quick delete and explicit confirmation.
+    // Withhold the positive clean signal they require only in the sidebar's inspection response.
+    // Keep the scan and stored Git evidence intact for the dialog's removal preflight.
+    if (stored.candidate.git.clean === true && requiresSessionReview(stored.candidate)) {
+      return { ...stored.candidate, git: { ...stored.candidate.git, clean: null } };
+    }
     return stored.candidate;
   }
 
@@ -441,6 +451,10 @@ export class WorktreeCleanupService {
     const confirmed = stored.candidate;
     if (hasWorktreeCleanupLock(confirmed)) return fail("这个 worktree 不能从这里删除");
     if (needsWorktreeCleanupReview(confirmed) && input.acknowledged !== true) return fail("请先确认这个 worktree 会丢失的内容，再删除");
+    // The sidebar acknowledges the whole row. Bulk cleanup confirms running sessions separately.
+    if (this.inspected.get(id) === stored && input.acknowledged !== true && requiresSessionReview(confirmed)) {
+      return fail("请先确认关闭云端会话的本机终端。关闭终端不会停止云端任务。");
+    }
     if (confirmed.running.sessions.length > 0 && input.endSessions !== true) return fail("需要先同意结束在这个 worktree 里的会话");
     this.removing.add(id);
     try {
@@ -468,8 +482,12 @@ export class WorktreeCleanupService {
         if (fresh.flags.some((flag) => !ignore.has(flag) && !confirmed.flags.includes(flag))) return fail(changed, true);
         if (fresh.flags.some((flag) => WORKTREE_CLEANUP_LOCKS.has(flag))) return fail("这个 worktree 不能从这里删除");
         if (look.nestedBlocker) return fail(removeRefusal(look.nestedBlocker.code, look.nestedBlocker.path));
-        const known = new Set(confirmed.running.sessions.map((session) => session.id));
+        const known = new Map(confirmed.running.sessions.map((session) => [session.id, session]));
         if (fresh.running.sessions.some((session) => !known.has(session.id))) return fail("确认之后有新的会话在这个 worktree 里，请刷新后重新确认", true);
+        // A restored session can acquire cloud metadata without changing its local ID.
+        if (fresh.running.sessions.some((session) =>
+          !sessionCapabilities(session).canQuickDeleteWorktree && sessionCapabilities(known.get(session.id)).canQuickDeleteWorktree
+        )) return fail(changed, true);
         if (fresh.running.tmux.some((name) => !confirmed.running.tmux.includes(name)) || look.panes.some((pane) => !stored.panes.includes(pane))) {
           return fail("确认之后有新的 tmux 会话在这个 worktree 里，请刷新后重新确认", true);
         }
@@ -700,6 +718,8 @@ export class WorktreeCleanupService {
             id: session.id,
             kind: kind ?? "tmux",
             name: kind ? sessionName(session) : `${sessionName(session)} (ccmux)`,
+            // The local CLI still occupies this directory while the agent runs remotely.
+            ...(session.cloud ? { cloud: session.cloud } : {}),
             ...(session.agentType ? { agent: session.agentType } : {}),
             ...(hookState(session) ? { state: hookState(session) } : {}),
           },

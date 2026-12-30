@@ -23,6 +23,52 @@ const sampleCapabilities: SandboxCapabilities = {
 };
 
 describe("SandboxSettingsSection", () => {
+  it("reads and changes cloud consent independently of mode, network and contract settings", async () => {
+    const settings = { mode: "off", networkAccess: "loopback", autoApplyProjectContract: true };
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === "sandbox:get") return settings;
+      if (channel === "sandbox:set") return { ...settings, ...payload as Partial<SandboxSettings> };
+      if (channel === "cloud-policy:get") return { allowCloudExecution: false, projectOverrides: { "/private": false } };
+      if (channel === "cloud-policy:set") return payload;
+    });
+    render(<SandboxSettingsSection language="en" invoke={invoke as never} />);
+    const mode = await screen.findByRole("radiogroup", { name: "Isolation mode" });
+    const name = "Allow Cloud Sessions While Local OS Sandbox Is Enabled";
+    expect(screen.queryByRole("switch", { name })).toBeNull();
+    fireEvent.click(within(mode).getByRole("radio", { name: "Read-only" }));
+    const toggle = await screen.findByRole("switch", { name });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    expect(invoke).toHaveBeenCalledWith("cloud-policy:get");
+    expect(screen.getByText(/vendor-hosted containers.*Seatbelt and bwrap/u)).toBeInTheDocument();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(invoke.mock.calls.filter(([channel]) => channel.endsWith(":set"))).toEqual([
+      ["sandbox:set", { mode: "read-only" }],
+      ["cloud-policy:set", { allowCloudExecution: true }],
+      ["cloud-policy:set", { allowCloudExecution: false }],
+    ]);
+  });
+
+  it("keeps the saved cloud policy on write failure and leaves OS sandbox settings available", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "sandbox:get") return { mode: "workspace-write", networkAccess: "none", autoApplyProjectContract: true };
+      if (channel === "cloud-policy:get") return { allowCloudExecution: true };
+      if (channel === "cloud-policy:set") throw new Error("Policy write failed");
+    });
+    render(<SandboxSettingsSection language="zh-CN" invoke={invoke as never} />);
+    const toggle = await screen.findByRole("switch", { name: /允许在开启本机 OS 沙箱时启动云端会话/u });
+    await waitFor(() => expect(toggle).toBeChecked());
+    fireEvent.click(toggle);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Policy write failed");
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeEnabled();
+    expect(screen.getByRole("switch", { name: "自动应用 elo.yaml 项目契约" })).toBeEnabled();
+    expect(invoke.mock.calls.some(([channel]) => channel === "sandbox:set")).toBe(false);
+  });
+
   it("loads capabilities and sandbox settings, and updates mode, network, and contract toggle in English", async () => {
     let current: SandboxSettings = {
       mode: "read-only",

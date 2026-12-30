@@ -306,6 +306,9 @@ mobile_commands! {
         "remote-directory:list" => true,
     }
     Sessions {
+        "cloud-projects:delete" => false,
+        "cloud-projects:list" => true,
+        "cloud-projects:save" => false,
         "daily-chat:answer" => false,
         "daily-chat:create-and-send" => false,
         "daily-chat:delete" => false,

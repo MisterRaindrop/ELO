@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
+import { cloudChannels, CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES, CODEX_CLOUD_WEB_URL, type AgyCloudStatus, type CloudProjectRecord, type CodexCloudStatus, type SaveCloudProjectInput } from "../../../shared/cloud-sessions";
+import { providerAccountChannels } from "../../../shared/provider-accounts";
 import type { HostRecord, HostSnapshot, RemoteGitStatus, SessionRecord, TmuxSessionInfo } from "../../../shared/contracts";
 import { AgentMark } from "./new-session-menu";
 import { NewSessionPage, type NewSessionPageProps } from "./NewSessionPage";
@@ -78,6 +80,18 @@ function projectButton(): HTMLElement {
   return document.querySelector<HTMLButtonElement>('[data-ns-menu="project"] > .fast-composer-trigger')!;
 }
 
+function chooseCloud(provider: "Codex" | "AGY"): void {
+  fireEvent.click(screen.getByTitle("连接到"));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: provider + " 云端" }));
+}
+
+function openManualOverride(field: string): HTMLInputElement {
+  fireEvent.click(projectButton());
+  fireEvent.click(screen.getByText(/^(手动指定|Override) /));
+  return screen.getByLabelText(field) as HTMLInputElement;
+}
+
 function openProjectDialog(): HTMLElement {
   fireEvent.click(projectButton());
   fireEvent.click(screen.getByRole("menuitem", { name: "新建项目" }));
@@ -118,6 +132,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -286,7 +301,7 @@ describe("NewSessionPage target selection", () => {
     fireEvent.click(cloud, { detail: 1 });
     expect(cloud).toHaveAttribute("aria-expanded", "true");
     const targets = within(within(menu).getByRole("menu", { name: "云端" })).getAllByRole("menuitemradio");
-    expect(targets.map((item) => item.textContent)).toEqual(["Codex 云端即将支持", "AGY 云端即将支持"]);
+    expect(targets.map((item) => item.textContent)).toEqual(["Codex 云端", "AGY 云端"]);
     fireEvent.mouseEnter(local);
     expect(cloud).toHaveAttribute("aria-expanded", "false");
     fireEvent.mouseEnter(ssh);
@@ -345,32 +360,69 @@ describe("NewSessionPage target selection", () => {
     expect(name).toHaveTextContent(displayName);
   });
 
-  it.each(["Codex", "AGY"])("keeps %s cloud launches off the previous server and restores its project when reselected", async (provider) => {
-    const { props } = renderPage({ onEnsureLocalHost: vi.fn() });
+  it.each(["Codex", "AGY"] as const)("keeps %s and its default project together without any local picker or required project bridge", async (provider) => {
+    const codex = provider === "Codex";
+    const agent = codex ? "codex" : "antigravity";
+    const model = codex ? "gpt-5.1-codex" : "gemini-4-neon";
+    store.set("moshi-hub.new-session.v1", JSON.stringify({ agent: "shell", permission: "full", effort: "high" }));
+    const { props } = renderPage({
+      addedDirectories: [{ hostId: mac.id, path: "/local/build" }, { hostId: host.id, path: "/remote/hidden" }],
+      onEnsureLocalHost: vi.fn(),
+      onLaunchDefaults: vi.fn().mockResolvedValue({ agents: { [agent]: { enabled: false } } }),
+      onModelOptions: vi.fn().mockResolvedValue([...models,
+        { provider: "antigravity", id: model, label: "Gemini 4 Neon", supportedEfforts: ["high"] },
+      ]),
+    });
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Review" } });
-    fireEvent.click(screen.getByRole("button", { name: host.displayName }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: new RegExp(provider + " 云端") }));
+    chooseCloud(provider);
     expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
-    const target = screen.getByRole("button", { name: provider + " 云端" });
-    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("请先选择此计算机或服务器");
+    expect(screen.queryByRole("button", { name: /^权限/ })).toBeNull();
+    const label = codex ? "默认环境" : "默认项目";
+    expect(projectButton()).toHaveTextContent(label);
+    expect(projectButton().closest(".fast-composer-footer__left")).toBe(screen.getByTitle("连接到").closest(".fast-composer-footer__left"));
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
     const options = openOptions();
     expect(within(options).queryByRole("menuitem", { name: "直接启动终端" })).toBeNull();
     expect(options.querySelector(".new-session__attach-list")).toBeNull();
-    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.click(projectButton());
+    const projects = within(screen.getByRole("menu", { name: "云端项目" }));
+    expect(projects.queryByText("hidden")).toBeNull();
+    expect(projects.queryByText("example-repo")).toBeNull();
+    expect(projects.queryByText("build")).toBeNull();
+    expect(projects.getByRole("menuitem", { name: "添加 GitHub 项目" })).toBeInTheDocument();
+    fireEvent.click(projects.getByRole("menuitemradio", { name: label, checked: true }));
+    expect(screen.getByRole("button", { name: provider + " 云端" })).toBeEnabled();
+    expect(projectButton()).toHaveTextContent(label);
+    const menu = within(openAgentMenu());
+    expect(menu.getByRole("menuitemradio", { name: codex ? "Codex" : "Antigravity", checked: true })).toHaveAttribute("aria-disabled", "true");
+    expect(menu.queryByText("Claude")).toBeNull();
+    expect(menu.queryByText("终端")).toBeNull();
+    fireEvent.click(await menu.findByText(codex ? "GPT-5.1 Codex" : "Gemini 4 Neon"));
+    if (codex) expect(menu.queryByText("思考深度")).toBeNull();
+    else fireEvent.click(menu.getByRole("menuitemradio", { name: "高" }));
+    expect(JSON.parse(store.get("moshi-hub.new-session.v1")!).agent).toBe("shell");
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, directory: undefined, agent, model, checkout: "current", prompt: "Review",
+      cloud: { provider: codex ? "codex" : "agy" }, ...(!codex ? { effort: "high" } : {}),
+    }));
     expect(props.onOpenShell).not.toHaveBeenCalled();
     expect(props.onEnsureLocalHost).not.toHaveBeenCalled();
-    fireEvent.click(target);
-    fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
-    expect(screen.getByRole("menuitemradio", { checked: true })).toHaveTextContent(provider + " 云端");
+    expect(screen.getByRole("button", { name: "Agent、模型与思考深度" })).toHaveTextContent("终端");
+  });
+
+  it("can explicitly reselect the previous SSH host and start with the original local agent", async () => {
+    const { props } = renderPage();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Review" } });
+    chooseCloud("AGY");
+    fireEvent.click(screen.getByRole("button", { name: "AGY 云端" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "SSH 主机" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /^host-a/ }));
     expect(screen.queryByRole("alert")).toBeNull();
     start();
-    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
-      hostId: host.id, directory: hubSession.cwd, prompt: "Review",
-    })));
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({
+      hostId: host.id, directory: hubSession.cwd, prompt: "Review", agent: "claude", permission: "default", checkout: "current",
+    }));
   });
 
   it("shows the English greeting, empty server list and cloud choices", () => {
@@ -389,6 +441,559 @@ describe("NewSessionPage target selection", () => {
     expect(menu.queryByText("Codex Cloud")).toBeNull();
     expect(menu.getByText("No servers added yet")).toBeInTheDocument();
     expect(menu.getByRole("menuitem", { name: "Add host…" })).toBeEnabled();
+  });
+});
+
+describe("NewSessionPage cloud launches", () => {
+  const targets = [
+    { target: "Codex", agent: "codex", provider: "codex", field: "Codex 环境 ID", value: "asenvcfg_demo:1", key: "envId" },
+    { target: "AGY", agent: "antigravity", provider: "agy", field: "AGY 项目名", value: "Project 测试", key: "project" },
+  ] as const;
+  const localContext = { hostId: mac.id, directory: "/local/project", forceWorktree: true };
+  const codexReady: CodexCloudStatus = {
+    cliInstalled: true, supportsCloudFlag: true, authKind: "chatgpt", ready: true,
+  };
+  const agyReady: AgyCloudStatus = {
+    cliInstalled: true, supportsRemoteAgentFlag: true, authKind: "google-account", ready: true, remoteEligibility: "unknown",
+  };
+  const elo: CloudProjectRecord = { id: "cp_elo", name: "ELO", repo: "org/ELO", createdAt: "", updatedAt: "" };
+
+  it.each(targets)("adds a GitHub URL using only the repo field and launches $target without a local directory", async ({ target, provider }) => {
+    const invoke = vi.fn(async (channel: string, input?: SaveCloudProjectInput) => {
+      if (channel === cloudChannels.projectsList) throw new Error("not available");
+      if (channel === cloudChannels.projectsSave) return { ...elo, ...input };
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage({ context: { hostId: mac.id, directory: "/Users/me" } });
+    chooseCloud(target);
+    fireEvent.click(projectButton());
+    expect(invoke).toHaveBeenCalledWith(cloudChannels.projectsList);
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加 GitHub 项目" }));
+    const dialog = within(screen.getByRole("dialog", { name: "添加 GitHub 项目" }));
+    expect(dialog.getByText("高级").closest("details")).not.toHaveAttribute("open");
+    const repo = dialog.getByLabelText("GitHub 仓库");
+    const save = dialog.getByRole("button", { name: "保存" });
+    fireEvent.change(repo, { target: { value: "https://example.com/org/ELO" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(repo, { target: { value: "https://github.com/org/ELO.git" } });
+    expect(dialog.getByLabelText(/项目名称/)).toHaveValue("ELO");
+    fireEvent.keyDown(repo, { key: "Enter", metaKey: true });
+    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    await waitFor(() => expect(projectButton()).toHaveTextContent("ELO"));
+    expect(invoke).toHaveBeenCalledWith(cloudChannels.projectsSave, { repo: "org/ELO", name: "ELO" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    start();
+    expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      directory: undefined, cloud: { provider, projectId: elo.id, ...(target === "AGY" ? { project: elo.name } : {}) },
+    }));
+    expect(props.onPickLocalDirectory).not.toHaveBeenCalled();
+  });
+
+  it("keeps long names on the cloud toolbar and prevents a duplicate add overwriting saved settings", async () => {
+    render(<style>{readFileSync(join(import.meta.dirname, "new-session.css"), "utf8")}</style>);
+    const saved = { ...elo, name: "桌面端与移动端共享项目".repeat(8), codexEnvId: "env_42" };
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.projectsList) return [saved];
+      if (channel === cloudChannels.codexStatus) return codexReady;
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage({ context: { hostId: mac.id, directory: "/Users/me" } });
+    chooseCloud("Codex");
+    fireEvent.click(projectButton());
+    fireEvent.click(await screen.findByText(saved.name));
+    const label = within(projectButton()).getByText(saved.name);
+    expect(getComputedStyle(label).textOverflow).toBe("ellipsis");
+    expect(getComputedStyle(label.closest(".fast-composer-footer__left")!).flexWrap).toBe("nowrap");
+    expect(getComputedStyle(screen.getByRole("status").parentElement!).flexWrap).toBe("nowrap");
+    expect(screen.queryByText("me")).toBeNull();
+    expect(document.querySelector(".new-session__browse-path, .new-session__menu-input")).toBeNull();
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加 GitHub 项目" }));
+    fireEvent.change(screen.getByLabelText("GitHub 仓库"), { target: { value: "ORG/elo" } });
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(invoke).not.toHaveBeenCalledWith(cloudChannels.projectsSave, expect.anything());
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(projectButton()).toHaveFocus();
+    start();
+    expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      directory: undefined, cloud: { provider: "codex", projectId: saved.id },
+    }));
+  });
+
+  it.each([
+    [" env_saved ", undefined],
+    [" env_override ", "env_override"],
+  ] as const)("sends only a distinct manual Codex override for a saved project (%s)", async (value, expected) => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.projectsList) return [{ ...elo, codexEnvId: "env_saved" }];
+      if (channel === cloudChannels.codexStatus) return codexReady;
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage({ context: localContext });
+    chooseCloud("Codex");
+    fireEvent.click(projectButton());
+    fireEvent.click(await screen.findByText(elo.name));
+    const input = openManualOverride("Codex 环境 ID");
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    start();
+    expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      cloud: { provider: "codex", projectId: elo.id, ...(expected ? { envId: expected } : {}) },
+    }));
+  });
+
+  it.each(targets)("edits one shared record, keeps its ID across providers and uses only its linked path on $target", async ({ target, provider }) => {
+    const invoke = vi.fn(async (channel: string, input?: SaveCloudProjectInput) => {
+      if (channel === cloudChannels.projectsList) return [elo, { ...elo, id: "cp_other", name: "Other", repo: "org/other" }];
+      if (channel === cloudChannels.projectsSave) return { ...elo, ...input };
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const onPinLocalDirectory = vi.fn();
+    const { props } = renderPage({ context: localContext, onPickLocalDirectory: vi.fn().mockResolvedValue("/linked/ELO"), onPinLocalDirectory });
+    chooseCloud(target === "Codex" ? "AGY" : "Codex");
+    fireEvent.click(projectButton());
+    const row = await screen.findByRole("menuitemradio", { name: /ELO org\/ELO/ });
+    expect(within(row).getByText("org/ELO")).toHaveClass("new-session__mono");
+    expect(screen.getByText("org/other")).toBeInTheDocument();
+    fireEvent.click(row);
+    chooseCloud(target);
+    expect(projectButton()).toHaveTextContent("ELO");
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitem", { name: "编辑项目 ELO" }));
+    const dialog = within(screen.getByRole("dialog", { name: "编辑项目" }));
+    fireEvent.change(dialog.getByLabelText(/项目名称/), { target: { value: "Lightning" } });
+    fireEvent.change(dialog.getByLabelText("GitHub 仓库"), { target: { value: "dev/elo" } });
+    fireEvent.click(dialog.getByText("高级"));
+    fireEvent.change(dialog.getByLabelText("Codex 环境 ID"), { target: { value: "env_42" } });
+    fireEvent.change(dialog.getByLabelText("AGY 项目名"), { target: { value: "agy-test" } });
+    fireEvent.click(dialog.getByRole("button", { name: "选择本地目录" }));
+    await waitFor(() => expect(dialog.getByLabelText("关联本地目录")).toHaveValue("/linked/ELO"));
+    fireEvent.click(dialog.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(projectButton()).toHaveTextContent("Lightning"));
+    expect(invoke).toHaveBeenCalledWith(cloudChannels.projectsSave, {
+      id: elo.id, name: "Lightning", repo: "dev/elo", codexEnvId: "env_42", agyProject: "agy-test", localDirectory: "/linked/ELO",
+    });
+    expect(onPinLocalDirectory).not.toHaveBeenCalled();
+    start();
+    expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      directory: "/linked/ELO", cloud: { provider, projectId: elo.id, ...(target === "AGY" ? { project: "agy-test" } : {}) },
+    }));
+  });
+
+  it("waits for restored IDs, never falls back to an unrelated project, and resets an explicitly deleted selection", async () => {
+    let resolve!: (value: CloudProjectRecord[]) => void;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.projectsList) return new Promise<CloudProjectRecord[]>((done) => { resolve = done; });
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const draftStore = createNewSessionDraftStore(true);
+    draftStore.update({ hostId: mac.id, initialized: true, directory: "/Users/me", cloudTarget: "Codex",
+      cloudProjectId: elo.id, cloudEnvId: "stale", prompt: "Check" });
+    const { props } = renderPage({ draftStore: createNewSessionDraftStore(true) });
+    start();
+    expect(screen.getByTestId("new-session-submit")).toBeDisabled();
+    await act(async () => resolve([]));
+    expect(screen.getByRole("alert")).toHaveTextContent("项目不可用");
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await act(async () => resolve([elo]));
+    expect(projectButton()).toHaveTextContent("ELO");
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除项目 ELO" }));
+    expect(invoke).not.toHaveBeenCalledWith(cloudChannels.projectsDelete, expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => expect(projectButton()).toHaveTextContent("默认环境"));
+    expect(invoke).toHaveBeenCalledWith(cloudChannels.projectsDelete, { id: elo.id });
+    fireEvent.click(projectButton());
+    expect(screen.queryByText("org/ELO")).toBeNull();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "默认环境" }));
+    start();
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent: "codex", checkout: "current", directory: undefined, prompt: "Check", cloud: { provider: "codex" },
+    });
+  });
+
+  it("checks only the selected provider, retries on focus until ready and supports manual refresh", async () => {
+    let codex: CodexCloudStatus = { ...codexReady, ready: false, authKind: "unknown" };
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.codexStatus) return codex;
+      if (channel === cloudChannels.agyStatus) return agyReady;
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage({ context: undefined });
+    const probes = () => invoke.mock.calls.map(([channel]) => channel).filter((channel) => channel.endsWith("-cloud:status"));
+    expect(probes()).toEqual([]);
+    chooseCloud("Codex");
+    expect(await screen.findByText("登录状态未知")).toBeInTheDocument();
+    expect(screen.getByTestId("new-session-submit")).toBeEnabled();
+    expect(probes()).toEqual(["codex-cloud:status"]);
+    codex = codexReady;
+    fireEvent.focus(window);
+    expect(await screen.findByText("已就绪")).toBeInTheDocument();
+    fireEvent.focus(window);
+    expect(probes()).toEqual(["codex-cloud:status", "codex-cloud:status"]);
+    chooseCloud("AGY");
+    await screen.findByText("已就绪");
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await screen.findByText("已就绪");
+    expect(probes()).toEqual(["codex-cloud:status", "codex-cloud:status", "agy-cloud:status", "agy-cloud:status"]);
+    chooseCloud("Codex");
+    await screen.findByText("已就绪");
+    codex = { ...codexReady, authKind: "unknown", ready: false };
+    fireEvent.click(screen.getByText("刷新"));
+    await screen.findByText("登录状态未知");
+    start();
+    expect(props.onStart).toHaveBeenCalledOnce();
+    await screen.findByRole("button", { name: "此计算机" });
+    fireEvent.focus(window);
+    expect(probes()).toHaveLength(6);
+  });
+
+  it("distinguishes a missing CLI from a soft unknown login result", async () => {
+    const invoke = vi.fn(async (channel: string) => channel === cloudChannels.codexStatus ? {
+      ...codexReady, cliInstalled: false, supportsCloudFlag: false, authKind: "unknown", ready: false, reason: "未找到 Codex CLI",
+    } : undefined);
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage();
+    chooseCloud("Codex");
+    expect(await screen.findByRole("alert")).toHaveTextContent("未找到 Codex CLI");
+    expect(screen.queryByText("登录状态未知")).toBeNull();
+    expect(screen.getByRole("alert").closest(".fast-composer-footer")).toBeTruthy();
+    expect(screen.getByTestId("new-session-submit")).toBeDisabled();
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { authKind: "api_key", activeAccountId: "managed", command: "CODEX_HOME=/profiles/work codex login" },
+    { authKind: "none", activeAccountId: "system", command: "codex login" },
+    { authKind: "none", activeAccountId: undefined, command: "codex login" },
+  ])("guides Codex $authKind sign-in for account $activeAccountId", async ({ authKind, activeAccountId, command }) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.codexStatus) return { ...codexReady, ready: false, authKind, activeAccountId };
+      if (channel === providerAccountChannels.loginCommand) return { command };
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const { props } = renderPage();
+    chooseCloud("Codex");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ChatGPT");
+    if (authKind === "api_key") expect(screen.getByRole("alert")).toHaveTextContent("API Key");
+    fireEvent.click(screen.getByRole("button", { name: "复制登录命令" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(command));
+    if (activeAccountId === "managed") {
+      expect(invoke).toHaveBeenCalledWith(providerAccountChannels.loginCommand, { provider: "codex", accountId: activeAccountId });
+    } else {
+      expect(invoke.mock.calls.some(([channel]) => channel === providerAccountChannels.loginCommand)).toBe(false);
+    }
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+  });
+
+  it("keeps recent Env IDs scoped to the probed account and opens only the controlled Codex URL", async () => {
+    let activeAccountId = "first";
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.codexStatus) return {
+        ...codexReady, activeAccountId, customBaseUrlWarning: true, ignoredExtraArgs: true,
+      };
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const onOpenExternal = vi.fn();
+    const { props } = renderPage({
+      language: "en", context: localContext, onOpenExternal,
+      onInspectGit: vi.fn().mockResolvedValue({ ...gitStatus, changes: [{ path: "file", indexStatus: "M", worktreeStatus: " " }] }),
+    });
+    const openCodex = async (): Promise<void> => {
+      fireEvent.click(screen.getByTitle("Connect to"));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Cloud/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Codex Cloud" }));
+      await screen.findByText("Ready");
+    };
+    await openCodex();
+    expect(screen.queryByText(/approvals in the web|OPENAI_BASE_URL|extraArgs|uncommitted|open.source/i)).toBeNull();
+    expect(screen.queryByLabelText("Codex Environment ID")).toBeNull();
+    expect(screen.getByRole("status").parentElement?.textContent).toBe("ReadyRefreshManage environments");
+    fireEvent.click(screen.getByRole("button", { name: "Manage environments" }));
+    expect(onOpenExternal).toHaveBeenCalledExactlyOnceWith(CODEX_CLOUD_WEB_URL);
+    fireEvent.change(openManualOverride("Codex Environment ID"), { target: { value: "env_first" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(projectButton()).toHaveTextContent("env_first");
+    fireEvent.click(screen.getByRole("button", { name: "Start task" }));
+    await screen.findByRole("button", { name: "This computer" });
+    expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ cloud: { provider: "codex", envId: "env_first" } }));
+    activeAccountId = "second";
+    await openCodex();
+    expect(openManualOverride("Codex Environment ID")).not.toHaveAttribute("list");
+    fireEvent.keyDown(window, { key: "Escape" });
+    activeAccountId = "first";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("Ready");
+    const field = openManualOverride("Codex Environment ID");
+    const clear = await screen.findByRole("button", { name: "Clear recent Env IDs" });
+    expect(field.list?.options[0].value).toBe("env_first");
+    fireEvent.click(clear);
+    expect(field.list).toBeNull();
+    expect([...store.values()].some((value) => value.includes("env_first"))).toBe(false);
+  });
+
+  it("keeps AGY sign-in actionable in a single row without extra notices", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const invoke = vi.fn(async (channel: string) => channel === cloudChannels.agyStatus
+      ? { ...agyReady, ready: false, authKind: "none", modelProviderOverrideActive: true } : undefined);
+    vi.stubGlobal("moshi", { invoke });
+    store.set("moshi-hub.new-session.v1", JSON.stringify({ agent: "claude", permission: "read-only" }));
+    const { props } = renderPage();
+    chooseCloud("AGY");
+    expect(await screen.findByRole("alert")).toHaveTextContent("agy login");
+    expect(screen.queryByText(/hostname|modelProvider|只读|仅限开源|私有代码/)).toBeNull();
+    expect(screen.getByRole("alert").closest(".fast-composer-footer")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "复制登录命令" }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("agy login");
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith(cloudChannels.codexStatus);
+  });
+
+  it("rejects cumulative Codex images over 4 MiB, then passes exactly 4 MiB to the staging callback without changing the prompt", async () => {
+    vi.stubGlobal("URL", Object.assign(URL, { revokeObjectURL: vi.fn() }));
+    const draftStore = createNewSessionDraftStore();
+    const half = "A".repeat(CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES / 2 - 2) + "==";
+    const images = [half, half, "YQ=="].map((data, key) => ({
+      key, data, preview: `blob:${key}`, mimeType: "image/png", name: `${key}.png`,
+    }));
+    draftStore.update({ initialized: true, hostId: mac.id, cloudTarget: "Codex", images, prompt: "Review" });
+    const { props } = renderPage({ draftStore });
+    const send = screen.getByTestId("new-session-submit");
+    expect(screen.getByRole("alert")).toHaveTextContent("4 MiB");
+    expect(send).toBeDisabled();
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.click(screen.getAllByRole("button", { name: "移去图片" })[2]);
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith(
+      { hostId: mac.id, agent: "codex", checkout: "current", prompt: "Review", cloud: { provider: "codex" } },
+      images.slice(0, 2).map(({ data, name, mimeType }) => ({ data, name, mimeType })),
+    );
+  });
+
+  it("keeps the Codex draft and image when launch returns false and releases them after a successful retry", async () => {
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", Object.assign(URL, { revokeObjectURL: revoke }));
+    const draftStore = createNewSessionDraftStore();
+    const image = { name: "review.png", mimeType: "image/png", data: "aW1hZ2U=" };
+    const images = [{ ...image, key: 1, preview: "blob:review" }];
+    draftStore.update({ initialized: true, hostId: mac.id, cloudTarget: "Codex", prompt: "Review", images });
+    const onStart = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    renderPage({ draftStore, onStart });
+    const send = screen.getByTestId("new-session-submit");
+    fireEvent.click(send);
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(onStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: "Review", cloud: { provider: "codex" },
+    }), [image]);
+    expect(draftStore.getSnapshot()).toMatchObject({ cloudTarget: "Codex", prompt: "Review", images });
+    expect(screen.getByRole("textbox", { name: /第一条消息/ })).toHaveValue("Review");
+    expect(screen.getByAltText(image.name)).toHaveAttribute("src", "blob:review");
+    expect(revoke).not.toHaveBeenCalled();
+
+    fireEvent.click(send);
+    await waitFor(() => expect(draftStore.getSnapshot()).toMatchObject({ prompt: "", images: [] }));
+    expect(onStart.mock.calls[1]).toEqual(onStart.mock.calls[0]);
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:review");
+  });
+
+  it("blocks an in-flight AGY paste even on immediate Enter and keeps the image available for Codex", async () => {
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:cloud"), revokeObjectURL: vi.fn() }));
+    let paste!: (value: { mimeType: "image/png"; data: string }) => void;
+    const onReadClipboardImage = vi.fn(() => new Promise<{ mimeType: "image/png"; data: string }>((done) => { paste = done; }));
+    const { props } = renderPage({ onReadClipboardImage });
+    chooseCloud("AGY");
+    const prompt = screen.getByRole("textbox", { name: /第一条消息/ });
+    fireEvent.paste(prompt, { clipboardData: { files: [], types: ["image/png"], getData: () => "" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    await act(async () => paste({ mimeType: "image/png", data: "aW1hZ2U=" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("AGY 云端暂不支持启动时附带图片附件");
+    expect(screen.getByTestId("new-session-submit")).toBeDisabled();
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+    chooseCloud("Codex");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith(
+      { hostId: mac.id, agent: "codex", checkout: "current", cloud: { provider: "codex" } },
+      [{ name: "image.png", mimeType: "image/png", data: "aW1hZ2U=" }],
+    );
+  });
+
+  it("ignores a late Codex probe after switching to AGY and clearing a saved project", async () => {
+    let finish!: (status: CodexCloudStatus) => void;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === cloudChannels.codexStatus) return new Promise<CodexCloudStatus>((done) => { finish = done; });
+      if (channel === cloudChannels.agyStatus) return agyReady;
+      if (channel === cloudChannels.projectsList) return [elo];
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const onPinLocalDirectory = vi.fn();
+    const { props } = renderPage({ onPickLocalDirectory: vi.fn().mockResolvedValue("/local/selected/"), onPinLocalDirectory });
+    chooseCloud("Codex");
+    chooseCloud("AGY");
+    await screen.findByText("已就绪");
+    await act(async () => finish({ ...codexReady, ready: false, authKind: "api_key" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(projectButton());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /ELO/ }));
+    expect(projectButton()).toHaveTextContent("ELO");
+    expect(onPinLocalDirectory).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "AGY 云端" })).toBeEnabled();
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "默认项目" }));
+    start();
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent: "antigravity", checkout: "current", cloud: { provider: "agy" },
+    });
+  });
+
+  it("refuses a non-local registration result instead of handing a cloud task to SSH", async () => {
+    const { props } = renderPage({ hosts: [hosts[0]], onEnsureLocalHost: vi.fn().mockResolvedValue(host) });
+    chooseCloud("Codex");
+    start();
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法连接此计算机");
+    expect(props.onStart).not.toHaveBeenCalled();
+  });
+
+  it.each(["gemini-high", "orchestrator"])("omits effort for the AGY preset %s", async (model) => {
+    const { props } = renderPage({
+      onModelOptions: async () => [{ provider: "antigravity", id: model, label: model, supportedEfforts: [] }],
+    });
+    chooseCloud("AGY");
+    const menu = within(openAgentMenu());
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "高" }));
+    fireEvent.click(await menu.findByRole("menuitemradio", { name: model }));
+    expect(menu.queryByText("思考深度")).toBeNull();
+    start();
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent: "antigravity", model, checkout: "current", cloud: { provider: "agy" },
+    });
+  });
+
+  it.each(targets)("resumes $target exactly once after registering this computer from an SSH draft", async ({ target, agent, provider }) => {
+    let resolve!: (host: HostRecord) => void;
+    const onEnsureLocalHost = vi.fn(() => new Promise<HostRecord>((done) => { resolve = done; }));
+    const { props, view } = renderPage({ hosts: [hosts[0]], onEnsureLocalHost });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Review" } });
+    chooseCloud(target);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: /第一条消息/ }), { key: "Enter" });
+    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
+    expect(props.onStart).not.toHaveBeenCalled();
+    // Exercise both orderings of onEnsureLocalHost and the first snapshot.
+    if (target === "AGY") view.rerender(<NewSessionPage {...props} hosts={hosts} />);
+    await act(async () => resolve(mac));
+    view.rerender(<NewSessionPage {...props} hosts={hosts} />);
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent, checkout: "current", cloud: { provider }, prompt: "Review",
+    });
+    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
+  });
+
+  it.each(targets)("sanitizes a restored SSH target and validates $target options for button and keyboard launch", async ({ target, agent, provider, field, value, key }) => {
+    const draftStore = createNewSessionDraftStore(true);
+    draftStore.update({ initialized: true, hostId: host.id, directory: hubSession.cwd, cloudTarget: target, prompt: "Check" });
+    const { props } = renderPage({ draftStore: createNewSessionDraftStore(true) });
+    expect(projectButton()).toHaveTextContent(target === "Codex" ? "默认环境" : "默认项目");
+    expect(props.onInspectGit).not.toHaveBeenCalled();
+    const input = openManualOverride(field);
+    const send = screen.getByTestId("new-session-submit");
+    for (const bad of ["-flag", "x".repeat(161), target === "Codex" ? "bad env" : "bad\tproject"]) {
+      fireEvent.change(input, { target: { value: bad } });
+      expect(input).toHaveAttribute("aria-invalid", "true");
+      expect(screen.getByRole("alert")).toHaveTextContent(field);
+      expect(send).toBeDisabled();
+      start();
+    }
+    fireEvent.change(input, { target: { value: ` ${value} ` } });
+    const name = within(openOptions()).getByRole("textbox", { name: "名称" });
+    fireEvent.change(name, { target: { value: "bad name" } });
+    expect(send).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("会话名只能包含");
+    start();
+    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: "review" } });
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent, name: "review", prompt: "Check", checkout: "current", cloud: { provider, [key]: value },
+    }));
+  });
+
+  it("keeps both provider inputs through target changes, page switches, reload and failure until explicitly cleared", async () => {
+    const draftStore = createNewSessionDraftStore(true);
+    const onStart = vi.fn().mockRejectedValue(new Error("Cloud unavailable"));
+    const { props, view } = renderPage({ draftStore, context: localContext, onStart });
+    chooseCloud("Codex");
+    fireEvent.change(openManualOverride("Codex 环境 ID"), { target: { value: "env_42" } });
+    chooseCloud("AGY");
+    fireEvent.change(openManualOverride("AGY 项目名"), { target: { value: "Public test" } });
+    view.unmount();
+    const tab = render(<NewSessionPage {...props} />);
+    expect(projectButton()).toHaveTextContent("Public test");
+    chooseCloud("Codex");
+    expect(projectButton()).toHaveTextContent("env_42");
+    tab.unmount();
+    const restored = createNewSessionDraftStore(true);
+    render(<NewSessionPage {...props} draftStore={restored} />);
+    expect(screen.getByRole("button", { name: "Codex 云端" })).toBeEnabled();
+    expect(projectButton()).toHaveTextContent("env_42");
+    start();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cloud unavailable");
+    expect(restored.getSnapshot()).toMatchObject({ cloudTarget: "Codex", cloudEnvId: "env_42", cloudProject: "Public test" });
+    fireEvent.click(screen.getByRole("button", { name: "清空草稿" }));
+    expect(screen.getByRole("button", { name: "此计算机" })).toBeEnabled();
+    const cleared = createNewSessionDraftStore(true).getSnapshot();
+    expect([cleared.cloudTarget, cleared.cloudEnvId, cleared.cloudProject]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it.each(targets)("lets $target bypass forced worktree settings and restores them on return", async ({ target, agent, provider }) => {
+    const draftStore = createNewSessionDraftStore();
+    draftStore.update({
+      hostId: mac.id, directory: localContext.directory, initialized: true, checkout: "current", start: { kind: "local", ref: "main" },
+      taskName: "local task", branchName: "local-branch", runSetup: false, cloudTarget: target,
+    });
+    const { props } = renderPage({ context: localContext, draftStore });
+    expect(screen.queryByText(/不会创建本地 worktree/)).toBeNull();
+    expect(props.onInspectGit).not.toHaveBeenCalled();
+    expect(props.onWorktreeSettings).not.toHaveBeenCalled();
+    expect(screen.queryByTitle("Worktree 策略")).toBeNull();
+    fireEvent.click(screen.getByTitle("连接到"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /此计算机/ }));
+    expect(await screen.findByRole("button", { name: "新 worktree" })).toBeEnabled();
+    expect(props.onWorktreeSettings).toHaveBeenCalledOnce();
+    chooseCloud(target);
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, directory: undefined, agent, checkout: "current", cloud: { provider },
+    }));
+  });
+
+  it.each(["git", "settings", "pending"])("skips blocked local preflight (%s) and excludes the local path", async (mode) => {
+    const { props } = renderPage({
+      context: localContext,
+      onInspectGit: mode === "git" ? vi.fn().mockRejectedValue(new Error("git error"))
+        : mode === "pending" ? vi.fn(() => new Promise<RemoteGitStatus>(() => {})) : vi.fn().mockResolvedValue(gitStatus),
+      onWorktreeSettings: vi.fn().mockRejectedValue(new Error("settings error")),
+    });
+    if (mode !== "pending") expect(await screen.findByRole("alert")).toHaveTextContent(/没能/);
+    chooseCloud("Codex");
+    expect(screen.queryByRole("alert")).toBeNull();
+    start();
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, directory: undefined, agent: "codex", checkout: "current", cloud: { provider: "codex" },
+    });
   });
 });
 

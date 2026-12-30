@@ -52,6 +52,7 @@ import type { FloatingWorkspaceEvent } from "../shared/floating-workspace";
 import { surfaceWorkbenchEventChannel, surfaceWorkbenchInvokeChannels, type SurfaceWorkbenchEvent } from "../shared/surface-workbench";
 import { sessionSearchInvokeChannels } from "../shared/session-search";
 import { worktreeCleanupChannels } from "../shared/worktree-cleanup";
+import { cloudInvokeChannels } from "../shared/cloud-sessions";
 import { activityChannels, activityFocusChannel, activitySessionTitlesChannel, type SessionTitlesSnapshot } from "../shared/activity";
 import { worktreeChannels } from "../shared/worktrees";
 import { checkpointInvokeChannels } from "../shared/checkpoints";
@@ -169,6 +170,7 @@ const invokeChannels = new Set<string>([
   ...Object.values(worktreeChannels),
   ...rateLimitInvokeChannels,
   ...sandboxInvokeChannels,
+  ...cloudInvokeChannels,
   ...secretRequestInvokeChannels,
   ...customAgentsAndDiagnosticsInvokeChannels,
   ...pluginInstallInvokeChannels,

@@ -4,11 +4,17 @@
 // text as its first message.
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import { isTerminalAgentId, terminalAgent, type TerminalAgentId } from "../../shared/agent-catalog";
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment";
 import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { resolveAgentPermission, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import {
+  cloudAgentForProvider, cloudRefFromTarget, DEFAULT_CLOUD_EXECUTION_POLICY, parseCloudExecutionTarget,
+  type CloudExecutionTarget, type CloudProjectRecord,
+} from "../../shared/cloud-sessions";
 import type { ProviderAccountLaunchEnv } from "../../shared/provider-accounts";
+import type { SandboxSettings } from "../../shared/sandbox-contracts";
 import { hostConnectionKey, isLocalHost, listedSessionTarget } from "../../shared/session-keeper";
 import { NEW_SESSION_EFFORTS, isCustomSessionAgent } from "../../shared/contracts";
 import type {
@@ -24,15 +30,22 @@ import type {
 import type { WorktreeRepoSettings } from "../../shared/worktrees";
 import { checkBranchName } from "../../shared/worktrees";
 import type { RemoteCommandRunner } from "../remote";
-import type { AgentLaunchRecipe, NotedLaunch } from "../../daemon/protocol/daemon-protocol";
+import type { NotedLaunch } from "../../daemon/protocol/daemon-protocol";
 import { validateCustomAgent, type CustomAgent, type CustomAgentRegistry } from "../agent-catalog/CustomAgentRegistry";
 import { showsSetupMenu } from "../executions/AgentTerminal";
 import { currentLocalUser } from "../local-user";
+import type { ResolvedLaunchAccount } from "../provider-accounts/ProviderAccountService";
+import { isCloudAllowedForProject, type CloudExecutionPolicyStore } from "../sandbox/CloudExecutionPolicyStore";
 import {
   launchPrompt, MAX_LAUNCH_PROMPT, newLaunchId, prepareSandboxedTerminalLaunch, readAgentSandboxSettings,
   requireLocalAgentSandbox, sandboxedLaunchRecipe, shellFirstCommand, shellWord, terminalAgentLaunch,
   type AgentSandboxSettingsStore, type TerminalAgentLaunch,
 } from "./agent-launch";
+import {
+  buildAgyCloudLaunch, buildCodexCloudLaunch, resolveAgyCloudLaunchEnv, resolveCodexCloudLaunchEnv,
+  validateCodexCloudImagePaths,
+} from "./cloud-launch";
+import type { CloudProjectStore } from "./CloudProjectStore";
 import type { ManualSessionStore } from "./ManualSessionStore";
 import type { SessionBackends } from "./SessionBackends";
 import { SessionNameTakenError, type SessionBackend } from "./session-backend";
@@ -54,6 +67,15 @@ export interface NewSessionDependencies {
   /** 设置 › Agent 启动: each Agent's extra arguments and environment go on every launch. */
   launchDefaults?: () => Promise<AgentLaunchDefaults>;
   sandboxSettingsStore?: AgentSandboxSettingsStore;
+  cloudPolicyStore?: Pick<CloudExecutionPolicyStore, "get">;
+  cloudProjects?: Pick<CloudProjectStore, "get"> & { ensureRepoStub?: CloudProjectStore["ensureRepoStub"] };
+  resolveLaunchAccount?: (
+    agent: TerminalAgentId,
+    host: HostRecord,
+    options?: { accountId?: string; savedEnv?: Readonly<Record<string, string>> },
+  ) => Promise<ResolvedLaunchAccount>;
+  aiProxyEnv?: () => Promise<Record<string, string> | undefined> | Record<string, string> | undefined;
+  localImageDirectory?: string;
   customAgentRegistry?: Pick<CustomAgentRegistry, "get" | "list">;
   customOpenAIAdapter?: CustomOpenAIAdapter;
   isLocal?: (host: HostRecord) => boolean;
@@ -89,10 +111,36 @@ const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
 /** How long a new shell may take to draw its first prompt before the command is typed anyway. */
 const PROMPT_WAIT_MS = 6_000;
 const PROMPT_POLL_MS = 80;
+/** Wait for Moshi's OSC 133;A shell prompt mark before falling back to screen-stability polling (Powerlevel10k instant prompt). */
+const SHELL_INTEGRATION_GRACE_MS = 4_500;
+/** Retry interval when a brand-new shell momentarily rejects with zero-write "busy" during startup. */
+const BUSY_RETRY_MS = 150;
+const MAX_BUSY_RETRIES = 25;
 /** How long to watch for the Agent taking over the terminal after its launch line. */
 const AGENT_START_WAIT_MS = 1_200;
 /** An Agent that takes its first message once it is up: how long its screen may take to settle. */
 const AFTER_START_WAIT_MS = 15_000;
+const CLOUD_AFTER_START_WAIT_MS = 30_000;
+
+function parseImagePaths(value: unknown, cloud?: CloudExecutionTarget): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 30) {
+    throw new Error("图片附件必须是最多 30 项的数组 / imagePaths must be an array of at most 30 paths");
+  }
+  const paths: string[] = [];
+  for (const path of value) {
+    if (typeof path !== "string" || !isAbsolute(path) || /\p{Cc}/u.test(path)) {
+      throw new Error("图片路径必须是有效的绝对路径 / Expected an absolute image path without control characters");
+    }
+    paths.push(path);
+  }
+  if (!paths.length) return undefined;
+  if (!cloud) throw new Error("仅云端会话支持 imagePaths / imagePaths requires a cloud session");
+  if (cloud.provider === "agy") {
+    throw new Error("AGY 云端暂不支持启动时附带图片附件 / AGY Cloud does not support image attachments at launch");
+  }
+  return paths;
+}
 
 /** Checks a request from the window; anything not as documented is refused before work starts. */
 export function parseStartSessionInput(value: unknown): StartSessionInput {
@@ -117,6 +165,16 @@ export function parseStartSessionInput(value: unknown): StartSessionInput {
   }
   const checkout = input.checkout === undefined ? "current" : input.checkout;
   if (checkout !== "current" && checkout !== "worktree") throw new Error("无效的检出方式");
+  const cloud = input.cloud !== undefined && input.cloud !== null ? parseCloudExecutionTarget(input.cloud) : undefined;
+  if (cloud) {
+    const expected = cloudAgentForProvider(cloud.provider);
+    if (agent !== expected) throw new Error(`云端目标与 Agent 不匹配 / ${cloud.provider} cloud requires agent ${expected}`);
+    if (checkout !== "current") throw new Error("云端会话不能新建 worktree / Cloud sessions require the current checkout");
+    if (input.continueChatId !== undefined) {
+      throw new Error("云端会话不能继续本地对话 / Cloud sessions do not support continueChatId");
+    }
+  }
+  const imagePaths = parseImagePaths(input.imagePaths, cloud);
   if (checkout === "worktree" && !directory) throw new Error("新 worktree 要先选一个仓库里的目录");
   const baseRef = text("baseRef");
   const baseRemote = text("baseRemote");
@@ -156,6 +214,8 @@ export function parseStartSessionInput(value: unknown): StartSessionInput {
     agent,
     ...(directory ? { directory } : {}),
     checkout,
+    ...(cloud ? { cloud } : {}),
+    ...(imagePaths ? { imagePaths } : {}),
     ...worktreeOptions,
     ...(name ? { name } : {}),
     ...(agent !== "shell" && model ? { model } : {}),
@@ -240,20 +300,79 @@ function unpackAccountEnv(
   return { env: { ...(value as Record<string, string>) }, unset: [] };
 }
 
-/**
- * Makes the session and starts its Agent. `taken` are names the Hub already uses on the host, so
- * a generated name never lands on one of them. A session that was made is returned even when
- * its Agent could not be started; `launch` says what became of that.
- */
-export async function startNewSession(
+interface PreparedSessionLaunch extends TerminalAgentLaunch {
+  launchAgent: NewSessionAgent;
+  mergedEnv?: Record<string, string>;
+  resolvedAccountId?: string;
+  verifyProjectBeforePrompt?: string;
+  customExecutable?: string;
+  sandboxable: boolean;
+  settings?: SandboxSettings;
+}
+
+async function prepareCloudLaunch(
   dependencies: NewSessionDependencies,
   host: HostRecord,
   input: StartSessionInput,
-  taken: Iterable<string> = [],
-): Promise<NewSessionOutcome> {
-  if (input.hostId !== host.id) throw new Error("Session host does not match");
-  // Every value is checked before anything is made on the host.
-  const local = dependencies.isLocal?.(host) ?? isLocalHost(host, currentLocalUser());
+  cloud: CloudExecutionTarget,
+  project?: CloudProjectRecord,
+): Promise<PreparedSessionLaunch> {
+  const sandboxSettings = await readAgentSandboxSettings(dependencies.sandboxSettingsStore);
+  if (sandboxSettings && sandboxSettings.mode !== "off") {
+    const policy = dependencies.cloudPolicyStore ? await dependencies.cloudPolicyStore.get() : DEFAULT_CLOUD_EXECUTION_POLICY;
+    if (!isCloudAllowedForProject(policy, input.directory)) {
+      throw new Error("请在设置 › 沙箱中为此项目开启云端执行 / Enable allowCloudExecution for this project in Settings › Sandbox");
+    }
+  }
+
+  // A saved profile override changes account ownership. A failed read must also stop the launch.
+  const saved = (await dependencies.launchDefaults?.())?.agents[cloudAgentForProvider(cloud.provider)];
+  let resolvedAccountId: string | undefined;
+  let account: ProviderAccountLaunchEnv | undefined;
+  let isManagedAccount = false;
+  if (cloud.provider === "codex") {
+    if (dependencies.resolveLaunchAccount) {
+      const resolved = await dependencies.resolveLaunchAccount("codex", host, { savedEnv: saved?.env });
+      if (resolved.status === "missing" || resolved.status === "unavailable") throw new Error(resolved.reason);
+      if (resolved.status === "system" || resolved.status === "managed") resolvedAccountId = resolved.accountId;
+      isManagedAccount = resolved.status === "managed";
+      account = resolved;
+    } else {
+      account = unpackAccountEnv(await dependencies.accountEnv?.("codex", host));
+      isManagedAccount = Boolean(account.env.CODEX_HOME);
+    }
+  }
+
+  const aiProxyEnv = await dependencies.aiProxyEnv?.();
+  const validatedImages = cloud.provider === "codex"
+    ? await validateCodexCloudImagePaths(input.imagePaths ?? [], { imageDirectory: dependencies.localImageDirectory })
+    : undefined;
+  const envOptions = { savedEnv: saved?.env, aiProxyEnv, stripMoshiHooks: true };
+  const cloudEnv = cloud.provider === "codex"
+    ? resolveCodexCloudLaunchEnv({ ...envOptions, accountEnv: account?.env, accountUnset: account?.unset, isManagedAccount })
+    : resolveAgyCloudLaunchEnv(envOptions);
+  const options = {
+    model: input.model, prompt: input.prompt, commandOverride: saved?.commandOverride,
+    env: cloudEnv.env, unsetEnv: cloudEnv.unset, envInSession: Object.keys(cloudEnv.env).length > 0,
+  };
+  const workingDirectory = cloud.provider === "codex" && !cloud.envId && project?.repo
+    ? await dependencies.cloudProjects?.ensureRepoStub?.(project.repo)
+    : undefined;
+  const launch = cloud.provider === "codex"
+    ? buildCodexCloudLaunch({ ...options, envId: cloud.envId, workingDirectory, imagePaths: validatedImages, launchId: newLaunchId() })
+    : buildAgyCloudLaunch({ ...options, project: cloud.project, effort: input.effort });
+  return {
+    ...launch, launchAgent: input.agent, sandboxable: false, resolvedAccountId,
+    mergedEnv: options.envInSession ? cloudEnv.env : undefined,
+  };
+}
+
+async function prepareLocalLaunch(
+  dependencies: NewSessionDependencies,
+  host: HostRecord,
+  input: StartSessionInput,
+  local: boolean,
+): Promise<PreparedSessionLaunch> {
   const continuation = input.agent === "shell" && (input.continueChatId || dependencies.shellContinuationAgent) && input.prompt
     ? shellFirstCommand(input.prompt) : undefined;
   // A native fork starts via a shell command. Preserve its agent before hooks arrive,
@@ -330,8 +449,44 @@ export async function startNewSession(
       // Claude Code and Codex carry this launch's id, so only this Agent keeps the recipe.
       ...(input.agent === "claude" || input.agent === "codex" ? { launchId: newLaunchId() } : {}),
     });
+  return { ...launch, launchAgent, mergedEnv, sandboxable, settings, customExecutable: custom?.executable };
+}
+
+/**
+ * Makes the session and starts its Agent. `taken` are names the Hub already uses on the host, so
+ * a generated name never lands on one of them. A session that was made is returned even when
+ * its Agent could not be started; `launch` says what became of that.
+ */
+export async function startNewSession(
+  dependencies: NewSessionDependencies,
+  host: HostRecord,
+  input: StartSessionInput,
+  taken: Iterable<string> = [],
+): Promise<NewSessionOutcome> {
+  if (input.hostId !== host.id) throw new Error("Session host does not match");
+  // In-process callers can construct a StartSessionInput without passing through the IPC parser.
+  if (input.cloud !== undefined || input.imagePaths !== undefined) input = parseStartSessionInput(input);
+  const local = dependencies.isLocal?.(host) ?? isLocalHost(host, currentLocalUser());
+  if (input.cloud && !local) throw new Error("云端会话仅支持通过本机启动 / Cloud sessions can only be started from the local host");
+  // Resolve once so the cloud policy, CLI and saved session use the same directory and target.
+  const project = input.cloud?.projectId ? await dependencies.cloudProjects?.get(input.cloud.projectId) : undefined;
+  if (input.cloud?.projectId && dependencies.cloudProjects) {
+    if (!project) throw new Error("找不到指定的云端项目 / Cloud project not found");
+    const { cloud } = input;
+    // Saved selections carry a project ID. Only a manually supplied Codex environment overrides it.
+    input = {
+      ...input,
+      directory: project.localDirectory ?? project.localPath,
+      cloud: cloud.provider === "codex"
+        ? { provider: "codex", projectId: project.id, envId: cloud.envId ?? project.codexEnvId }
+        : { provider: "agy", projectId: project.id, project: project.agyProject ?? project.name },
+    };
+  }
+  const launch = input.cloud
+    ? await prepareCloudLaunch(dependencies, host, input, input.cloud, project)
+    : await prepareLocalLaunch(dependencies, host, input, local);
   let command = launch.command;
-  const { afterStart } = launch;
+  const { launchAgent, mergedEnv, resolvedAccountId, sandboxable, settings, afterStart } = launch;
   // An Agent that takes its first message only once it is up cannot be given it after a setup
   // script of any length without guessing when that ends: refused before anything is made. When
   // the repository's settings cannot be read, whether a setup script would run is unknown, so that
@@ -404,7 +559,8 @@ export async function startNewSession(
     // Made exclusively: a name taken since the list above is refused rather than reused (typing the
     // launch line into someone else's session). A generated name then moves on to the next free one.
     const avoid = new Set([...listed, ...taken]);
-    let name = input.name ?? freeSessionName(cwd, launchAgent, avoid);
+    const nameSource = project?.name ?? cwd;
+    let name = input.name ?? freeSessionName(nameSource, launchAgent, avoid);
     let created;
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -414,7 +570,7 @@ export async function startNewSession(
         if (!(error instanceof SessionNameTakenError) || input.name || attempt >= 3) throw inWorktree(error);
         avoid.add(name);
         for (const session of await dependencies.backends.listAllSessions(host).catch(() => [])) avoid.add(session.name);
-        name = freeSessionName(cwd, launchAgent, avoid);
+        name = freeSessionName(nameSource, launchAgent, avoid);
       }
     }
     const kind = created.backend === "moshi" ? "moshi" : "tmux";
@@ -430,6 +586,8 @@ export async function startNewSession(
         ...(cwd ? { cwd } : {}),
         // Keep the launch identity even before hooks report or after the Agent exits.
         ...(launchAgent !== "shell" ? { agentType: launchAgent } : {}),
+        ...(input.cloud ? { cloud: cloudRefFromTarget(input.cloud, project) } : {}),
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
         ...(worktree ? {
           worktree: {
             repo: worktree.worktree.main,
@@ -459,8 +617,8 @@ export async function startNewSession(
     if (!command) return { session, launch: "none", ...(worktree ? { worktree } : {}) };
 
     try {
-      const result = await typeIntoNewShell(backend, host, target, name, command, input.agent, dependencies,
-        afterStart, Boolean(worktree?.setup), recipe, custom?.executable, () => { launchAccepted = true; });
+      const result = await typeIntoNewShell(backend, host, target, name, { ...launch, command, recipe }, input.agent,
+        dependencies, Boolean(worktree?.setup), () => { launchAccepted = true; });
       return { session, ...result, ...(worktree ? { worktree } : {}) };
     } catch (error) {
       return { session, launch: "failed", launchError: error instanceof Error ? error.message : String(error), ...(worktree ? { worktree } : {}) };
@@ -486,16 +644,14 @@ async function typeIntoNewShell(
   host: HostRecord,
   target: string,
   name: string,
-  command: string,
+  launch: PreparedSessionLaunch,
   agent: NewSessionAgent,
   dependencies: NewSessionDependencies,
-  afterStart?: string,
   setupFirst = false,
-  recipe?: AgentLaunchRecipe | NotedLaunch,
-  customExecutable?: string,
   onTyped?: () => void,
 ): Promise<{ launch: StartSessionLaunch; launchError?: string }> {
   if (!backend.typeCommand) throw new Error("这种会话还不能自动启动 Agent");
+  const { command, recipe, afterStart, customExecutable, verifyProjectBeforePrompt } = launch;
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = dependencies.now ?? Date.now;
   const deadline = now() + PROMPT_WAIT_MS;
@@ -506,14 +662,57 @@ async function typeIntoNewShell(
     if (now() >= deadline) throw new Error(`找不到新会话“${name}”的终端`);
     await sleep(PROMPT_POLL_MS);
   }
-  let previous = "";
+  const waitStartedAt = now();
+  let previous: string | undefined;
+  let sawPromptReady = false;
+  let promptProbeSupported = typeof backend.shellPromptReady === "function";
   while (now() < deadline) {
-    const screen = (await backend.capture(host, paneId, { lines: 20 }).catch(() => "")).replace(/\s+$/u, "");
-    if (screen && screen === previous) break;
+    if (promptProbeSupported && backend.shellPromptReady) {
+      const readiness = await backend.shellPromptReady(host, paneId).catch(() => "unsupported" as const);
+      if (readiness === "ready") {
+        sawPromptReady = true;
+        break;
+      }
+      if (readiness === "unsupported") {
+        promptProbeSupported = false;
+      } else if (now() - waitStartedAt < SHELL_INTEGRATION_GRACE_MS) {
+        await sleep(PROMPT_POLL_MS);
+        continue;
+      }
+    }
+    const screen = await backend.capture(host, paneId, { lines: 20 }).catch(() => undefined);
+    if (screen?.trim() && screen === previous) break;
     previous = screen;
     await sleep(PROMPT_POLL_MS);
   }
-  const typed = recipe && "launchId" in recipe ? await backend.typeCommand(host, paneId, command, recipe) : await backend.typeCommand(host, paneId, command);
+  let typed: Awaited<ReturnType<NonNullable<SessionBackend["typeCommand"]>>>;
+  let busyAttempts = 0;
+  const busyDeadline = promptProbeSupported ? deadline : Math.min(deadline, waitStartedAt + SHELL_INTEGRATION_GRACE_MS);
+  for (;;) {
+    typed = recipe && "launchId" in recipe
+      ? await backend.typeCommand(host, paneId, command, recipe)
+      : await backend.typeCommand(host, paneId, command);
+    if (typed !== "busy") break;
+    busyAttempts += 1;
+    if (busyAttempts >= MAX_BUSY_RETRIES || now() + BUSY_RETRY_MS > busyDeadline) break;
+    await sleep(BUSY_RETRY_MS);
+    if (now() >= busyDeadline) break;
+    if (!sawPromptReady) {
+      // Without a prompt mark, even a partially typed command can leave the shell in front.
+      const foreground = backend.getForegroundCommand
+        ? await backend.getForegroundCommand(paneId, { fresh: true, host }).catch(() => undefined)
+        : (await backend.panes(host).catch(() => [])).find((pane) => pane.paneId === paneId)?.currentCommand;
+      if (!foreground || !SHELL_COMMAND.test(foreground) || previous === undefined) break;
+      const screen = await backend.capture(host, paneId, { lines: 20 }).catch(() => undefined);
+      if (screen !== previous) break;
+    }
+    if (promptProbeSupported && backend.shellPromptReady) {
+      const state = await backend.shellPromptReady(host, paneId).catch(() => "unsupported" as const);
+      if (sawPromptReady && state !== "ready") break;
+      sawPromptReady = state === "ready";
+    }
+    if (now() >= busyDeadline) break;
+  }
   if (typed === "sent") onTyped?.();
   if (typed !== "sent" || agent === "shell") return { launch: typed };
   // The setup script runs before the Agent, for as long as it takes: what is in front of the shell
@@ -530,20 +729,60 @@ async function typeIntoNewShell(
   let started = false;
   while (now() < watchUntil) {
     await sleep(PROMPT_POLL_MS);
-    const pane = (await backend.panes(host).catch(() => [])).find((candidate) => candidate.paneId === paneId);
-    if (pane?.currentCommand && !SHELL_COMMAND.test(pane.currentCommand)) {
+    const foreground = verifyProjectBeforePrompt && backend.getForegroundCommand
+      ? await backend.getForegroundCommand(paneId, { fresh: true }).catch(() => undefined)
+      : (await backend.panes(host).catch(() => [])).find((pane) => pane.paneId === paneId)?.currentCommand;
+    if (foreground && !SHELL_COMMAND.test(foreground)) {
       started = true;
       break;
     }
-    const tail = (await backend.capture(host, paneId, { lines: 6 }).catch(() => "")).split("\n").slice(-4).join("\n");
+    const screen = await backend.capture(host, paneId, { lines: verifyProjectBeforePrompt ? 30 : 6 }).catch(() => "");
+    const tail = screen.split("\n").slice(-4).join("\n");
     if (missing.test(tail)) {
       return { launch: "unavailable", launchError: `这台主机上找不到 ${missingName(agent)}。请先在主机上安装，或在终端里用完整路径启动。` };
     }
+    // A warning may disappear before the keeper reports the foreground process change.
+    if (verifyProjectBeforePrompt && agyProjectStatus(screen, verifyProjectBeforePrompt) === "blocked") {
+      return unverifiedAgyProject(verifyProjectBeforePrompt);
+    }
   }
   if (!afterStart) return { launch: "sent" };
-  return started ? deliverAfterStart(backend, host, paneId, afterStart, agent, dependencies) : {
+  if (started || verifyProjectBeforePrompt) {
+    return deliverAfterStart(backend, host, paneId, afterStart, agent, dependencies, verifyProjectBeforePrompt);
+  }
+  return {
     launch: "sent",
     launchError: `${terminalAgent(agent)?.label ?? agent} 还没有启动好，第一条消息没有发出；请等它启动后在终端里发送。`,
+  };
+}
+
+function agyProjectStatus(screen: string, project: string): "waiting" | "matched" | "blocked" {
+  if (showsSetupMenu(screen) || /Project\s+Not\s+Found|Do you trust the contents of this project\?/iu.test(screen) ||
+      (!project.startsWith("CLI Project") && /\bremote\s*·\s*CLI Project\s*\(/iu.test(screen))) {
+    return "blocked";
+  }
+  let matched = false;
+  let loading = false;
+  for (let line of screen.split("\n")) {
+    const field = /(?:^|[\s│|])remote\s*·\s*(.+)$/iu.exec(line);
+    const status = field?.[1].trim();
+    if (field && status) {
+      // Match a complete, case-sensitive status field, including names with spaces or punctuation.
+      const rest = status.slice(project.length);
+      if (!status.startsWith(project) || !/^(?:\s+[·│|]|$)/u.test(rest)) return "blocked";
+      matched = true;
+      line = line.slice(0, field.index) + rest;
+    }
+    // An optimistic project label can coexist with a real loading message. Ignore only the name.
+    if (/\b(?:Signing\s+in|Initializing)\b/iu.test(line)) loading = true;
+  }
+  return matched && !loading ? "matched" : "waiting";
+}
+
+function unverifiedAgyProject(project: string) {
+  return {
+    launch: "sent" as const,
+    launchError: `未能确认 AGY 云端已进入目标项目「${project}」（可能发生回退或仍在等待确认），第一条消息未自动发出，请确认终端状态栏项目后手动发送。`,
   };
 }
 
@@ -560,30 +799,48 @@ async function deliverAfterStart(
   text: string,
   agent: NewSessionAgent,
   dependencies: NewSessionDependencies,
+  project?: string,
 ): Promise<{ launch: StartSessionLaunch; launchError?: string }> {
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = dependencies.now ?? Date.now;
   const label = terminalAgent(agent)?.label ?? agent;
   const notSent = (why: string) => ({ launch: "sent" as const, launchError: `${why}第一条消息没有发出，请在终端里发送。` });
-  const deadline = now() + AFTER_START_WAIT_MS;
+  const deadline = now() + (project ? CLOUD_AFTER_START_WAIT_MS : AFTER_START_WAIT_MS);
   let previous = "";
-  let settled = false;
   while (now() < deadline) {
     await sleep(PROMPT_POLL_MS * 2);
     const screen = (await backend.capture(host, paneId, { lines: 30 }).catch(() => "")).replace(/\s+$/u, "");
-    if (screen && screen === previous) {
-      settled = true;
-      break;
+    if (project) {
+      const status = agyProjectStatus(screen, project);
+      if (status === "blocked" || now() >= deadline) return unverifiedAgyProject(project);
+      if (status === "waiting") {
+        previous = "";
+        continue;
+      }
     }
-    previous = screen;
+    if (!screen || screen !== previous) {
+      previous = screen;
+      continue;
+    }
+    if (showsSetupMenu(screen)) return notSent(`${label} 在等你回答一个首次启动的问题，`);
+    const pane = project && backend.getForegroundCommand && backend.inputPane
+      ? await backend.inputPane(host, paneId).catch(() => undefined)
+      : (await backend.panes(host).catch(() => [])).find((candidate) => candidate.paneId === paneId);
+    if (!pane) return project ? unverifiedAgyProject(project) : notSent(`${label} 已经退出，`);
+    if (project) {
+      // The pane cache can still say zsh after the AGY status has settled. Recheck both on each poll.
+      const foreground = backend.getForegroundCommand
+        ? await backend.getForegroundCommand(paneId, { fresh: true }).catch(() => undefined)
+        : pane.currentCommand;
+      if (!foreground || SHELL_COMMAND.test(foreground) || now() >= deadline) continue;
+    } else if (SHELL_COMMAND.test(pane.currentCommand)) {
+      return notSent(`${label} 已经退出，`);
+    }
+    const sent = await backend.sendText(host, paneId, text, pane.seq).catch(() => "failed" as const);
+    if (sent === "sent") return { launch: "sent" };
+    return notSent(sent === "copy_mode" ? "终端正在滚动查看历史，" : `没能把内容填进 ${label}，`);
   }
-  if (!settled) return notSent(`${label} 的画面一直在变，`);
-  if (showsSetupMenu(previous)) return notSent(`${label} 在等你回答一个首次启动的问题，`);
-  const pane = (await backend.panes(host).catch(() => [])).find((candidate) => candidate.paneId === paneId);
-  if (!pane || SHELL_COMMAND.test(pane.currentCommand)) return notSent(`${label} 已经退出，`);
-  const sent = await backend.sendText(host, paneId, text, pane.seq).catch(() => "failed" as const);
-  if (sent === "sent") return { launch: "sent" };
-  return notSent(sent === "copy_mode" ? "终端正在滚动查看历史，" : `没能把内容填进 ${label}，`);
+  return project ? unverifiedAgyProject(project) : notSent(`${label} 的画面一直在变，`);
 }
 
 /** Why a first message and a setup script cannot go together for an Agent that takes the message after it starts. */

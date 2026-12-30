@@ -1,5 +1,6 @@
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
 import { posix } from "node:path";
+import { cloudChannels, type CloudProjectRecord } from "../../shared/cloud-sessions";
 import { dailyChatChannels } from "../../shared/daily-chat";
 import { activeSubagentsOf } from "../../shared/subagent-roster";
 import { taskEditRevision } from "../tasks/TaskStore";
@@ -29,6 +30,7 @@ const mobileTrackerReads = ["mobile:tracker-sources", "mobile:tracker-items"];
 const mobileRuntimeAndPrReads = ["mobile:runtime-controls-get", "mobile:pr-watch-list", "mobile:pr-mr-list"];
 /** Commands that only read: a retry just reads again, so their (often large) results are not kept for replay. */
 export const mobileReadCommands = new Set([
+  cloudChannels.projectsList,
   ...mobileDailyChatReads,
   "mobile:usage", "mobile:usage-stats", "mobile:inbox",
   ...mobileInboxAndSettingsReads,
@@ -53,6 +55,7 @@ export const mobileReadCommands = new Set([
   "voice:list", "voice:config", "voice:codex-models",
 ]);
 export const mobileCommands = new Set([
+  cloudChannels.projectsList, cloudChannels.projectsSave, cloudChannels.projectsDelete,
   "mobile:usage", "mobile:usage-stats", "mobile:account-switch", "mobile:inbox", "mobile:inbox-action",
   ...mobileInboxAndSettingsReads,
   "mobile:ai-summary-settings-save", "mobile:plugin-model-save", "mobile:claude-usage-polling-set",
@@ -134,12 +137,23 @@ export function publicResult(value: unknown): unknown {
   ).map(([key, item]) => [key, publicResult(item)]));
 }
 
+interface MobileSnapshotOptions {
+  isLocal?: (host: HostRecord) => boolean;
+  uplinkHostIdFor?: (hostId: string) => string | undefined;
+  sessionTitleFor?: (sessionId: string) => string | undefined;
+  cloudProjects?: CloudProjectRecord[];
+}
+
 export function mobileSnapshot(
   snapshot: AppSnapshot,
-  isLocal?: (host: HostRecord) => boolean,
-  uplinkHostIdFor?: (hostId: string) => string | undefined,
-  sessionTitleFor?: (sessionId: string) => string | undefined,
+  options?: MobileSnapshotOptions | MobileSnapshotOptions["isLocal"],
+  legacyUplinkHostIdFor?: MobileSnapshotOptions["uplinkHostIdFor"],
+  legacySessionTitleFor?: MobileSnapshotOptions["sessionTitleFor"],
 ) {
+  const { isLocal, uplinkHostIdFor, sessionTitleFor, cloudProjects }: MobileSnapshotOptions =
+    typeof options === "function" || options === undefined
+      ? { isLocal: options, uplinkHostIdFor: legacyUplinkHostIdFor, sessionTitleFor: legacySessionTitleFor }
+      : options;
   const sessions = snapshot.hosts.flatMap(({ sessions }) => sessions);
   const firstSessionById = new Map<string, (typeof sessions)[number]>();
   const waitingSessionIds = new Set<string>();
@@ -148,6 +162,7 @@ export function mobileSnapshot(
     if (session.runtimeState === "waiting") waitingSessionIds.add(session.id);
   }
   return {
+    ...(cloudProjects ? { cloudProjects } : {}),
     hosts: snapshot.hosts.map(({ host, runtimeState }) => {
       const uplinkHostID = uplinkHostIdFor?.(host.id);
       return {
@@ -168,9 +183,19 @@ export function mobileSnapshot(
     })),
     sessions: sessions.map((session) => {
       const title = sessionTitleFor?.(session.id)?.trim() || undefined;
+      const { cloud } = session;
+      const project = cloud?.provider === "agy" ? cloud.confirmedProject ?? cloud.requestedProject : undefined;
+      const knownCloud = cloud?.provider === "codex" || cloud?.provider === "agy" ? cloud : undefined;
       return {
         id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
         ...(title ? { title } : {}),
+        // iOS reserves environmentKind for the host VM. Keep account and remote conversation IDs private.
+        ...(cloud ? { cloudProvider: cloud.provider } : {}),
+        ...(cloud?.provider === "codex" && cloud.envId ? { cloudEnvId: cloud.envId } : {}),
+        ...(project ? { cloudProject: project } : {}),
+        ...(knownCloud?.projectId ? { cloudProjectId: knownCloud.projectId } : {}),
+        ...(knownCloud?.projectName ? { cloudProjectName: knownCloud.projectName } : {}),
+        ...(knownCloud?.repo ? { cloudRepo: knownCloud.repo } : {}),
         kind: session.provider === "shell" ? "shell" : "tmux", directory: session.cwd ?? "~",
         remoteSessionID: session.remoteSessionId, pane: session.tmuxPane, state: session.runtimeState,
         agentType: session.agentType, attentionType: session.attentionType, pendingTool: session.pendingTool,

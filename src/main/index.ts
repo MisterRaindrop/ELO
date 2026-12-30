@@ -148,8 +148,8 @@ import { coreHostId, executionChannels, type CoreSettings } from "../shared/exec
 import { BotScheduleStore } from "./schedules/BotScheduleStore";
 import { BotScheduler } from "./schedules/BotScheduler";
 import { botUpkeepIdle } from "./bots/bot-memory-upkeep";
-import { baseLoginEnvironment, loginEnvironment, resolveQuotaFetchContext } from "./login-environment";
-import { normalizeProxyUrl } from "../shared/network/network-proxy";
+import { baseLoginEnvironment, currentAiProxySettings, loginEnvironment, resolveQuotaFetchContext } from "./login-environment";
+import { buildConfiguredProxyEnv, normalizeProxyUrl } from "../shared/network/network-proxy";
 import { fetchWithAiHttpClient, fetchWithMainHttpClient } from "./network/http-client";
 import { createProxiedChatSocketFactory } from "./network/proxied-websocket";
 import { isProxySessionApplicationReady } from "./network/proxy-settings";
@@ -199,12 +199,15 @@ import { createLocalPluginCliFallback } from "./plugins/plugin-cli-fallback";
 import { PluginService } from "./plugins/plugin-service";
 import { registerPluginIpc } from "./plugins/register-plugin-ipc";
 import { ActivityAiSummaryService, ActivityAiSummarySettingsStore } from "./activity/activity-ai-summary";
+import { CloudExecutionPolicyStore } from "./sandbox/CloudExecutionPolicyStore";
 import { SandboxSettingsStore } from "./sandbox/SandboxSettingsStore";
 import { registerSandboxIpc } from "./sandbox/register-sandbox-ipc";
 import { CustomAgentRegistry } from "./agent-catalog/CustomAgentRegistry";
 import { registerCustomAgentsIpc } from "./agent-catalog/register-custom-agents-ipc";
 import { setAgentSandboxSettingsStore } from "./sessions/agent-launch";
-import { setNewSessionCustomAgentRegistry } from "./sessions/new-session";
+import { CloudProjectStore } from "./sessions/CloudProjectStore";
+import { invalidateCodexCloudAuthCache } from "./sessions/codex-cloud-status";
+import { setNewSessionCustomAgentRegistry, type NewSessionDependencies } from "./sessions/new-session";
 import { registerDiagnosticsIpc } from "./diagnostics/register-diagnostics-ipc";
 import { ActivityPreviewReader } from "./activity/activity-preview";
 import { readLocalAntigravityTitle, SessionTitleService } from "./activity/session-title-service";
@@ -444,8 +447,10 @@ app.whenReady().then(async () => {
   const mobileNotificationPrefsStore = new MobileNotificationPrefsStore(dataDirectory);
   disposeSkinIpc = registerSkinIpc(new SkinStore(join(dataDirectory, "skins.json")), trustedIpcSender);
   const sandboxSettingsStore = new SandboxSettingsStore({ dataDirectory });
+  const cloudExecutionPolicyStore = new CloudExecutionPolicyStore({ dataDirectory });
+  const cloudProjectStore = new CloudProjectStore({ dataDirectory });
   setAgentSandboxSettingsStore(sandboxSettingsStore);
-  disposeSandboxIpc = registerSandboxIpc(sandboxSettingsStore, trustedIpcSender);
+  disposeSandboxIpc = registerSandboxIpc(sandboxSettingsStore, trustedIpcSender, cloudExecutionPolicyStore);
   const customAgentRegistry = new CustomAgentRegistry({ dataDirectory });
   setNewSessionCustomAgentRegistry(customAgentRegistry);
   disposeCustomAgentsIpc = registerCustomAgentsIpc(customAgentRegistry, trustedIpcSender);
@@ -880,9 +885,6 @@ app.whenReady().then(async () => {
   // not over ssh: daemon sessions must work with Remote Login off. Other hosts go over ssh.
   const hostCommands = hostRoutedRunner(sshRunner, new LocalCommandRunner(processRunner),
     (host) => commandsRunHere(host, localUser, hostsWithDaemonSessions.has(host.id)));
-  const sessionChat = new MobileSessionChat(() => coordinator.getSnapshot(), sessionBackends, hostCommands, {
-    launchDefaults: () => agentLaunchDefaults.get(),
-  });
   // 设置 › 统计和使用情况: Agent usage read from this Mac and (read-only, over ssh) every host, and
   // Moshi's own counters. The working time follows the hook states each host sync brings in.
   usageCounters = new UsageCounters({ dataDirectory });
@@ -908,6 +910,7 @@ app.whenReady().then(async () => {
     dataDirectory,
     env: loginEnvironment,
     onChanged: (provider) => {
+      if (provider === "codex") invalidateCodexCloudAuthCache();
       dailyChatModels?.invalidate();
       dailyChats?.cancelAutoTitleJobs();
       supervisor?.onAccountChanged(provider);
@@ -923,6 +926,28 @@ app.whenReady().then(async () => {
       if (enabled) {
         void rateLimits.refresh({ provider, force: true }, "background").catch(() => undefined);
       }
+    },
+  });
+  const resolveLaunchAccount: NonNullable<NewSessionDependencies["resolveLaunchAccount"]> = async (agent, host, options) =>
+    isLocalHost(host, localUser)
+      ? providerAccounts.resolveLaunchAccount(agent, options)
+      : { status: "unavailable", reason: "云端会话仅支持本机 / Cloud sessions require a local host" };
+  const cloudLaunchServices = {
+    cloudProjects: cloudProjectStore,
+    cloudPolicyStore: cloudExecutionPolicyStore,
+    resolveLaunchAccount,
+    aiProxyEnv: () => buildConfiguredProxyEnv(currentAiProxySettings(), { includeLoopback: true }),
+    // Pasted images stay in this user's private, per-profile directory.
+    localImageDirectory: localImageDirectory(runtimeProfile.sshControlDirectoryPrefix),
+  };
+  const sessionChat = new MobileSessionChat(() => coordinator.getSnapshot(), sessionBackends, hostCommands, {
+    launchDefaults: () => agentLaunchDefaults.get(),
+    ...cloudLaunchServices,
+    // Only the in-process launcher can persist cloud and account metadata.
+    createInternalSession: async (host, input) => {
+      const session = await manualSessionStore.create(host, input);
+      await coordinator.reloadManualSessions();
+      return session;
     },
   });
   rateLimits = new RateLimitService({
@@ -2837,7 +2862,9 @@ app.whenReady().then(async () => {
     },
     trustedSender: trustedIpcSender,
     trustedMainWindowSender,
+    localUser,
     agentLaunchDefaults: () => agentLaunchDefaults.get(),
+    ...cloudLaunchServices,
     accountEnv: (agent, host, accountId) =>
       isLocalHost(host, localUser) ? providerAccounts.resolveLaunchEnv(agent, accountId) : Promise.resolve(undefined),
     agentHistory: (input) => sessionChat.tail(input),
@@ -2877,9 +2904,6 @@ app.whenReady().then(async () => {
       prWatch: prWatchService,
     },
     terminal: terminalManager,
-    // Pasted images of terminals on this Mac: a path without spaces (userData is under
-    // "Application Support"), per profile and user, 0700 and checked to be this user's.
-    localImageDirectory: localImageDirectory(runtimeProfile.sshControlDirectoryPrefix),
     sshRunner: { closeHost: (host) => closeSshHostLocally(runner, host) },
     hostCommands,
     usageStats,

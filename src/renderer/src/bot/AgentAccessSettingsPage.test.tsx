@@ -731,7 +731,7 @@ describe("AgentAccessSettingsPage (Phase 2C distribution center)", () => {
     setupDistribution({ snapshot: makeSnapshot({ remoteHosts: [] }) });
     const alone = await screen.findByRole("table", { name: "主机总览" });
     expect(within(alone).getAllByRole("row")).toHaveLength(2);
-    expect(screen.getByText("在「远程主机 › SSH 主机」添加的 Linux 服务器会出现在这里。")).toBeInTheDocument();
+    expect(screen.getByText("在「远程主机 › SSH 主机」添加的远程主机会出现在这里。")).toBeInTheDocument();
   });
 
   it("edits the one instruction source, saves and syncs it, and overwrites a drifted file only after the comparison is confirmed", async () => {

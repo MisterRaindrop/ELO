@@ -24,6 +24,48 @@ import { mobileHostServices } from "./mobile-session-chat";
 import { mobileCommands, mobileProjectScope, mobileReadCommands, mobileSnapshot } from "./protocol";
 
 describe("the phone's snapshot of daemon sessions", () => {
+  it("exposes cloud provider and environment or project separately from the Cloud VM and private IDs", () => {
+    const session = { provider: "moshi", hostId: "mac", remoteSessionId: "work", runtimeState: "idle" } as const;
+    const project = { projectId: "cp_elo", projectName: "ELO", repo: "owner/ELO" };
+    const snapshot: AppSnapshot = {
+      tasks: [], stages: [], language: "zh-CN",
+      hosts: [{
+        host: { id: "mac", displayName: "Mac", address: "127.0.0.1", sshPort: 22, username: "me", authKind: "ssh-agent", preferredTransport: "ssh", createdAt: "", updatedAt: "" },
+        runtimeState: "online",
+        sessions: [
+          { ...session, id: "local" },
+          { ...session, id: "codex", accountId: "private", cloud: { provider: "codex", envId: "env", threadId: "thread", ...project } },
+          { ...session, id: "agy", cloud: { provider: "agy", requestedProject: "requested", confirmedProject: "confirmed", conversationId: "conversation", ...project } },
+          { ...session, id: "pending", cloud: { provider: "agy", requestedProject: "requested" } },
+          { ...session, id: "unknown", cloud: { provider: "unknown" } },
+        ],
+      }],
+    };
+    const workspace = mobileSnapshot(snapshot);
+    expect(workspace).not.toHaveProperty("cloudProjects");
+    const { sessions } = workspace;
+    const metadata = { cloudProjectId: "cp_elo", cloudProjectName: "ELO", cloudRepo: "owner/ELO" };
+    expect(sessions.map((item) => Object.fromEntries(Object.entries(item).filter(([key]) => key.startsWith("cloud"))))).toEqual([
+      {}, { cloudProvider: "codex", cloudEnvId: "env", ...metadata }, { cloudProvider: "agy", cloudProject: "confirmed", ...metadata },
+      { cloudProvider: "agy", cloudProject: "requested" }, { cloudProvider: "unknown" },
+    ]);
+    for (const item of sessions) {
+      for (const field of ["environmentKind", "accountId", "cloud", "threadId", "conversationId"]) expect(item).not.toHaveProperty(field);
+    }
+  });
+
+  it("includes the shared cloud project list only when supplied and keeps it out of project-scoped snapshots", () => {
+    const snapshot: AppSnapshot = { hosts: [], tasks: [], stages: [], language: "zh-CN" };
+    const cloudProjects = [{
+      id: "cp_elo", name: "ELO", repo: "owner/ELO", codexEnvId: "env", agyProject: "elo-remote",
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    }];
+    const workspace = mobileSnapshot(snapshot, { cloudProjects });
+    expect(workspace.cloudProjects).toEqual(cloudProjects);
+    expect(mobileSnapshot(snapshot, { cloudProjects: [] }).cloudProjects).toEqual([]);
+    expect(mobileProjectScope(workspace, []).workspace).not.toHaveProperty("cloudProjects");
+  });
+
   it("reports a daemon (moshi) session as a tmux one, so the iOS app needs no change", () => {
     const snapshot = {
       tasks: [], stages: [], language: "zh-CN",
@@ -158,6 +200,9 @@ it.each([
   ["mobile:account-failover-set", false],
   ["mobile:hibernation-policy-save", false],
   ["mobile:cloud-vm-action", false],
+  ["cloud-projects:list", true],
+  ["cloud-projects:save", false],
+  ["cloud-projects:delete", false],
   ["mobile:pr-watch-upsert", false],
   ["mobile:pr-watch-remove", false],
   ["mobile:pr-distill", false],
@@ -171,6 +216,9 @@ it("keeps the Rust mobile firewall and TypeScript read/write classifications in 
   const commands = [...firewall.matchAll(/"([^"\n]+)"\s*=>\s*(true|false)/gu)];
   expect(commands.map(([, name]) => name).sort()).toEqual([...mobileCommands].sort());
   expect(commands.filter(([, , read]) => read === "true").map(([, name]) => name).sort()).toEqual([...mobileReadCommands].sort());
+});
+
+it("keeps Swift and TypeScript mobile read commands in sync", async () => {
   const macClient = await readFile(new URL("../../../ios/Packages/MoshiCore/Sources/MoshiCore/MacClient.swift", import.meta.url), "utf8");
   const swiftReads = macClient.split("private static let readCommands: Set<String> = [")[1]?.split("\n    ]")[0] ?? "";
   expect([...swiftReads.matchAll(/"([^"\n]+)"/gu)].map(([, name]) => name).sort()).toEqual([...mobileReadCommands].sort());
@@ -426,7 +474,7 @@ it.skipIf(process.platform === "win32")("wires transcript, Git, script discovery
     expect(createTerminal).toHaveBeenLastCalledWith(expect.objectContaining({ hostId: host.id, cwd: worktree, exclusive: true }));
     expect(saveSession).toHaveBeenLastCalledWith(expect.objectContaining({ name: "Issue #42", agentType: "codex" }));
     expect(typeCommand).toHaveBeenLastCalledWith(host, "%8", expect.stringContaining("Refresh the resolver"), expect.anything());
-    typeCommand.mockResolvedValueOnce("busy");
+    typeCommand.mockResolvedValue("busy");
     await expect(launchIssue(issue)).resolves.toMatchObject({ sessionId: "kept-4", directory: worktree, branch: "fix/issue-42",
       launchError: expect.stringContaining("did not send the first message"),
     });

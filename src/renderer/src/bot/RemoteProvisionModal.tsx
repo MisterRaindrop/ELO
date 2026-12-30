@@ -29,7 +29,9 @@ import {
   formatTargetKey,
   isCustomSkill,
   readable,
+  remotePlatform,
   remoteSharingCopy,
+  remoteUnsupportedReason,
   skillDescription,
   skillDisplayName,
   type Tone,
@@ -55,7 +57,7 @@ const zh = {
   factRelay: "知识库中继",
   engine: { rust: "Rust 后台", node: "Node 后台" },
   noCli: "未检测到 Claude Code、Codex 或 Antigravity",
-  unsupported: "这台主机暂不支持远程知识库中继（仅支持 Linux x64 / arm64）。",
+  unsupported: "这台主机暂不支持远程知识库中继（仅支持 Linux / macOS x64 与 arm64）。",
   found: (mcp: number, skills: number, instructions: number) => `检查了 ${mcp} 个 CLI 配置、${skills} 个 Skill、${instructions} 个指令文件。`,
   next: "下一步：查看差异",
 
@@ -131,7 +133,7 @@ const en: WizardCopy = {
   factRelay: "Knowledge relay",
   engine: { rust: "Rust daemon", node: "Node daemon" },
   noCli: "No Claude Code, Codex, or Antigravity found",
-  unsupported: "Remote knowledge relay is not supported on this host (requires Linux x64 or arm64).",
+  unsupported: "Remote knowledge relay is not supported on this host (requires Linux or macOS on x64 or arm64).",
   found: (mcp, skills, instructions) => `Checked ${mcp} CLI ${mcp === 1 ? "config" : "configs"}, ${skills} ${skills === 1 ? "Skill" : "Skills"} and ${instructions} instruction ${instructions === 1 ? "file" : "files"}.`,
   next: "Next: review changes",
 
@@ -508,7 +510,7 @@ export function RemoteProvisionModal({ client, language, host, hosts, onSnapshot
                   onToggle={(checked) => toggle("relay", checked)}
                   badge={<StatusBadge tone={plan.sharingEnabled && plan.relayState === "disabled" ? "info" : (RELAY_TONE[plan.relayState] ?? "off")}>{plan.sharingEnabled && plan.relayState === "disabled" ? t.relayOn : remoteSharingCopy[language].relayState[plan.relayState] ?? plan.relayState}</StatusBadge>}
                   note={plan.duplicateTargetHostName ? { tone: "warn", text: t.relayDuplicate(plan.duplicateTargetHostName) }
-                    : relay === "blocked" ? { tone: "off", text: readable(plan.probe?.unsupportedReason, language) ?? t.unsupported }
+                    : relay === "blocked" ? { tone: "off", text: remoteUnsupportedReason(plan.probe, language) ?? t.unsupported }
                     : plan.relayState === "upgrade_required" ? { tone: "warn", text: t.relayUpgrade }
                     : undefined}
                 >
@@ -719,12 +721,12 @@ function Precheck({ plan, t, language }: { plan: RemoteProvisionPlan; t: WizardC
       <p className="agent-access-settings__wizard-lead">{t.readOnly}</p>
       <dl className="agent-access-settings__facts">
         <div><dt>{t.factHost}</dt><dd>{plan.hostName} <code title={plan.targetKey}>{formatTargetKey(plan.targetKey)}</code></dd></div>
-        {probe ? <div><dt>{t.factOs}</dt><dd><code>{[probe.os, probe.arch].filter(Boolean).join(" / ") || "Linux"}</code></dd></div> : null}
+        {probe ? <div><dt>{t.factOs}</dt><dd><code>{remotePlatform(probe)}</code></dd></div> : null}
         {probe?.daemonEngine ? <div><dt>{t.factEngine}</dt><dd>{t.engine[probe.daemonEngine] ?? probe.daemonEngine}</dd></div> : null}
         {probe ? <div><dt>{t.factClis}</dt><dd>{clis.length ? clis.join(language === "en" ? ", " : "、") : t.noCli}</dd></div> : null}
         <div><dt>{t.factRelay}</dt><dd><StatusBadge tone={relayTone}>{relayLabel}</StatusBadge></dd></div>
       </dl>
-      {unsupported ? <p className="agent-access-settings__row-note" data-tone="warn">{readable(probe?.unsupportedReason, language) ?? t.unsupported}</p> : null}
+      {unsupported ? <p className="agent-access-settings__row-note" data-tone="warn">{remoteUnsupportedReason(probe, language) ?? t.unsupported}</p> : null}
       <p className="agent-access-settings__wizard-note">
         {t.found(plan.mcpTargets.length, plan.skills.filter((skill) => skill.remoteSupported).length, plan.instructions.length)}
       </p>

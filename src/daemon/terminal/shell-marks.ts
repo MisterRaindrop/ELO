@@ -8,7 +8,8 @@
 
 export type ShellMarkKind = 'A' | 'C' | 'D'
 
-const MARK = /\x1b\]133;([ACD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/gu
+const MARK_OR_RESET = /\x1b\]133;([ACD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)|\x1bc/gu
+const UNFINISHED_MARK = /\x1b\]133;[ACD](?:;[^\x07\x1b]*)?\x1b?$/u
 const INTRODUCER = '\x1b]133;'
 /** A mark is short; a longer unterminated tail is not one. */
 const MAX_TAIL = 128
@@ -30,7 +31,15 @@ export class ShellMarks {
     const input = this.tail + data
     const found: ShellMarkKind[] = []
     let end = 0
-    for (const match of input.matchAll(MARK)) {
+    for (const match of input.matchAll(MARK_OR_RESET)) {
+      end = match.index + match[0].length
+      if (!match[1]) {
+        // RIS invalidates earlier prompts, including one in this same output chunk.
+        this.last = null
+        this.lastPromptAtMs = 0
+        this.lastPromptSeq = 0
+        continue
+      }
       const kind = match[1] as ShellMarkKind
       found.push(kind)
       this.last = kind
@@ -38,15 +47,12 @@ export class ShellMarks {
         this.lastPromptAtMs = nowMs
         this.lastPromptSeq = activitySeq
       }
-      end = (match.index ?? 0) + match[0].length
     }
-    // Keep an unfinished mark at the end for the next chunk.
-    const escape = input.lastIndexOf('\x1b')
-    const rest = escape >= end ? input.slice(escape) : ''
-    this.tail =
-      rest.length > 0 && rest.length <= MAX_TAIL && !/[\x07]|\x1b\\/u.test(rest) && (INTRODUCER.startsWith(rest) || rest.startsWith(INTRODUCER))
-        ? rest
-        : ''
+    // An ESC at the end can be the first half of ST. Retain the OSC up to and including it.
+    const tail = input.slice(Math.max(end, input.length - MAX_TAIL))
+    const escape = tail.lastIndexOf('\x1b')
+    const rest = escape >= 0 ? tail.slice(escape) : ''
+    this.tail = UNFINISHED_MARK.exec(tail)?.[0] ?? (INTRODUCER.startsWith(rest) ? rest : '')
     return found
   }
 }

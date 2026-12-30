@@ -24,6 +24,7 @@ export interface UplinkBoundTarget {
 export type UplinkServicePersistence =
   | "systemd-linger"
   | "systemd-no-linger"
+  | "launchd"
   | "ephemeral-nohup"
   | "unknown";
 

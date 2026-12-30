@@ -62,7 +62,7 @@ const bindingSchema: z.ZodType<StoredHostBinding> = z.object({
     daemonSocketForward: z.boolean(),
     previewForward: z.boolean(),
     autopilotReverseForward: z.boolean(),
-    persistence: z.enum(["systemd-linger", "systemd-no-linger", "ephemeral-nohup", "unknown"]),
+    persistence: z.enum(["systemd-linger", "systemd-no-linger", "launchd", "ephemeral-nohup", "unknown"]),
     warnings: z.array(z.string()),
   }).optional(),
 });

@@ -43,6 +43,18 @@ pub enum ServiceAction {
 
 #[derive(Debug, Args)]
 pub struct InstallOptions {
+    /// Serve only the private uplink socket, without the HTTP gateway.
+    #[arg(long, value_name = "PATH")]
+    uplink_uds: Option<PathBuf>,
+    /// Workspace root for uplink files and Git. Repeat for additional roots.
+    #[arg(long = "root", value_name = "PATH", requires = "uplink_uds")]
+    roots: Vec<PathBuf>,
+    /// Node identity from the uplink host registration.
+    #[arg(long, value_name = "ID", requires = "uplink_uds")]
+    host_id: Option<String>,
+    /// Advertise a persistent host (defaults to true in UDS mode).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", requires = "uplink_uds")]
+    always_on: Option<bool>,
     #[arg(long, default_value_t = 7420)]
     port: u16,
     #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
@@ -110,7 +122,14 @@ pub(crate) fn parse(tokens: &[String], mut json: bool) -> Result<args::Invocatio
 pub(crate) fn value_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--port" | "--bind" | "--memory-max" | "--static-dir" | "--profile-dir"
+        "--port"
+            | "--bind"
+            | "--memory-max"
+            | "--static-dir"
+            | "--profile-dir"
+            | "--uplink-uds"
+            | "--root"
+            | "--host-id"
     )
 }
 
@@ -254,6 +273,15 @@ impl Manager {
 
 trait ServiceIo {
     fn exists(&self, path: &Path) -> bool;
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+    fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        path.symlink_metadata()
+    }
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     fn mkdir(&self, path: &Path) -> io::Result<()>;
@@ -332,6 +360,12 @@ struct UserService<'a, T> {
     domain: String,
 }
 
+fn running(details: &str) -> bool {
+    details
+        .lines()
+        .any(|line| matches!(line.trim(), "ActiveState=active" | "state = running"))
+}
+
 impl<T: ServiceIo> UserService<'_, T> {
     fn target(&self) -> String {
         format!("{}/{LABEL}", self.domain)
@@ -372,11 +406,15 @@ impl<T: ServiceIo> UserService<'_, T> {
     fn load(&self, update: bool) -> Result<(), String> {
         match self.manager {
             Manager::Launchd => {
-                checked(
-                    self.io,
-                    "launchctl",
-                    &["bootstrap", &self.domain, path_text(self.path)?],
-                )?;
+                let args = ["bootstrap", &self.domain, path_text(self.path)?];
+                if let Err(error) = checked(self.io, "launchctl", &args) {
+                    if self.status()?.0 {
+                        return Err(error);
+                    }
+                    self.io.wait(Duration::from_millis(200));
+                    checked(self.io, "launchctl", &args)?;
+                }
+                self.verify_launchd_start()?;
             }
             Manager::Systemd => {
                 checked(self.io, "systemctl", &["--user", "daemon-reload"])?;
@@ -389,10 +427,42 @@ impl<T: ServiceIo> UserService<'_, T> {
         Ok(())
     }
 
+    fn verify_launchd_start(&self) -> Result<(), String> {
+        // A job may briefly report running before exec or socket binding fails.
+        for _ in 0..10 {
+            let (loaded, details) = self.status()?;
+            if !loaded {
+                break;
+            }
+            self.io.wait(Duration::from_millis(100));
+            if running(&details) {
+                let (loaded, details) = self.status()?;
+                if loaded && running(&details) {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        Err(format!(
+            "launchd agent {LABEL} did not stay running after bootstrap"
+        ))
+    }
+
     fn unload(&self) -> Result<(), String> {
         match self.manager {
             Manager::Launchd => {
-                checked(self.io, "launchctl", &["bootout", &self.target()])?;
+                if let Err(error) = checked(self.io, "launchctl", &["bootout", &self.target()]) {
+                    return if self.status()?.0 { Err(error) } else { Ok(()) };
+                }
+                for attempt in 0..=50 {
+                    if !self.status()?.0 {
+                        return Ok(());
+                    }
+                    if attempt < 50 {
+                        self.io.wait(Duration::from_millis(100));
+                    }
+                }
+                return Err(format!("launchd agent {LABEL} did not unload in time"));
             }
             Manager::Systemd => {
                 checked(self.io, "systemctl", &["--user", "disable", "--now", UNIT])?;
@@ -400,6 +470,56 @@ impl<T: ServiceIo> UserService<'_, T> {
         }
         Ok(())
     }
+
+    fn unload_failed_launchd_job(&self) -> Result<(), String> {
+        if matches!(self.manager, Manager::Launchd) && self.status()?.0 {
+            self.unload()?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_uplink_socket(io: &impl ServiceIo, socket: &Path, dry_run: bool) -> Result<(), String> {
+    if socket.file_name().is_none() || socket.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("Invalid --uplink-uds socket path".into());
+    }
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(socket)
+        .map_err(|error| format!("Invalid --uplink-uds socket path: {error}"))?;
+    if dry_run {
+        return Ok(());
+    }
+    let parent = socket
+        .parent()
+        .ok_or("Missing --uplink-uds parent directory")?;
+    let meta = match io.symlink_metadata(parent) {
+        Ok(meta) => meta,
+        // elo-core creates a missing parent with private permissions.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Inspect --uplink-uds parent {}: {error}",
+                parent.display()
+            ));
+        }
+    };
+    if !meta.is_dir() {
+        return Err(format!(
+            "--uplink-uds parent must be a real directory: {}",
+            parent.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "--uplink-uds needs a private directory (0700): {}",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn manage(
@@ -426,28 +546,57 @@ fn manage(
     let installed = io.exists(&path);
     match action {
         ServiceAction::Install(options) => {
-            let profile = options
-                .profile_dir
-                .as_ref()
-                .map(|dir| fs_support::resolve(context.cwd, dir))
-                .unwrap_or_else(|| manager.profile(&home, context));
-            let logs = profile.join("logs");
-            let mut args = vec![
-                path_text(&binary)?.to_owned(),
-                "serve".into(),
-                "--profile-dir".into(),
-                path_text(&profile)?.to_owned(),
-                "--bind".into(),
-                options.bind.to_string(),
-                "--port".into(),
-                options.port.to_string(),
-            ];
-            if let Some(dir) = options.static_dir {
+            let mut args = vec![path_text(&binary)?.to_owned(), "serve".into()];
+            let profile = if let Some(socket) = options.uplink_uds {
+                let socket = fs_support::resolve(context.cwd, &socket);
+                validate_uplink_socket(io, &socket, options.dry_run)?;
+                args.extend(["--uplink-uds".into(), path_text(&socket)?.to_owned()]);
+                for root in options.roots {
+                    let root = fs_support::resolve(context.cwd, &root);
+                    if !options.dry_run && !io.is_dir(&root) {
+                        return Err(format!(
+                            "--root must be an existing directory: {}",
+                            root.display()
+                        ));
+                    }
+                    args.extend(["--root".into(), path_text(&root)?.to_owned()]);
+                }
+                if let Some(id) = options.host_id {
+                    if id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    {
+                        return Err("Invalid --host-id: expected 1 to 128 ASCII letters, digits, '_' or '-'".into());
+                    }
+                    args.extend(["--host-id".into(), id]);
+                }
+                if let Some(always_on) = options.always_on {
+                    args.extend(["--always-on".into(), always_on.to_string()]);
+                }
+                manager.profile(&home, context)
+            } else {
+                let profile = options
+                    .profile_dir
+                    .as_ref()
+                    .map(|dir| fs_support::resolve(context.cwd, dir))
+                    .unwrap_or_else(|| manager.profile(&home, context));
                 args.extend([
-                    "--static-dir".to_owned(),
-                    path_text(&fs_support::resolve(context.cwd, &dir))?.to_owned(),
+                    "--profile-dir".into(),
+                    path_text(&profile)?.to_owned(),
+                    "--bind".into(),
+                    options.bind.to_string(),
+                    "--port".into(),
+                    options.port.to_string(),
                 ]);
-            }
+                if let Some(dir) = options.static_dir {
+                    let dir = fs_support::resolve(context.cwd, &dir);
+                    args.extend(["--static-dir".into(), path_text(&dir)?.to_owned()]);
+                }
+                profile
+            };
+            let logs = profile.join("logs");
             let memory = options
                 .memory_max
                 .as_deref()
@@ -493,9 +642,13 @@ fn manage(
                 service.load(installed)
             };
             if let Err(error) = update() {
+                // KeepAlive may retain a failed job. Restore the file even if
+                // cleanup fails, but never bootstrap over a still-loaded label.
+                let cleanup = service.unload_failed_launchd_job();
                 let recovery = if let Some(previous) = previous {
                     io.write(&path, &previous)
                         .map_err(|error| error.to_string())
+                        .and(cleanup)
                         .and_then(|()| {
                             if was_loaded || matches!(manager, Manager::Systemd) {
                                 service.load(installed)
@@ -509,9 +662,10 @@ fn manage(
                     }
                     io.remove(&path)
                         .map_err(|error| error.to_string())
+                        .and(cleanup)
                         .and_then(|()| reload_after_removal(io, manager))
                 } else {
-                    Ok(())
+                    cleanup
                 };
                 return Err(match recovery {
                     Ok(()) => error,
@@ -535,9 +689,7 @@ fn manage(
         }
         ServiceAction::Status => {
             let (loaded, details) = service.status()?;
-            let running = details
-                .lines()
-                .any(|line| matches!(line.trim(), "ActiveState=active" | "state = running"));
+            let running = running(&details);
             let hint = linger_hint(io, manager);
             let result = json!({"installed": installed, "loaded": loaded, "running": running,
                 "path": path, "details": details, "hint": hint});
@@ -622,7 +774,20 @@ fn xml(value: &str) -> Result<String, String> {
 
 fn launch_agent(args: &[String], logs: &Path) -> Result<String, String> {
     let mut plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{LABEL}</string>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ProgramArguments</key>\n  <array>\n"
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+"#
     );
     for arg in args {
         writeln!(plist, "    <string>{}</string>", xml(arg)?).unwrap();
@@ -684,6 +849,8 @@ mod tests {
         assert!(plist.contains("<string>/Applications/ELO &amp; Tools/elo-core</string>"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        assert!(plist.contains("<key>EnvironmentVariables</key>"));
+        assert!(plist.contains("<key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"));
         assert!(plist.contains("/Users/test/Logs &lt;ELO&gt;/elo-serve.stdout.log"));
         assert!(plist.contains("/Users/test/Logs &lt;ELO&gt;/elo-serve.stderr.log"));
         assert!(launch_agent(&["bad\narg".into()], Path::new("/logs")).is_err());
@@ -762,8 +929,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn dry_run_has_no_side_effects_and_reads_the_environment_limit() {
+    fn dry_run(manager: Manager, options: &[&str]) -> serde_json::Value {
         let io = NoWrites;
         struct NoWrites;
         impl ServiceIo for NoWrites {
@@ -796,23 +962,33 @@ mod tests {
             env: &env,
             skill_path: None,
         };
+        let tokens = ["serve", "service", "install", "--dry-run", "--json"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let invocation = args::parse(&tokens).unwrap();
+        let args::Command::Serve(ServeCommand::Service(action)) = invocation.command else {
+            panic!("{invocation:?}");
+        };
         let output = manage(
             &io,
-            Manager::Systemd,
+            manager,
             "/bin/elo-core".into(),
             &context,
-            ServiceAction::Install(InstallOptions {
-                port: 7420,
-                bind: Ipv4Addr::LOCALHOST.into(),
-                memory_max: None,
-                static_dir: Some("dist".into()),
-                profile_dir: None,
-                dry_run: true,
-            }),
-            true,
+            action,
+            invocation.json,
         )
         .unwrap();
         let output: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(output["result"]["dryRun"], true);
+        output
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_has_no_side_effects_and_reads_the_environment_limit() {
+        let output = dry_run(Manager::Systemd, &["--static-dir", "dist"]);
         assert_eq!(
             output["result"]["path"],
             "/test/config/systemd/user/elo-serve.service"
@@ -821,5 +997,292 @@ mod tests {
         assert!(unit.contains("MemoryMax=512M"));
         assert!(unit.contains("\"--static-dir\" \"/test/dist\""));
         assert!(unit.contains("\"--profile-dir\" \"/test/home/.local/share/ELO\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dry_run_installs_only_uplink_arguments_on_launchd_and_systemd() {
+        let options = [
+            "--uplink-uds",
+            "run/./mobile.sock",
+            "--root",
+            "repos/a & b",
+            "--root",
+            "/other/repo",
+            "--host-id",
+            "host_42",
+            "--bind",
+            "::1",
+            "--port",
+            "8888",
+            "--profile-dir",
+            "unused",
+            "--static-dir",
+            "dist",
+            "--always-on",
+        ];
+        let output = dry_run(Manager::Launchd, &options);
+        let plist = output["result"]["unit"].as_str().unwrap();
+        let args = plist
+            .split_once("<array>")
+            .unwrap()
+            .1
+            .split_once("</array>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            args.lines()
+                .filter_map(|line| line
+                    .trim()
+                    .strip_prefix("<string>")?
+                    .strip_suffix("</string>"))
+                .collect::<Vec<_>>(),
+            [
+                "/bin/elo-core",
+                "serve",
+                "--uplink-uds",
+                "/test/run/mobile.sock",
+                "--root",
+                "/test/repos/a &amp; b",
+                "--root",
+                "/other/repo",
+                "--host-id",
+                "host_42",
+                "--always-on",
+                "true"
+            ]
+        );
+        let mut options = options.to_vec();
+        options.push("false");
+        let output = dry_run(Manager::Systemd, &options);
+        let unit = output["result"]["unit"].as_str().unwrap();
+        assert_eq!(
+            unit.lines()
+                .find(|line| line.starts_with("ExecStart="))
+                .unwrap(),
+            r#"ExecStart="/bin/elo-core" "serve" "--uplink-uds" "/test/run/mobile.sock" "--root" "/test/repos/a & b" "--root" "/other/repo" "--host-id" "host_42" "--always-on" "false""#
+        );
+        assert!(unit.contains("MemoryMax=512M"));
+        let minimal = dry_run(Manager::Systemd, &["--uplink-uds", "/run/mobile.sock"]);
+        assert!(minimal["result"]["unit"].as_str().unwrap().contains(
+            "ExecStart=\"/bin/elo-core\" \"serve\" \"--uplink-uds\" \"/run/mobile.sock\"\n"
+        ));
+    }
+
+    #[test]
+    fn uplink_service_options_require_the_socket() {
+        for flag in ["--root", "--host-id", "--always-on"] {
+            let error = ServiceArgs::try_parse_from(["elo serve service", "install", flag, "true"])
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+            assert!(error.to_string().contains("--uplink-uds"));
+        }
+    }
+
+    #[cfg(unix)]
+    mod launchd {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        type Step = (&'static str, i32, &'static str);
+        const RUNNING: Step = ("print", 0, "state = running");
+        const EXITED: Step = ("print", 0, "state = waiting\nlast exit code = 1");
+        const UNLOADED: Step = ("print", 113, "");
+        const BOOTOUT: Step = ("bootout", 0, "");
+        const BOOTSTRAP: Step = ("bootstrap", 0, "");
+        const FAILED: Step = ("bootstrap", 5, "");
+
+        #[derive(Default)]
+        struct Agent {
+            steps: RefCell<VecDeque<Step>>,
+            writes: RefCell<Vec<Vec<u8>>>,
+            waits: RefCell<Vec<Duration>>,
+        }
+
+        impl ServiceIo for Agent {
+            fn exists(&self, _: &Path) -> bool {
+                true
+            }
+            fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+                Ok(b"previous plist".to_vec())
+            }
+            fn write(&self, _: &Path, contents: &[u8]) -> io::Result<()> {
+                self.writes.borrow_mut().push(contents.to_vec());
+                Ok(())
+            }
+            fn mkdir(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn remove(&self, _: &Path) -> io::Result<()> {
+                panic!("unexpected removal of previous plist")
+            }
+            fn wait(&self, duration: Duration) {
+                self.waits.borrow_mut().push(duration);
+            }
+            fn command(&self, program: &str, args: &[&str]) -> io::Result<ProcessOutput> {
+                let (code, stdout) = if program == "id" {
+                    (0, "501")
+                } else {
+                    assert_eq!(program, "launchctl");
+                    let (command, code, stdout) = self
+                        .steps
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or_else(|| panic!("unexpected launchctl {args:?}"));
+                    assert_eq!(args[0], command);
+                    (code, stdout)
+                };
+                Ok(ProcessOutput {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        impl Agent {
+            fn install(&self, cwd: &Path, options: &[&str]) -> Result<Output, String> {
+                let env = crate::Environment::from_pairs([("HOME", "/test/home")]);
+                let context = Context {
+                    cwd,
+                    env: &env,
+                    skill_path: None,
+                };
+                let args = ServiceArgs::try_parse_from(
+                    ["elo serve service", "install"]
+                        .into_iter()
+                        .chain(options.iter().copied()),
+                )
+                .unwrap();
+                let result = manage(
+                    self,
+                    Manager::Launchd,
+                    "/bin/elo-core".into(),
+                    &context,
+                    args.action,
+                    false,
+                );
+                assert!(self.steps.borrow().is_empty(), "{:?}", self.steps.borrow());
+                result
+            }
+        }
+
+        #[test]
+        fn invalid_uplink_options_leave_the_loaded_agent_untouched() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path();
+            fs::write(cwd.join("file"), "keep").unwrap();
+            fs::create_dir(cwd.join("public")).unwrap();
+            fs::set_permissions(cwd.join("public"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::create_dir(cwd.join("private")).unwrap();
+            fs::set_permissions(cwd.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(cwd.join("private"), cwd.join("link")).unwrap();
+            let agent = Agent::default();
+            let reject = |options: &[&str], flag: &str| {
+                let error = agent
+                    .install(cwd, options)
+                    .expect_err("expected invalid options");
+                assert!(error.contains(flag), "{error}");
+                assert!(agent.writes.borrow().is_empty());
+            };
+            for socket in ["public/sock", "file/sock", "link/sock"] {
+                reject(&["--uplink-uds", socket], "--uplink-uds");
+            }
+            for dir in ["file", "missing"] {
+                reject(
+                    &["--uplink-uds", "private/sock", "--root", ".", "--root", dir],
+                    "--root",
+                );
+            }
+            for id in ["", "bad.id", "é", &"z".repeat(129)] {
+                reject(
+                    &["--uplink-uds", "new/sock", "--host-id", id, "--dry-run"],
+                    "--host-id",
+                );
+            }
+            for socket in ["run/so\0ck", &"x".repeat(100)] {
+                reject(&["--uplink-uds", socket, "--dry-run"], "--uplink-uds");
+            }
+            agent
+                .install(
+                    cwd,
+                    &[
+                        "--uplink-uds",
+                        "new/sock",
+                        "--host-id",
+                        &"a".repeat(128),
+                        "--dry-run",
+                    ],
+                )
+                .unwrap();
+        }
+
+        #[test]
+        fn install_waits_for_bootout_and_retries_only_an_unloaded_job() {
+            let agent = Agent::default();
+            agent.steps.borrow_mut().extend([
+                RUNNING,
+                BOOTOUT,
+                RUNNING,
+                UNLOADED,
+                FAILED,
+                UNLOADED,
+                BOOTSTRAP,
+                ("print", 0, "state = starting"),
+                RUNNING,
+                RUNNING,
+            ]);
+            let tmp = tempfile::tempdir().unwrap();
+            agent
+                .install(tmp.path(), &["--uplink-uds", "new/sock", "--root", "."])
+                .unwrap();
+            assert_eq!(agent.writes.borrow().len(), 1);
+            assert_eq!(
+                *agent.waits.borrow(),
+                [100, 200, 100, 100].map(Duration::from_millis)
+            );
+        }
+
+        #[test]
+        fn crashed_or_partially_loaded_agent_is_unloaded_before_rollback() {
+            for failure in [[BOOTSTRAP, RUNNING, EXITED].as_slice(), &[FAILED, EXITED]] {
+                let agent = Agent::default();
+                agent
+                    .steps
+                    .borrow_mut()
+                    .extend([RUNNING, BOOTOUT, UNLOADED]);
+                agent.steps.borrow_mut().extend(failure);
+                agent
+                    .steps
+                    .borrow_mut()
+                    .extend([EXITED, BOOTOUT, UNLOADED, BOOTSTRAP, RUNNING, RUNNING]);
+                let error = agent.install(Path::new("/test"), &[]).unwrap_err();
+                assert!(error.contains("bootstrap"), "{error}");
+                assert!(!error.contains("Could not restore"), "{error}");
+                let writes = agent.writes.borrow();
+                assert_eq!(writes.len(), 2);
+                assert!(writes[0].starts_with(b"<?xml"));
+                assert_eq!(writes[1], b"previous plist");
+            }
+        }
+
+        #[test]
+        fn bootout_timeout_does_not_replace_the_plist() {
+            let agent = Agent::default();
+            agent.steps.borrow_mut().extend([RUNNING, BOOTOUT]);
+            agent.steps.borrow_mut().extend([RUNNING; 51]);
+            let error = agent.install(Path::new("/test"), &[]).unwrap_err();
+            assert!(error.contains("did not unload in time"), "{error}");
+            assert!(agent.writes.borrow().is_empty());
+            assert_eq!(
+                agent.waits.borrow().iter().sum::<Duration>(),
+                Duration::from_secs(5)
+            );
+        }
     }
 }

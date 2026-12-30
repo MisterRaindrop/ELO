@@ -472,16 +472,30 @@ private struct SidebarDrawerPanel: View {
         } else {
             ForEach(projects.prefix(needsToggle && !showsAll ? 4 : projects.count)) { project in
                 let expanded = expandedProjectIDs.contains(project.id)
-                projectBranchRow(
-                    project, count: "\(project.worktrees.count) 个 Worktree",
-                    indentation: 24, expanded: expanded
-                ) {
-                    toggle(project.id, in: $expandedProjectIDs)
-                }
+                if project.isCloudProject {
+                    let sessions = topology.sessions(inProject: project)
+                    branchRow(project.name, icon: "cloud", count: "\(sessions.count) 会话",
+                              indentation: 24, expanded: expanded) {
+                        toggle(project.id, in: $expandedProjectIDs)
+                    }
+                    .accessibilityLabel("云端项目 \(project.name)，\(sessions.count) 会话")
+                    if expanded {
+                        ForEach(sessions) { item in
+                            sessionRow(item, topology: topology)
+                        }
+                    }
+                } else {
+                    projectBranchRow(
+                        project, count: "\(project.worktrees.count) 个 Worktree",
+                        indentation: 24, expanded: expanded
+                    ) {
+                        toggle(project.id, in: $expandedProjectIDs)
+                    }
 
-                if expanded {
-                    ForEach(project.worktrees) { worktree in
-                        worktreeNode(worktree, topology: topology)
+                    if expanded {
+                        ForEach(project.worktrees) { worktree in
+                            worktreeNode(worktree, topology: topology)
+                        }
                     }
                 }
             }
@@ -602,19 +616,24 @@ private struct SidebarDrawerPanel: View {
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
 
-                Text(item.session.name)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.session.displayTitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                    if let provider = item.session.cloudProvider {
+                        CloudSessionBadge(provider: provider)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(title)
                     .font(.caption2)
                     .foregroundStyle(tint)
                     .fixedSize()
             }
-            .frame(minHeight: 40)
-            .padding(.leading, 56)
+            .frame(minHeight: item.session.cloudProvider == nil ? 40 : 48)
+            .padding(.leading, item.session.cloudProvider == nil ? 56 : 40)
             .padding(.trailing, 5)
             .contentShape(Rectangle())
         }

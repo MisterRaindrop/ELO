@@ -188,6 +188,28 @@ describe("structured chats", () => {
     await chats.closeAll(50);
   });
 
+  it.each([{ provider: "codex" }, { provider: "agy" }, { provider: "unknown" }, null, false])(
+    "rejects cloud %j before creating a local chat or delivering a prompt",
+    async (cloud) => {
+      const { chats, store, connections, reads, starts, patches } = await service();
+      const agent = typeof cloud === "object" && cloud?.provider === "agy" ? "antigravity" : "codex";
+      await expect(chats.create({ hostId: "mac", agent, cloud, prompt: "remote work", deferDelivery: true }))
+        .rejects.toThrow("Phase 1 云端会话仅支持终端模式，不支持本地结构化聊天 / Cloud sessions run in terminal mode only and cannot start as local structured chat");
+      expect(await store.list()).toEqual([]);
+      expect(connections).toHaveLength(0);
+      expect(reads).toHaveLength(0);
+      expect(starts).toHaveLength(0);
+      expect(patches).toHaveLength(0);
+    },
+  );
+
+  it("keeps an explicitly undefined cloud field local", async () => {
+    const { chats, connections } = await service();
+    await chats.create({ hostId: "mac", agent: "codex", cloud: undefined, prompt: "local work" });
+    expect(connections[0].sent).toEqual([{ text: "local work", images: [] }]);
+    await chats.closeAll();
+  });
+
   it("tracks execution and permission pauses on the same user turn", async () => {
     let clock = Date.now();
     const { chats, connections, patches } = await service({ now: () => new Date(clock) });

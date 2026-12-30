@@ -5,6 +5,36 @@ import { CoreDatabase } from "../core/database";
 import { ExecutionStore } from "../executions/ExecutionStore";
 import { MoshiLookup } from "./MoshiLookup";
 
+it.each(["codex", "agy", "unknown"] as const)("skips local lookups for %s cloud sessions, including task overviews", async (provider) => {
+  const core = new CoreDatabase(":memory:");
+  try {
+    const host = { id: "mac", displayName: "Mac" } as HostRecord;
+    const session: SessionRecord = {
+      id: "s", hostId: host.id, provider: "moshi", remoteSessionId: "s", runtimeState: "idle",
+      agentType: provider === "agy" ? "antigravity" : "codex", cloud: { provider },
+    };
+    const capture = vi.fn(async () => "local screen");
+    const agentChat = vi.fn(async () => ({ available: false as const, reason: "local record" }));
+    const lookup = new MoshiLookup({
+      bots: new BotRepository(core), store: new ExecutionStore(core), capture, agentChat,
+      snapshot: () => ({
+        language: "en", stages: [],
+        hosts: [{ host, runtimeState: "online", sessions: [session] }],
+        tasks: [{ id: "t", title: "Task", sessionId: session.id, checklist: [], stage: "todo", priority: "low", createdAt: "", updatedAt: "" }],
+      }),
+    });
+    const reason = "Cloud sessions do not have local transcript files";
+    expect(lookup.listSessions()).toContain(reason);
+    await expect(lookup.readAgentChat({ sessionId: session.id, query: "abc", before: `1.${"a".repeat(64)}` })).resolves.toContain(reason);
+    await expect(lookup.readSession({ sessionId: session.id })).resolves.toContain(reason);
+    await expect(lookup.tasksOverview({ tasks: ["t"] })).resolves.toContain(reason);
+    expect(agentChat).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+  } finally {
+    core.close();
+  }
+});
+
 it("checks all supplied scope fields before reading messages or opening session data", async () => {
   const core = new CoreDatabase(":memory:");
   try {

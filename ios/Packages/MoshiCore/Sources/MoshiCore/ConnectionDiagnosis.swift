@@ -57,8 +57,8 @@ public struct ConnectionDiagnosis: Equatable, Sendable {
                 return .init(
                     cause: language.t("Host relay is online, but elo-core is not running", zh: "主机中继在线，但 elo-core 服务未运行"),
                     check: language.t(
-                        "Start elo-core serve --uplink-uds on this Linux host and retry.",
-                        zh: "请在远端 Linux 主机启动 elo-core serve --uplink-uds 后重试。"
+                        "Start elo-core serve --uplink-uds on the remote host and retry.",
+                        zh: "请在远端主机启动 elo-core serve --uplink-uds 后重试。"
                     )
                 )
             case .coreUnsupported:
