@@ -4,6 +4,7 @@ Browse the notes for each version or see the full [changelog](../../CHANGELOG.md
 
 | Version | Highlights |
 | --- | --- |
+| [v0.28.2](v0.28.2.md) | Automatic cold recovery for Antigravity CLI (`agy`) terminal sessions and unified file/folder attachments with a redesigned composer `+` menu |
 | [v0.28.1](v0.28.1.md) | Codex and Antigravity cloud projects, headless macOS hosts, smoother terminal switching, automatic worktree dependency sharing, simpler sidebar controls and clearer chat recovery details |
 | [v0.28.0](v0.28.0.md) | Unified model-family & thinking-effort architecture across CLI/ACP/Bot/iOS (Desktop v0.28.0 + iOS 0.11.0 build 27), Antigravity Desktop visual & motion parity, unified interaction docks, Workspace Board single-task cards, Winter Wonderland idle composer, instant terminal tab switching, worktree delete fixes, and relay failover hardening |
 | [v0.26.0](v0.26.0.md) | Full-stack performance & native iOS/macOS polish (Desktop v0.26.0 + iOS 0.9.0 build 25): sharded Rust daemon, 10x-1,352x backend/SQL/IPC/SSH optimizations, 95.7% smaller Settings chunk, outward-expanding right surface workbench, dual-world iOS 120Hz runtime, hold-to-talk voice, and 92 review-hardening fixes |
