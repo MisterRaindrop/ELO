@@ -51,6 +51,12 @@ describe("provider paths and manual login", () => {
     expect(providerAuthFileCandidates("opencode", env, "win32")).toEqual([
       String.raw`C:\Users\Me\.local\share\opencode\auth.json`, String.raw`D:\Local\opencode\auth.json`, String.raw`D:\Roaming\opencode\auth.json`,
     ]);
+    expect(providerAuthFileCandidates("antigravity", { HOME: "/Users/me" }, "darwin")).toEqual([
+      "/Users/me/.gemini/antigravity-cli/antigravity-oauth-token",
+    ]);
+    expect(providerAuthFileCandidates("antigravity", env, "win32")).toEqual([
+      String.raw`C:\Users\Me\.gemini\antigravity-cli\antigravity-oauth-token`,
+    ]);
   });
 
   it("builds a Windows login command scoped to a child process and keeps a literal profile path", async () => {
@@ -482,7 +488,8 @@ describe("ProviderAccountService", () => {
     expect(await service.resolveEnvironment("gemini")).toBeUndefined();
     expect(await service.isClaudeUsagePollingEnabled()).toBe(false);
 
-    // Rejects adding managed account for Devin (supportsManagedProfiles: false)
+    // Rejects adding managed account for Antigravity and Devin (supportsManagedProfiles: false)
+    await expect(service.addAccount("antigravity", "AGY Team")).rejects.toThrow("不支持托管配置目录");
     await expect(service.addAccount("devin", "Devin Team")).rejects.toThrow("不支持托管配置目录");
 
     // Add managed Claude account
@@ -951,5 +958,53 @@ describe("ProviderAccountService", () => {
     expect(snapAccounts.providers.gemini.accounts[0]?.authenticated).toBe(true);
     expect(JSON.stringify(snapAccounts)).not.toContain("system-user@example.com");
     expect(JSON.stringify(snapAccounts)).not.toContain("work-user@example.com");
+  });
+
+  it("probes Antigravity system OAuth token strictly without leaking credentials or false positives", async () => {
+    const dir = await makeTempDir("moshi-pa-agy-");
+    const fakeHome = await makeTempDir("moshi-pa-agy-home-");
+    const store = new ProviderAccountStore({ dataDirectory: dir });
+    const service = new ProviderAccountService({
+      store,
+      dataDirectory: dir,
+      env: () => ({ HOME: fakeHome }),
+    });
+
+    const agyDir = path.join(fakeHome, ".gemini", "antigravity-cli");
+    const tokenPath = path.join(agyDir, "antigravity-oauth-token");
+    await fs.mkdir(agyDir, { recursive: true });
+    // Config-only files must NOT authenticate Antigravity
+    await fs.writeFile(path.join(agyDir, "settings.json"), '{"theme":"dark"}', "utf8");
+    await fs.writeFile(path.join(agyDir, "installation_id"), "install-123", "utf8");
+    expect((await service.getSnapshot({ refresh: true, provider: "antigravity", probeSystemCredentials: true })).providers.antigravity.systemAuthenticated).toBe(false);
+
+    // Empty, whitespace, malformed JSON, and blank-value JSON token files must NOT authenticate
+    for (const invalidContent of ["", "   \n", "{broken", "{}", '{"access_token":"   "}']) {
+      await fs.writeFile(tokenPath, invalidContent, "utf8");
+      const snap = await service.getSnapshot({ refresh: true, provider: "antigravity", probeSystemCredentials: true });
+      expect(snap.providers.antigravity.systemAuthenticated).toBe(false);
+    }
+
+    // Valid JSON OAuth token authenticates without leaking secrets
+    await fs.writeFile(
+      tokenPath,
+      JSON.stringify({ access_token: "test-oauth-agy-secret-token", refresh_token: "test-oauth-agy-refresh" }),
+      "utf8",
+    );
+    const snapJson = await service.getSnapshot({ refresh: true, provider: "antigravity", probeSystemCredentials: true });
+    expect(snapJson.providers.antigravity).toMatchObject({
+      provider: "antigravity",
+      activeAccountId: SYSTEM_ACCOUNT_ID,
+      systemAuthenticated: true,
+      accounts: [],
+    });
+    expect(JSON.stringify(snapJson)).not.toContain("test-oauth-agy-secret-token");
+    expect(JSON.stringify(snapJson)).not.toContain("test-oauth-agy-refresh");
+
+    // Non-JSON opaque token string also authenticates without leaking token text
+    await fs.writeFile(tokenPath, "opaque-agy-token-value", "utf8");
+    const snapOpaque = await service.getSnapshot({ refresh: true, provider: "antigravity", probeSystemCredentials: true });
+    expect(snapOpaque.providers.antigravity.systemAuthenticated).toBe(true);
+    expect(JSON.stringify(snapOpaque)).not.toContain("opaque-agy-token-value");
   });
 });

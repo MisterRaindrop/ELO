@@ -79,8 +79,8 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
   },
   providerAccounts: {
     id: "providerAccounts", icon: "accounts", badge: { "zh-CN": "可选", en: "Optional" },
-    "zh-CN": { label: "AI 提供商账户", hint: "ELO 可直接使用你现有的提供商登录，需要在账户间切换或配置直连模型 API 时再添加。", terms: ["Claude", "Codex", "OpenCode", "Devin", "用量轮询", "切换账户", "系统默认", "添加账户", "插件用的模型", "DeepSeek", "OpenAI", "其他（OpenAI 兼容）", "基础地址", "API 密钥", "Ollama", "模型列表", "刷新模型", "自定义模型"] },
-    en: { label: "AI provider accounts", hint: "ELO uses your existing provider logins automatically. Add accounts to switch between them, or configure direct model APIs.", terms: ["Claude", "Codex", "OpenCode", "Devin", "Usage polling", "Switch account", "System default", "Add account", "Plugin model", "DeepSeek", "OpenAI", "OpenAI-compatible", "Base URL", "API key", "Ollama", "Model catalog", "Refresh models", "Custom model"] },
+    "zh-CN": { label: "AI 提供商账户", hint: "ELO 可直接使用你现有的提供商登录，需要在账户间切换或配置直连模型 API 时再添加。", terms: ["Claude", "Codex", "Antigravity", "反重力", "OpenCode", "Devin", "用量轮询", "切换账户", "系统默认", "添加账户", "插件用的模型", "DeepSeek", "OpenAI", "其他（OpenAI 兼容）", "基础地址", "API 密钥", "Ollama", "模型列表", "刷新模型", "自定义模型"] },
+    en: { label: "AI provider accounts", hint: "ELO uses your existing provider logins automatically. Add accounts to switch between them, or configure direct model APIs.", terms: ["Claude", "Codex", "Antigravity", "OpenCode", "Devin", "Usage polling", "Switch account", "System default", "Add account", "Plugin model", "DeepSeek", "OpenAI", "OpenAI-compatible", "Base URL", "API key", "Ollama", "Model catalog", "Refresh models", "Custom model"] },
   },
   voice: {
     id: "voice", icon: "mic",

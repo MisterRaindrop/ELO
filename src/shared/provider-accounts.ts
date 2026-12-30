@@ -25,7 +25,7 @@ export const providerAccountChannels = {
 
 export const providerAccountInvokeChannels: readonly string[] = Object.values(providerAccountChannels);
 
-export const accountProviderIds = ["claude", "codex", "gemini", "opencode", "devin"] as const;
+export const accountProviderIds = ["claude", "codex", "antigravity", "gemini", "opencode", "devin"] as const;
 export type AccountProviderId = (typeof accountProviderIds)[number];
 
 /** What Moshi does when switching Claude's active account while local terminals are running. */
@@ -68,6 +68,12 @@ const PROVIDER_SPECS: Record<AccountProviderId, Omit<ProviderAccountSpec, "id">>
     profileEnvVar: "CODEX_HOME",
     loginCli: "codex login",
     setupCommandHint: "codex login",
+  },
+  antigravity: {
+    label: "Antigravity",
+    supportsManagedProfiles: false,
+    loginCli: "agy login",
+    setupCommandHint: "agy login",
   },
   gemini: {
     label: "Gemini",

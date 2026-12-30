@@ -41,10 +41,16 @@ function makeSnapshot(overrides?: Partial<ProviderAccountsSnapshot>): ProviderAc
         systemPlan: "Plus",
         accounts: [],
       },
+      antigravity: {
+        provider: "antigravity",
+        activeAccountId: SYSTEM_ACCOUNT_ID,
+        systemAuthenticated: true,
+        accounts: [],
+      },
       gemini: {
         provider: "gemini",
         activeAccountId: SYSTEM_ACCOUNT_ID,
-        systemAuthenticated: true,
+        systemAuthenticated: false,
         accounts: [],
       },
       opencode: {
@@ -167,7 +173,7 @@ function setup({
 }
 
 describe("设置 › AI 提供商账户", () => {
-  it("renders all provider sections in strict vertical priority order: Claude → Codex → Gemini → OpenCode → Devin → 第三方用量轮询 → 模型 API 提供商", async () => {
+  it("renders all provider sections in strict vertical priority order: Claude → Codex → Antigravity → OpenCode → Devin → 第三方用量轮询 → 模型 API 提供商", async () => {
     const { view } = setup({
       modelSection: <div data-testid="embedded-models">DeepSeek / OpenAI config</div>,
     });
@@ -177,7 +183,7 @@ describe("设置 › AI 提供商账户", () => {
     expect(topLevelGroups.map((el) => el.getAttribute("aria-label"))).toEqual([
       "Claude",
       "Codex",
-      "Gemini",
+      "Antigravity",
       "OpenCode",
       "Devin",
       "第三方用量轮询",
@@ -195,10 +201,14 @@ describe("设置 › AI 提供商账户", () => {
     expect(within(codex).getByText(/CODEX_HOME/u)).toBeInTheDocument();
     expect(within(codex).getByText("Plus")).toBeInTheDocument();
 
-    const gemini = screen.getByRole("region", { name: "Gemini" });
-    expect(within(gemini).getByText(/ELO 可使用系统默认 Gemini CLI 登录/u)).toBeInTheDocument();
-    expect(within(gemini).getByText(/当前设备没有受管理的 Gemini 账户/u)).toBeInTheDocument();
-    expect(within(gemini).getByRole("button", { name: "+ 添加账户" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Gemini" })).not.toBeInTheDocument();
+    const antigravity = screen.getByRole("region", { name: "Antigravity" });
+    expect(within(antigravity).getByText(/ELO 默认使用本机系统 Antigravity CLI（agy）登录/u)).toBeInTheDocument();
+    expect(within(antigravity).getByText("agy login")).toBeInTheDocument();
+    expect(within(antigravity).getByText("当前使用")).toBeInTheDocument();
+    expect(within(antigravity).getByText("已登录")).toBeInTheDocument();
+    expect(within(antigravity).queryByRole("button", { name: "+ 添加账户" })).not.toBeInTheDocument();
+    expect(within(antigravity).getByRole("switch", { name: "Antigravity 用量轮询" })).not.toBeChecked();
 
     const opencode = screen.getByRole("region", { name: "OpenCode" });
     expect(within(opencode).getByText("opencode auth login")).toBeInTheDocument();
@@ -221,48 +231,17 @@ describe("设置 › AI 提供商账户", () => {
     expect(screen.queryByRole("region", { name: "模型 API 提供商" })).not.toBeInTheDocument();
   });
 
-  it("adds, copies GEMINI_CLI_HOME login command, activates, and removes a managed Gemini account", async () => {
+  it("refreshes Antigravity account status and supports copying agy login setup command", async () => {
     const { invoke, clipboard } = setup();
-    const gemini = await screen.findByRole("region", { name: "Gemini" });
+    const antigravity = await screen.findByRole("region", { name: "Antigravity" });
 
-    // Add managed Gemini account
-    fireEvent.click(within(gemini).getByRole("button", { name: "+ 添加账户" }));
-    fireEvent.change(within(gemini).getByRole("textbox", { name: "账户名称" }), { target: { value: "Google 工作" } });
-    fireEvent.click(within(gemini).getByRole("button", { name: "创建账户" }));
+    fireEvent.click(within(antigravity).getByRole("button", { name: "复制设置命令" }));
+    await waitFor(() => expect(clipboard).toHaveBeenCalledWith("agy login"));
 
+    fireEvent.click(within(antigravity).getByRole("button", { name: "刷新账户" }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(providerAccountChannels.add, { provider: "gemini", label: "Google 工作" }),
+      expect(invoke).toHaveBeenCalledWith(providerAccountChannels.refresh, { provider: "antigravity" }),
     );
-    expect(within(gemini).getByText("GEMINI_CLI_HOME=/tmp/moshi/gemini-1 gemini")).toBeInTheDocument();
-    expect(within(gemini).getByText("Google 工作")).toBeInTheDocument();
-    expect(within(gemini).queryByText(/当前设备没有受管理的 Gemini 账户/u)).not.toBeInTheDocument();
-
-    // Copy login command
-    fireEvent.click(within(gemini).getByRole("button", { name: "复制登录命令" }));
-    await waitFor(() => expect(clipboard).toHaveBeenCalledWith("GEMINI_CLI_HOME=/tmp/moshi/gemini-1 gemini"));
-
-    // Activate managed Gemini account directly (no Claude switch confirmation bar)
-    const workRow = within(gemini).getByText("Google 工作").closest("li")!;
-    fireEvent.click(within(workRow).getByRole("button", { name: "切换" }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(providerAccountChannels.activate, {
-        provider: "gemini",
-        accountId: "gemini-1",
-      }),
-    );
-    await waitFor(() => expect(within(workRow).getByText("当前")).toBeInTheDocument());
-
-    // Delete with inline confirmation
-    fireEvent.click(within(workRow).getByRole("button", { name: "删除" }));
-    expect(invoke).not.toHaveBeenCalledWith(providerAccountChannels.remove, expect.anything());
-    fireEvent.click(within(workRow).getByRole("button", { name: "确认删除" }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(providerAccountChannels.remove, {
-        provider: "gemini",
-        accountId: "gemini-1",
-      }),
-    );
-    await waitFor(() => expect(within(gemini).queryByText("Google 工作")).not.toBeInTheDocument());
   });
 
   it("adds a managed Claude account, displays copyable login command, confirms switch when policy is ask, and deletes with confirmation", async () => {
@@ -342,6 +321,7 @@ describe("设置 › AI 提供商账户", () => {
     ];
     const { invoke } = setup({ initial });
     const claude = await screen.findByRole("region", { name: "Claude" });
+    const antigravity = screen.getByRole("region", { name: "Antigravity" });
     const opencode = screen.getByRole("region", { name: "OpenCode" });
     const quotaPolling = screen.getByRole("region", { name: "第三方用量轮询" });
 
@@ -369,7 +349,8 @@ describe("设置 › AI 提供商账户", () => {
     );
     await waitFor(() => expect(cursorPollingSwitch).toBeChecked());
 
-    const agyPollingSwitch = within(quotaPolling).getByRole("switch", { name: "Antigravity 用量轮询" });
+    const agyPollingSwitch = within(antigravity).getByRole("switch", { name: "Antigravity 用量轮询" });
+    expect(within(quotaPolling).queryByRole("switch", { name: "Antigravity 用量轮询" })).toBeNull();
     expect(agyPollingSwitch).not.toBeChecked();
     fireEvent.click(agyPollingSwitch);
     await waitFor(() =>
@@ -484,12 +465,14 @@ describe("设置 › AI 提供商账户", () => {
     expect(
       within(claude).getByRole("combobox", { name: "When switching Claude accounts while terminals are running" }),
     ).toHaveValue("ask");
-    expect(screen.getByRole("region", { name: "Gemini" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Gemini" })).not.toBeInTheDocument();
+    const antigravity = screen.getByRole("region", { name: "Antigravity" });
+    expect(within(antigravity).getByRole("switch", { name: "Antigravity usage polling" })).not.toBeChecked();
     const opencode = screen.getByRole("region", { name: "OpenCode" });
     expect(within(opencode).getByRole("switch", { name: "OpenCode Go usage polling" })).not.toBeChecked();
     const quotaPolling = screen.getByRole("region", { name: "External quota polling" });
     expect(within(quotaPolling).getByRole("switch", { name: "Cursor usage polling" })).not.toBeChecked();
-    expect(within(quotaPolling).getByRole("switch", { name: "Antigravity usage polling" })).not.toBeChecked();
+    expect(within(quotaPolling).queryByRole("switch", { name: "Antigravity usage polling" })).toBeNull();
     expect(screen.getByRole("region", { name: "Model API providers" })).toBeInTheDocument();
     expect(productText(view.container)).not.toMatch(CJK);
   });

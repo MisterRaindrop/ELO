@@ -92,6 +92,13 @@ describe("provider-accounts shared contracts", () => {
     });
     expect(providerAccountSpec("devin").supportsManagedProfiles).toBe(false);
     expect(providerAccountSpec("devin").profileEnvVar).toBeUndefined();
+    expect(providerAccountSpec("antigravity")).toMatchObject({
+      label: "Antigravity",
+      supportsManagedProfiles: false,
+      loginCli: "agy login",
+      setupCommandHint: "agy login",
+    });
+    expect(providerAccountSpec("antigravity").profileEnvVar).toBeUndefined();
   });
 
   it("builds safely shell-quoted login commands for managed profiles", () => {
@@ -99,6 +106,8 @@ describe("provider-accounts shared contracts", () => {
       .toBe("CLAUDE_CONFIG_DIR='/Users/alice/Application Support/moshi/provider-accounts/claude/work-1' claude");
     expect(buildManagedLoginCommand("codex", "/tmp/codex-work"))
       .toBe("CODEX_HOME=/tmp/codex-work codex login");
+    expect(buildManagedLoginCommand("antigravity", "/tmp/agy"))
+      .toBe("agy login");
     expect(buildManagedLoginCommand("gemini", "/tmp/gemini-work"))
       .toBe("GEMINI_CLI_HOME=/tmp/gemini-work gemini");
     expect(buildManagedLoginCommand("opencode", "/tmp/oc'work"))

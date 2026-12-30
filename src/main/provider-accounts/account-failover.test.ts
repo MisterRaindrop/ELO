@@ -9,7 +9,7 @@ import { RateLimitService } from "../rate-limits/RateLimitService";
 import { evaluateQuotaForFailover, pickFailoverAccount } from "./account-failover";
 
 function makeSnapshot(overrides: Partial<ProviderAccountsSnapshot["providers"]["codex"]> = {}): ProviderAccountsSnapshot {
-  const empty = (provider: "claude" | "codex" | "gemini" | "opencode" | "devin") => ({
+  const empty = (provider: "claude" | "codex" | "antigravity" | "gemini" | "opencode" | "devin") => ({
     provider,
     activeAccountId: SYSTEM_ACCOUNT_ID,
     systemAuthenticated: false,
@@ -29,6 +29,7 @@ function makeSnapshot(overrides: Partial<ProviderAccountsSnapshot["providers"]["
         ],
         ...overrides,
       },
+      antigravity: empty("antigravity"),
       gemini: empty("gemini"),
       opencode: empty("opencode"),
       devin: empty("devin"),

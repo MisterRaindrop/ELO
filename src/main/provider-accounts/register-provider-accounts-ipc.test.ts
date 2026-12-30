@@ -24,6 +24,7 @@ function makeSnapshot(): ProviderAccountsSnapshot {
     providers: {
       claude: { provider: "claude", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
       codex: { provider: "codex", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
+      antigravity: { provider: "antigravity", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
       gemini: { provider: "gemini", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
       opencode: { provider: "opencode", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
       devin: { provider: "devin", activeAccountId: SYSTEM_ACCOUNT_ID, systemAuthenticated: false, accounts: [] },
@@ -75,6 +76,9 @@ describe("providerAccountsHandlers", () => {
 
     await handlers[providerAccountChannels.refresh]({ provider: "codex" });
     expect(service.getSnapshot).toHaveBeenLastCalledWith({ refresh: true, provider: "codex", probeSystemCredentials: true });
+
+    await handlers[providerAccountChannels.refresh]({ provider: "antigravity" });
+    expect(service.getSnapshot).toHaveBeenLastCalledWith({ refresh: true, provider: "antigravity", probeSystemCredentials: true });
 
     await handlers[providerAccountChannels.refresh]({ provider: "gemini" });
     expect(service.getSnapshot).toHaveBeenLastCalledWith({ refresh: true, provider: "gemini", probeSystemCredentials: true });
