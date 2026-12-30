@@ -891,6 +891,9 @@ fn terminal_hook_tool_is_exported_when_registry_publication_fails() {
 
 #[test]
 fn antigravity_crash_restores_only_the_running_root_conversation() {
+    // Each launch runs six hook processes serially, which can exceed six seconds on busy CI hosts.
+    const RECOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
     let root = sandbox();
     let mut first = Daemon::start_with(root.path(), "agy-old", true, |cmd| {
         cmd.args(["--agent-check-ms", "100"]);
@@ -919,7 +922,7 @@ fn antigravity_crash_restores_only_the_running_root_conversation() {
             "create",
             json!({"id":id,"cwd":home,"command":shell,"cols":100,"rows":24}),
         );
-        wait_for(TIMEOUT, || {
+        wait_for(RECOVERY_TIMEOUT, || {
             ctl.ok("capture", json!({"id":id}))["text"]
                 .as_str()?
                 .contains("agy-ready>")
@@ -931,7 +934,9 @@ fn antigravity_crash_restores_only_the_running_root_conversation() {
         );
         assert_eq!(noted["noted"], true);
         ctl.ok("write", json!({"id":id,"data":format!("env MOSHI_LAUNCH_ID={launch_id} agy --model test --prompt-interactive first\r")}));
-        wait_for(TIMEOUT, || (!launches(id).is_empty()).then_some(()));
+        wait_for(RECOVERY_TIMEOUT, || {
+            launches(id).ends_with('\n').then_some(())
+        });
         let record = state(id, "resume");
         assert_eq!(record["running"], true);
         assert_eq!(record["session"]["id"], session);
@@ -945,7 +950,7 @@ fn antigravity_crash_restores_only_the_running_root_conversation() {
         assert_eq!(ctl.ok("getOptions", json!({"id":id}))["@moshi_seq"], "3");
     }
     ctl.ok("write", json!({"id":"agy-exited","data":"exit\r"}));
-    wait_for(TIMEOUT, || {
+    wait_for(RECOVERY_TIMEOUT, || {
         (state("agy-exited", "resume")["running"] == false).then_some(())
     });
     first.child.0.kill().unwrap();
@@ -953,10 +958,10 @@ fn antigravity_crash_restores_only_the_running_root_conversation() {
 
     let mut second = Daemon::start(root.path(), "agy-new", true);
     let mut ctl = second.control("recovery");
-    let info = wait_for(TIMEOUT, || {
+    let info = wait_for(RECOVERY_TIMEOUT, || {
         let info = ctl.ok("info", json!({"id":"agy-live"}));
         (info["daemon"]["resume"]["state"] == "resumed"
-            && launches("agy-live").lines().count() == 2)
+            && launches("agy-live").matches('\n').count() == 2)
             .then_some(info)
     });
     assert_eq!(info["coldRestored"], true);
@@ -970,7 +975,7 @@ fn antigravity_crash_restores_only_the_running_root_conversation() {
     let (next_id, args) = log.lines().nth(1).unwrap().split_once(' ').unwrap();
     assert_ne!(next_id, launch_id);
     assert_eq!(args, format!("--model test --resume {session}"));
-    let exited = wait_for(TIMEOUT, || {
+    let exited = wait_for(RECOVERY_TIMEOUT, || {
         let info = ctl.ok("info", json!({"id":"agy-exited"}));
         (info["daemon"]["resume"]["state"] == "failed").then_some(info)
     });
