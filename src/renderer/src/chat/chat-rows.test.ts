@@ -3,8 +3,11 @@ import type { ChatEvent } from "./chat-feed";
 import {
   applyRows,
   buildEventToRowKeyMap,
+  buildProcessSegments,
   chatRows,
   computeTurnEndRowKeys,
+  formatCollapsedProcessSegment,
+  isToolRowFailed,
   latestTurnStartIndex,
   projectChatRows,
   rowKey,
@@ -15,6 +18,7 @@ import {
   toolInlineDiff,
   toolInputText,
   toolSummary,
+  type ProcessItem,
 } from "./chat-rows";
 
 describe("chat rows", () => {
@@ -276,5 +280,83 @@ describe("artifact rows", () => {
     const only = chatRows([{ ...reply, text: "", artifacts: [updated] }]);
     expect(only.map(rowKey)).toEqual(["artifact:plan"]);
     expect(buildEventToRowKeyMap(only).get("reply")).toBe("artifact:plan");
+  });
+});
+
+describe("process step folding", () => {
+  const makeTool = (id: string, failed = false): ProcessItem => ({
+    kind: "tool",
+    event: { id, kind: "tool", name: "Read", text: JSON.stringify({ Path: `/repo/${id}.ts` }), callID: id, toolStatus: failed ? "failed" : "completed" },
+    result: { id: `${id}:res`, kind: "result", text: failed ? "file does not exist" : "ok", callID: id, ...(failed ? { failed: true } : {}) },
+  });
+  const makeThought = (id: string): ProcessItem => ({
+    kind: "thinking",
+    event: { id, kind: "thinking", text: `thought ${id}` },
+  });
+
+  it("keeps earlier failed steps visible in chronological order and counts tools separately from thoughts", () => {
+    // 102 items (83 tools + 19 thoughts), with item 80 failed — matching the reported real-world trace.
+    const items: ProcessItem[] = [];
+    let thoughts = 0;
+    for (let i = 0; i < 102; i++) {
+      const isThought = i !== 80 && thoughts < 19 && (i % 5 === 0 || i === 101);
+      if (isThought) {
+        thoughts++;
+        items.push(makeThought(`k${i}`));
+      } else {
+        items.push(makeTool(`t${i}`, i === 80));
+      }
+    }
+    expect(items.filter((x) => x.kind === "tool")).toHaveLength(83);
+    expect(items.filter((x) => x.kind === "thinking")).toHaveLength(19);
+
+    const segments = buildProcessSegments(items);
+    const collapsed = segments.filter((s) => s.kind === "collapsed");
+    expect(collapsed).toHaveLength(2);
+    expect(collapsed[0]).toMatchObject({ position: "leading", startIndex: 0, endIndex: 80, itemCount: 80, failedCount: 0 });
+    expect(collapsed[1]).toMatchObject({ position: "between", startIndex: 81, endIndex: 90, itemCount: 9, failedCount: 0 });
+    expect(segments[1]).toMatchObject({ kind: "item", index: 80 });
+
+    // Tool and thought counts across collapsed + visible segments match the full list exactly.
+    const totalTools = segments.reduce((sum, seg) => sum + (seg.kind === "collapsed" ? seg.toolCount : seg.item.kind === "tool" ? 1 : 0), 0);
+    const totalThoughts = segments.reduce((sum, seg) => sum + (seg.kind === "collapsed" ? seg.thinkingCount : seg.item.kind === "thinking" ? 1 : 0), 0);
+    expect(totalTools).toBe(83);
+    expect(totalThoughts).toBe(19);
+
+    // Expanding only the middle gap keeps the leading span collapsed.
+    const middleExpanded = buildProcessSegments(items, { isExpanded: (key) => key === collapsed[1]!.key });
+    expect(middleExpanded.filter((s) => s.kind === "collapsed")).toHaveLength(1);
+    expect(middleExpanded[0]).toMatchObject({ position: "leading", endIndex: 80 });
+
+    // showAll expands every collapsed span.
+    const all = buildProcessSegments(items, { showAll: true });
+    expect(all).toHaveLength(102);
+    expect(all.every((s) => s.kind === "item")).toBe(true);
+  });
+
+  it("never creates a 1-item collapsed span and tracks overflow failures beyond the pin limit", () => {
+    const thirteen = Array.from({ length: 13 }, (_, i) => makeTool(`t${i}`));
+    expect(buildProcessSegments(thirteen).every((s) => s.kind === "item")).toBe(true);
+
+    // 10 earlier failed tools followed by 12 normal tail tools -> 8 pinned, 2 overflow reported on leading fold.
+    const manyFailed = [
+      ...Array.from({ length: 10 }, (_, i) => makeTool(`f${i}`, true)),
+      ...Array.from({ length: 12 }, (_, i) => makeTool(`ok${i}`)),
+    ];
+    const segments = buildProcessSegments(manyFailed);
+    expect(segments[0]).toMatchObject({ kind: "collapsed", position: "leading", itemCount: 2, toolCount: 2, failedCount: 2 });
+    const visibleFailed = segments.filter((s) => s.kind === "item" && s.item.kind === "tool" && isToolRowFailed(s.item));
+    expect(visibleFailed).toHaveLength(8);
+  });
+
+  it("formats collapsed process labels accurately in zh-CN and en", () => {
+    expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 66, thinkingCount: 14 }, "zh-CN")).toBe("前 66 步、14 条思考已折叠");
+    expect(formatCollapsedProcessSegment({ position: "between", toolCount: 7, thinkingCount: 2 }, "zh-CN")).toBe("中间 7 步、2 条思考已折叠");
+    expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 10, thinkingCount: 0 }, "zh-CN")).toBe("前 10 步已折叠");
+    expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 0, thinkingCount: 3 }, "zh-CN")).toBe("前 3 条思考已折叠");
+    expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 1, thinkingCount: 1 }, "en")).toBe("1 earlier step, 1 thought collapsed");
+    expect(formatCollapsedProcessSegment({ position: "between", toolCount: 7, thinkingCount: 2 }, "en")).toBe("7 steps, 2 thoughts collapsed");
+    expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 0, thinkingCount: 3 }, "en")).toBe("3 earlier thoughts collapsed");
+    expect(formatCollapsedProcessSegment({ position: "between", toolCount: 4, thinkingCount: 0 }, "en")).toBe("4 steps collapsed");
   });
 });

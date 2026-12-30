@@ -167,6 +167,127 @@ export function classifyProcessPhase(event: ChatEvent): ProcessPhase {
   }
 }
 
+export function isToolRowFailed(row: ToolChatRow): boolean {
+  const status = row.event.toolStatus ?? row.result?.toolStatus;
+  return status ? status === "failed" : row.result?.failed === true;
+}
+
+export const PROCESS_TAIL_VISIBLE_ITEMS = 12;
+export const PROCESS_MAX_PINNED_FAILED_ITEMS = 8;
+const PROCESS_MIN_COLLAPSED_ITEMS = 2;
+
+export interface CollapsedProcessSegment {
+  kind: "collapsed";
+  /** Stable per-segment disclosure key anchored on the first hidden item's event id. */
+  key: string;
+  position: "leading" | "between";
+  startIndex: number;
+  endIndex: number;
+  itemCount: number;
+  toolCount: number;
+  thinkingCount: number;
+  failedCount: number;
+}
+
+export type ProcessSegment =
+  | { kind: "item"; item: ProcessItem; index: number }
+  | CollapsedProcessSegment;
+
+/**
+ * Partitions a process row's items into visible items and collapsed spans while keeping
+ * failed tool calls visible in chronological order instead of hiding them behind the fold.
+ */
+export function buildProcessSegments(
+  items: readonly ProcessItem[],
+  options: {
+    showAll?: boolean;
+    isExpanded?: (segmentKey: string) => boolean;
+    tailCount?: number;
+    maxPinnedFailed?: number;
+  } = {},
+): ProcessSegment[] {
+  const tailCount = options.tailCount ?? PROCESS_TAIL_VISIBLE_ITEMS;
+  const maxPinnedFailed = options.maxPinnedFailed ?? PROCESS_MAX_PINNED_FAILED_ITEMS;
+  if (options.showAll || items.length <= tailCount) {
+    return items.map((item, index) => ({ kind: "item", item, index }));
+  }
+
+  const tailStart = items.length - tailCount;
+  const earlierFailed: number[] = [];
+  for (let i = 0; i < tailStart; i++) {
+    const item = items[i]!;
+    if (item.kind === "tool" && isToolRowFailed(item)) earlierFailed.push(i);
+  }
+  const pinned = maxPinnedFailed > 0 ? earlierFailed.slice(-maxPinnedFailed) : [];
+
+  const segments: ProcessSegment[] = [];
+  const emitRange = (start: number, end: number): void => {
+    if (start >= end) return;
+    const itemCount = end - start;
+    const key = `gap:${items[start]!.event.id}`;
+    if (itemCount < PROCESS_MIN_COLLAPSED_ITEMS || options.isExpanded?.(key)) {
+      for (let i = start; i < end; i++) {
+        segments.push({ kind: "item", item: items[i]!, index: i });
+      }
+      return;
+    }
+    let toolCount = 0;
+    let thinkingCount = 0;
+    let failedCount = 0;
+    for (let i = start; i < end; i++) {
+      const entry = items[i]!;
+      if (entry.kind === "tool") {
+        toolCount++;
+        if (isToolRowFailed(entry)) failedCount++;
+      } else {
+        thinkingCount++;
+      }
+    }
+    segments.push({
+      kind: "collapsed",
+      key,
+      position: start === 0 ? "leading" : "between",
+      startIndex: start,
+      endIndex: end,
+      itemCount,
+      toolCount,
+      thinkingCount,
+      failedCount,
+    });
+  };
+
+  let cursor = 0;
+  for (const failedIndex of pinned) {
+    emitRange(cursor, failedIndex);
+    segments.push({ kind: "item", item: items[failedIndex]!, index: failedIndex });
+    cursor = failedIndex + 1;
+  }
+  emitRange(cursor, tailStart);
+  for (let i = tailStart; i < items.length; i++) {
+    segments.push({ kind: "item", item: items[i]!, index: i });
+  }
+  return segments;
+}
+
+export function formatCollapsedProcessSegment(
+  segment: Pick<CollapsedProcessSegment, "position" | "toolCount" | "thinkingCount">,
+  language: Language,
+): string {
+  const { position, toolCount, thinkingCount } = segment;
+  if (language === "zh-CN") {
+    const prefix = position === "leading" ? "前 " : "中间 ";
+    if (toolCount > 0 && thinkingCount > 0) return `${prefix}${toolCount} 步、${thinkingCount} 条思考已折叠`;
+    if (toolCount > 0) return `${prefix}${toolCount} 步已折叠`;
+    return `${prefix}${thinkingCount} 条思考已折叠`;
+  }
+  const earlier = position === "leading" ? "earlier " : "";
+  const steps = `${toolCount} ${earlier}step${toolCount === 1 ? "" : "s"}`;
+  const thoughts = `${thinkingCount} ${toolCount > 0 ? "" : earlier}thought${thinkingCount === 1 ? "" : "s"}`;
+  if (toolCount > 0 && thinkingCount > 0) return `${steps}, ${thoughts} collapsed`;
+  if (toolCount > 0) return `${steps} collapsed`;
+  return `${thoughts} collapsed`;
+}
+
 export function projectTurnProcess(id: string, items: ProcessItem[], options: ProjectionOptions = {}): ProcessRow {
   const running = options.status === "working";
   const waiting = options.status === "waiting";
@@ -189,7 +310,7 @@ export function projectTurnProcess(id: string, items: ProcessItem[], options: Pr
     const status = item.event.toolStatus ?? item.result?.toolStatus;
     item.running = active && (status ? status === "running" : !item.result);
     if (item.running) current = item;
-    if (status === "failed" || (!status && item.result?.failed)) failedCount++;
+    if (isToolRowFailed(item)) failedCount++;
   }
   const target = current ?? lastTool;
   const thinkingCount = items.length - toolCount;

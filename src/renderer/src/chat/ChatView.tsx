@@ -67,7 +67,10 @@ import { getSharedPromptStashStore, PromptStashBar } from "./PromptStashBar";
 import type { PromptStashEntry, PromptStashStore } from "./prompt-stash";
 import {
   buildEventToRowKeyMap,
+  buildProcessSegments,
   computeTurnEndRowKeys,
+  formatCollapsedProcessSegment,
+  isToolRowFailed,
   latestTurnStartIndex,
   projectChatRows,
   rowKey,
@@ -293,7 +296,7 @@ const copy = {
     share: "分享", reconnect: "重新连接", reconnecting: "正在连接…",
     permissionRestartNotice: "权限已修改，需重新连接当前 Agent 后生效。",
     pendingSubmissionNotice: "上一条消息的送达状态尚未确认，请核对上方记录后再决定是否继续。",
-    openFile: "打开文件", earlierSteps: (count: number) => `前 ${count} 步已折叠`,
+    openFile: "打开文件", collapsedFailed: (count: number) => `含 ${count} 步失败`,
     approvedBadge: "已批准", deniedBadge: "已拒绝",
   },
   en: {
@@ -314,7 +317,7 @@ const copy = {
     share: "Share", reconnect: "Reconnect", reconnecting: "Reconnecting…",
     permissionRestartNotice: "Permission changed; reconnect the Agent to apply.",
     pendingSubmissionNotice: "Previous message delivery is unconfirmed. Check the transcript before retrying.",
-    openFile: "Open file", earlierSteps: (count: number) => `${count} earlier step${count === 1 ? "" : "s"} collapsed`,
+    openFile: "Open file", collapsedFailed: (count: number) => `${count} failed`,
     approvedBadge: "Approved", deniedBadge: "Denied",
   },
 } as const;
@@ -1511,8 +1514,14 @@ function ProcessRowBlock({
   const zh = language === "zh-CN";
   const settled = !row.running && !row.waiting;
   const pageKey = row.id + ":earlier";
-  const hiddenCount = getDisclosure?.(pageKey) ? 0 : Math.max(0, row.items.length - 12);
-  const visibleItems = expanded ? row.items.slice(hiddenCount) : [];
+  const showAll = getDisclosure?.(pageKey) === true;
+  const segments = expanded
+    ? buildProcessSegments(row.items, {
+        showAll,
+        isExpanded: (key) => getDisclosure?.(`${row.id}:${key}`) === true,
+      })
+    : [];
+  const collapsedSegmentCount = segments.reduce((sum, segment) => sum + (segment.kind === "collapsed" ? 1 : 0), 0);
   const summaryText = summarizeProcessRow(row, language, true);
   const singleTool = row.toolCount === 1 ? row.items.find((item): item is ToolChatRow => item.kind === "tool") : undefined;
   const rawSingleDetail = singleTool ? toolSummary(singleTool.event.name, singleTool.event.text, language, { cwd }).target : row.activeDetail;
@@ -1556,18 +1565,28 @@ function ProcessRowBlock({
           <span className="chat-process__arrow" aria-hidden="true">›</span>
         </button>
       )}
-      {visibleItems.length > 0 ? (
+      {segments.length > 0 ? (
         <div className="chat-process__items">
-          {hiddenCount > 0 ? (
-            <button
-              type="button"
-              className="chat-tool-run__earlier"
-              onClick={() => onSetDisclosure?.(pageKey, true)}
-            >
-              {t.earlierSteps(hiddenCount)}
-            </button>
-          ) : null}
-          {visibleItems.map((item) => {
+          {segments.map((segment) => {
+            if (segment.kind === "collapsed") {
+              const disclosureKey = collapsedSegmentCount === 1 && segment.position === "leading"
+                ? pageKey
+                : `${row.id}:${segment.key}`;
+              return (
+                <button
+                  key={segment.key}
+                  type="button"
+                  className="chat-tool-run__earlier"
+                  onClick={() => onSetDisclosure?.(disclosureKey, true)}
+                >
+                  <span>{formatCollapsedProcessSegment(segment, language)}</span>
+                  {segment.failedCount > 0 ? (
+                    <span className="chat-line__failed">{t.collapsedFailed(segment.failedCount)}</span>
+                  ) : null}
+                </button>
+              );
+            }
+            const item = segment.item;
             const itemKey = item.event.id;
             if (item.kind === "thinking") {
               return (
@@ -1644,8 +1663,7 @@ function ToolLine({
   const { verb, target } = toolSummary(row.event.name, row.event.text, language, { cwd });
   const fileTarget = useMemo(() => (onOpenFile ? toolFileTarget(row.event.name, row.event.text, cwd) : undefined), [onOpenFile, row.event.name, row.event.text, cwd]);
   const inlineDiff = useMemo(() => toolInlineDiff(row.event.name, row.event.text, cwd), [row.event.name, row.event.text, cwd]);
-  const status = row.event.toolStatus ?? row.result?.toolStatus;
-  const failed = status ? status === "failed" : row.result?.failed === true;
+  const failed = isToolRowFailed(row);
   const receipt = row.approvalReceipt;
   const mcpDescriptor = useMemo(
     () => (suppressMcpCard ? undefined : extractMcpAppFromToolOutput(row.result?.text, row.event.name)),
