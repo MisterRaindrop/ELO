@@ -385,6 +385,32 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     }
   });
 
+  it("delivers queued files and inline images together after restart, edit and send-all", async () => {
+    const first = setup();
+    const { chat } = await first.service.create({ hostId: localHost.id, directory: first.dir, agent: "codex", prompt: "working" });
+    const chatId = chat.id;
+    const file = { id: "image", kind: "image", category: "image", sizeBytes: 2, name: "queued.png", hostPath: "/img/queued.png" };
+    const pdf = { id: "doc", kind: "document", category: "pdf", sizeBytes: 3, name: "note.pdf", hostPath: "/docs/note.pdf" };
+    await first.service.send({ chatId, images, attachments: [file] });
+    await first.service.send({ chatId, text: "update", attachments: [pdf] });
+    await first.service.closeAll(0);
+    const { service, connections } = setup({ dir: first.dir });
+    try {
+      const { snapshot } = await service.snapshot({ chatId });
+      expect(snapshot.queuedMessages).toMatchObject([
+        { imageCount: 1, attachmentCount: 1, text: "" }, { imageCount: 0, attachmentCount: 1, text: "update" },
+      ]);
+      await service.queueEdit({ chatId, id: snapshot.queuedMessages![1].id, text: "read" });
+      await service.queueSendAll({ chatId });
+      expect(connections[0].sent[0].images).toEqual(images);
+      expect(connections[0].sent[0].text).toMatch(/^read\n\n<elo_attachments>.*queued.png.*note.pdf.*<\/elo_attachments>$/su);
+      expect((await service.snapshot({ chatId })).snapshot.events.find((row) => row.kind === "user" && row.text === "read"))
+        .toMatchObject({ attachments: [file, pdf] });
+    } finally {
+      await service.closeAll(0);
+    }
+  });
+
   it("keeps a rejected steer at the front and merges its images in the resulting FIFO order", async () => {
     const ledger = new StructuredChatLedger(":memory:");
     const { dir, service, connections } = setup({ ledger });
@@ -535,5 +561,45 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     expect(overflowQueue.items).toHaveLength(2);
     expect(overflowQueue.items[0]!.images).toHaveLength(16);
     expect(overflowQueue.items[1]!.images).toHaveLength(15);
+  });
+});
+
+describe("persistent queued file metadata", () => {
+  const file = { id: "pdf", name: "doc.pdf", kind: "document", category: "pdf", sizeBytes: 42, hostPath: "/docs/doc.pdf" } as const;
+  it("loads only metadata across restart and keeps it through edit, reorder and combine", () => {
+    const path = join(tempDir(), "ledger.sqlite");
+    const ledger = new StructuredChatLedger(path);
+    const queue = new ChatMessageQueue();
+    const extra = { ...file, data: "raw-original", inlineImage: { data: "image-original" } };
+    const first = queue.enqueue("draft", [], undefined, [extra]);
+    ledger.enqueueItem("chat", first);
+    ledger.enqueueItem("chat", queue.enqueue("", [], undefined, [{ ...file, id: "2" }]));
+    expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
+    expect(ledger.db.prepare("SELECT attachments_json FROM chat_queue_items WHERE id=?").get(first.id)?.attachments_json).toBe(JSON.stringify(first.attachments));
+    ledger.close();
+    const restored = new StructuredChatLedger(path);
+    try {
+      const items = restored.loadQueue("chat").items;
+      expect(items[0].attachments).toEqual([file]);
+      queue.restore(items, false);
+      expect(queue.snapshot()[0]).toMatchObject({ imageCount: 0, attachmentCount: 1 });
+      expect(queue.edit(first.id, "")?.text).toBe("");
+      queue.reorder(first.id, 1);
+      restored.moveItem("chat", first.id, 1);
+      const combined = queue.combineAll()!;
+      expect(combined.attachments?.map(({ id }) => id)).toEqual(["2", "pdf"]);
+      const item = queue.enqueue(combined.text, combined.images, combined.target, combined.attachments);
+      restored.combineItems("chat", item);
+      expect(restored.loadQueue("chat").items[0].attachments).toEqual(combined.attachments);
+    } finally {
+      restored.close();
+    }
+  });
+  it("does not drain an oversized combined selection", () => {
+    const queue = new ChatMessageQueue();
+    queue.enqueue("", [], undefined, Array(30).fill(file));
+    queue.enqueue("", [], undefined, [file]);
+    expect(() => queue.combineAll()).toThrow("30");
+    expect(queue.size).toBe(2);
   });
 });

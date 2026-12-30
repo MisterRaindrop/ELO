@@ -5,22 +5,33 @@
  * terminal and a structured chat show the same way.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import { agentLabel } from "./agent-label";
 import { terminalAgent } from "../../../shared/agent-catalog";
+import type { ComposerAttachment } from "../../../shared/attachments";
 import type { CheckpointDiffResult, CheckpointRestoreResult } from "../../../shared/checkpoints";
-import type { Language, NewSessionPermission } from "../../../shared/contracts";
+import type { ClipboardImageData, Language, NewSessionPermission } from "../../../shared/contracts";
 import { ipcChannels } from "../../../shared/contracts";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import type { PromptLinkDraft } from "../../../shared/prompt-links";
 import type { ProviderQuotaSnapshot } from "../../../shared/rate-limits";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
+import {
+  AttachmentDropOverlay,
+  AttachmentStrip,
+  buildOutgoingAttachments,
+  ComposerContextMenu,
+  dataUrlToChatImage,
+  getPathForDroppedFile,
+  isNativeOsFileDrag,
+  MessageAttachments,
+  useComposerAttachments,
+} from "../attachments";
 import { RichText } from "../bot/ExecutionViews";
-import { PaperclipIcon, PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
-import { ImageLightbox } from "../components/ImageLightbox";
+import { PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
 import { ComposerIdleScene } from "../composer-idle-scene";
 import { AgentGlyph } from "../shell/icons";
-import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot } from "./chat-feed";
+import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot } from "./chat-feed";
 import { ChatArtifactCard } from "./ChatArtifactCard";
 import { ChatContextRing } from "./ChatContextRing";
 import { ChatDictationButton, type DictationAdapter } from "./ChatDictationButton";
@@ -34,14 +45,13 @@ import { ChatTurnDiffPanel } from "./ChatTurnDiffPanel";
 import { ChatTurnRail } from "./ChatTurnRail";
 import { deriveChatTurns, type ChatTurnNode } from "./chat-turns";
 import { buildSlashCandidates, ChatSlashMenu, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
-import type { StructuredChatFileMatch } from "./structured-chat-feed";
+import { fitStructuredChatImage, type StructuredChatFileMatch } from "./structured-chat-feed";
 import { chatDraft } from "./chat-draft";
 import { TurnActivityCard } from "./TurnActivityCard";
 import { ChatMessageActions, type RewindOutcome } from "./ChatMessageActions";
 import { ChatMarkdownContent, extractMcpAppFromToolOutput, type McpAppChatHandlers } from "./ChatMarkdownContent";
 import { McpAppCard } from "./McpAppCard";
 import {
-  SnapShotCaptureButton,
   SnapShotCaptureChip,
   type SnapShotClient,
   type SnapShotInvoke,
@@ -170,6 +180,14 @@ export interface ChatViewProps {
   onShareOpened?(request: number): void;
   /** Workspace working directory used to shorten tool paths and shell wrappers. */
   cwd?: string;
+  /** Target host ID for staging/uploading composer attachments (optional for backwards compatibility). */
+  hostId?: string;
+  /** Target host display name shown in drag-and-drop overlay for remote hosts. */
+  hostName?: string;
+  /** True when the chat runs on a remote SSH/Daemon/Uplink host rather than this Mac. */
+  isRemoteHost?: boolean;
+  /** Optional handler to pull context from the embedded right-side browser surface. */
+  onAttachBrowserContext?(): void | Promise<void>;
   /** Called when the user clicks a file target in a tool row to open/preview it. */
   onOpenFile?(filePath: string, line?: number): void;
   /** Workspace file search handler for `@` file mentions. */
@@ -373,7 +391,8 @@ export function ChatView({
   onForkSideChat, onSideAsk, onHandoff, onContinueInTerminal, onContinueInChat, fetchCheckpointDiff, restoreCheckpoint, stashStore,
   threadId, environmentId, repo, guestLinkTransport, guestShareBaseUrl, pendingGuestMessages,
   onApproveGuestMessage, onDismissGuestMessage, initialPromptLink, mcpAppHandlers, snapShotClient, snapShotInvoke,
-  accountQuota, onOpenQuota, showHeader = true, openShareRequest, onShareOpened, cwd, onOpenFile, onSearchFiles,
+  accountQuota, onOpenQuota, showHeader = true, openShareRequest, onShareOpened, cwd, hostId, hostName, isRemoteHost,
+  onAttachBrowserContext, onOpenFile, onSearchFiles,
   dictationAdapter, onPermissionChange, permissionChangePending,
 }: ChatViewProps): React.JSX.Element {
   const acceptGlobalSnapshots = takeFocus !== false;
@@ -956,8 +975,15 @@ export function ChatView({
   }, [feed, mcpAppHandlers]);
 
   const [findOpen, setFindOpen] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const chatDragDepthRef = useRef(0);
+  const dropFilesRef = useRef<((files: readonly File[]) => void) | null>(null);
   useEffect(() => {
-    if (!visible) setFindOpen(false);
+    if (!visible) {
+      setFindOpen(false);
+      chatDragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+    }
   }, [visible]);
   useEffect(() => {
     if (!visible || !acceptGlobalSnapshots || typeof window === "undefined") return;
@@ -1001,6 +1027,36 @@ export function ChatView({
     );
   };
   const earlierAvailable = firstIndex > 0 || Boolean(snapshot?.hasEarlier);
+  const handleChatDragEnter = (event: DragEvent<HTMLElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    chatDragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+  const handleChatDragOver = (event: DragEvent<HTMLElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+    if (!isDraggingFiles) setIsDraggingFiles(true);
+  };
+  const handleChatDragLeave = (event: DragEvent<HTMLElement>): void => {
+    if (!isDraggingFiles || !isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    chatDragDepthRef.current = Math.max(0, chatDragDepthRef.current - 1);
+    if (chatDragDepthRef.current === 0) setIsDraggingFiles(false);
+  };
+  const handleChatDrop = (event: DragEvent<HTMLElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    chatDragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) dropFilesRef.current?.(files);
+  };
   return (
     <section
       className={`chat-view${hasHeader ? " chat-view--with-header" : ""}`}
@@ -1008,7 +1064,17 @@ export function ChatView({
       data-chat-font={appearance?.terminal ? undefined : chatFontPresetAttr(appearance?.fontFamily)}
       data-matching-terminal={appearance?.terminal ? "true" : undefined}
       aria-label={t.region}
+      onDragEnter={handleChatDragEnter}
+      onDragOver={handleChatDragOver}
+      onDragLeave={handleChatDragLeave}
+      onDrop={handleChatDrop}
     >
+      <AttachmentDropOverlay
+        active={isDraggingFiles}
+        language={language}
+        isRemoteHost={isRemoteHost}
+        hostName={hostName}
+      />
       <ChatFindBar
         open={findOpen && visible}
         events={snapshot?.events ?? []}
@@ -1216,12 +1282,15 @@ export function ChatView({
           language={language}
           visible={visible}
           takeFocus={acceptGlobalSnapshots}
+          hostId={hostId}
           agent={agent}
           agentId={snapshot?.agent ?? ""}
           permission={snapshot?.permission ?? "default"}
           contextUsage={snapshot?.contextUsage}
           accountQuota={accountQuota}
           onOpenQuota={onOpenQuota}
+          onAttachBrowserContext={onAttachBrowserContext}
+          dropFilesRef={dropFilesRef}
           status={status}
           cannotSend={snapshot?.cannotSend}
           resumable={snapshot?.resumable === true}
@@ -1420,7 +1489,16 @@ const Row = memo(function Row({
     case "message":
       return row.event.kind === "user" ? (
         <div className={`chat-row chat-row--user${row.event.pending ? " chat-row--pending" : ""}`} data-row={key}>
-          <div className="chat-row__bubble"><RichText text={row.event.text} /></div>
+          <div className="chat-row__bubble">
+            {row.event.attachments?.length ? (
+              <MessageAttachments
+                attachments={row.event.attachments}
+                language={language}
+                onOpenFile={onOpenFile}
+              />
+            ) : null}
+            {row.event.text ? <RichText text={row.event.text} /> : null}
+          </div>
           {row.event.pending ? <small className="chat-row__meta">{t.sending}</small> : null}
           <ChatMessageActions
             event={row.event}
@@ -1779,13 +1857,19 @@ function Disclosure({ rowKey: key, nested = false, className, label, title, trai
 }
 
 export function ComposerTools({
-  language, disabled, onAttach, onCaptured, client, invoke, dictationAdapter, onTranscript, onError,
+  language, disabled, onAttach, onPickFiles, onPickFolders, onMention, onSlashCommand,
+  onAttachBrowserContext, dictationAdapter, onTranscript, onError,
   contextUsage, accountQuota, onOpenQuota,
 }: {
   language: Language;
   disabled: boolean;
   onAttach(files: File[]): void;
-  onCaptured(snapshot: CapturedWindowSnapShot): void;
+  onPickFiles?(): Promise<boolean> | boolean;
+  onPickFolders?(): Promise<boolean> | boolean;
+  onMention?(): void;
+  onSlashCommand?(): void;
+  onAttachBrowserContext?(): void | Promise<void>;
+  onCaptured?(snapshot: CapturedWindowSnapShot): void;
   client?: Partial<SnapShotClient>;
   invoke?: SnapShotInvoke;
   dictationAdapter?: DictationAdapter;
@@ -1814,6 +1898,16 @@ export function ComposerTools({
     };
   }, [open]);
 
+  const handlePickFiles = (): void => {
+    if (onPickFiles) {
+      void Promise.resolve(onPickFiles()).then((handled) => {
+        if (!handled) fileInput.current?.click();
+      });
+    } else {
+      fileInput.current?.click();
+    }
+  };
+
   return (
     <div
       className="chat-composer__add"
@@ -1841,47 +1935,35 @@ export function ComposerTools({
       <input
         ref={fileInput}
         type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp"
         multiple
         hidden
         onChange={(event) => {
-          const files = Array.from(event.target.files ?? []).filter((file) => IMAGE_TYPES.test(file.type));
+          const allFiles = Array.from(event.target.files ?? []);
           event.target.value = "";
-          if (files.length) onAttach(files);
+          if (!allFiles.length) return;
+          const nativeFiles = allFiles.filter((file) => Boolean(getPathForDroppedFile(file)));
+          if (nativeFiles.length > 0) {
+            onAttach(allFiles);
+            return;
+          }
+          const images = allFiles.filter((file) => IMAGE_TYPES.test(file.type));
+          if (images.length) onAttach(images);
         }}
       />
       {/* Keep the dictation session mounted while the menu closes. Only its live stop control stays inline. */}
       <div className={open ? "chat-control-menu chat-composer__attachments" : "chat-composer__quick"}>
-        <div hidden={!open}>
-          <button
-            type="button"
-            className="chat-control-menu__item"
-            title={language === "zh-CN" ? "也可直接粘贴图片" : "You can also paste images"}
-            disabled={disabled}
-            onClick={() => {
-              setOpen(false);
-              fileInput.current?.click();
-            }}
-          >
-            <PaperclipIcon />{t.attachImage}
-          </button>
-          <SnapShotCaptureButton
+        {open ? (
+          <ComposerContextMenu
             language={language}
-            client={client}
-            invoke={invoke}
             disabled={disabled}
-            icon={
-              <svg className="bot-symbol" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16">
-                <rect x="3" y="4" width="18" height="16" rx="3" />
-                <path d="M3 9h18M7 6.5h.01M10 6.5h.01" />
-              </svg>
-            }
-            onCaptured={(snapshot) => {
-              setOpen(false);
-              onCaptured(snapshot);
-            }}
+            onPickFiles={handlePickFiles}
+            onPickFolders={onPickFolders ? () => { void onPickFolders(); } : undefined}
+            onMention={onMention}
+            onSlashCommand={onSlashCommand}
+            onAttachBrowserContext={onAttachBrowserContext}
+            onClose={() => setOpen(false)}
           />
-        </div>
+        ) : null}
         <ChatDictationButton
           language={language}
           disabled={disabled}
@@ -1905,7 +1987,8 @@ export function ComposerTools({
 }
 
 function Composer({
-  feed, t, language, visible, takeFocus = true, agent, agentId, permission = "default", contextUsage, accountQuota, onOpenQuota,
+  feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, accountQuota, onOpenQuota,
+  onAttachBrowserContext, dropFilesRef,
   status, cannotSend, resumable = false, supportsSteer = false, availableCommands, onSearchFiles, onForkSideChat,
   dictationAdapter, onPermissionChange, permissionChangePending,
   textarea, spellCheck = true, composerControls, citations, onCitationsChange, onJumpToMessage, stashStore,
@@ -1916,12 +1999,15 @@ function Composer({
   language: Language;
   visible: boolean;
   takeFocus?: boolean;
+  hostId?: string;
   agent: string;
   agentId: string;
   permission?: NewSessionPermission;
   contextUsage?: ChatContextUsage;
   accountQuota?: ProviderQuotaSnapshot;
   onOpenQuota?(): void;
+  onAttachBrowserContext?(): void | Promise<void>;
+  dropFilesRef: React.MutableRefObject<((files: readonly File[]) => void) | null>;
   status: ChatSnapshot["status"];
   cannotSend?: string;
   /** Stopped, and a message starts the Agent again (a structured chat). */
@@ -1947,7 +2033,7 @@ function Composer({
   const store = useMemo(() => chatDraft(feed), [feed]);
   const activeStashStore = useMemo(() => stashStore ?? getSharedPromptStashStore(), [stashStore]);
   const scopeKey = feed.draftKey;
-  const { text: draft, images, sending, restoring, failed, error: deliveryError, pendingTarget } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const { text: draft, images, attachments: draftAttachments, sending, restoring, failed, error: deliveryError, pendingTarget } = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const displayAgent = pendingTarget?.agent ? agentLabel(pendingTarget.agent) : agent;
   const [capturedSnapshots, setCapturedSnapshots] = useState<CapturedWindowSnapShot[]>([]);
   const appendCapturedSnapshot = useCallback((incoming: CapturedWindowSnapShot): void => {
@@ -1997,7 +2083,6 @@ function Composer({
       }
     };
   }, [visible, takeFocus, appendCapturedSnapshot]);
-  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [stashOpen, setStashOpen] = useState(false);
   const [stashToast, setStashToast] = useState("");
   const [popupDismissed, setPopupDismissed] = useState(false);
@@ -2067,7 +2152,6 @@ function Composer({
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => {
     if (!visible) {
-      setPreviewIndex(null);
       setStashOpen(false);
     }
   }, [visible]);
@@ -2110,15 +2194,61 @@ function Composer({
     element.style.height = `${element.scrollHeight}px`;
   }, [draft, textarea]);
 
-  const sideCommand = onForkSideChat && images.length === 0 ? parseSideChatCommand(draft) : undefined;
-  const clearCommand = typeof feed.clearContext === "function" && images.length === 0 && parseClearCommand(draft);
+  const sideCommand = onForkSideChat && images.length === 0 && draftAttachments.length === 0 ? parseSideChatCommand(draft) : undefined;
+  const clearCommand = typeof feed.clearContext === "function" && images.length === 0 && draftAttachments.length === 0 && parseClearCommand(draft);
   const stopped = status === "stopped" && !resumable;
   const closed = status === "starting" || stopped || status === "unavailable";
   // Nothing can be typed into this Agent from here (none runs, it has no hooks): the box itself is
   // off. While it starts, a first message can be written already. A stopped structured chat takes
   // a message: sending starts its Agent again on the same conversation.
   const readOnly = stopped || status === "unavailable" || (status === "idle" && Boolean(cannotSend));
-  const hasDraftContent = draft.trim() !== "" || images.length > 0 || citations.length > 0 || capturedSnapshots.length > 0;
+
+  const readClipboardFallback = useCallback(async (): Promise<ClipboardImageData | null> => {
+    if (typeof window === "undefined" || typeof window.moshi?.invoke !== "function") return null;
+    try {
+      const res = await window.moshi.invoke<ClipboardImageData | null | undefined>(ipcChannels.clipboardReadImage);
+      return res ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const attachmentsCtrl = useComposerAttachments({
+    hostId,
+    disabled: readOnly || closed,
+    language,
+    items: draftAttachments,
+    onItemsChange: (updater) => store.setAttachments(updater),
+    externalCount: images.length,
+    onReadClipboardImage: readClipboardFallback,
+    onError: setError,
+  });
+
+  useEffect(() => {
+    dropFilesRef.current = (files: readonly File[]) => {
+      if (readOnly || closed) return;
+      setError("");
+      void attachmentsCtrl.addDroppedFiles(files);
+    };
+    return () => {
+      dropFilesRef.current = null;
+    };
+  }, [attachmentsCtrl, closed, dropFilesRef, readOnly]);
+
+  const combinedStripItems = useMemo<ComposerAttachment[]>(() => {
+    const legacy: ComposerAttachment[] = images.map((image, idx) => ({
+      id: `chat-img:${idx}:${image.preview}`,
+      kind: "image",
+      category: "image",
+      name: image.name || t.image,
+      sizeBytes: 0,
+      status: "ready",
+      previewUrl: image.preview,
+    }));
+    return [...legacy, ...attachmentsCtrl.attachments];
+  }, [images, attachmentsCtrl.attachments, t.image]);
+
+  const hasDraftContent = draft.trim() !== "" || images.length > 0 || attachmentsCtrl.attachments.length > 0 || citations.length > 0 || capturedSnapshots.length > 0;
   const canSend = sideCommand
     ? !forkingSide && !sending
     : clearCommand
@@ -2205,10 +2335,53 @@ function Composer({
     }
     if (closed || cannotSend) return;
     setError("");
-    setPreviewIndex(null);
-    if (!retry && (citations.length > 0 || capturedSnapshots.length > 0)) {
+    if (retry) {
+      if (await store.send(feed, true, mode ? { mode } : undefined) && mountedRef.current) {
+        armStopGuard();
+        onSent?.();
+      }
+      return;
+    }
+
+    const hasAttachments = attachmentsCtrl.attachments.length > 0 || attachmentsCtrl.hasPendingTasks() || attachmentsCtrl.hasUploading;
+    const hasCitationsOrSnapshots = citations.length > 0 || capturedSnapshots.length > 0;
+
+    if (hasAttachments || hasCitationsOrSnapshots) {
+      let extraImages: ChatImage[] = [];
+      let outgoingAttachments: Awaited<ReturnType<typeof buildOutgoingAttachments>>["attachments"] = [];
+
+      if (hasAttachments) {
+        const uploadCheck = await attachmentsCtrl.waitForPendingUploads();
+        if (!mountedRef.current) return;
+        if (!uploadCheck.ok) {
+          setError(uploadCheck.error || (language === "en" ? "Attachment upload failed" : "附件上传失败"));
+          return;
+        }
+        const outgoing = await buildOutgoingAttachments(uploadCheck.items);
+        if (!mountedRef.current) return;
+        extraImages = [...outgoing.images];
+        outgoingAttachments = outgoing.attachments;
+      }
+
       const pendingCitations = [...citations];
       const pendingSnapshots = [...capturedSnapshots];
+      if (pendingSnapshots.length > 0) {
+        for (const snap of pendingSnapshots) {
+          const parsed = dataUrlToChatImage(snap.imageDataUrl, `${snap.appName || "window"}-snapshot.png`);
+          if (parsed) {
+            try {
+              extraImages.push(await fitStructuredChatImage(parsed));
+            } catch (reason) {
+              if (mountedRef.current) {
+                setError(reason instanceof Error ? reason.message : String(reason));
+              }
+              return;
+            }
+          }
+        }
+        if (!mountedRef.current) return;
+      }
+
       const snapshotPrefix = pendingSnapshots.map((snap) => formatSnapShotForPrompt(snap)).join("\n\n");
       const baseText = pendingCitations.length > 0
         ? formatPromptWithCitations(draft, pendingCitations)
@@ -2218,7 +2391,12 @@ function Composer({
         : baseText;
       if (pendingCitations.length > 0) onCitationsChange([]);
       if (pendingSnapshots.length > 0) setCapturedSnapshots([]);
-      const ok = await store.send(feed, false, { ...(mode ? { mode } : {}), formattedText });
+      const ok = await store.send(feed, false, {
+        ...(mode ? { mode } : {}),
+        ...(hasCitationsOrSnapshots ? { formattedText } : {}),
+        ...(extraImages.length ? { extraImages } : {}),
+        ...(outgoingAttachments.length ? { attachments: outgoingAttachments } : {}),
+      });
       if (ok && mountedRef.current) {
         armStopGuard();
         onSent?.();
@@ -2232,7 +2410,8 @@ function Composer({
       }
       return;
     }
-    if (await store.send(feed, retry, mode ? { mode } : undefined) && mountedRef.current) {
+
+    if (await store.send(feed, false, mode ? { mode } : undefined) && mountedRef.current) {
       armStopGuard();
       onSent?.();
     }
@@ -2251,6 +2430,11 @@ function Composer({
   };
   const attach = (files: File[]): void => {
     setError("");
+    const hasNativePath = files.some((file) => Boolean(getPathForDroppedFile(file)));
+    if (hasNativePath) {
+      void attachmentsCtrl.addDroppedFiles(files);
+      return;
+    }
     const fitting = files.filter((file) => {
       if (file.size <= MAX_IMAGE_BYTES) return true;
       setError(t.imageTooLarge);
@@ -2263,6 +2447,16 @@ function Composer({
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   };
+
+  const insertComposerPrefix = useCallback((token: "@" | "/"): void => {
+    const current = store.getSnapshot().text;
+    const next = token === "/"
+      ? (current.trim() ? `/${current.replace(/^\/+/u, "")}` : "/")
+      : (current && !/\s$/u.test(current) ? `${current} @` : `${current}@`);
+    setPopupDismissed(false);
+    store.setText(next);
+    textarea.current?.focus({ preventScroll: true });
+  }, [store, textarea]);
 
   return (
     <div className="chat-composer-stack">
@@ -2321,39 +2515,27 @@ function Composer({
             ))}
           </div>
         ) : null}
-        {images.length ? (
-        <div className="chat-composer__images-wrap">
-          <div className="chat-composer__images-meta">
-            <span className="chat-composer__images-count">{t.imageCount(images.length)}</span>
-          </div>
-          <div className="chat-composer__images">
-            {images.map((image, index) => (
-              <span key={image.preview} className="chat-composer__image">
-                <button
-                  type="button"
-                  className="chat-composer__image-preview"
-                  aria-label={`${t.previewImage}: ${image.name || t.image}`}
-                  title={t.previewImage}
-                  onClick={() => setPreviewIndex(index)}
-                >
-                  <img src={image.preview} alt={image.name || t.image} />
-                </button>
-                <button type="button" className="chat-composer__image-remove" aria-label={t.removeImage} title={t.removeImage}
-                  onClick={() => { setPreviewIndex(null); store.removeImage(image); }}>×</button>
-              </span>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      {visible && previewIndex !== null && images.length > 0 ? (
-        <ImageLightbox
-          images={images.map((image) => ({ src: image.preview, name: image.name || t.image, alt: image.name || t.image }))}
-          index={previewIndex}
-          language={language}
-          onIndexChange={setPreviewIndex}
-          onClose={() => setPreviewIndex(null)}
-        />
-      ) : null}
+        {combinedStripItems.length > 0 ? (
+          <AttachmentStrip
+            items={combinedStripItems}
+            language={language}
+            disabled={readOnly || closed}
+            visible={visible}
+            maxItems={MAX_IMAGES}
+            onRemove={(id) => {
+              if (id.startsWith("chat-img:")) {
+                const idx = Number(id.split(":")[1]);
+                const target = images[idx];
+                if (target) store.removeImage(target);
+              } else {
+                attachmentsCtrl.removeAttachment(id);
+              }
+            }}
+            onCancel={(id) => attachmentsCtrl.cancelAttachment(id)}
+            onRetry={(id) => attachmentsCtrl.retryAttachment(id)}
+            getLocalFile={attachmentsCtrl.getLocalFile}
+          />
+        ) : null}
       <textarea
         ref={textarea}
         value={draft}
@@ -2367,10 +2549,17 @@ function Composer({
           store.setText(event.target.value);
         }}
         onPaste={(event) => {
-          const files = [...event.clipboardData.files].filter((file) => IMAGE_TYPES.test(file.type));
-          if (!files.length) return;
-          event.preventDefault();
-          attach(files);
+          if (readOnly || closed) return;
+          const files = [...(event.clipboardData?.files ?? [])];
+          const hasNativePath = files.some((file) => Boolean(getPathForDroppedFile(file)));
+          const supportedImages = files.filter((file) => IMAGE_TYPES.test(file.type));
+          if (!hasNativePath && supportedImages.length > 0 && supportedImages.length === files.length) {
+            event.preventDefault();
+            attach(supportedImages);
+            return;
+          }
+          setError("");
+          attachmentsCtrl.pasteFromClipboard(event.clipboardData, () => event.preventDefault());
         }}
         onKeyDown={(event) => {
           if (!event.nativeEvent.isComposing) {
@@ -2442,6 +2631,17 @@ function Composer({
           invoke={snapShotInvoke}
           disabled={readOnly || closed}
           onAttach={attach}
+          onPickFiles={() => {
+            setError("");
+            return attachmentsCtrl.pickFiles();
+          }}
+          onPickFolders={() => {
+            setError("");
+            return attachmentsCtrl.pickFolders();
+          }}
+          onMention={onSearchFiles ? () => insertComposerPrefix("@") : undefined}
+          onSlashCommand={() => insertComposerPrefix("/")}
+          onAttachBrowserContext={onAttachBrowserContext}
           onCaptured={(snapshot) => {
             appendCapturedSnapshot(snapshot);
             textarea.current?.focus({ preventScroll: true });
@@ -2502,6 +2702,7 @@ function Composer({
           && status !== "waiting"
           && !draft.trim()
           && images.length === 0
+          && attachmentsCtrl.attachments.length === 0
           && capturedSnapshots.length === 0
           && citations.length === 0
           && slashCandidates.length === 0

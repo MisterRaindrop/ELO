@@ -2,10 +2,11 @@
 // the rows come from the Agent's own record on its host, read through the desktop-only
 // `terminal-chat:*` channels; what is sent is typed into the terminal, which stays as it is.
 import { observeReviewMessage } from "../workbench/review-delivery";
+import type { ChatAttachmentPayload } from "../../../shared/attachments";
 import { ipcChannels, type Language } from "../../../shared/contracts";
 import { shellEscapePath } from "../terminal/terminal-paste";
 import { terminalDraftKey } from "./chat-draft";
-import type { ChatEvent, ChatFeed, ChatImage, ChatPrompt, ChatSnapshot, ChatStatus } from "./chat-feed";
+import type { ChatEvent, ChatFeed, ChatImage, ChatPrompt, ChatSnapshot, ChatStatus, ChatTargetSelection } from "./chat-feed";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
 
@@ -521,16 +522,36 @@ class TerminalChatFeed implements ChatFeed {
     this.emit();
   }
 
-  async send(text: string, images: readonly ChatImage[] = []): Promise<void> {
+  async send(
+    text: string,
+    images: readonly ChatImage[] = [],
+    options?: {
+      mode?: "queue" | "steer";
+      target?: ChatTargetSelection;
+      clientMessageId?: string;
+      attachments?: readonly ChatAttachmentPayload[];
+    },
+  ): Promise<void> {
+    const attachments = options?.attachments ?? [];
     const body = text.replace(/\r\n?/gu, "\n").replace(/\s+$/u, "");
-    if (!body.trim() && !images.length) throw new Error(this.t.empty);
+    if (!body.trim() && !images.length && !attachments.length) throw new Error(this.t.empty);
     const blocked = this.cannotSend();
     if (blocked) throw new Error(blocked);
     if (this.options.confirmWrite && !this.options.confirmWrite()) throw new Error(this.t.cancelled);
     const sequence = this.sequence;
-    // Pasted images go where the Agent can read them, as a terminal paste puts them: by path.
+    // Staged attachments already carry host-accessible paths; avoid re-uploading images already covered.
     const paths: string[] = [];
+    const stagedImageNames = attachments.filter((item) => item.kind === "image").map((item) => item.name);
+    for (const attachment of attachments) {
+      if (attachment.hostPath) paths.push(attachment.hostPath);
+    }
+    // Pasted images without staged host paths go where the Agent can read them: by path.
     for (const image of images) {
+      const matched = stagedImageNames.indexOf(image.name);
+      if (matched >= 0) {
+        stagedImageNames.splice(matched, 1);
+        continue;
+      }
       paths.push(await this.invoke<string>(ipcChannels.terminalChatImage, {
         hostId: this.source.hostId, sessionId: this.source.sessionId, mimeType: image.mimeType, data: image.data,
       }));

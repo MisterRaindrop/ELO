@@ -1,7 +1,7 @@
 import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
 import { allowsAppShortcut, useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
 import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
 import { agentPermissions, isBuiltinAgent, isTerminalAgentId, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
@@ -37,10 +37,23 @@ import {
   type StartSessionInput,
   type TmuxSessionInfo,
 } from "../../../shared/contracts";
-import { hostSessionKeeper, isLocalHost, listedSessionLabel, listedSessionTarget } from "../../../shared/session-keeper";
+import { hostSessionKeeper, isLocalHost } from "../../../shared/session-keeper";
+import type { ChatAttachmentPayload, ComposerAttachment } from "../../../shared/attachments";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import type { ChatImage } from "../../../shared/structured-chat";
 import { customAgentChannels, type CustomAgentDto } from "../../../shared/custom-agents";
+import {
+  AttachmentDropOverlay,
+  AttachmentStrip,
+  buildOutgoingAttachments,
+  buildOutgoingAttachmentsSync,
+  cloudAttachmentRestrictionError,
+  ComposerContextMenu,
+  ComposerSubmenu,
+  isNativeOsFileDrag,
+  needsAsyncOutgoingThumbnails,
+  useComposerAttachments,
+} from "../attachments";
 import {
   customAgentProtocolLabel,
   customSessionAgentId,
@@ -52,11 +65,10 @@ import { resolveWorktreeLaunchMode, worktreeChannels, type WorktreeRepoSettings 
 import { COMMIT_PATTERN, plannedBranch, startLabel, StartFromMenu, WorktreeNameMenu } from "./NewWorktreeOptions";
 import { AgentMark, MenuItem, PermissionIcon } from "./new-session-menu";
 import { CreateProjectModal } from "./CreateProjectModal";
-import { ImageLightbox } from "../components/ImageLightbox";
 import { ComposerIdleScene } from "../composer-idle-scene";
 import {
   AgentGlyph, ArrowUpIcon, ChevronIcon, CloseIcon, CloudIcon, FolderIcon, FolderOffIcon, FolderPlusIcon, GearIcon, LaptopIcon, PlusIcon,
-  ServerIcon, TerminalIcon, TerminalPromptIcon, WorktreeBoardIcon,
+  ServerIcon, TerminalIcon, WorktreeBoardIcon,
 } from "../shell/icons";
 import {
   createNewSessionDraftStore,
@@ -109,10 +121,14 @@ export interface NewSessionPageProps {
   hideClose?: boolean;
   onClose(): void;
   /** Return false if launch did not deliver the draft and the user may need to retry. */
-  onStart(input: StartSessionInput, images?: readonly ChatImage[]): Promise<boolean | void> | boolean | void;
+  onStart(
+    input: StartSessionInput,
+    images?: readonly ChatImage[],
+    attachments?: readonly ChatAttachmentPayload[],
+  ): Promise<boolean | void> | boolean | void;
   onAttach(host: HostRecord, session: TmuxSessionInfo): Promise<void>;
-  /** A plain shell over ssh that no keeper keeps (tmux hosts only). */
-  onOpenShell(host: HostRecord): Promise<void>;
+  /** Kept optional for backwards compatibility with callers; no longer exposed in the + menu. */
+  onOpenShell?(host: HostRecord): Promise<void>;
   onAddHost?(): void;
   onEditHost?(host: HostRecord): void;
   // Reads; each defaults to its IPC request. A failed read shows on the page only.
@@ -186,9 +202,7 @@ const LEGACY_KEY = "moshi-hub.new-session.v1";
 const PREFERENCES_KEY = "moshi-hub.new-session.v2";
 const EFFORTS: readonly Effort[] = ["auto", ...NEW_SESSION_EFFORTS];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
-const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
 const MAX_IMAGES = MAX_ATTACHED_IMAGES;
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const copy = {
   "zh-CN": {
@@ -565,7 +579,7 @@ function cloudStatusError(probe: CloudProbe | undefined, t: NewSessionCopy): str
   if (status.authKind !== "unknown" && status.ready === false) return status.reason || t.cloudUnavailable;
 }
 
-function cloudImageError(target: CloudTarget | undefined, images: readonly PastedImage[], t: NewSessionCopy): string | undefined {
+function cloudImageError(target: CloudTarget | undefined, images: ReadonlyArray<{ data: string }>, t: NewSessionCopy): string | undefined {
   if (!target || !images.length) return;
   if (target === "AGY") return t.agyImages;
   const bytes = images.reduce((sum, { data }) => {
@@ -809,46 +823,6 @@ function message(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
 }
 
-function readImageFile(file: File): Promise<{ name: string; mimeType: string; data: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error ?? new Error("read failed"));
-    reader.onload = () => {
-      const url = String(reader.result ?? "");
-      resolve({ name: file.name || "image", mimeType: file.type, data: url.slice(url.indexOf(",") + 1) });
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-function base64ToBlob(data: string, mimeType: string): Blob {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return new Blob([bytes], { type: mimeType });
-}
-
-function extractClipboardImages(data: DataTransfer | null): {
-  supported: File[];
-  hasImage: boolean;
-  hasPlainText: boolean;
-  fileCount: number;
-} {
-  const directFiles = Array.from(data?.files ?? []);
-  const files = directFiles.length > 0
-    ? directFiles
-    : Array.from(data?.items ?? [])
-      .filter((item) => item.kind === "file")
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
-  const types = Array.from(data?.types ?? []);
-  const supported = files.filter((file) => IMAGE_TYPES.test(file.type) && file.size > 0);
-  const hasImage = types.some((type) => type.startsWith("image/"))
-    || files.some((file) => file.type.startsWith("image/"));
-  const hasPlainText = (data?.getData?.("text/plain") ?? "").length > 0;
-  return { supported, hasImage, hasPlainText, fileCount: files.length };
-}
-
 export function NewSessionPage({
   hosts,
   sessions,
@@ -866,7 +840,6 @@ export function NewSessionPage({
   onClose,
   onStart,
   onAttach,
-  onOpenShell,
   onAddHost,
   onEditHost,
   onListSessions = reads.listSessions,
@@ -941,64 +914,28 @@ export function NewSessionPage({
   const [runSetup, setRunSetup] = useNewSessionDraftField(draftStore, "runSetup");
   const [repoSettings, setRepoSettings] = useState<{ key: string; settings?: WorktreeRepoSettings; loading: boolean; failed?: boolean }>();
   const [repoSettingsNonce, setRepoSettingsNonce] = useState(0);
-  const [name, setName] = useNewSessionDraftField(draftStore, "name");
+  const [name] = useNewSessionDraftField(draftStore, "name");
   const [prompt, setPrompt] = useNewSessionDraftField(draftStore, "prompt");
   const [images, setImages] = useNewSessionDraftField(draftStore, "images");
-  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
-  useEffect(() => {
-    if (!visible || effectiveAgent === "shell") setPreviewIndex(null);
-  }, [visible, effectiveAgent]);
+  const [draftAttachments, setDraftAttachments] = useNewSessionDraftField(draftStore, "attachments");
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fallbackFileInputRef = useRef<HTMLInputElement>(null);
   const imagesRef = useRef(images);
   imagesRef.current = images;
-  const imageKey = useRef(Math.max(0, ...images.map((image) => image.key)));
-  const pendingPastesRef = useRef(new Set<Promise<boolean>>());
-  const pasteGeneration = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      pasteGeneration.current += 1;
       if (!providedDraftStore) localDraftStore.dispose();
     };
   }, [providedDraftStore, localDraftStore]);
   const dropImages = useCallback((kept: (image: PastedImage) => boolean): void => {
-    setPreviewIndex(null);
     const next = imagesRef.current.filter(kept);
     imagesRef.current = next;
     setImages(next);
   }, [setImages]);
-  const appendImages = useCallback((added: PastedImage[]): void => {
-    if (!added.length) return;
-    const current = imagesRef.current;
-    const room = Math.max(0, MAX_IMAGES - current.length);
-    if (added.length > room) {
-      setError(t.tooManyImages);
-      for (const dropped of added.slice(room)) {
-        URL.revokeObjectURL(dropped.preview);
-      }
-    }
-    if (room === 0) return;
-    const next = [...current, ...added.slice(0, room)];
-    imagesRef.current = next;
-    setImages(next);
-  }, [setImages, t.tooManyImages]);
-  const trackPaste = useCallback((task: Promise<boolean>): void => {
-    const tracked = task.finally(() => {
-      pendingPastesRef.current.delete(tracked);
-    });
-    pendingPastesRef.current.add(tracked);
-  }, []);
-  const waitForPendingPastes = useCallback(async (): Promise<boolean> => {
-    let ok = true;
-    while (pendingPastesRef.current.size > 0) {
-      const results = await Promise.allSettled([...pendingPastesRef.current]);
-      for (const result of results) {
-        if (result.status === "rejected" || !result.value) ok = false;
-      }
-    }
-    return ok;
-  }, []);
   const [menu, setMenu] = useState<Menu>();
   const panel = menu === "branch" || menu === "worktree" ? "checkout" : menu;
   const [envSubmenu, setEnvSubmenu] = useState<"cloud" | "ssh" | null>(null);
@@ -1016,10 +953,39 @@ export function NewSessionPage({
     if (!visible) {
       closeProjectDialog();
       setCloudDialog(undefined);
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
     }
   }, [visible, closeProjectDialog]);
   const [pending, setPending] = useState<"start" | "shell" | "attach" | "detect">();
   const [error, setError] = useState("");
+  const busy = Boolean(pending);
+  const attachmentsCtrl = useComposerAttachments({
+    hostId: cloudTarget ? undefined : hostId,
+    cloudTarget,
+    disabled: busy || effectiveAgent === "shell",
+    language,
+    items: draftAttachments,
+    onItemsChange: setDraftAttachments,
+    externalCount: images.length,
+    onReadClipboardImage,
+    onError: setError,
+  });
+  const combinedStripItems = useMemo<ComposerAttachment[]>(() => {
+    const legacy: ComposerAttachment[] = images.map((image) => ({
+      id: `legacy-img:${image.key}`,
+      kind: "image",
+      category: "image",
+      name: image.name || t.image,
+      mimeType: image.mimeType,
+      sizeBytes: 0,
+      status: "ready",
+      previewUrl: image.preview,
+      memoryImage: { name: image.name, mimeType: image.mimeType, data: image.data },
+      inlineImage: { name: image.name, mimeType: image.mimeType, data: image.data },
+    }));
+    return [...legacy, ...attachmentsCtrl.attachments];
+  }, [images, attachmentsCtrl.attachments, t.image]);
   const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const modelsRequestRef = useRef(0);
@@ -1309,7 +1275,10 @@ export function NewSessionPage({
     setCheckout(preferWorktree ? "worktree" : "current");
   }, [repository, gitKey, fromContextWorktree, effectiveForceWorktree, cloudTarget, effectiveAgent, worktreeDrivenMode, repoSettings]);
   // An Agent that takes its first message after it starts cannot get one behind the setup script.
-  const hasFirstMessage = Boolean(prompt.trim() || (effectiveAgent !== "shell" && images.length > 0));
+  const hasFirstMessage = Boolean(
+    prompt.trim()
+    || (effectiveAgent !== "shell" && (images.length > 0 || attachmentsCtrl.attachments.length > 0)),
+  );
   const spec = isTerminalAgentId(effectiveAgent) ? terminalAgent(effectiveAgent) : undefined;
   const afterStartAgent = spec?.prompt === "after-start" ? spec.label : undefined;
   const setupBlocksPrompt = (settings: WorktreeRepoSettings | undefined, hasMessage: boolean): boolean =>
@@ -1411,7 +1380,7 @@ export function NewSessionPage({
   const submitRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!allowsAppShortcut() || !visible || createProjectOpen || event.isComposing || event.keyCode === 229 || event.defaultPrevented || previewIndex !== null) return;
+      if (!allowsAppShortcut() || !visible || createProjectOpen || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       const root = rootRef.current;
       if (!root) return;
       const target = event.target instanceof Element ? event.target : null;
@@ -1435,7 +1404,7 @@ export function NewSessionPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createProjectOpen, hideClose, panel, onClose, pending, previewIndex, visible]);
+  }, [createProjectOpen, hideClose, panel, onClose, pending, visible]);
 
   // A click anywhere but the open menu (or its button) closes it.
   useEffect(() => {
@@ -1477,8 +1446,19 @@ export function NewSessionPage({
     : cloudTarget === "AGY" && project && !isValidCloudProject(project) ? t.badProject : undefined;
   const statusError = cloudStatusError(probe, t);
   const cloudBlocked = unresolvedProject || Boolean(statusError);
+  const allCurrentImages = useMemo<Array<{ data: string }>>(() => {
+    const list: Array<{ data: string }> = [...images];
+    for (const item of attachmentsCtrl.attachments) {
+      if (item.kind === "image") {
+        const inline = item.inlineImage ?? item.memoryImage;
+        if (inline) list.push(inline);
+      }
+    }
+    return list;
+  }, [images, attachmentsCtrl.attachments]);
+  const cloudNonImageError = cloudAttachmentRestrictionError(cloudTarget, attachmentsCtrl.attachments, language);
   const validationError = !nameValid ? t.badName : cloudTarget
-    ? cloudFieldError || cloudImageError(cloudTarget, images, t)
+    ? cloudFieldError || cloudNonImageError || cloudImageError(cloudTarget, allCurrentImages, t)
     : checkoutError || worktreeError;
 
   async function run(key: NonNullable<typeof pending>, action: () => Promise<void>): Promise<void> {
@@ -1513,17 +1493,46 @@ export function NewSessionPage({
 
   const launchAfterRegistration = useRef<{ hostId: string; directory?: string; cloudTarget?: CloudTarget; requireMessage: boolean } | undefined>(undefined);
   const submit = (requireMessage = false): void => {
-    if (!visible || createProjectOpen || cloudDialog || pending || previewIndex !== null || cloudBlocked) return;
+    if (!visible || createProjectOpen || cloudDialog || pending || cloudBlocked) return;
     if (!nameValid) {
       setMenu("attach");
       return;
     }
     if (cloudTarget && validationError) return;
+    const collectResolvedPayload = async (
+      resolvedItems: readonly ComposerAttachment[],
+    ): Promise<{
+      images: ChatImage[];
+      attachments: ChatAttachmentPayload[];
+      promptText: string;
+    }> => {
+      const legacyPayloads: ChatImage[] = imagesRef.current.map(({ name: imgName, mimeType, data }) => ({
+        name: imgName,
+        mimeType,
+        data,
+      }));
+      const outgoing = await buildOutgoingAttachments(resolvedItems);
+      return { images: [...legacyPayloads, ...outgoing.images], attachments: outgoing.attachments, promptText: prompt };
+    };
     if (!host) {
       void run("start", async () => {
-        if (effectiveAgent !== "shell" && pendingPastesRef.current.size && !(await waitForPendingPastes())) return;
-        if (!mountedRef.current || (requireMessage && !prompt.trim() && !imagesRef.current.length)) return;
-        if (cloudImageError(cloudTarget, imagesRef.current, t)) return;
+        const hasPendingOrAttachments = effectiveAgent !== "shell"
+          && (attachmentsCtrl.hasPendingTasks() || attachmentsCtrl.hasUploading || attachmentsCtrl.attachments.length > 0);
+        if (hasPendingOrAttachments) {
+          const uploadCheck = await attachmentsCtrl.waitForPendingUploads();
+          if (!mountedRef.current) return;
+          if (!uploadCheck.ok) {
+            if (uploadCheck.error) setError(uploadCheck.error);
+            return;
+          }
+          const resolved = await collectResolvedPayload(uploadCheck.items);
+          if (!mountedRef.current) return;
+          if (requireMessage && !resolved.promptText.trim() && !resolved.images.length && !resolved.attachments.length) return;
+          if (cloudTarget && (cloudAttachmentRestrictionError(cloudTarget, uploadCheck.items, language) || cloudImageError(cloudTarget, resolved.images, t))) return;
+        } else {
+          if (requireMessage && !prompt.trim() && !imagesRef.current.length) return;
+          if (cloudImageError(cloudTarget, imagesRef.current, t)) return;
+        }
         const ensured = await ensureLocalHost();
         if (ensured) launchAfterRegistration.current = { hostId: ensured.id, directory, cloudTarget, requireMessage };
       });
@@ -1537,20 +1546,26 @@ export function NewSessionPage({
       effectiveCheckout: "current" | "worktree",
       resolvedSettings: WorktreeRepoSettings | undefined,
       hasRepository: boolean,
-      attachedImages: readonly PastedImage[],
+      attachedImages: readonly ChatImage[],
+      attachedItems: readonly ComposerAttachment[],
+      promptText: string,
     ): StartSessionInput | undefined => {
-      const hasMessage = Boolean(prompt.trim() || attachedImages.length);
+      const hasMessage = Boolean(promptText.trim() || attachedImages.length || attachedItems.length);
       if (requireMessage && !hasMessage) return undefined;
       const common = {
         agent: effectiveAgent,
         ...(name.trim() ? { name: name.trim() } : {}),
         ...(spec && model ? { model } : {}),
         ...(spec && shownEffort !== "auto" ? { effort: shownEffort } : {}),
-        ...(prompt.trim() ? { prompt } : {}),
+        ...(promptText.trim() ? { prompt: promptText } : {}),
       };
       if (cloudTarget) {
         // A pending paste may have completed since validation ran in render.
-        if (!localHost || cloudImageError(cloudTarget, attachedImages, t)) return undefined;
+        if (
+          !localHost
+          || cloudAttachmentRestrictionError(cloudTarget, attachedItems, language)
+          || cloudImageError(cloudTarget, attachedImages, t)
+        ) return undefined;
         const identity = selectedCloudProject ? { projectId: selectedCloudProject.id } : {};
         return {
           ...common,
@@ -1583,13 +1598,20 @@ export function NewSessionPage({
       };
     };
 
-    const stageAndStart = async (input: StartSessionInput, attachedImages: readonly PastedImage[]): Promise<void> => {
+    const stageAndStart = async (
+      input: StartSessionInput,
+      attachedImages: readonly ChatImage[],
+      attachedPayloads: readonly ChatAttachmentPayload[],
+    ): Promise<void> => {
       const launchedDraft = draftStore.getSnapshot();
       // App stages these on input.hostId and sends Codex Cloud the resulting imagePaths.
-      const payloads = input.agent !== "shell" && attachedImages.length > 0
-        ? attachedImages.map(({ name, mimeType, data }) => ({ name, mimeType, data }))
-        : undefined;
-      const outcome = payloads ? await onStart(input, payloads) : await onStart(input);
+      const payloads = input.agent !== "shell" && attachedImages.length > 0 ? attachedImages : undefined;
+      const attachmentsOut = input.agent !== "shell" && attachedPayloads.length > 0 ? attachedPayloads : undefined;
+      const outcome = attachmentsOut
+        ? await onStart(input, payloads ?? [], attachmentsOut)
+        : payloads
+          ? await onStart(input, payloads)
+          : await onStart(input);
       if (outcome === false) return;
       if (input.cloud?.provider === "codex" && !input.cloud.projectId && input.cloud.envId && codexStatus) rememberEnvId(accountId, input.cloud.envId);
       if (draftStore.getSnapshot() === launchedDraft) draftStore.clear();
@@ -1597,24 +1619,56 @@ export function NewSessionPage({
         setRecent(rememberRecentDirectory(host.id, directory));
       }
     };
-    const hasPendingPastes = effectiveAgent !== "shell" && pendingPastesRef.current.size > 0;
+    const hasPendingUploads = effectiveAgent !== "shell" && (attachmentsCtrl.hasPendingTasks() || attachmentsCtrl.hasUploading);
 
     if (!awaitingDefaultResolution) {
       if (checkoutError) return;
-      if (!hasPendingPastes) {
-        const attachedImages = effectiveAgent !== "shell" ? imagesRef.current : [];
-        const input = buildAndValidate(checkout, worktreeSettings, Boolean(repository), attachedImages);
+      const canBuildSync = !hasPendingUploads
+        && !attachmentsCtrl.hasErrors
+        && !needsAsyncOutgoingThumbnails(attachmentsCtrl.attachments);
+      if (canBuildSync) {
+        const legacyPayloads: ChatImage[] = effectiveAgent !== "shell"
+          ? imagesRef.current.map(({ name: imgName, mimeType, data }) => ({ name: imgName, mimeType, data }))
+          : [];
+        const outgoing = effectiveAgent !== "shell"
+          ? buildOutgoingAttachmentsSync(attachmentsCtrl.attachments)
+          : { images: [], attachments: [] };
+        const mergedImages = [...legacyPayloads, ...outgoing.images];
+        const input = buildAndValidate(
+          checkout,
+          worktreeSettings,
+          Boolean(repository),
+          mergedImages,
+          effectiveAgent !== "shell" ? attachmentsCtrl.attachments : [],
+          prompt,
+        );
         if (!input) return;
-        void run("start", () => stageAndStart(input, attachedImages));
+        void run("start", () => stageAndStart(input, mergedImages, outgoing.attachments));
         return;
       }
       void run("start", async () => {
-        const pastesOk = await waitForPendingPastes();
-        if (!mountedRef.current || !pastesOk) return;
-        const attachedImages = imagesRef.current;
-        const input = buildAndValidate(checkout, worktreeSettings, Boolean(repository), attachedImages);
+        const uploadCheck = effectiveAgent !== "shell"
+          ? await attachmentsCtrl.waitForPendingUploads()
+          : { ok: true, items: [] as ComposerAttachment[] };
+        if (!mountedRef.current) return;
+        if (!uploadCheck.ok) {
+          if (uploadCheck.error) setError(uploadCheck.error);
+          return;
+        }
+        const resolved = effectiveAgent !== "shell"
+          ? await collectResolvedPayload(uploadCheck.items)
+          : { images: [], attachments: [], promptText: prompt };
+        if (!mountedRef.current) return;
+        const input = buildAndValidate(
+          checkout,
+          worktreeSettings,
+          Boolean(repository),
+          resolved.images,
+          effectiveAgent !== "shell" ? uploadCheck.items : [],
+          resolved.promptText,
+        );
         if (!input) return;
-        await stageAndStart(input, attachedImages);
+        await stageAndStart(input, resolved.images, resolved.attachments);
       });
       return;
     }
@@ -1625,8 +1679,10 @@ export function NewSessionPage({
       : "Host or directory settings changed while preparing launch. Confirm checkout mode and try again.";
 
     void run("start", async () => {
-      // Attach to any in-flight paste immediately so a failure during Git/settings checks is not lost.
-      const pendingPastes = effectiveAgent !== "shell" ? waitForPendingPastes() : Promise.resolve(true);
+      // Attach to any in-flight upload/paste immediately so a failure during Git/settings checks is not lost.
+      const pendingUploads: Promise<{ ok: boolean; items: ComposerAttachment[]; error?: string }> = effectiveAgent !== "shell"
+        ? attachmentsCtrl.waitForPendingUploads()
+        : Promise.resolve({ ok: true, items: [] });
       const hasLoadedGit = Boolean(git && git.key === gitKey && !git.loading);
       let gitInspectFailed = Boolean(hasLoadedGit && git?.failed);
       let resolvedGitStatus: RemoteGitStatus | undefined = hasLoadedGit ? git?.status : undefined;
@@ -1691,16 +1747,31 @@ export function NewSessionPage({
         setError(repoSettingsFailedError);
         return;
       }
-      if (!(await pendingPastes) || !mountedRef.current) return;
-      const attachedImages = effectiveAgent !== "shell" ? imagesRef.current : [];
+      const uploadCheck = await pendingUploads;
+      if (!mountedRef.current) return;
+      if (!uploadCheck.ok) {
+        if (uploadCheck.error) setError(uploadCheck.error);
+        return;
+      }
+      const resolved = effectiveAgent !== "shell"
+        ? await collectResolvedPayload(uploadCheck.items)
+        : { images: [], attachments: [], promptText: prompt };
+      if (!mountedRef.current) return;
       const effectiveLaunchMode = resolvedSettings?.needsConfirmation ? undefined : resolvedSettings?.launchMode;
       const effectiveCheckout: "current" | "worktree" = hasRepository
         && (effectiveForceWorktree || (effectiveAgent !== "shell" && resolveWorktreeLaunchMode(Boolean(worktreeDrivenMode), effectiveLaunchMode)))
         ? "worktree"
         : "current";
-      const input = buildAndValidate(effectiveCheckout, resolvedSettings, hasRepository, attachedImages);
+      const input = buildAndValidate(
+        effectiveCheckout,
+        resolvedSettings,
+        hasRepository,
+        resolved.images,
+        effectiveAgent !== "shell" ? uploadCheck.items : [],
+        resolved.promptText,
+      );
       if (!input) return;
-      await stageAndStart(input, attachedImages);
+      await stageAndStart(input, resolved.images, resolved.attachments);
     });
   };
   submitRef.current = submit;
@@ -1742,81 +1813,10 @@ export function NewSessionPage({
     return true;
   };
 
-  const attachImageFiles = async (files: File[]): Promise<boolean> => {
-    const generation = pasteGeneration.current;
-    setError("");
-    const room = MAX_IMAGES - imagesRef.current.length;
-    if (files.length > room) setError(t.tooManyImages);
-    const fitting = files.slice(0, Math.max(0, room)).filter((file) => {
-      if (file.size <= MAX_IMAGE_BYTES) return true;
-      setError(t.imageTooLarge);
-      return false;
-    });
-    if (!fitting.length) return false;
-    try {
-      const read = await Promise.all(fitting.map(readImageFile));
-      if (!mountedRef.current || generation !== pasteGeneration.current) return false;
-      const added = read.map((image, index) => {
-        const preview = URL.createObjectURL(fitting[index]!);
-        return { ...image, key: ++imageKey.current, preview };
-      });
-      appendImages(added);
-      return true;
-    } catch (reason) {
-      if (mountedRef.current && generation === pasteGeneration.current) setError(message(reason));
-      return false;
-    }
-  };
-  const attachClipboardImage = async (expectImage: boolean): Promise<boolean> => {
-    const generation = pasteGeneration.current;
-    if (expectImage) setError("");
-    try {
-      const pasted = await onReadClipboardImage();
-      if (!mountedRef.current || generation !== pasteGeneration.current) return false;
-      if (!pasted) {
-        if (expectImage) {
-          setError(t.noClipboardImage);
-          return false;
-        }
-        return true;
-      }
-      if (imagesRef.current.length >= MAX_IMAGES) {
-        setError(t.tooManyImages);
-        return false;
-      }
-      const preview = URL.createObjectURL(base64ToBlob(pasted.data, pasted.mimeType));
-      appendImages([{
-        key: ++imageKey.current,
-        name: pasted.mimeType === "image/jpeg" ? "image.jpg" : "image.png",
-        mimeType: pasted.mimeType,
-        data: pasted.data,
-        preview,
-      }]);
-      return true;
-    } catch (reason) {
-      if (mountedRef.current && generation === pasteGeneration.current) setError(message(reason));
-      return false;
-    }
-  };
-  const pasteFromClipboardData = (data: DataTransfer | null, preventDefault: () => void): void => {
-    const { supported, hasImage, hasPlainText, fileCount } = extractClipboardImages(data);
-    if (supported.length > 0) {
-      preventDefault();
-      trackPaste(attachImageFiles(supported));
-      return;
-    }
-    if (hasImage) {
-      preventDefault();
-      trackPaste(attachClipboardImage(true));
-      return;
-    }
-    if (!hasPlainText && fileCount === 0) {
-      trackPaste(attachClipboardImage(false));
-    }
-  };
   const handlePromptPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     if (!visible || busy || effectiveAgent === "shell") return;
-    pasteFromClipboardData(event.clipboardData, () => event.preventDefault());
+    setError("");
+    attachmentsCtrl.pasteFromClipboard(event.clipboardData, () => event.preventDefault());
   };
   const windowPasteRef = useRef<(event: globalThis.ClipboardEvent) => void>(() => undefined);
   windowPasteRef.current = (event: globalThis.ClipboardEvent): void => {
@@ -1826,7 +1826,8 @@ export function NewSessionPage({
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
     if (target && !root.contains(target) && target.closest('[role="dialog"], [role="menu"], .dialog-backdrop')) return;
-    pasteFromClipboardData(event.clipboardData, () => event.preventDefault());
+    setError("");
+    attachmentsCtrl.pasteFromClipboard(event.clipboardData, () => event.preventDefault());
   };
   useEffect(() => {
     const onPaste = (event: globalThis.ClipboardEvent): void => windowPasteRef.current(event);
@@ -1834,10 +1835,44 @@ export function NewSessionPage({
     return () => window.removeEventListener("paste", onPaste);
   }, []);
 
-  const busy = Boolean(pending);
+  const handleShellDragEnter = (event: DragEvent<HTMLDivElement>): void => {
+    if (busy || effectiveAgent === "shell" || !isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+  const handleShellDragOver = (event: DragEvent<HTMLDivElement>): void => {
+    if (busy || effectiveAgent === "shell" || !isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+    if (!isDraggingFiles) setIsDraggingFiles(true);
+  };
+  const handleShellDragLeave = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isDraggingFiles) return;
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+  };
+  const handleShellDrop = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (busy || effectiveAgent === "shell") return;
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      setError("");
+      void attachmentsCtrl.addDroppedFiles(files);
+    }
+  };
+
   const clearDraft = (): void => {
-    pasteGeneration.current += 1;
-    setPreviewIndex(null);
+    attachmentsCtrl.clearAttachments();
     setError("");
     draftStore.clear();
   };
@@ -1865,52 +1900,9 @@ export function NewSessionPage({
     setError("");
     if (next === "current") closeMenu();
   };
-  const openTerminal = (): void => {
-    if (cloudTarget) return;
-    // This shortcut never runs the task as a shell command or consumes the agent draft.
-    void run("shell", async () => {
-      const target = host ?? await ensureLocalHost();
-      if (!target) return;
-      const sessionName = name.trim();
-      // A plain host shell has no session name. Use the normal shell launcher for named terminals.
-      if (sessionName || hostSessionKeeper(target, localUser) === "daemon") {
-        await onStart({
-          hostId: target.id, agent: "shell", checkout: "current",
-          ...(directory ? { directory } : {}), ...(sessionName ? { name: sessionName } : {}),
-        });
-      } else {
-        await onOpenShell(target);
-      }
-    });
-  };
   const attachSession = (target: HostRecord, item: TmuxSessionInfo): void => {
     void run("attach", () => onAttach(target, item));
   };
-  const attachmentList = host && !cloudTarget && panel === "attach" ? (
-    <div className="new-session__attach-list">
-      <div className="new-session__menu-heading">{t.attachTitle(host.displayName)}</div>
-      <span className="new-session__menu-note">
-        {listed?.hostId === hostId && listed?.error ? listed.error : t.attachCount(daemonHost, attachable?.length)}
-      </span>
-      {attachable?.length === 0 ? <div className="new-session__menu-note">{t.noneToAttach}</div> : null}
-      {attachable?.map((item) => {
-        const label = listedSessionLabel(item);
-        return (
-          <div className="new-session__attach-row" key={`${item.backend ?? "tmux"}:${listedSessionTarget(item)}`}>
-            <TerminalIcon size={14} />
-            <strong>{label}</strong>
-            <span className="new-session__muted">{item.backend === "moshi" ? t.background : t.windows(item.windows)}</span>
-            {item.attachedClients > 0 ? <span className="new-session__chip">{t.inUse}</span> : null}
-            <span className="new-session__grow" />
-            <button type="button" className="new-session__small-button" aria-label={`${t.attach} ${label}`}
-              disabled={busy} onClick={() => attachSession(host, item)}>
-              {t.attach}
-            </button>
-          </div>
-        );
-      })}
-    </div>
-  ) : null;
 
   const settingsSummary = panel === "checkout" && newWorktree && worktreeSettings && !worktreeSettings.needsConfirmation ? [
     worktreeSettings.setupScript && (runSetup ? t.setup : t.skipSetup),
@@ -2080,7 +2072,7 @@ export function NewSessionPage({
             <span className="env-menu__arrow"><ChevronIcon size={13} /></span>
           </button>
           {envSubmenu === "cloud" ? (
-            <EnvSubmenu label={t.cloud}>
+            <ComposerSubmenu label={t.cloud} onClose={() => setEnvSubmenu(null)}>
               {cloudTargets.map((target) => (
                 <MenuItem key={target} checked={cloudTarget === target} onSelect={() => {
                   setCloudTarget(target);
@@ -2090,7 +2082,7 @@ export function NewSessionPage({
                   <CloudIcon size={14} />{target} {t.cloud}
                 </MenuItem>
               ))}
-            </EnvSubmenu>
+            </ComposerSubmenu>
           ) : null}
         </div>
         <hr className="fast-composer-popover__sep" />
@@ -2109,7 +2101,7 @@ export function NewSessionPage({
             <span className="env-menu__arrow"><ChevronIcon size={13} /></span>
           </button>
           {envSubmenu === "ssh" ? (
-            <EnvSubmenu label={t.sshHosts}>
+            <ComposerSubmenu label={t.sshHosts} onClose={() => setEnvSubmenu(null)}>
               {serverEntriesAll.length === 0 ? <div className="new-session__menu-note">{t.noServers}</div> : null}
               {serverEntriesAll.map((candidate) => (
                 <div key={candidate.host.id} className="env-menu__host-row">
@@ -2125,7 +2117,7 @@ export function NewSessionPage({
               <MenuItem disabled={!onAddHost} onSelect={() => { closeMenu(); onAddHost?.(); }}>
                 <PlusIcon size={13} />{t.addHost}
               </MenuItem>
-            </EnvSubmenu>
+            </ComposerSubmenu>
           ) : null}
         </div>
       </div>
@@ -2199,32 +2191,32 @@ export function NewSessionPage({
   ) : null;
 
   const optionsMenu = panel === "attach" ? (
-    <ComposerPopover panel="attach" label={t.sessionOptions} up>
-      <label>
-        <span className="fast-composer-popover__section">{t.name}</span>
-        <input
-          className="new-session__menu-input"
-          maxLength={64}
-          value={name}
-          placeholder={t.nameAuto}
-          aria-invalid={!nameValid}
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing && !event.metaKey && !event.ctrlKey) {
-              event.preventDefault();
-              closeMenu();
-              textRef.current?.focus();
-            }
-          }}
-        />
-      </label>
-      <div className={`new-session__menu-note${nameValid ? "" : " new-session__menu-note--error"}`}>{t.nameHint}</div>
-      {!cloudTarget ? (
-        <MenuItem disabled={!nameValid} onSelect={() => { closeMenu(); openTerminal(); }}>
-          <TerminalPromptIcon size={14} />{t.openTerminal}
-        </MenuItem>
-      ) : null}
-      {attachmentList}
+    <ComposerPopover panel="attach" label={t.sessionOptions} up extraClassName="fast-composer-popover--context">
+      <ComposerContextMenu
+        language={language}
+        disabled={busy}
+        attachmentsDisabled={effectiveAgent === "shell"}
+        cloudTarget={cloudTarget}
+        onPickFiles={() => {
+          setError("");
+          void attachmentsCtrl.pickFiles().then((handled) => {
+            if (!handled) fallbackFileInputRef.current?.click();
+          });
+        }}
+        onPickFolders={() => {
+          setError("");
+          void attachmentsCtrl.pickFolders();
+        }}
+        attachableSessions={host && !cloudTarget ? {
+          hostDisplayName: host.displayName,
+          daemonHost,
+          sessions: attachable,
+          error: listed && listed.hostId === hostId ? listed.error : undefined,
+          busy,
+          onAttach: (item) => attachSession(host, item),
+        } : undefined}
+        onClose={closeMenu}
+      />
     </ComposerPopover>
   ) : null;
 
@@ -2367,47 +2359,53 @@ export function NewSessionPage({
             <h1 className="fast-composer__heading">{t.heading}</h1>
           </div>
           <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
-            <div className="fast-composer-shell">
+            <div
+              className="fast-composer-shell"
+              onDragEnter={handleShellDragEnter}
+              onDragOver={handleShellDragOver}
+              onDragLeave={handleShellDragLeave}
+              onDrop={handleShellDrop}
+            >
+              <AttachmentDropOverlay
+                active={isDraggingFiles}
+                language={language}
+                isRemoteHost={!isLocalTarget && !cloudTarget}
+                hostName={host?.displayName}
+                cloudTarget={cloudTarget}
+              />
+              <input
+                ref={fallbackFileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  event.target.value = "";
+                  if (files.length > 0) {
+                    setError("");
+                    void attachmentsCtrl.addDroppedFiles(files);
+                  }
+                }}
+              />
               <div className="fast-composer-body">
-                {effectiveAgent !== "shell" && images.length > 0 ? (
-                  <div className="new-session__images-wrap">
-                    <div className="new-session__images-meta">
-                      <span className="new-session__images-count">{t.imageCount(images.length)}</span>
-                    </div>
-                    <div className="new-session__images">
-                      {images.map((image, index) => (
-                        <span key={image.key} className="new-session__image">
-                          <button
-                            type="button"
-                            className="new-session__image-preview"
-                            aria-label={`${t.previewImage}: ${image.name || t.image}`}
-                            title={t.previewImage}
-                            onClick={() => setPreviewIndex(index)}
-                          >
-                            <img src={image.preview} alt={image.name || t.image} />
-                          </button>
-                          <button
-                            type="button"
-                            className="new-session__image-remove"
-                            disabled={busy}
-                            aria-label={t.removeImage}
-                            title={t.removeImage}
-                            onClick={() => dropImages((candidate) => candidate.key !== image.key)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-                {visible && effectiveAgent !== "shell" && previewIndex !== null && images.length > 0 ? (
-                  <ImageLightbox
-                    images={images.map((image) => ({ src: image.preview, name: image.name || t.image, alt: image.name || t.image }))}
-                    index={previewIndex}
+                {effectiveAgent !== "shell" && combinedStripItems.length > 0 ? (
+                  <AttachmentStrip
+                    items={combinedStripItems}
                     language={language}
-                    onIndexChange={setPreviewIndex}
-                    onClose={() => setPreviewIndex(null)}
+                    disabled={busy}
+                    visible={visible}
+                    maxItems={MAX_IMAGES}
+                    onRemove={(id) => {
+                      if (id.startsWith("legacy-img:")) {
+                        const key = Number(id.slice("legacy-img:".length));
+                        dropImages((candidate) => candidate.key !== key);
+                      } else {
+                        attachmentsCtrl.removeAttachment(id);
+                      }
+                    }}
+                    onCancel={(id) => attachmentsCtrl.cancelAttachment(id)}
+                    onRetry={(id) => attachmentsCtrl.retryAttachment(id)}
+                    getLocalFile={attachmentsCtrl.getLocalFile}
                   />
                 ) : null}
                 <textarea
@@ -2424,7 +2422,7 @@ export function NewSessionPage({
                     if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey
                       || event.nativeEvent.isComposing || event.keyCode === 229) return;
                     event.preventDefault();
-                    if (hasFirstMessage || (effectiveAgent !== "shell" && pendingPastesRef.current.size)) submit(true);
+                    if (hasFirstMessage || (effectiveAgent !== "shell" && attachmentsCtrl.hasPendingTasks())) submit(true);
                   }}
                 />
                 {validationError || error ? <p className="fast-composer-error" role="alert">{validationError || error}</p> : null}
@@ -2545,47 +2543,6 @@ export function NewSessionPage({
       />
     </section>
   );
-}
-
-// The scrolling workspace can clip a flyout even when the window has room for it.
-function EnvSubmenu({ label, children }: { label: string; children: ReactNode }): React.JSX.Element {
-  const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const submenu = ref.current;
-    const row = submenu?.parentElement;
-    const popover = row?.closest<HTMLElement>(".fast-composer-popover--env");
-    const stage = popover?.closest(".fast-composer");
-    if (!submenu || !row || !popover || !stage) return;
-    let width = 0;
-    const position = (): void => {
-      if (submenu.classList.contains("env-menu__submenu")) width = submenu.offsetWidth;
-      const bounds = stage.getBoundingClientRect();
-      const rect = row.getBoundingClientRect();
-      const right = Math.min(bounds.right || window.innerWidth, window.innerWidth);
-      const flip = rect.right + 6 + width > right;
-      const inline = flip && rect.left - 6 - width < Math.max(0, bounds.left);
-      submenu.classList.toggle("env-menu__submenu", !inline);
-      submenu.classList.toggle("env-menu__submenu--left", flip && !inline);
-      submenu.classList.toggle("env-menu__submenu-inline", inline);
-      popover.style.overflowY = inline ? "auto" : "";
-      const bottom = Math.min(bounds.bottom || window.innerHeight, window.innerHeight);
-      const top = Math.max(bounds.top, Math.min(rect.top - 6, bottom - submenu.offsetHeight - 6));
-      submenu.style.top = inline ? "" : `${top - rect.top}px`;
-    };
-    position();
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
-    observer?.observe(stage);
-    observer?.observe(submenu);
-    stage.addEventListener("scroll", position);
-    window.addEventListener("resize", position);
-    return () => {
-      observer?.disconnect();
-      stage.removeEventListener("scroll", position);
-      window.removeEventListener("resize", position);
-      popover.style.overflowY = "";
-    };
-  }, []);
-  return <div ref={ref} className="env-menu__submenu" role="menu" aria-label={label}>{children}</div>;
 }
 
 // A centered composer often has more room above its triggers. Keep every row reachable

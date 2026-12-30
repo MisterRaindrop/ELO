@@ -78,6 +78,8 @@ interface MoshiBridge {
   onTerminalError(listener: (event: TerminalErrorEvent) => void): () => void;
   /** Patches of structured chats (`structured-chat:changed`). */
   onStructuredChat?(listener: (patch: import("../../shared/structured-chat").StructuredChatPatch) => void): () => void;
+  /** Progress notifications for remote composer attachment uploads (`attachment:progress`). */
+  onAttachmentProgress?(listener: (event: import("../../shared/attachments").AttachmentProgressEvent) => void): () => void;
   onDailyChatSummaryPatch(listener: (patch: DailyChatSummaryPatch) => void): () => void;
   onDailyChatSnapshotPatch(listener: (patch: DailyChatSnapshotPatch) => void): () => void;
 }

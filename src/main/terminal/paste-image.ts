@@ -14,8 +14,20 @@ const tiffConvertTimeoutMs = 10_000;
 
 export type StagedClipboardImage = { data: Buffer; ext: "png" | "jpg" };
 
-export async function readClipboardImageFile(): Promise<StagedClipboardImage | null> {
-  const items = await clipboard.read();
+export async function readClipboardImageFile(snapshot?: Electron.ClipboardItem[]): Promise<StagedClipboardImage | null> {
+  // Older Electron releases expose only per-format reads. They can carry the
+  // same mislabelled JPEG or raw TIFF bytes as ClipboardItem.getType().
+  const legacy = clipboard as unknown as { readBuffer?(type: string): Buffer };
+  if (!snapshot && typeof legacy.readBuffer === "function") {
+    for (const format of Object.keys(rawImageFormats)) {
+      let bytes: Buffer;
+      try { bytes = legacy.readBuffer(format); } catch { continue; }
+      const type = bytes?.length && sniffImageType(bytes);
+      if (type) return clipboardImageFile(bytes, type);
+    }
+    return null;
+  }
+  const items = snapshot ?? await clipboard.read();
   const candidates = items.flatMap((entry) => imageTypes(entry.types).map((type) => ({ entry, type })));
   if (!candidates.length) return null;
   let bytes: Buffer | undefined;
@@ -121,7 +133,7 @@ export function localImageDirectory(prefix: string, root = tmpdir(), uid = proce
  * was looser) and returns its path. The directory must be a real directory of this user, not a
  * link, since it lives under the temporary directory. Files older than a day are removed on the way.
  */
-export async function saveLocalImage(directory: string, image: { data: Buffer; ext: "png" | "jpg" }): Promise<string> {
+export async function saveLocalImage(directory: string, image: { data: Buffer; ext: "png" | "jpg" | "gif" | "webp" | "tiff" | "bmp" | "heic" }): Promise<string> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const info = await lstat(directory);
   const uid = process.getuid?.();
@@ -129,7 +141,7 @@ export async function saveLocalImage(directory: string, image: { data: Buffer; e
   await chmod(directory, 0o700);
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   for (const name of await readdir(directory).catch(() => [] as string[])) {
-    if (!/^image-[0-9a-f-]+\.(?:png|jpg)$/u.test(name)) continue;
+    if (!/^image-[0-9a-f-]+\.(?:png|jpg|gif|webp|tiff|bmp|heic)$/u.test(name)) continue;
     const path = join(directory, name);
     const info = await stat(path).catch(() => undefined);
     if (info && info.mtimeMs < cutoff) await rm(path, { force: true });
@@ -164,7 +176,7 @@ function imageTypes(types: string[]): string[] {
 }
 
 /** What the bytes really are, whatever the pasteboard called them. */
-function sniffImageType(bytes: Buffer): string | undefined {
+export function sniffImageType(bytes: Buffer): string | undefined {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.length >= 6 && /^GIF8[79]a$/u.test(bytes.subarray(0, 6).toString("latin1"))) return "image/gif";
@@ -229,13 +241,14 @@ async function clipboardImageFile(bytes: Buffer, type: string): Promise<StagedCl
  * source PNG's size, when known) and each PNG made predict the next by area. Other work gets a
  * turn between attempts.
  */
-export async function fitImage(image: NativeImage, limit: number, pngBytes?: number): Promise<{ data: Buffer; ext: "png" | "jpg" } | undefined> {
+export async function fitImage(image: NativeImage, limit: number, pngBytes?: number, signal?: AbortSignal): Promise<{ data: Buffer; ext: "png" | "jpg" } | undefined> {
   const { width, height } = image.getSize();
   let scale = 1;
   // PNG bytes at full size, from the last PNG known.
   let fullPng = pngBytes;
   for (let attempt = 0; attempt < 8; attempt += 1) {
     if (attempt > 0) await new Promise((resolve) => setImmediate(resolve));
+    signal?.throwIfAborted();
     const sized = scale === 1 ? image : image.resize({
       width: Math.max(1, Math.round(width * scale)),
       height: Math.max(1, Math.round(height * scale)),

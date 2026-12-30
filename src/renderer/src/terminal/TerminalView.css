@@ -209,6 +209,101 @@
   pointer-events: none;
 }
 
+.terminal-view__upload-tray {
+  position: absolute;
+  z-index: 7;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 420px;
+  padding: 8px 10px;
+  border: 1px solid var(--mac-separator-strong, var(--mac-separator));
+  border-radius: 10px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  font: 12px/1.35 var(--mac-font);
+}
+
+.terminal-view__upload-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.terminal-view__upload-item.is-error {
+  color: var(--mac-danger-text, #ff8a84);
+}
+
+.terminal-view__upload-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.terminal-view__upload-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-view__upload-pct {
+  flex: none;
+  color: var(--mac-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-view__upload-err {
+  flex: 0 1 180px;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-view__upload-btn {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.terminal-view__upload-btn:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.terminal-view__upload-btn--retry {
+  color: #fff;
+  background: var(--mac-danger, #e5484d);
+}
+
+.terminal-view__upload-track {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--mac-control, rgba(128, 128, 128, 0.25));
+}
+
+.terminal-view__upload-fill {
+  height: 100%;
+  background: var(--mac-accent-strong, #30d158);
+  transition: width 120ms ease;
+}
+
 /* Standalone terminals reserve a row. Workspace terminals portal into their pane toolbar. */
 .terminal-view-shell:has(> .terminal-view__history-open) {
   display: flex;

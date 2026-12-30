@@ -12,6 +12,10 @@ import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path, { dirname } from "node:path";
 import { resolveStructuredChatPermission, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import {
+  ATTACHMENT_CONTEXT_END, ATTACHMENT_CONTEXT_START, formatAttachmentsContextBlock,
+  type ChatAttachmentPayload, type MessageAttachmentSummary,
+} from "../../shared/attachments";
 import { fixedEffortForModel } from "../../shared/agent-launch-selection";
 import type { ChatTurnActivity } from "../../shared/chat-turn-activity";
 import type { HostRecord, NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
@@ -377,7 +381,7 @@ interface Chat {
   idleSince?: number;
   idleStopped?: boolean;
   /** The user's last message, which 重试 sends again. */
-  lastSent?: { text: string; images: ChatImage[]; clientMessageId?: string };
+  lastSent?: { text: string; images: ChatImage[]; attachments?: ChatAttachmentPayload[]; clientMessageId?: string };
   /**
    * The messages Moshi handed the Agent, oldest first, by where each stands: "sending" until its
    * send settles, then "turn" (it started a turn of its own) or gone (it joined the running turn, or
@@ -578,9 +582,9 @@ export class StructuredChatService {
     }
   }
 
-  private enqueue(chat: Chat, text: string, images: readonly ChatImage[], target?: ChatTargetSelection): void {
+  private enqueue(chat: Chat, text: string, images: readonly ChatImage[], target?: ChatTargetSelection, attachments?: ChatAttachmentPayload[]): void {
     this.requireWritableQueue(chat);
-    const item = chat.queue.enqueue(text, images, target);
+    const item = chat.queue.enqueue(text, images, target, attachments);
     this.persistQueue(chat, () => this.ledger.enqueueItem(chat.record.id, item));
     this.schedule(chat, true);
   }
@@ -777,12 +781,13 @@ export class StructuredChatService {
     if (value.cloud !== undefined) {
       throw new Error("Phase 1 云端会话仅支持终端模式，不支持本地结构化聊天 / Cloud sessions run in terminal mode only and cannot start as local structured chat");
     }
-    const { prompt, images, title, accountId: requestedAccountId, deferDelivery, ...rest } = value as Partial<CreateStructuredChatInput> & Record<string, unknown>;
+    const { prompt, images, attachments, title, accountId: requestedAccountId, deferDelivery, ...rest } = value as Partial<CreateStructuredChatInput> & Record<string, unknown>;
     if (!isStructuredChatAgentId(rest.agent)) throw new Error("不支持这个 Agent 的结构化聊天");
     const input = parseStartSessionInput({ ...rest, prompt: undefined, name: undefined, taskId: undefined });
     const noImages = images === undefined || images === null || (Array.isArray(images) && images.length === 0);
     const noText = prompt === undefined || prompt === null || (typeof prompt === "string" && !prompt.trim());
-    const first = noText && noImages ? undefined : checkChatMessage(prompt ?? "", images);
+    const noAttachments = attachments == null || (Array.isArray(attachments) && !attachments.length);
+    const first = noText && noImages && noAttachments ? undefined : checkChatMessage(prompt ?? "", images, attachments);
     if (title !== undefined && (typeof title !== "string" || title.length > 200)) throw new Error("无效的标题");
     const explicitAccountId = requestedAccountId === SYSTEM_ACCOUNT_ID || isSafeAccountId(requestedAccountId)
       ? requestedAccountId
@@ -848,7 +853,7 @@ export class StructuredChatService {
       chat.activity = "starting";
       this.schedule(chat, true);
       const backgroundOp = first
-        ? this.deliver(chat, first.text, first.images)
+        ? this.deliver(chat, first.text, first.images, { attachments: first.attachments })
         : this.connect(chat);
       void backgroundOp.catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -862,7 +867,7 @@ export class StructuredChatService {
       });
     } else {
       try {
-        if (first) await this.deliver(chat, first.text, first.images);
+        if (first) await this.deliver(chat, first.text, first.images, { attachments: first.attachments });
         else await this.connect(chat);
       } catch (error) {
         sendError = error instanceof Error ? error.message : String(error);
@@ -921,8 +926,8 @@ export class StructuredChatService {
 
   async send(value: unknown): Promise<void> {
     const chatId = requireChatId(value);
-    const input = value as { text?: unknown; images?: unknown; mode?: unknown; target?: unknown; clientMessageId?: unknown };
-    const message = checkChatMessage(input.text ?? "", input.images);
+    const input = value as { text?: unknown; images?: unknown; attachments?: unknown; mode?: unknown; target?: unknown; clientMessageId?: unknown };
+    const message = checkChatMessage(input.text ?? "", input.images, input.attachments);
     const mode = input.mode === "steer" || input.mode === "queue" ? input.mode : undefined;
     const target = this.parseTargetSelection(input.target);
     const clientMessageId = typeof input.clientMessageId === "string" && input.clientMessageId.trim().length > 0 && input.clientMessageId.length <= 128
@@ -959,15 +964,15 @@ export class StructuredChatService {
         const stillSwitches = target.agent !== chat.record.agent;
         const busy = chat.activity === "working" || chat.outstanding.length > 0 || chat.prompts.size > 0;
         if (busy) {
-          this.enqueue(chat, message.text, message.images, target);
+          this.enqueue(chat, message.text, message.images, target, message.attachments);
           return;
         }
         chat.triedFailoverAccounts.clear();
         if (stillSwitches) {
-          await this.switchAgentAndDeliver(chat, target, message.text, message.images, { clientMessageId });
+          await this.switchAgentAndDeliver(chat, target, message.text, message.images, { clientMessageId, attachments: message.attachments });
           return;
         }
-        await this.deliver(chat, message.text, message.images, { clientMessageId });
+        await this.deliver(chat, message.text, message.images, { clientMessageId, attachments: message.attachments });
       });
     }
     const supportsSteer = chat.record.agent === "codex" && Boolean(chat.connection && !chat.connection.ended);
@@ -978,7 +983,7 @@ export class StructuredChatService {
         || (mode === undefined && queueEnabled)
         || (mode === "steer" && !supportsSteer && queueEnabled);
       if (shouldQueue) {
-        this.enqueue(chat, message.text, message.images, target);
+        this.enqueue(chat, message.text, message.images, target, message.attachments);
         return;
       }
     }
@@ -989,7 +994,7 @@ export class StructuredChatService {
         ...(target.effort !== undefined ? { effort: target.effort } : {}),
       }));
     }
-    await this.deliver(chat, message.text, message.images, { clientMessageId });
+    await this.deliver(chat, message.text, message.images, { clientMessageId, attachments: message.attachments });
   }
 
   async queueReorder(value: unknown): Promise<void> {
@@ -1061,7 +1066,7 @@ export class StructuredChatService {
       for (const item of chat.queue.items) this.requireRetryableItem(chat, item.id);
       const combined = chat.queue.combineAll();
       if (!combined) return;
-      const item = chat.queue.enqueue(combined.text, combined.images, combined.target);
+      const item = chat.queue.enqueue(combined.text, combined.images, combined.target, combined.attachments);
       this.persistQueue(chat, () => this.ledger.combineItems(chatId, item));
       this.schedule(chat, true);
       const switchesAgent = Boolean(item.target && item.target.agent !== chat.record.agent);
@@ -1085,7 +1090,7 @@ export class StructuredChatService {
   private async dispatchQueued(chat: Chat, item: QueuedMessageEntry): Promise<void> {
     // A queue row + sent_unknown receipt is a durable in-flight send until the provider confirms.
     this.requireRetryableItem(chat, item.id);
-    const options = { clientMessageId: item.id, queued: true };
+    const options = { clientMessageId: item.id, queued: true, attachments: item.attachments };
     try {
       if (item.target && item.target.agent !== chat.record.agent) {
         await this.switchAgentAndDeliver(chat, item.target, item.text, item.images, options);
@@ -1691,7 +1696,7 @@ export class StructuredChatService {
         const historyEnv = await this.resolveHistoryEnv(chat, host);
         const page = await readHistoryPage(this.options.records, host, { agent: chat.record.agent, agentSessionId: sessionId, cwd: chat.record.cwd }, before, historyEnv, keys => this.options.store.readTurnActivities(chat.record.id, keys));
         const storedCheckpoints = await this.options.store.readTurnCheckpoints(chat.record.id).catch(() => []);
-        chat.timeline.prepend(attachStoredCheckpoints(page.events, storedCheckpoints), page.offsets, page.earlier);
+        chat.timeline.prepend(attachStoredCheckpoints(this.restoreAttachmentRows(chat, page.events), storedCheckpoints), page.offsets, page.earlier);
         this.schedule(chat, true);
       } finally {
         chat.earlierLoad = undefined;
@@ -2045,7 +2050,7 @@ export class StructuredChatService {
     target: ChatTargetSelection,
     text: string,
     images: readonly ChatImage[],
-    options: { clientMessageId?: string; queued?: boolean } = {},
+    options: { clientMessageId?: string; queued?: boolean; attachments?: ChatAttachmentPayload[] } = {},
   ): Promise<void> {
     if (chat.removed) throw new Error("这段聊天已关闭");
     if (chat.ending) throw new Error(ENDING);
@@ -2187,8 +2192,7 @@ export class StructuredChatService {
     await this.deliver(chat, text, images, {
       wireText,
       handoffPending: Boolean(backgroundPrefix),
-      clientMessageId: options.clientMessageId,
-      queued: options.queued,
+      ...options,
     });
   }
 
@@ -2197,7 +2201,7 @@ export class StructuredChatService {
     chat: Chat,
     text: string,
     images: readonly ChatImage[],
-    options: { auto?: boolean; wireText?: string; handoffPending?: boolean; clientMessageId?: string; queued?: boolean } = {},
+    options: { auto?: boolean; wireText?: string; handoffPending?: boolean; clientMessageId?: string; queued?: boolean; attachments?: ChatAttachmentPayload[] } = {},
   ): Promise<void> {
     if (chat.removed) throw new Error("这段聊天已关闭");
     if (chat.ending) throw new Error(ENDING);
@@ -2228,6 +2232,12 @@ export class StructuredChatService {
         handoffPending = true;
       }
     }
+    const files = options.attachments;
+    const summaries: MessageAttachmentSummary[] | undefined = files?.map(({ sampleEntries: _samples, ...summary }) => summary);
+    if (files?.length) {
+      const context = formatAttachmentsContextBlock(files);
+      wireText = wireText ? `${wireText}\n\n${context}` : context;
+    }
     if (this.ledgerOpen()) {
       const { submission, created } = this.ledger.createSubmission({
         chatId: chat.record.id,
@@ -2241,6 +2251,7 @@ export class StructuredChatService {
       if (!created && submission.status !== "rejected" && submission.status !== "not_sent") {
         return;
       }
+      if (summaries?.length) this.ledger.saveMessageAttachments(chat.record.id, clientMessageId, wireText, summaries);
     }
     // The cut this message would pick up, and its scheduled continue, claimed before anything is
     // awaited so the continue cannot fire while this message is on its way.
@@ -2266,7 +2277,8 @@ export class StructuredChatService {
     // Display ONLY the user's raw text in the bubble (never leak system background handoff preamble).
     const userEvent: ChatEvent = {
       id: rowId, kind: "user", at: rowAt, pending: true,
-      text: images.length ? `${text}${text.trim() ? "\n\n" : ""}（附图 ${images.length} 张）` : text,
+      text: !text.trim() && !summaries?.length && images.length ? `（附图 ${images.length} 张）` : text,
+      ...(summaries?.length ? { attachments: summaries } : {}),
       ...(checkpointId ? { checkpointId } : {}),
     };
     chat.timeline.upsert(userEvent);
@@ -2332,7 +2344,7 @@ export class StructuredChatService {
     if (isNativeAcked) this.acceptTurn(chat, entry, steered ? priorTurn?.seq : undefined);
     // Taken: from here this message is an ordinary turn (or part of the running one); what follows is bookkeeping.
     this.sendSettled(chat, entry, steered || entry.joined ? "joined" : "turn", priorRecovery);
-    chat.lastSent = { text, images: [...images], clientMessageId };
+    chat.lastSent = { text, images: [...images], attachments: files, clientMessageId };
     // The cut it picked up is gone; a cut its own turn already made stays.
     const dropLimit = priorLimit !== undefined && chat.record.usageLimit === priorLimit;
     const updatedAt = this.now().toISOString();
@@ -2511,7 +2523,7 @@ export class StructuredChatService {
       },
       prepend: (events, offsets, earlier) => {
         if (!current()) return;
-        chat.timeline.prepend(events, offsets, earlier);
+        chat.timeline.prepend(this.restoreAttachmentRows(chat, events), offsets, earlier);
       },
     };
     const promptsChanged = (): void => {
@@ -2899,7 +2911,8 @@ export class StructuredChatService {
         await this.dispatchQueued(chat, queued);
         return;
       }
-      await this.deliver(chat, retry ? chat.lastSent!.text : CHAT_CONTINUE_TEXT, retry ? chat.lastSent!.images : []);
+      if (retry) await this.deliver(chat, retry.text, retry.images, { attachments: retry.attachments });
+      else await this.deliver(chat, CHAT_CONTINUE_TEXT, []);
     });
   }
 
@@ -3277,6 +3290,17 @@ export class StructuredChatService {
     return value ? { [key]: value } : undefined;
   }
 
+  private restoreAttachmentRows(chat: Chat, events: readonly ChatEvent[]): ChatEvent[] {
+    return events.map((event) => {
+      if (event.kind !== "user" || event.attachments || !event.text.includes(ATTACHMENT_CONTEXT_START)) return event;
+      // ACP can replay the image blocks after the text as placeholder labels.
+      const end = event.text.lastIndexOf(ATTACHMENT_CONTEXT_END);
+      const wire = end < 0 ? event.text : event.text.slice(0, end + ATTACHMENT_CONTEXT_END.length);
+      const saved = this.ledgerOpen() && this.ledger.messageAttachments(chat.record.id, wire);
+      return saved ? { ...event, ...saved } : event;
+    });
+  }
+
   private loadHistory(chat: Chat): Promise<void> {
     if (chat.historyLoad) return chat.historyLoad;
     const isNativeAgent = chat.record.agent === "claude" || chat.record.agent === "codex";
@@ -3300,7 +3324,7 @@ export class StructuredChatService {
           const historyEnv = await this.resolveHistoryEnv(chat, host);
           const page = await readHistoryPage(this.options.records, host, { agent: chat.record.agent, agentSessionId: sessionId, cwd: chat.record.cwd }, undefined, historyEnv, keys => this.options.store.readTurnActivities(chat.record.id, keys));
           const storedCheckpoints = await this.options.store.readTurnCheckpoints(chat.record.id).catch(() => []);
-          const decorated = attachStoredCheckpoints(page.events, storedCheckpoints);
+          const decorated = attachStoredCheckpoints(this.restoreAttachmentRows(chat, page.events), storedCheckpoints);
           if (chat.timeline.size === 0) chat.timeline.replaceAll(decorated, page.offsets, page.earlier);
           else chat.timeline.prepend(decorated, page.offsets, page.earlier);
           if (page.model && !chat.model) chat.model = page.model;

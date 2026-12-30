@@ -1,6 +1,8 @@
 // What a provider's connection (Claude Code or Codex) reports to its chat, and what the chat asks of it.
 import type { ChatTurnActivity } from "../../shared/chat-turn-activity";
 import { randomUUID } from "node:crypto";
+import { posix, win32 } from "node:path";
+import { ATTACHMENT_MAX_INLINE_IMAGE_BYTES, ATTACHMENT_MAX_ITEMS, type ChatAttachmentPayload } from "../../shared/attachments";
 import type { HostRecord, NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import type { DailyChatPermission } from "../../shared/daily-chat";
 import { MAX_ATTACHED_IMAGES } from "../../shared/image-limits";
@@ -192,11 +194,44 @@ export function checkBacklog(backlog: number, incoming: number, limit = MAX_PEND
 /** Images a chat accepts: what both Agents read, within what one stdin frame should carry. */
 export const CHAT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 export const MAX_CHAT_IMAGES = MAX_ATTACHED_IMAGES;
-export const MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_CHAT_IMAGE_BYTES = ATTACHMENT_MAX_INLINE_IMAGE_BYTES;
 export const MAX_CHAT_MESSAGE_CHARS = 100_000;
 
+const attachmentKinds = new Set(["image", "video", "audio", "folder", "document", "file"]);
+const categories = new Set([...attachmentKinds, "pdf", "font", "code", "archive", "spreadsheet"]);
+const safeField = (v: unknown, max = 4096): v is string => typeof v === "string" && v.length > 0 && v.length <= max
+  && !/[\0\r\n]|<\/?elo_attachments>/iu.test(v);
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+
+/** Rebuild only the lightweight contract fields. Never copy arbitrary renderer data into SQLite. */
+export function checkChatAttachments(input: unknown): ChatAttachmentPayload[] {
+  if (input == null) return [];
+  if (!Array.isArray(input) || input.length > ATTACHMENT_MAX_ITEMS) throw new Error(`一次最多发 ${ATTACHMENT_MAX_ITEMS} 个附件`);
+  return Array.from(input, (item: ChatAttachmentPayload) => {
+    if (!item || !safeField(item.hostPath) || !(posix.isAbsolute(item.hostPath)
+      || (process.platform === "win32" && win32.isAbsolute(item.hostPath)))) throw new Error("附件路径必须是主机上的绝对路径");
+    const { id, name, kind, category, mimeType, sizeBytes, entryCount, sampleEntries, durationMs, hostPath, thumbnailDataUrl } = item;
+    if (!safeField(id, 256) || !safeField(name, 1024) || !attachmentKinds.has(kind) || !categories.has(category)
+        || !count(sizeBytes) || (entryCount !== undefined && !count(entryCount))
+        || (mimeType !== undefined && !safeField(mimeType, 256))
+        || (durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs < 0))
+        || (sampleEntries !== undefined && (!Array.isArray(sampleEntries) || sampleEntries.length > 16
+          || !sampleEntries.every((entry) => safeField(entry))))) throw new Error("附件信息无效");
+    if (thumbnailDataUrl !== undefined && (typeof thumbnailDataUrl !== "string" || !thumbnailDataUrl.startsWith("data:image/")
+        || Buffer.byteLength(thumbnailDataUrl) > 96 * 1024)) throw new Error("附件缩略图无效或超过 96 KB");
+    return {
+      id, name, kind, category, sizeBytes, hostPath,
+      ...(mimeType ? { mimeType } : {}),
+      ...(entryCount !== undefined ? { entryCount } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(sampleEntries ? { sampleEntries: [...sampleEntries] } : {}),
+      ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+    };
+  });
+}
+
 /** Checks a message from the window; throws a user-facing Error. */
-export function checkChatMessage(text: unknown, images: unknown): { text: string; images: ChatImage[] } {
+export function checkChatMessage(text: unknown, images: unknown, attachments?: unknown): { text: string; images: ChatImage[]; attachments?: ChatAttachmentPayload[] } {
   if (typeof text !== "string" || text.includes("\0")) throw new Error("消息无效");
   if (text.length > MAX_CHAT_MESSAGE_CHARS) throw new Error(`消息太长（上限 ${MAX_CHAT_MESSAGE_CHARS} 字）`);
   const list = images === undefined || images === null ? [] : images;
@@ -206,13 +241,15 @@ export function checkChatMessage(text: unknown, images: unknown): { text: string
     if (!value || typeof value.data !== "string" || typeof value.mimeType !== "string" || !CHAT_IMAGE_TYPES.has(value.mimeType)) {
       throw new Error("只能发送 PNG、JPEG、GIF 或 WebP 图片");
     }
-    if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(value.data) || value.data.length > Math.ceil(MAX_CHAT_IMAGE_BYTES / 3) * 4) {
+    if (value.data.length > Math.ceil(MAX_CHAT_IMAGE_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(value.data)
+        || Buffer.byteLength(value.data, "base64") > MAX_CHAT_IMAGE_BYTES) {
       throw new Error("图片太大或无法读取（每张上限 5 MB）");
     }
     return { name: typeof value.name === "string" ? value.name.slice(0, 200) : "image", mimeType: value.mimeType, data: value.data };
   });
-  if (!text.trim() && checked.length === 0) throw new Error("请输入消息");
-  return { text, images: checked };
+  const files = checkChatAttachments(attachments);
+  if (!text.trim() && checked.length === 0 && !files.length) throw new Error("请输入消息");
+  return { text, images: checked, ...(files.length ? { attachments: files } : {}) };
 }
 
 /** An async iterable fed one item at a time (the Agent SDK's streaming input). */

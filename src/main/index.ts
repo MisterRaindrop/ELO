@@ -180,6 +180,7 @@ import { WorktreeCleanupService, WorktreeCleanupStore } from "./worktree-cleanup
 import { WorktreeOverviewService } from "./worktrees/worktree-overview";
 import { WorktreeSettingsStore } from "./worktrees/worktree-settings-store";
 import { DaemonPresence, daemonRunning, daemonWanted } from "./sessions/daemon-presence";
+import { AttachmentStagingService } from "./attachments/AttachmentStagingService";
 import { localImageDirectory } from "./terminal/paste-image";
 import { BoardStageStore, TaskStore } from "./tasks";
 import { TerminalManager } from "./terminal";
@@ -2896,6 +2897,9 @@ app.whenReady().then(async () => {
     workbenchStore,
     remoteFiles,
     fileTransfers,
+    attachments: new AttachmentStagingService({
+      hostStore, fileTransfers, localUser, localImageDirectory: cloudLaunchServices.localImageDirectory,
+    }),
     gitRead,
     gitActions,
     prReview: {

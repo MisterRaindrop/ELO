@@ -8,6 +8,7 @@
 // The view only ever sees a `ChatFeed`; each kind supplies its own.
 
 import type { ChatTurnActivity } from "../../../shared/chat-turn-activity";
+import type { ChatAttachmentPayload, MessageAttachmentSummary } from "../../../shared/attachments";
 import type { NewSessionEffort, NewSessionPermission } from "../../../shared/contracts";
 import type {
   ChatActiveTurn,
@@ -87,6 +88,8 @@ export interface ChatEvent {
   providerMessageId?: string;
   /** User-facing or reviewable artifacts produced by this event. */
   artifacts?: readonly ChatArtifact[];
+  /** User-attached files/folders/media delivered with this user message. */
+  attachments?: readonly MessageAttachmentSummary[];
 }
 
 /** A permission request or a question the Agent is waiting on an answer to. */
@@ -224,7 +227,12 @@ export interface ChatFeed {
   send(
     text: string,
     images?: readonly ChatImage[],
-    options?: { mode?: "queue" | "steer"; target?: ChatTargetSelection; clientMessageId?: string },
+    options?: {
+      mode?: "queue" | "steer";
+      target?: ChatTargetSelection;
+      clientMessageId?: string;
+      attachments?: readonly ChatAttachmentPayload[];
+    },
   ): Promise<void>;
   /** Answers the open `prompt` with the chosen option ids, free text, and/or structured V2 answer payload. */
   answer(promptId: string, optionIds: readonly string[], text?: string, structured?: ChatInteractionAnswer): Promise<void>;

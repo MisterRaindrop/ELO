@@ -12,8 +12,15 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { Terminal, type ILink, type ILinkProvider, type IMarker } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { ipcChannels, type Language, type TerminalChunk, type TerminalExitListener, type TerminalHistoryPageRequest, type TerminalHistoryPageResponse } from "../../../shared/contracts";
+import {
+  AttachmentDropOverlay,
+  cleanAttachmentError,
+  defaultAttachmentClient,
+  getPathForDroppedFile,
+  isNativeOsFileDrag,
+} from "../attachments";
 import type { ColorScheme, TerminalGpuMode, TerminalLigaturesMode } from "../display-settings";
 import { canFocusTerminal } from "../focus-scope";
 import { agentHistoryPage, agentHistoryText, type AgentHistoryPage } from "./agent-history";
@@ -72,6 +79,10 @@ export interface TerminalViewProps {
   connectionId: string | null;
   historySource?: { hostId: string; sessionId: string };
   pasteImageHostId?: string;
+  /** True when this terminal connects to a remote host (dropped files upload before inserting paths). */
+  isRemoteHost?: boolean;
+  /** Target host display name for remote drop overlay & upload tray. */
+  hostName?: string;
   /** Called before staging/uploading a clipboard image; returning false blocks the paste. */
   onBeforePasteImage?: () => boolean;
   /** Host whose files the terminal's paths name; with `onOpenFile`, ⌘-click opens them. */
@@ -329,6 +340,8 @@ export function TerminalView({
   connectionId,
   historySource,
   pasteImageHostId,
+  isRemoteHost = false,
+  hostName,
   onBeforePasteImage,
   restoreFromMirror,
   parkedScroll,
@@ -434,6 +447,47 @@ export function TerminalView({
   const matches = useMemo(() => historyQuery ? historyMatches(historyText, historyQuery) : [], [historyText, historyQuery]);
   const [pasteError, setPasteError] = useState("");
   const [recentImages, setRecentImages] = useState<string[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
+  const [terminalUploads, setTerminalUploads] = useState<Array<{
+    jobId: string;
+    localPath: string;
+    name: string;
+    progress: number;
+    status: "uploading" | "error";
+    error?: string;
+  }>>([]);
+  const cancelledUploadJobsRef = useRef(new Set<string>());
+  const uploadJobCounterRef = useRef(0);
+  const pasteTextRef = useRef<(text: string) => void>(() => undefined);
+  const terminalMountedRef = useRef(true);
+  useEffect(() => {
+    terminalMountedRef.current = true;
+    return () => {
+      terminalMountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    const unsub = defaultAttachmentClient.onProgress((event) => {
+      if (!terminalMountedRef.current) return;
+      setTerminalUploads((current) => {
+        let changed = false;
+        const next = current.map((item) => {
+          if (item.jobId !== event.jobId || item.status !== "uploading") return item;
+          changed = true;
+          return { ...item, progress: Math.max(0, Math.min(100, Math.round(event.progress))) };
+        });
+        return changed ? next : current;
+      });
+    });
+    return unsub;
+  }, []);
+  useEffect(() => {
+    if (!active) {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+    }
+  }, [active]);
   const [hidePointer, setHidePointer] = useState(false);
   const [notice, setNotice] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1889,6 +1943,7 @@ export function TerminalView({
       const bracketed = terminal.modes.bracketedPasteMode && terminal.options.ignoreBracketedPasteMode !== true;
       terminal.input(terminalPasteData(text, bracketed), true);
     };
+    pasteTextRef.current = pasteText;
     const handlePaste = (event: ClipboardEvent): void => {
       if (!connectionIdRef.current) return;
       const types = Array.from(event.clipboardData?.types ?? []);
@@ -2425,6 +2480,7 @@ export function TerminalView({
       untrace?.();
       disposeTerminalSafely(terminal);
       terminalRef.current = null;
+      pasteTextRef.current = () => undefined;
       callbacksRef.current.onContextReader?.(null);
       callbacksRef.current.onPasteCapability?.(null);
       resizeRef.current = null;
@@ -2937,10 +2993,124 @@ export function TerminalView({
     "--mh-terminal-bg-opacity": String(preferences.terminalBackgroundOpacity),
     "--mh-terminal-cursor-opacity": String(preferences.terminalCursorOpacity),
   } as CSSProperties;
+  const stageRemoteTerminalPaths = async (paths: readonly string[]): Promise<void> => {
+    const activeConnectionId = connectionIdRef.current;
+    const targetHostId = pasteImageHostIdRef.current ?? fileLinkHostIdRef.current;
+    if (!activeConnectionId || !targetHostId) {
+      setPasteError(language === "zh-CN" ? "终端尚未连接，无法上传文件" : "Terminal is not connected; cannot upload files");
+      return;
+    }
+    const jobs = paths.map((localPath) => {
+      uploadJobCounterRef.current += 1;
+      const name = localPath.replace(/\/+$/u, "").split(/[\\/]/u).pop() || localPath;
+      return {
+        jobId: `term-drop-${Date.now().toString(36)}-${uploadJobCounterRef.current}`,
+        localPath,
+        name,
+      };
+    });
+    setTerminalUploads((current) => [
+      ...current,
+      ...jobs.map((job) => ({ ...job, progress: 0, status: "uploading" as const })),
+    ]);
+
+    const results = await Promise.all(jobs.map(async (job) => {
+      try {
+        const res = await defaultAttachmentClient.stage({
+          jobId: job.jobId,
+          hostId: targetHostId,
+          localPath: job.localPath,
+          includeInlineImage: false,
+        });
+        if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
+          cancelledUploadJobsRef.current.delete(job.jobId);
+          return null;
+        }
+        if (!res?.stagedPath) {
+          throw new Error(language === "zh-CN" ? "未能上传文件到远端主机" : "Failed to upload file to remote host");
+        }
+        setTerminalUploads((current) => current.filter((item) => item.jobId !== job.jobId));
+        return res.stagedPath;
+      } catch (reason) {
+        if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
+          cancelledUploadJobsRef.current.delete(job.jobId);
+          return null;
+        }
+        const err = cleanAttachmentError(reason);
+        setTerminalUploads((current) =>
+          current.map((item) => (item.jobId === job.jobId ? { ...item, status: "error", error: err } : item)),
+        );
+        return null;
+      }
+    }));
+
+    if (!terminalMountedRef.current || connectionIdRef.current !== activeConnectionId) return;
+    const stagedPaths = results.filter((p): p is string => Boolean(p));
+    if (stagedPaths.length > 0) {
+      pasteTextRef.current(stagedPaths.map(shellEscapePath).join(" "));
+    }
+  };
+
+  const cancelTerminalUpload = (jobId: string): void => {
+    cancelledUploadJobsRef.current.add(jobId);
+    setTerminalUploads((current) => current.filter((item) => item.jobId !== jobId));
+    void defaultAttachmentClient.cancel({ jobId });
+  };
+
+  const retryTerminalUpload = (jobId: string, localPath: string): void => {
+    setTerminalUploads((current) => current.filter((item) => item.jobId !== jobId));
+    void stageRemoteTerminalPaths([localPath]);
+  };
+
+  const handleTerminalDragEnter = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+  const handleTerminalDragOver = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+    if (!isDraggingFiles) setIsDraggingFiles(true);
+  };
+  const handleTerminalDragLeave = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isDraggingFiles || !isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+  };
+  const handleTerminalDrop = (event: DragEvent<HTMLDivElement>): void => {
+    if (!isNativeOsFileDrag(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    const paths = files.map(getPathForDroppedFile).filter((p): p is string => Boolean(p));
+    if (!paths.length) return;
+    if (!connectionIdRef.current) {
+      setPasteError(language === "zh-CN" ? "终端尚未连接" : "Terminal is not connected");
+      return;
+    }
+    if (!isRemoteHost) {
+      pasteTextRef.current(paths.map(shellEscapePath).join(" "));
+      return;
+    }
+    void stageRemoteTerminalPaths(paths);
+  };
+
   return (
     <div
       className={classes}
       style={terminalStyle}
+      onDragEnter={handleTerminalDragEnter}
+      onDragOver={handleTerminalDragOver}
+      onDragLeave={handleTerminalDragLeave}
+      onDrop={handleTerminalDrop}
       onMouseMove={(event) => {
         if (hidePointer) setHidePointer(false);
         const now = performance.now();
@@ -2951,6 +3121,17 @@ export function TerminalView({
         if (scrollbarBoundsRef.current.right - event.clientX <= 28) revealScrollbar();
       }}
     >
+      <AttachmentDropOverlay
+        active={isDraggingFiles}
+        language={language}
+        isRemoteHost={isRemoteHost}
+        hostName={hostName}
+        hint={isRemoteHost
+          ? (language === "zh-CN"
+            ? `松开后上传至 ${hostName || "远端主机"} 并插入路径`
+            : `Drop to upload to ${hostName || "remote host"} and insert paths`)
+          : (language === "zh-CN" ? "松开以插入文件或文件夹路径" : "Drop to insert file or folder paths")}
+      />
       {preferences.terminalDroppedImagesPreview && recentImages.length > 0 ? (
         <div className="terminal-view__recent-images" aria-label={language === "zh-CN" ? "最近的图片" : "Recent images"}>
           {recentImages.map((imagePath) => {
@@ -3004,6 +3185,54 @@ export function TerminalView({
       ) : null}
       {pasteError ? <div className="terminal-view__paste-error" role="alert" onClick={() => setPasteError("")}>{pasteError}</div> : null}
       {notice ? <div className="terminal-view__notice" role="status">{notice}</div> : null}
+      {terminalUploads.length > 0 ? (
+        <div className="terminal-view__upload-tray" data-testid="terminal-upload-tray" role="status">
+          {terminalUploads.map((item) => (
+            <div key={item.jobId} className={`terminal-view__upload-item${item.status === "error" ? " is-error" : ""}`}>
+              <div className="terminal-view__upload-row">
+                <span className="terminal-view__upload-name" title={item.localPath}>{item.name}</span>
+                {item.status === "uploading" ? (
+                  <>
+                    <span className="terminal-view__upload-pct">{item.progress}%</span>
+                    <button
+                      type="button"
+                      className="terminal-view__upload-btn"
+                      aria-label={language === "zh-CN" ? `取消上传 ${item.name}` : `Cancel upload ${item.name}`}
+                      onClick={() => cancelTerminalUpload(item.jobId)}
+                    >
+                      ×
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="terminal-view__upload-err" title={item.error}>{item.error}</span>
+                    <button
+                      type="button"
+                      className="terminal-view__upload-btn terminal-view__upload-btn--retry"
+                      onClick={() => retryTerminalUpload(item.jobId, item.localPath)}
+                    >
+                      {language === "zh-CN" ? "重试" : "Retry"}
+                    </button>
+                    <button
+                      type="button"
+                      className="terminal-view__upload-btn"
+                      aria-label={language === "zh-CN" ? "关闭" : "Dismiss"}
+                      onClick={() => setTerminalUploads((current) => current.filter((candidate) => candidate.jobId !== item.jobId))}
+                    >
+                      ×
+                    </button>
+                  </>
+                )}
+              </div>
+              {item.status === "uploading" ? (
+                <div className="terminal-view__upload-track" aria-hidden="true">
+                  <div className="terminal-view__upload-fill" style={{ width: `${Math.max(8, item.progress)}%` }} />
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
       {historyButton && (historySlot ? createPortal(historyButton, historySlot) : historyButton)}
       {historyOpen && historyDragMode ? (
         <section ref={historyPanelRef} tabIndex={-1} className={`terminal-view__history terminal-view__history--selection${historyLoading ? " terminal-view__history--pending" : ""}`} role="region" aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"} onKeyDown={(event) => {

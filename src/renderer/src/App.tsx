@@ -4,6 +4,7 @@ import { lazyPage, PageBoundary } from "./app/PageBoundary";
 import { useReducedMotion } from "./motion";
 import { notifyTerminalRestoreFailure, terminalRedrawPending } from "./terminal/terminal-recovery";
 import { useConversationSwitch } from "./app/use-conversation-switch";
+import type { ChatAttachmentPayload } from "../../shared/attachments";
 import type { BrowserAgentPayload } from "../../shared/browser-agent-loop";
 import { cloudSessionCloseNote, sessionDeleteWarning } from "./session/SessionDeleteDialog";
 import { useFocusScope } from "./focus-scope";
@@ -2263,7 +2264,11 @@ const AppWorkspace = memo(function AppWorkspace({
     navigateWorkspace({ mode: "terminal", chatId: chat.id });
   }, [navigateWorkspace]);
 
-  const startNewSession = useCallback(async (input: StartSessionInput, images: readonly ChatImage[] = []): Promise<boolean> => {
+  const startNewSession = useCallback(async (
+    input: StartSessionInput,
+    images: readonly ChatImage[] = [],
+    attachments: readonly ChatAttachmentPayload[] = [],
+  ): Promise<boolean> => {
     const zh = language === "zh-CN";
     const launchToken = newSessionLaunchTokenRef.current;
     const folderId = newSessionFolderRef.current;
@@ -2301,6 +2306,7 @@ const AppWorkspace = memo(function AppWorkspace({
           ...(name ? { title: name } : {}),
           agent: input.agent,
           ...(images.length > 0 ? { images: [...images] } : {}),
+          ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
         });
         if (folderId) changeSidebarProjects(fileItem(sidebarProjectsRef.current, chatItem(created.chat.id), folderId));
         structuredChats.add(created.chat);
@@ -2334,24 +2340,41 @@ const AppWorkspace = memo(function AppWorkspace({
         return true;
       }
       let finalInput = input;
-      if (input.cloud?.provider === "agy" && (images.length || input.imagePaths?.length)) {
+      if (input.cloud && attachments.some((item) => item.kind !== "image")) {
+        throw new Error(zh ? "云端模式仅支持添加图片，请移除其他附件后再发送。" : "Cloud mode only supports image attachments. Remove other attachments before sending.");
+      }
+      if (input.cloud?.provider === "agy" && (images.length || input.imagePaths?.length || attachments.length)) {
         throw new Error(zh ? "AGY 云端不支持图片附件，请移除图片后再发送。" : "AGY Cloud does not support image attachments. Remove them before sending.");
       }
-      if (input.agent !== "shell" && images.length > 0) {
-        const paths: string[] = [];
+      if (input.agent !== "shell" && (images.length > 0 || attachments.length > 0)) {
+        const attachmentPaths = input.cloud ? [] : attachments.map((item) => item.hostPath).filter(Boolean);
+        const stagedImageNames = input.cloud
+          ? []
+          : attachments.filter((item) => item.kind === "image" && Boolean(item.hostPath)).map((item) => item.name);
+        const stagedImagePaths: string[] = [];
         for (const image of images) {
+          if (!input.cloud) {
+            const matched = stagedImageNames.indexOf(image.name);
+            if (matched >= 0) {
+              stagedImageNames.splice(matched, 1);
+              continue;
+            }
+          }
           const staged = await invoke<string>(ipcChannels.sessionStageImage, { hostId: input.hostId, data: image.data });
           if (typeof staged !== "string" || !staged.startsWith("/")) {
             throw new Error(zh ? "图片暂存失败" : "Failed to stage image");
           }
-          paths.push(staged);
+          stagedImagePaths.push(staged);
         }
         if (input.cloud) {
-          finalInput = { ...input, imagePaths: [...(input.imagePaths ?? []), ...paths] };
+          finalInput = { ...input, imagePaths: [...(input.imagePaths ?? []), ...stagedImagePaths] };
         } else {
-          const body = (input.prompt ?? "").replace(/\r\n?/gu, "\n").replace(/\s+$/u, "");
-          const merged = [body, paths.map(shellEscapePath).join(" ")].filter((part) => part.trim()).join("\n\n");
-          finalInput = { ...input, prompt: merged };
+          const allPaths = [...attachmentPaths, ...stagedImagePaths];
+          if (allPaths.length > 0) {
+            const body = (input.prompt ?? "").replace(/\r\n?/gu, "\n").replace(/\s+$/u, "");
+            const merged = [body, allPaths.map(shellEscapePath).join(" ")].filter((part) => part.trim()).join("\n\n");
+            finalInput = { ...input, prompt: merged };
+          }
         }
       }
       const result = await invoke<StartSessionResult>(ipcChannels.sessionStart, finalInput);
@@ -4851,6 +4874,8 @@ const AppWorkspace = memo(function AppWorkspace({
             const chat = structuredChats.chats.find((candidate) => candidate.id === id);
             if (!chat || !structuredFeeds.current) return null;
             const visible = activeChat?.id === id && !workspaceHidden && !composerShown;
+            const chatHost = hostsById.get(chat.hostId);
+            const chatIsRemoteHost = Boolean(chatHost && !isLocalHost(chatHost, window.moshi?.localUser));
             return (
               <PageBoundary key={id} label="Chat" language={language} visible={visible}>
                 <ChatTab
@@ -4861,6 +4886,9 @@ const AppWorkspace = memo(function AppWorkspace({
                   visible={visible}
                   takeFocus={visible && !displaySettingsOpen}
                   appearance={chatAppearance}
+                  hostName={chatHost?.displayName}
+                  isRemoteHost={chatIsRemoteHost}
+                  onAttachBrowserContext={() => triggerSurfaceIntent({ kind: "browser", hostId: chat.hostId })}
                   accountQuota={rateLimits?.providers.find((entry) => entry.provider === chat.agent)}
                   revealPromptRequest={visible && chatPromptTarget?.chatId === id ? chatPromptTarget.request : undefined}
                   openShareRequest={visible && chatShareTarget?.chatId === id ? chatShareTarget.request : undefined}

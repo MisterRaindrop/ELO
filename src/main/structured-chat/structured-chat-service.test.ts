@@ -1714,3 +1714,64 @@ describe("a Codex chat through the service, with a fake app-server", () => {
     expect(snap.snapshot.status).toBe("working");
   });
 });
+
+describe("structured chat attachment delivery", () => {
+  const image = { name: "shot.png", mimeType: "image/png", data: "iVBORw0KGgo=" };
+  const file = {
+    name: "shot.png", kind: "image", category: "image", id: "img", sizeBytes: 8,
+    hostPath: "/home/me/.moshi/attachments/b/shot.png", thumbnailDataUrl: "data:image/png;base64,AAAA",
+  };
+  const folder = {
+    name: "project", kind: "folder", category: "folder", id: "tree", sizeBytes: 1024,
+    entryCount: 2, hostPath: "/home/me/project", sampleEntries: ["a.pdf", "b.wav"],
+  };
+
+  it.each(["claude", "codex", "gemini"])("delivers vision and path context together to %s, with a separate clean bubble", async (agent) => {
+    const { chats, connections } = await service();
+    const { chat, sendError } = await chats.create({
+      hostId: "box", directory: "/srv/project", agent, prompt: "read", images: [image], attachments: [file, folder],
+    });
+    expect(sendError).toBeUndefined();
+    const sent = connections[0].sent[0];
+    expect(sent.images).toEqual([image]);
+    expect(sent.text).toMatch(/^read\n\n<elo_attachments>/u);
+    expect(sent.text).toContain(file.hostPath);
+    expect(sent.text).toContain("contents: a.pdf, b.wav");
+    expect(sent.text).not.toContain("data:image");
+    const user = (await chats.snapshot({ chatId: chat.id })).snapshot.events.find((row) => row.kind === "user");
+    expect(user).toMatchObject({ text: "read", attachments: [file, { hostPath: folder.hostPath, entryCount: 2 }] });
+    expect(user!.attachments![1]).not.toHaveProperty("sampleEntries");
+    await chats.closeAll(0);
+  });
+
+  it("accepts only files in both create and send, and preserves the legacy image-only label", async () => {
+    const { chats, connections } = await service();
+    const { chat } = await chats.create({ hostId: "mac", directory: "/tmp", agent: "codex", attachments: [folder] });
+    const chatId = chat.id;
+    await chats.send({ chatId, attachments: [file], images: [image], mode: "steer" });
+    await chats.send({ chatId, images: [image], mode: "steer" });
+    await chats.send({ chatId, text: "original", images: [image], mode: "steer" });
+    expect(connections[0].sent[0].text.startsWith("<elo_attachments>")).toBe(true);
+    expect(connections[0].sent[1].text).toContain(file.hostPath);
+    const rows = (await chats.snapshot({ chatId })).snapshot.events.filter((row) => row.kind === "user");
+    expect(rows.map((row) => row.text)).toEqual(["", "", "（附图 1 张）", "original"]);
+    await chats.closeAll(0);
+  });
+
+  it("rebuilds clean user rows from a native transcript after restart", async () => {
+    const sid = "0f0e0d0c-1111-4222-8333-444455556666";
+    let wire = "";
+    const first = await service({ history: () => ({ available: true, agent: "claude", agentSessionID: sid, identity: "record", start: 0,
+      records: [{ offset: 1, value: { type: "user", message: { content: wire } } }] }) });
+    const { chat } = await first.chats.create({ hostId: "box", directory: "/srv", agent: "claude", attachments: [file] });
+    const connection = first.connections[0];
+    wire = connection.sent[0].text;
+    connection.sink.session(sid);
+    connection.sink.turnEnded?.({ kind: "completed" });
+    await first.chats.closeAll();
+    const restarted = first.make();
+    await until(async () => (await restarted.snapshot({ chatId: chat.id })).snapshot.events.length > 0);
+    expect((await restarted.snapshot({ chatId: chat.id })).snapshot.events[0]).toMatchObject({ kind: "user", text: "", attachments: [file] });
+    await restarted.closeAll(0);
+  });
+});

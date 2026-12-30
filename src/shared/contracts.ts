@@ -1,9 +1,11 @@
 import { notificationChannels } from "./settings/notification-channels";
 import { appearanceChannels } from "./settings/appearance-channels";
 import { statsChannels } from "./settings/stats-channels";
+import { attachmentChannels } from "./attachments";
 import type { TerminalAgentId } from "./agent-catalog";
 import type { CloudExecutionTarget, CloudSessionRef } from "./cloud-sessions";
 export * from "./cloud-sessions";
+export { attachmentChannels, attachmentEventChannels, attachmentInvokeChannels } from "./attachments";
 export type Language = "zh-CN" | "en";
 export type AppearancePreference = "system" | "dark" | "light";
 export type ColorScheme = "dark" | "light";
@@ -1035,6 +1037,15 @@ export const ipcChannels = {
   structuredChatQueueResume: "structured-chat:queue-resume",
   /** Main → window: a StructuredChatPatch. */
   structuredChatChanged: "structured-chat:changed",
+  /** Desktop composer attachments (pick, inspect, clipboard, local/remote staging, progress). */
+  attachmentPick: attachmentChannels.pick,
+  attachmentInspect: attachmentChannels.inspect,
+  attachmentReadClipboard: attachmentChannels.readClipboard,
+  attachmentStage: attachmentChannels.stage,
+  attachmentCancel: attachmentChannels.cancel,
+  attachmentReadPreview: attachmentChannels.readPreview,
+  attachmentOpenLocal: attachmentChannels.openLocal,
+  attachmentProgress: attachmentChannels.progress,
 } as const;
 
 /** The structured chat's invoke channels; all of them desktop only. */

@@ -13,6 +13,7 @@ import {
   type ActivityPreviewInput,
 } from "../../shared/activity";
 import { redactSecretLines } from "../../shared/bot-text-scan";
+import { stripAttachmentContextBlock } from "../../shared/attachments";
 import type { ActivityAiSummaryService } from "./activity-ai-summary";
 import type { Language } from "../../shared/contracts";
 
@@ -48,8 +49,9 @@ export function latestAssistantText(events: unknown, language: Language = "en", 
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index] as { kind?: unknown; text?: unknown; at?: unknown } | null;
     if (!event || event.kind !== "assistant" || typeof event.text !== "string") continue;
-    if (!event.text.trim()) continue;
-    const text = (redact?.(event.text) ?? redactSecretLines(event.text, previewCopy[language].redacted)).trim();
+    const reply = stripAttachmentContextBlock(event.text);
+    if (!reply.trim()) continue;
+    const text = (redact?.(reply) ?? redactSecretLines(reply, previewCopy[language].redacted)).trim();
     return { text: clipPreview(text), ...(typeof event.at === "string" ? { at: event.at } : {}) };
   }
   return undefined;
@@ -79,7 +81,7 @@ export function isSimpleAckTranscriptMessage(text: string): boolean {
 /** Sanitize a native agent title (Antigravity conversation_summaries, Claude ai/custom-title, Codex thread_name). */
 export function sanitizeNativeAgentTitle(raw: unknown, redact?: RedactText, max = NATIVE_TITLE_MAX_CHARS): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const cleaned = raw.replace(NATIVE_TITLE_CONTROLS, " ").replace(/\s+/gu, " ").trim();
+  const cleaned = stripAttachmentContextBlock(raw).replace(NATIVE_TITLE_CONTROLS, " ").replace(/\s+/gu, " ").trim();
   if (!cleaned) return undefined;
   const redacted = redact?.(cleaned) ?? redactSecretLines(cleaned, ACTIVITY_REDACTED);
   if (redacted !== cleaned || redacted.includes(ACTIVITY_REDACTED)) return undefined;
@@ -88,7 +90,7 @@ export function sanitizeNativeAgentTitle(raw: unknown, redact?: RedactText, max 
 }
 
 function stripMarkdownNoise(raw: string): string {
-  return raw
+  return stripAttachmentContextBlock(raw)
     .replace(/```[\s\S]*?```/gu, " ")
     .replace(/`([^`\n]+)`/gu, "$1")
     .replace(/!\[[^\]]*\]\([^)]*\)/gu, " ")
@@ -111,7 +113,9 @@ export function extractActivityTitle(events: unknown, redact?: RedactText): stri
     const event = item as { kind?: unknown; text?: unknown } | null;
     if (!event || event.kind !== "user" || typeof event.text !== "string") continue;
     if (isInjectedUserTranscriptMessage(event.text)) continue;
-    const redacted = redact?.(event.text) ?? redactSecretLines(event.text, ACTIVITY_REDACTED);
+    // Remove the entire block before splitting it into title candidates.
+    const prompt = stripAttachmentContextBlock(event.text);
+    const redacted = redact?.(prompt) ?? redactSecretLines(prompt, ACTIVITY_REDACTED);
     if (!redacted.trim() || redacted.includes(ACTIVITY_REDACTED)) continue;
     const lines = redacted
       .replace(/```[\s\S]*?```/gu, "\n")
@@ -258,12 +262,13 @@ export class ActivityPreviewReader {
 
     const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
     const aiService = this.options.aiSummary;
-    const redactEvents = (list: unknown) => (redact && Array.isArray(list) ? list.map((event) => {
+    const redactEvents = (list: unknown) => (Array.isArray(list) ? list.map((event) => {
       if (!event || typeof event !== "object") return event;
+      const text = typeof event.text === "string" ? stripAttachmentContextBlock(event.text) : undefined;
       return {
         ...event,
-        ...(typeof event.text === "string" ? { text: redact(event.text) } : {}),
-        ...(typeof event.name === "string" ? { name: redact(event.name) } : {}),
+        ...(text !== undefined ? { text: redact?.(text) ?? text } : {}),
+        ...(redact && typeof event.name === "string" ? { name: redact(event.name) } : {}),
       };
     }) : list);
 

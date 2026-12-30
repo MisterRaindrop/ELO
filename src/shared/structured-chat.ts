@@ -6,6 +6,7 @@
 // src/renderer/src/chat/structured-chat-feed.ts fails to compile if the two ever differ.
 import type { NewSessionEffort, NewSessionPermission, NewWorktreeOutcome } from "./contracts";
 import type { StructuredChatAgentId } from "./agent-catalog";
+import type { ChatAttachmentPayload, MessageAttachmentSummary } from "./attachments";
 import type {
   ChatArtifact,
   ChatDecisionEffect,
@@ -91,6 +92,8 @@ export interface ChatEvent {
   providerMessageId?: string;
   /** User-facing or reviewable artifacts produced by this event (e.g. Agy ArtifactMetadata, HTML widgets, plans). */
   artifacts?: readonly ChatArtifact[];
+  /** User-attached files/folders/media delivered with this user message. */
+  attachments?: readonly MessageAttachmentSummary[];
 }
 
 export interface ChatTargetSelection {
@@ -106,6 +109,7 @@ export interface QueuedChatMessage {
   id: string;
   text: string;
   imageCount: number;
+  attachmentCount?: number;
   target?: ChatTargetSelection;
   createdAt: string;
 }
@@ -350,6 +354,8 @@ export interface CreateStructuredChatInput {
   /** The first message; absent: the chat starts and waits. */
   prompt?: string;
   images?: ChatImage[];
+  /** Staged file/folder/media attachments for the first message. */
+  attachments?: ChatAttachmentPayload[];
   /** Absent: generated with the same `<directory>-<agent>` naming rule as terminal sessions. */
   title?: string;
   /** Optional explicit provider account id to pin on local chats (used by handoff / side-chat). */

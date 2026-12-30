@@ -67,6 +67,7 @@ import {
 } from "../shared/secret-requests";
 import { customAgentsAndDiagnosticsInvokeChannels } from "../shared/custom-agents";
 import type { StructuredChatPatch } from "../shared/structured-chat";
+import { attachmentChannels, attachmentInvokeChannels, type AttachmentProgressEvent } from "../shared/attachments";
 import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatAnswerRequest, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
 import {
   ipcChannels,
@@ -252,6 +253,7 @@ const invokeChannels = new Set<string>([
   ipcChannels.remoteGitDiffRead,
   ipcChannels.remoteGitCommitRead,
   ...structuredChatInvokeChannels,
+  ...attachmentInvokeChannels,
   ...mcpAppInvokeChannels,
   ...checkpointInvokeChannels,
   ...handoffInvokeChannels,
@@ -575,6 +577,11 @@ const bridge = {
     }),
   onTerminalShellEvent: (listener: (event: TerminalShellEvent) => void): (() => void) =>
     streamBridge.subscribe(ipcChannels.terminalShellEvent, listener),
+  onAttachmentProgress: (listener: (progress: AttachmentProgressEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: AttachmentProgressEvent): void => listener(progress);
+    ipcRenderer.on(attachmentChannels.progress, handler);
+    return () => ipcRenderer.removeListener(attachmentChannels.progress, handler);
+  },
   onStructuredChat: (listener: (patch: StructuredChatPatch) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, patch: StructuredChatPatch): void => listener(patch);
     ipcRenderer.on(ipcChannels.structuredChatChanged, handler);

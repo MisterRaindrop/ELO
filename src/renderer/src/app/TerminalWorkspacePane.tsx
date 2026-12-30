@@ -321,6 +321,8 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                 parked={!!parkedTerminals[session.id] && !foreground}
                 sessionId={session.id}
                 hostId={session.hostId}
+                hostName={paneHost?.displayName}
+                isRemoteHost={Boolean(paneHost && !isLocalHost(paneHost, window.moshi?.localUser))}
                 connectionId={connectionId}
                 subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
                 recoveryActive={foreground}

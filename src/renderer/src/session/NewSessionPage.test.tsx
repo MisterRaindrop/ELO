@@ -103,8 +103,10 @@ function openOptions(): HTMLElement {
   return screen.getByRole("menu", { name: "会话选项" });
 }
 
-function launchTerminal(): void {
-  fireEvent.click(within(openOptions()).getByRole("menuitem", { name: "直接启动终端" }));
+function openAttachSubmenu(optionsMenu?: HTMLElement): HTMLElement {
+  const menu = optionsMenu ?? openOptions();
+  fireEvent.click(within(menu).getByRole("menuitem", { name: /接入已有会话|Attach existing session/ }));
+  return screen.getByRole("menu", { name: /接入已有会话|Attach existing session/ });
 }
 
 function openAgentMenu(): HTMLElement {
@@ -232,24 +234,20 @@ describe("NewSessionPage target selection", () => {
     })));
   });
 
-  it.each(["daemon", "tmux"] as const)("registers the local %s host for a direct terminal and keeps the prompt", async (sessionKeeper) => {
-    const ensured = { ...mac, sessionKeeper };
+  it("removes direct Start terminal from the + menu while keeping Terminal selectable in the Agent menu", async () => {
+    const ensured = { ...mac, sessionKeeper: "daemon" as const };
     const onEnsureLocalHost = vi.fn().mockResolvedValue(ensured);
     const { props } = renderPage({ hosts: [hosts[0]], context: undefined, onEnsureLocalHost });
     expect(screen.getByRole("button", { name: "此计算机" })).toBeInTheDocument();
-    const box = screen.getByRole("textbox");
-    fireEvent.change(box, { target: { value: "Keep my task" } });
-    launchTerminal();
-    await waitFor(() => expect(box).toBeEnabled());
-    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
-    if (sessionKeeper === "daemon") {
-      expect(props.onStart).toHaveBeenCalledExactlyOnceWith({ hostId: mac.id, agent: "shell", checkout: "current" });
-      expect(props.onOpenShell).not.toHaveBeenCalled();
-    } else {
-      expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(ensured);
-      expect(props.onStart).not.toHaveBeenCalled();
-    }
-    expect(box).toHaveValue("Keep my task");
+    const options = openOptions();
+    expect(within(options).getByText("添加上下文")).toBeInTheDocument();
+    expect(within(options).getByRole("menuitem", { name: "文件" })).toBeEnabled();
+    expect(within(options).getByRole("menuitem", { name: "文件夹" })).toBeEnabled();
+    expect(within(options).queryByRole("menuitem", { name: "直接启动终端" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "Agent" })).getByRole("menuitemradio", { name: /终端/ }));
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({ hostId: mac.id, agent: "shell", checkout: "current" }));
   });
 
   it("keeps the draft and offers setup or an inline error when local registration is unavailable", async () => {
@@ -261,9 +259,8 @@ describe("NewSessionPage target selection", () => {
     await waitFor(() => expect(box).toBeEnabled());
     expect(onAddHost).toHaveBeenCalledOnce();
     view.rerender(<NewSessionPage {...props} onAddHost={undefined} />);
-    launchTerminal();
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
     expect(await screen.findByRole("alert")).toHaveClass("fast-composer-error");
-    expect(props.onOpenShell).not.toHaveBeenCalled();
     expect(props.onStart).not.toHaveBeenCalled();
     expect(box).toHaveValue("Keep this");
   });
@@ -430,7 +427,10 @@ describe("NewSessionPage target selection", () => {
     expect(screen.getByRole("heading", { name: "Good to see you — what shall we build?" })).toBeInTheDocument();
     expect(projectButton()).toHaveTextContent("Select project");
     fireEvent.click(screen.getByRole("button", { name: "Session options" }));
-    expect(screen.getByRole("menuitem", { name: "Start terminal" })).toBeEnabled();
+    expect(screen.getByText("Add context")).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Files" })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "Folders" })).toBeEnabled();
+    expect(screen.queryByRole("menuitem", { name: "Start terminal" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "This computer" }));
     const menu = within(screen.getByRole("menu", { name: "Connect to" }));
     expect(menu.getByRole("menuitemradio", { name: "This computer Run on this machine" })).toBeInTheDocument();
@@ -904,7 +904,8 @@ describe("NewSessionPage cloud launches", () => {
   it.each(targets)("sanitizes a restored SSH target and validates $target options for button and keyboard launch", async ({ target, agent, provider, field, value, key }) => {
     const draftStore = createNewSessionDraftStore(true);
     draftStore.update({ initialized: true, hostId: host.id, directory: hubSession.cwd, cloudTarget: target, prompt: "Check" });
-    const { props } = renderPage({ draftStore: createNewSessionDraftStore(true) });
+    const activeStore = createNewSessionDraftStore(true);
+    const { props } = renderPage({ draftStore: activeStore });
     expect(projectButton()).toHaveTextContent(target === "Codex" ? "默认环境" : "默认项目");
     expect(props.onInspectGit).not.toHaveBeenCalled();
     const input = openManualOverride(field);
@@ -917,13 +918,19 @@ describe("NewSessionPage cloud launches", () => {
       start();
     }
     fireEvent.change(input, { target: { value: ` ${value} ` } });
-    const name = within(openOptions()).getByRole("textbox", { name: "名称" });
-    fireEvent.change(name, { target: { value: "bad name" } });
+    const options = openOptions();
+    expect(within(options).queryByRole("textbox", { name: "名称" })).toBeNull();
+    expect(within(options).queryByRole("button", { name: "窗口截图" })).toBeNull();
+    act(() => {
+      activeStore.update({ name: "bad name" });
+    });
     expect(send).toBeDisabled();
     expect(screen.getByRole("alert")).toHaveTextContent("会话名只能包含");
     start();
     expect(props.onStart).not.toHaveBeenCalled();
-    fireEvent.change(name, { target: { value: "review" } });
+    act(() => {
+      activeStore.update({ name: "review" });
+    });
     expect(send).toBeEnabled();
     fireEvent.click(send);
     await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
@@ -1156,63 +1163,17 @@ describe("NewSessionPage", () => {
     await waitFor(() => expect(box).toHaveValue(""));
   });
 
-  it.each([host, mac])("uses the custom terminal name even on the shortcut for $id", async (target) => {
-    const directory = "/home/dev/work/example-repo";
-    const { props } = renderPage({ context: { hostId: target.id, directory } });
-    const prompt = screen.getByRole("textbox");
-    fireEvent.change(prompt, { target: { value: "Keep this task" } });
-    const menu = within(openOptions());
-    const name = "TrackA-超长会话标题测试-用于验证侧边栏与顶部标题栏文字截断及悬停操作按钮遮挡问题-2026";
-    const field = menu.getByRole("textbox");
-    const launch = menu.getByRole("menuitem", { name: "直接启动终端" });
-    fireEvent.change(field, { target: { value: "invalid.name" } });
-    fireEvent.click(launch);
-    expect(props.onStart).not.toHaveBeenCalled();
-    expect(props.onOpenShell).not.toHaveBeenCalled();
-    fireEvent.change(field, { target: { value: `  ${name}  ` } });
-    fireEvent.click(launch);
-    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
-      hostId: target.id, directory, agent: "shell", checkout: "current", name,
-    }));
-    expect(prompt).toHaveValue("Keep this task");
-  });
-
-  it("opens a plain terminal on a tmux host without sending or clearing the task", async () => {
-    const { props } = renderPage();
-    const box = screen.getByRole("textbox", { name: /第一条消息/ });
-    fireEvent.change(box, { target: { value: "keep this task" } });
-    launchTerminal();
-    await waitFor(() => expect(box).toBeEnabled());
-    expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(host);
-    expect(props.onStart).not.toHaveBeenCalled();
-    expect(box).toHaveValue("keep this task");
-  });
-
-  it("opens a kept shell in the selected directory on a daemon host without consuming the agent draft", async () => {
-    const draftStore = createNewSessionDraftStore();
-    const { props } = renderPage({ draftStore, context: { hostId: mac.id, directory: "/Users/me/demo" }, worktreeDrivenMode: true });
-    const box = screen.getByRole("textbox", { name: /第一条消息/ });
-    fireEvent.change(box, { target: { value: "review changes" } });
-    await screen.findByRole("button", { name: /新 worktree/ });
-    launchTerminal();
-    await waitFor(() => expect(box).toBeEnabled());
-    expect(props.onOpenShell).not.toHaveBeenCalled();
-    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
-      hostId: mac.id, directory: "/Users/me/demo", agent: "shell", checkout: "current",
-    });
-    expect(draftStore.getSnapshot()).toMatchObject({ prompt: "review changes", checkout: "worktree" });
-  });
-
-  it("shows a count on the plus button and attaches the available session from its menu", async () => {
+  it("shows a count on the plus button and attaches the available session from its submenu", async () => {
     const session = { name: "debug", windows: 1, attachedClients: 0 };
     const { props } = renderPage({ onListSessions: vi.fn().mockResolvedValue([session]) });
     const options = screen.getByRole("button", { name: "会话选项" });
     await waitFor(() => expect(options.querySelector(".fast-composer-popover__badge")).toHaveTextContent("1"));
     fireEvent.click(options);
-    const menu = within(screen.getByRole("menu", { name: "会话选项" }));
-    expect(menu.queryByRole("menu", { name: "会话保留方式" })).toBeNull();
-    expect(menu.getByRole("menuitem", { name: "直接启动终端" })).toBeEnabled();
-    const attach = menu.getByRole("button", { name: "接入 debug" });
+    const menu = screen.getByRole("menu", { name: "会话选项" });
+    expect(within(menu).queryByRole("menu", { name: "会话保留方式" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "直接启动终端" })).toBeNull();
+    const submenu = openAttachSubmenu(menu);
+    const attach = within(submenu).getByRole("button", { name: "接入 debug" });
     fireEvent.click(attach);
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledExactlyOnceWith(host, session));
     expect(props.onStart).not.toHaveBeenCalled();
@@ -1539,7 +1500,7 @@ describe("NewSessionPage", () => {
     expect(within(options).queryByText("编辑主机…")).toBeNull();
   });
 
-  it("lists only the host's sessions not yet in the Hub and attaches one", async () => {
+  it("lists only the host's sessions not yet in the Hub inside the submenu and attaches one", async () => {
     const listed: TmuxSessionInfo[] = [
       { name: "example-repo-pr", windows: 1, attachedClients: 1 },
       { name: "build-old", windows: 2, attachedClients: 1 },
@@ -1548,43 +1509,34 @@ describe("NewSessionPage", () => {
     const { props } = renderPage({ onListSessions: vi.fn().mockResolvedValue(listed) });
     const attach = screen.getByRole("button", { name: "会话选项" });
     await waitFor(() => expect(attach).toHaveTextContent("2"));
-    fireEvent.click(attach);
-    expect(screen.getByText("tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
-    expect(screen.queryByText("example-repo-pr")).toBeNull();
-    const row = screen.getByText("build-old").closest(".new-session__attach-row") as HTMLElement;
+    const submenu = openAttachSubmenu();
+    expect(within(submenu).getByText("tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
+    expect(within(submenu).queryByText("example-repo-pr")).toBeNull();
+    const row = within(submenu).getByText("build-old").closest(".new-session__attach-row") as HTMLElement;
     expect(within(row).getByText("tmux · 2 个窗口")).toBeInTheDocument();
     expect(within(row).getByText("使用中")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "接入 build-old" }));
+    fireEvent.click(within(submenu).getByRole("button", { name: "接入 build-old" }));
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledWith(host, listed[1]));
     // The mock is called before the async attach finishes and re-enables the menu triggers.
     await waitFor(() => expect(attach).toBeEnabled());
 
     fireEvent.click(screen.getByRole("button", { name: "host-a" }));
     expect(screen.queryByRole("button", { name: "接入 htop" })).toBeNull();
-    const options = openOptions();
-    expect(within(options).getByRole("button", { name: "接入 htop" })).toBeInTheDocument();
-    fireEvent.click(within(options).getByRole("menuitem", { name: "直接启动终端" }));
-    await waitFor(() => expect(props.onOpenShell).toHaveBeenCalledWith(host));
+    const reopenedSubmenu = openAttachSubmenu();
+    expect(within(reopenedSubmenu).getByRole("button", { name: "接入 htop" })).toBeInTheDocument();
   });
 
-  it("on a daemon host lists background sessions beside tmux ones, and its terminals are kept ones", async () => {
+  it("on a daemon host lists background sessions beside tmux ones inside the attach submenu", async () => {
     const daemonSession = { name: "work", windows: 1, attachedClients: 0, backend: "moshi" as const };
     const tmuxSession = { name: "work", windows: 2, attachedClients: 0, backend: "tmux" as const };
     const { props } = renderPage({ context: { hostId: "mac" }, onListSessions: vi.fn().mockResolvedValue([daemonSession, tmuxSession]) });
-    expect(openOptions()).not.toHaveTextContent("后台进程 · 跟随主机");
-    expect(await screen.findByText("后台进程和 tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
-    const rows = [...document.querySelectorAll(".new-session__attach-row")] as HTMLElement[];
+    const submenu = openAttachSubmenu();
+    expect(submenu).not.toHaveTextContent("后台进程 · 跟随主机");
+    expect(await within(submenu).findByText("后台进程和 tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
+    const rows = [...submenu.querySelectorAll(".new-session__attach-row")] as HTMLElement[];
     expect(rows.map((row) => row.textContent)).toEqual(["work后台进程接入", "worktmux · 2 个窗口接入"]);
-    fireEvent.click(screen.getAllByRole("button", { name: "接入 work" })[1]);
+    fireEvent.click(within(submenu).getAllByRole("button", { name: "接入 work" })[1]);
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledWith(mac, tmuxSession));
-  });
-
-  it("keeps tmux on this Mac's record from before the keeper setting existed", async () => {
-    const oldMac = { ...mac, sessionKeeper: undefined };
-    const { props } = renderPage({ hosts: [{ host: oldMac, runtimeState: "online", sessions: [] }], context: { hostId: "mac" } });
-    launchTerminal();
-    await waitFor(() => expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(oldMac));
-    expect(props.onStart).not.toHaveBeenCalled();
   });
 
   it("does not show the previous host's sessions while another host loads", async () => {
@@ -1592,15 +1544,15 @@ describe("NewSessionPage", () => {
       ? Promise.resolve([{ name: "old-host-session", windows: 1, attachedClients: 0 }])
       : new Promise<never>(() => undefined));
     renderPage({ onListSessions });
-    fireEvent.click(screen.getByRole("button", { name: "会话选项" }));
-    await screen.findByRole("button", { name: "接入 old-host-session" });
+    const firstSub = openAttachSubmenu();
+    await within(firstSub).findByRole("button", { name: "接入 old-host-session" });
     fireEvent.click(screen.getByRole("button", { name: /^host-a/ }));
     const hostMenu = screen.getByRole("menu", { name: "连接到" });
     fireEvent.click(within(hostMenu).getByRole("menuitemradio", { name: "此计算机 在本机上运行" }));
     expect(screen.queryByRole("button", { name: "接入 old-host-session" })).toBeNull();
-    openOptions();
-    expect(screen.queryByText("old-host-session")).toBeNull();
-    expect(screen.getByText(/后台进程和 tmux 会话，正在读取/)).toBeInTheDocument();
+    const nextSub = openAttachSubmenu();
+    expect(within(nextSub).queryByText("old-host-session")).toBeNull();
+    expect(within(nextSub).getByText(/后台进程和 tmux 会话，正在读取/)).toBeInTheDocument();
   });
 
   it("picks a directory by browsing the host", async () => {
@@ -1656,14 +1608,21 @@ describe("NewSessionPage", () => {
     expect(props.onClose).not.toHaveBeenCalled();
   });
 
-  it("refuses a session name tmux would not take", async () => {
-    const { props } = renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "会话选项" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "名称" }), { target: { value: "my session" } });
+  it("refuses a session name tmux would not take and omits redundant name/screenshot rows from + menu", async () => {
+    const draftStore = createNewSessionDraftStore(true);
+    const { props } = renderPage({ draftStore });
+    const options = openOptions();
+    expect(within(options).queryByRole("textbox", { name: "名称" })).toBeNull();
+    expect(within(options).queryByRole("button", { name: "窗口截图" })).toBeNull();
+    act(() => {
+      draftStore.update({ name: "my session" });
+    });
     start();
     expect(await screen.findByRole("alert")).toHaveTextContent("会话名只能包含");
     expect(props.onStart).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByRole("textbox", { name: "名称" }), { target: { value: "my-session" } });
+    act(() => {
+      draftStore.update({ name: "my-session" });
+    });
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ name: "my-session" })));
   });
@@ -2946,4 +2905,66 @@ it("loads custom agents through window.moshi.customAgents.list when present", as
     hostId: "host-a",
     agent: "custom:bridge-acp",
   })));
+});
+
+it("supports dragging files and folders onto the composer, renders attachment cards, and passes staged attachments to onStart", async () => {
+  const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+    if (channel === "attachment:inspect") {
+      return [
+        {
+          localPath: "/Users/me/Font",
+          kind: "folder",
+          category: "folder",
+          name: "Font",
+          mimeType: "inode/directory",
+          sizeBytes: 4_096,
+          entryCount: 6,
+          sampleEntries: ["Inter.ttf"],
+        },
+      ];
+    }
+    if (channel === "attachment:stage") {
+      const req = payload as { jobId: string; hostId: string; localPath: string };
+      return {
+        jobId: req.jobId,
+        hostId: req.hostId,
+        stagedPath: req.hostId === "mac" ? req.localPath : `/home/dev/.moshi/attachments/Font`,
+        remote: req.hostId !== "mac",
+        sizeBytes: 4_096,
+        entryCount: 6,
+        sampleEntries: ["Inter.ttf"],
+      };
+    }
+    return undefined;
+  });
+  vi.stubGlobal("moshi", {
+    invoke,
+    getPathForFile: (file: File) => `/Users/me/${file.name}`,
+    onAttachmentProgress: () => () => undefined,
+  });
+
+  const { props } = renderPage();
+  const shell = document.querySelector<HTMLElement>(".fast-composer-shell")!;
+  const folder = new File([""], "Font");
+
+  fireEvent.dragEnter(shell, { dataTransfer: { types: ["Files"], files: [folder], dropEffect: "none" } });
+  expect(screen.getByTestId("attachment-drop-overlay")).toHaveTextContent("松开后上传至 host-a 并添加到对话");
+  fireEvent.drop(shell, { dataTransfer: { types: ["Files"], files: [folder] } });
+
+  expect(await screen.findByTestId("attachment-card-folder")).toHaveTextContent("Font");
+  await waitFor(() => expect(screen.getByTestId("attachment-remote-ready")).toBeInTheDocument());
+
+  await screen.findByRole("button", { name: gitStatus.branch });
+  fireEvent.click(screen.getByTestId("new-session-submit"));
+
+  await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(
+    expect.objectContaining({ hostId: "host-a" }),
+    [],
+    [expect.objectContaining({
+      kind: "folder",
+      name: "Font",
+      hostPath: "/home/dev/.moshi/attachments/Font",
+      entryCount: 6,
+    })],
+  ));
 });

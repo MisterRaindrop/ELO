@@ -2,9 +2,10 @@
 // supports FIFO enqueue/shift, drag or button reorder, in-place text edit, removal,
 // combineAll (merging multiple queued items into one payload), and pause/resume on error.
 import { randomUUID } from "node:crypto";
+import { ATTACHMENT_MAX_ITEMS, type ChatAttachmentPayload } from "../../shared/attachments";
 import { MAX_ATTACHED_IMAGES } from "../../shared/image-limits";
 import type { ChatImage, ChatTargetSelection, QueuedChatMessage } from "../../shared/structured-chat";
-import { MAX_CHAT_MESSAGE_CHARS } from "./connection";
+import { checkChatAttachments, MAX_CHAT_MESSAGE_CHARS } from "./connection";
 
 export const MAX_QUEUED_MESSAGES = 50;
 
@@ -12,6 +13,7 @@ export interface QueuedMessageEntry {
   id: string;
   text: string;
   images: ChatImage[];
+  attachments?: ChatAttachmentPayload[];
   target?: ChatTargetSelection;
   createdAt: string;
 }
@@ -19,6 +21,7 @@ export interface QueuedMessageEntry {
 export interface CombinedQueuePayload {
   text: string;
   images: ChatImage[];
+  attachments?: ChatAttachmentPayload[];
   target?: ChatTargetSelection;
   count: number;
 }
@@ -59,6 +62,7 @@ export class ChatMessageQueue {
   restore(entries: readonly QueuedMessageEntry[], paused: boolean, pauseReason?: string): void {
     this.entries = entries.map((entry) => ({
       ...entry,
+      ...(entry.attachments ? { attachments: checkChatAttachments(entry.attachments) } : {}),
       images: entry.images.map((image) => ({ ...image })),
       ...(entry.target ? { target: { ...entry.target } } : {}),
     }));
@@ -72,12 +76,13 @@ export class ChatMessageQueue {
       id: entry.id,
       text: entry.text,
       imageCount: entry.images.length,
+      ...(entry.attachments?.length ? { attachmentCount: entry.attachments.length } : {}),
       ...(entry.target ? { target: { ...entry.target } } : {}),
       createdAt: entry.createdAt,
     }));
   }
 
-  enqueue(text: string, images: readonly ChatImage[] = [], target?: ChatTargetSelection): QueuedMessageEntry {
+  enqueue(text: string, images: readonly ChatImage[] = [], target?: ChatTargetSelection, attachments?: readonly ChatAttachmentPayload[]): QueuedMessageEntry {
     if (this.entries.length >= MAX_QUEUED_MESSAGES) {
       throw new Error(`队列已满（最多 ${MAX_QUEUED_MESSAGES} 条待发消息）`);
     }
@@ -85,6 +90,7 @@ export class ChatMessageQueue {
       id: `queue:${randomUUID()}`,
       text,
       images: images.map((image) => ({ ...image })),
+      ...(attachments?.length ? { attachments: checkChatAttachments(attachments) } : {}),
       ...(target ? { target: { ...target } } : {}),
       createdAt: this.now().toISOString(),
     };
@@ -126,7 +132,7 @@ export class ChatMessageQueue {
     const index = this.entries.findIndex((entry) => entry.id === id);
     if (index === -1) return undefined;
     const current = this.entries[index]!;
-    if (!text.trim() && current.images.length === 0) {
+    if (!text.trim() && current.images.length === 0 && !current.attachments?.length) {
       throw new Error("请输入消息");
     }
     const updated: QueuedMessageEntry = { ...current, text };
@@ -177,6 +183,8 @@ export class ChatMessageQueue {
     if (totalImages > MAX_ATTACHED_IMAGES) {
       throw new Error(`合并后的图片太多（共 ${totalImages} 张，上限 ${MAX_ATTACHED_IMAGES} 张），请先删除部分图片或逐条发送`);
     }
+    const attachments = this.entries.flatMap((entry) => entry.attachments ?? []);
+    if (attachments.length > ATTACHMENT_MAX_ITEMS) throw new Error(`合并后的附件太多（上限 ${ATTACHMENT_MAX_ITEMS} 个），请逐条发送`);
     const images: ChatImage[] = [];
     for (const entry of this.entries) {
       for (const image of entry.images) {
@@ -188,7 +196,7 @@ export class ChatMessageQueue {
     this.entries = [];
     this.paused = false;
     this.reason = undefined;
-    return { text: combinedText, images, ...(target ? { target } : {}), count };
+    return { text: combinedText, images, ...(attachments.length ? { attachments } : {}), ...(target ? { target } : {}), count };
   }
 
   /** Pauses automatic FIFO draining (e.g. after a turn failed, was interrupted, or hit a usage limit). */

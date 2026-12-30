@@ -121,9 +121,10 @@ export class AcpTranscriptStore {
     let slice = buffer;
     if (start > 0) {
       const nl = buffer.indexOf(0x0a);
-      if (nl === -1) {
-        // Single line exceeds page window; read from beginning of file up to end.
-        return this.readPage(chatId, segmentSeq, { beforeOffset: end, maxBytes: end });
+      if (nl === -1 || nl === buffer.length - 1) {
+        // A row with several thumbnails can exceed the page. Grow until the previous
+        // line boundary is visible instead of returning an empty page at the same offset.
+        return this.readPage(chatId, segmentSeq, { beforeOffset: end, maxBytes: Math.min(end, maxBytes * 2) });
       }
       start += nl + 1;
       slice = buffer.subarray(nl + 1);

@@ -14,6 +14,23 @@ afterEach(async () => {
 });
 
 describe("AcpTranscriptStore", () => {
+  it("pages past a user bubble whose thumbnails exceed a page", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-thumbnails-"));
+    dirs.push(dir);
+    const store = new AcpTranscriptStore(dir);
+    const file = { id: "a", name: "a.png", kind: "image", category: "image", sizeBytes: 40,
+      thumbnailDataUrl: "data:image/png;base64," + "a".repeat(80_000) } as const;
+    await store.append("chat", 1, [
+      { kind: "user", id: "first", text: "hello" },
+      { kind: "user", id: "second", text: "", attachments: Array(4).fill(file) },
+      { kind: "assistant", id: "last", text: "ok" },
+    ]);
+    const last = await store.readPage("chat", 1);
+    const earlier = await store.readPage("chat", 1, { beforeOffset: last.startOffset });
+    expect(earlier.events.at(-1)?.attachments).toHaveLength(4);
+    expect(earlier.startOffset).toBeLessThan(last.startOffset);
+  });
+
   it("appends with 0o600 permissions, repairs torn tail lines, paginates backwards, and prunes orphans", async () => {
     const dir = await mkdtemp(join(tmpdir(), "acp-transcript-"));
     dirs.push(dir);
