@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ipcChannels } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type { UplinkCreateUpCommandResult, UplinkUpTicketSummary } from "../../../shared/uplink/contracts";
 import { UplinkAddHostModal } from "./UplinkAddHostModal";
@@ -77,7 +78,12 @@ describe("UplinkAddHostModal", () => {
     expect(commandEl.textContent).toContain("https://relay.example.com/dl/abc");
 
     fireEvent.click(screen.getByRole("button", { name: "复制命令" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("curl -fsSL https://relay.example.com/dl/abc | sh"));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
+        text: "curl -fsSL https://relay.example.com/dl/abc | sh",
+      }),
+    );
+    expect(writeText).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "立即检查状态" }));
     await screen.findByText(/dev-gpu-01/);
@@ -214,5 +220,38 @@ describe("UplinkAddHostModal", () => {
       expect(invoke).toHaveBeenCalledWith(uplinkChannels.upCancelTicket, { ticketId: "tkt_01" }),
     );
     await screen.findByRole("button", { name: "Generate one-line command" });
+  });
+
+  it("copies the up command via native clipboard IPC even when browser clipboard is denied", async () => {
+    const denied = vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: denied },
+      configurable: true,
+    });
+    const ticket = makeTicket();
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.upListTickets) return [ticket];
+      if (channel === ipcChannels.clipboardWriteText) return undefined;
+      return undefined;
+    });
+
+    render(
+      <UplinkAddHostModal
+        open
+        language="zh-CN"
+        onClose={vi.fn()}
+        invoke={invoke as never}
+        pollIntervalMs={60_000}
+      />,
+    );
+
+    await screen.findByTestId("uplink-up-command");
+    fireEvent.click(screen.getByRole("button", { name: "复制命令" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: ticket.command }),
+    );
+    expect(await screen.findByRole("button", { name: "已复制命令" })).toBeTruthy();
+    expect(denied).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

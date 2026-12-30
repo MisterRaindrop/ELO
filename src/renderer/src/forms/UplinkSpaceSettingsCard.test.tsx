@@ -98,4 +98,23 @@ describe("UplinkSpaceSettingsCard", () => {
     expect(summary.textContent).toContain("Space Key loaded");
     expect(screen.getAllByRole("switch")).toHaveLength(2);
   });
+
+  it("shows Disabled instead of Enrolled when an enrolled Space is disabled", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.getSpace) {
+        return {
+          relayUrl: "https://relay.example.com",
+          spaceId: "space_demo",
+          bypassSystemProxy: true,
+          enabled: false,
+          clientId: "cli_mac01",
+        };
+      }
+      return undefined;
+    });
+
+    render(<UplinkSpaceSettingsCard language="zh-CN" invoke={invoke as never} />);
+    expect(await screen.findByText("已停用")).toBeTruthy();
+    expect(screen.queryByText("已接入")).toBeNull();
+  });
 });

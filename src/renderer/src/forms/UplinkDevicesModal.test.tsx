@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ipcChannels } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import { formatOobDevicePairingUri } from "../../../shared/uplink/pairing-uri";
 import { encodeRecoveryKitCode } from "../../../shared/uplink/recovery-kit";
@@ -202,5 +203,97 @@ describe("UplinkDevicesModal", () => {
 
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies Recovery Kit and pairing URI via native clipboard IPC when browser clipboard is denied", async () => {
+    const denied = vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: denied },
+      configurable: true,
+    });
+    const code = encodeRecoveryKitCode(Uint8Array.from({ length: 32 }, (_, i) => i + 2));
+    const pairUri = formatOobDevicePairingUri({
+      relayUrl: "https://relay.example.com",
+      spaceId: "spc_1",
+      enrollToken: "c".repeat(64),
+      pairingSecret: "AAAAAAAAAAAAAAAAAAAAAA",
+      ownerPub: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      rootEpoch: 1,
+      deviceType: "ios",
+    });
+
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.rosterGetStatus) {
+        return {
+          anchored: false,
+          isPrimaryOwner: false,
+          rosterVersion: 0,
+          devices: [],
+          hosts: [],
+          relayCapabilities: ["artifacts_v1", "by_token_v1", "reattest_v1", "roster_v1", "oob_pair_v1"],
+        };
+      }
+      if (channel === uplinkChannels.rosterInitOwner) {
+        return {
+          ownerStatus: {
+            anchored: true,
+            isPrimaryOwner: true,
+            ownerPub: "owner_pub",
+            ownerPubDigest: "1234567890abcdef",
+            rootEpoch: 1,
+            ownerClientId: "cli_owner",
+            rosterVersion: 1,
+            devices: [],
+            hosts: [],
+            relayCapabilities: ["artifacts_v1", "by_token_v1", "reattest_v1", "roster_v1", "oob_pair_v1"],
+          },
+          recoveryKit: {
+            v: 1,
+            code,
+            spaceId: "spc_1",
+            relayUrl: "https://relay.example.com",
+            rootEpoch: 1,
+            ownerPub: "owner_pub",
+            ownerPubDigest: "1234567890abcdef",
+            createdAt: "2026-12-17T08:00:00Z",
+          },
+          migratedHostIds: [],
+          failedHostMigrations: [],
+        };
+      }
+      if (channel === uplinkChannels.pairCreateSession) {
+        return {
+          sessionId: "sess_copy",
+          tokenHash: "d".repeat(64),
+          deviceType: "ios",
+          deviceName: "My iPhone",
+          allowedTargets: ["core"],
+          mobileScope: "full-control",
+          pairingUri: pairUri,
+          expiresAt: "2026-12-17T08:10:00Z",
+          stage: "waiting-device",
+        };
+      }
+      if (channel === ipcChannels.clipboardWriteText) return undefined;
+      throw new Error(`Unexpected channel: ${channel}`);
+    });
+
+    render(<UplinkDevicesModal open language="zh-CN" onClose={vi.fn()} invoke={invoke as never} />);
+    fireEvent.click(await screen.findByRole("button", { name: "初始化多设备管理并生成 Recovery Kit" }));
+    await screen.findByTestId("recovery-kit-code");
+
+    fireEvent.click(screen.getByRole("button", { name: "复制完整 Recovery Kit" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: expect.stringContaining(code) }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /生成一次性配对链接/ }));
+    await screen.findByTestId("oob-pairing-uri");
+    fireEvent.click(screen.getByRole("button", { name: "复制配对链接" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: pairUri }),
+    );
+    expect(denied).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

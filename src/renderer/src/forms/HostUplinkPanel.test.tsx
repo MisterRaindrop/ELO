@@ -166,4 +166,15 @@ describe("HostUplinkPanel", () => {
     expect(screen.getByRole("button", { name: "Enable relay backup" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/u);
   });
+
+  it("shows Offline instead of Active Uplink when activeRoute is uplink but relayHostOnline is false", async () => {
+    const response = activeHost("launchd");
+    const invoke = vi.fn(async (): Promise<HostUplinkStatusResponse> => ({
+      ...response,
+      runtime: { ...response.runtime, activeRoute: "uplink", relayHostOnline: false },
+    }));
+    render(<HostUplinkPanel hostId="h1" language="zh-CN" invoke={invoke as never} />);
+    expect(await screen.findByText("离线")).toBeTruthy();
+    expect(screen.queryByText("运行中 · 中继")).toBeNull();
+  });
 });

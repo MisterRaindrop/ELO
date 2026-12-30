@@ -22,6 +22,7 @@ const pending = z.object({
   initialClientPub: z.string(), initialSshPub: z.string().optional(), sshPort: port.optional(),
   ownerPub: z.string().optional(), rootEpoch: z.int().positive().optional(),
   bindingRevision: z.int().positive().optional(),
+  restoreAutoConnect: z.boolean().optional(),
 }).refine((t) => t.bindingRevision === undefined ? !!t.attestSecret : !!t.summary.localHostId);
 export type PendingUpTicket = z.infer<typeof pending>;
 

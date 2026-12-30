@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Language } from "../../../shared/contracts";
+import { type Language, ipcChannels } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type {
   UplinkAcceptOobPairingResult,
@@ -133,12 +133,27 @@ export function UplinkDevicesModal({
   if (!open) return null;
 
   const copyText = async (label: string, text: string): Promise<void> => {
+    let wrote = false;
     try {
-      await navigator.clipboard.writeText(text);
+      await invoke(ipcChannels.clipboardWriteText, { text });
+      wrote = true;
+    } catch {
+      // Fall back to browser clipboard API when Electron IPC is unavailable.
+    }
+    if (!wrote && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        wrote = true;
+      } catch {
+        wrote = false;
+      }
+    }
+    if (wrote) {
+      setError(undefined);
       setCopied(label);
       if (copyTimer.current) clearTimeout(copyTimer.current);
       copyTimer.current = setTimeout(() => setCopied((prev) => (prev === label ? undefined : prev)), 2000);
-    } catch {
+    } else {
       setError(en ? "Unable to copy to clipboard." : "无法复制到剪贴板。");
     }
   };
