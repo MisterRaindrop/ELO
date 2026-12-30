@@ -6,6 +6,28 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-30
+
+### Added
+
+- Added Codex Cloud and Antigravity Cloud projects and session launch support on desktop and iOS. (#48)
+- Added headless remote hosts on Apple silicon and Intel Macs with native daemon and Uplink services managed by launchd. (#48)
+- Added automatic sharing of existing Git-ignored `node_modules` in new worktrees when no directories are specified, with a per-repository opt-out. (#52)
+
+### Changed
+
+- Replaced Gemini with Antigravity in AI provider accounts and added local CLI sign-in detection. (#50)
+- Simplified host headers, kept custom folder counts and made project host labels optional in Sidebar view settings. (#52)
+- Distinguished recovered chat steps from unresolved failures and interrupted turns in process summaries. (#52)
+
+### Fixed
+
+- Prevented scroll drift and flashing during terminal redraws, session switches and resizes. Standard mode keeps hidden views ready for up to 24 hours. (#46, #47)
+- Improved shell readiness detection with Powerlevel10k prompts. (#48)
+- Fixed Uplink clipboard actions, preserved existing local executables and corrected host verification, connection and offline status reporting. (#49)
+- Kept earlier failed chat steps visible on expansion and counted collapsed tools and thoughts separately, including failure indicators for overflow. (#51)
+- Restored recent activity sorting across projects in Status and ungrouped views, with working conversations first. (#52)
+
 ## [0.28.0] - 2026-12-29
 
 ### Added
