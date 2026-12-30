@@ -625,9 +625,9 @@ struct SessionChatView: View {
         VStack(spacing: 6) {
             if !draft.isEmpty {
                 VoiceDraftPreview(text: draft, font: previewFont, foreground: foreground, secondary: secondary,
-                                  background: background, edit: focusDraft)
+                                  background: background, terminal: true, edit: focusDraft)
             }
-            HoldToTalkButton(background: background, foreground: foreground, height: 38,
+            HoldToTalkButton(background: background, foreground: foreground, terminal: true, height: 38,
                              title: draft.isEmpty ? "按住 说话" : "按住 接着说", canEdit: true,
                              releaseTitle: voiceReleaseTitle, context: { voiceContext }, finished: voiceFinished)
         }
@@ -695,7 +695,7 @@ struct SessionChatView: View {
                             font: .subheadline,
                             foreground: palette.ink,
                             secondary: palette.secondary,
-                            background: palette.dark ? palette.fill : palette.card,
+                            background: palette.fill,
                             edit: focusDraft
                         )
                     }
@@ -715,7 +715,7 @@ struct SessionChatView: View {
                         .accessibilityIdentifier("voice.keyboard")
 
                         HoldToTalkButton(
-                            background: palette.dark ? palette.fill : palette.card,
+                            background: palette.fill,
                             foreground: palette.ink,
                             height: 40,
                             title: draft.isEmpty ? "按住 说话" : "按住 接着说",

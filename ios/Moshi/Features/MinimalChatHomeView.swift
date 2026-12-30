@@ -15,15 +15,9 @@ struct MinimalPassiveChatNavHeader: View {
     let title: String
     let modelSubtitle: String
     var compactTitle: Bool = false
+    var maxWidth: CGFloat? = nil
 
     @Environment(\.moshiPalette) private var palette
-
-    init(title: String, modelSubtitle: String, compactTitle: Bool = false) {
-        self.title = title
-        self.modelSubtitle = modelSubtitle
-        self.compactTitle = compactTitle
-    }
-
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var trimmedSubtitle: String {
@@ -47,6 +41,8 @@ struct MinimalPassiveChatNavHeader: View {
                     .truncationMode(.tail)
             }
         }
+        .frame(minWidth: 0, maxWidth: maxWidth)
+        .clipped()
         .multilineTextAlignment(.center)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
@@ -77,7 +73,8 @@ struct MinimalChatHomeView: View {
     private var draftKey: DraftKey { .scoped(.daily, draftScope) }
 
     @State private var rawModels: [DailyChatModelOption] = []
-    @State private var isLoadingModels = false
+    @State private var modelRequestID: UUID?
+    private var isLoadingModels: Bool { modelRequestID != nil }
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
@@ -111,6 +108,7 @@ struct MinimalChatHomeView: View {
 
     private var modelLoadKey: ModelLoadKey {
         ModelLoadKey(
+            connection: store.connectionGeneration,
             clientID: store.macClient.map(ObjectIdentifier.init),
             instanceID: store.remoteInstanceID,
             supported: isChatSupported
@@ -150,7 +148,7 @@ struct MinimalChatHomeView: View {
 
     private var canSubmit: Bool {
         isChatSupported && draft.scope == draftScope
-            && !isLoadingModels
+            && (!isLoadingModels || !rawModels.isEmpty)
             && !isSubmitting
             && !isImportingImages
             && (draft.images.isEmpty || activeModelSupportsImages)
@@ -361,6 +359,8 @@ struct MinimalChatHomeView: View {
                 hasAttachments: !draft.images.isEmpty,
                 canSend: canSubmit,
                 isSendingOrRunning: isSubmitting,
+                isLoadingModels: isLoadingModels,
+                onRefreshModels: isChatSupported ? { Task { await loadModels(refresh: true) } } : nil,
                 voice: MinimalCapsuleVoiceConfig(
                     canEdit: true,
                     releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
@@ -524,25 +524,28 @@ struct MinimalChatHomeView: View {
     }
 
     private func loadModels(refresh: Bool = false) async {
-        guard isChatSupported else {
+        guard !Task.isCancelled else { return }
+        let key = modelLoadKey
+        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        guard key.supported, !macKey.isEmpty else {
+            modelRequestID = nil
             rawModels = []
             return
         }
-        guard !isLoadingModels else { return }
-        isLoadingModels = true
-        defer { isLoadingModels = false }
-
-        do {
-            let result = try await store.command(
-                "daily-chat:models",
-                input: ["refresh": .bool(refresh)],
-                as: ModelsPayload.self
-            )
-            guard !Task.isCancelled else { return }
-            rawModels = result.models
-        } catch {
-            // Keep offline defaults quietly on home screen if background model fetch fails.
+        let cache = ModelCatalogCache.shared
+        rawModels = cache.cached(for: macKey)?.dailyModels ?? []
+        if !refresh && !rawModels.isEmpty && cache.isFresh(for: macKey) {
+            modelRequestID = nil
+            return
         }
+
+        let requestID = UUID()
+        modelRequestID = requestID
+        defer { if modelRequestID == requestID { modelRequestID = nil } }
+        guard let entry = await cache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: false),
+              !Task.isCancelled, modelRequestID == requestID, key == modelLoadKey,
+              store.macClient?.pairingCacheKey == macKey else { return }
+        rawModels = entry.dailyModels
     }
 
     private var submissionPayload: [String: JSONValue] {
@@ -830,13 +833,10 @@ struct MinimalChatHomeView: View {
     // MARK: Private Types
 
     private struct ModelLoadKey: Equatable {
+        let connection: UUID
         let clientID: ObjectIdentifier?
         let instanceID: String?
         let supported: Bool
-    }
-
-    private struct ModelsPayload: Decodable, Sendable {
-        let models: [DailyChatModelOption]
     }
 }
 

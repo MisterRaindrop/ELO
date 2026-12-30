@@ -83,11 +83,11 @@ struct MinimalCapsuleComposerCallbacks {
     }
 }
 
-// MARK: - Unified 46pt Single-Line Capsule Composer
+// MARK: - Unified Two-Row Capsule Composer
 
-/// Signature 46pt single-line capsule composer shared across Chat Home, Chat Session,
-/// New Work, and Work Session. Uses native iOS compact frosted popovers for `+` attachments/tools
-/// and inline model + reasoning effort selection.
+/// Signature two-row minimalist composer shared across Chat Home, Chat Session,
+/// New Work, and Work Session: full-width multi-line text input on top; below it `+` tools on
+/// the left, and the model pill hugging the voice/send circle on the right.
 struct MinimalCapsuleComposer: View {
     @Binding var text: String
     let placeholder: String
@@ -103,6 +103,8 @@ struct MinimalCapsuleComposer: View {
     var playsSendHaptic: Bool = true
     var canSend: Bool = true
     var isSendingOrRunning: Bool = false
+    var isLoadingModels: Bool = false
+    var onRefreshModels: (() -> Void)? = nil
     var onStop: (() -> Void)? = nil
     var voice: MinimalCapsuleVoiceConfig? = nil
     var callbacks: MinimalCapsuleComposerCallbacks = .init()
@@ -132,6 +134,8 @@ struct MinimalCapsuleComposer: View {
         playsSendHaptic: Bool = true,
         canSend: Bool = true,
         isSendingOrRunning: Bool = false,
+        isLoadingModels: Bool = false,
+        onRefreshModels: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
         voice: MinimalCapsuleVoiceConfig? = nil,
         callbacks: MinimalCapsuleComposerCallbacks = .init(),
@@ -150,6 +154,8 @@ struct MinimalCapsuleComposer: View {
         self.playsSendHaptic = playsSendHaptic
         self.canSend = canSend
         self.isSendingOrRunning = isSendingOrRunning
+        self.isLoadingModels = isLoadingModels
+        self.onRefreshModels = onRefreshModels
         self.onStop = onStop
         self.voice = voice
         self.callbacks = callbacks
@@ -347,29 +353,44 @@ struct MinimalCapsuleComposer: View {
         .accessibilityIdentifier("composer.quote")
     }
 
-    // MARK: 46pt Single-Line Capsule Bar
+    // MARK: Two-Row Composer Card (Full-Width Text On Top, Controls Below)
 
     private var capsuleBar: some View {
-        // Radius 23pt is an exact Capsule at 46pt single-line height (23 = 7pt inset + 16pt button radius)
-        // and maintains clean concentric geometry if the user wraps to 2–4 lines.
-        let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
+        // 24pt = 7pt inset + the 17pt radius of the voice/send circle, so the circle sits
+        // concentric in the corner. Its 44pt hit target supplies 5pt of that inset.
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
 
-        return VStack(spacing: 0) {
-            HStack(alignment: .bottom, spacing: 0) {
-                if !actions.isEmpty { plusButton }
-                inputField
-                if !stacked { modelPillButton }
-                sendOrStopButton
+        return VStack(alignment: .leading, spacing: 2) {
+            inputField
+            if stacked {
+                modelPillButton
+                    .padding(.horizontal, 8)
+                HStack(spacing: 0) {
+                    if !actions.isEmpty { plusButton }
+                    Spacer(minLength: 8)
+                    sendOrStopButton
+                }
+                .padding(.horizontal, 2)
+            } else {
+                HStack(spacing: 0) {
+                    if !actions.isEmpty { plusButton }
+                    Spacer(minLength: 8)
+                    modelPillButton
+                        .padding(.trailing, 4)
+                    sendOrStopButton
+                }
+                .padding(.horizontal, 2)
             }
-            if stacked { modelPillButton.padding(.horizontal, 8) }
         }
-        .padding(1)
-        .frame(minHeight: 46)
-        .background(capsuleBackground, in: shape)
+        .padding(.bottom, 2)
+        .background {
+            // On the card alone: around the whole stack, the pill and circle would each cast it too.
+            shape.fill(capsuleBackground)
+                .shadow(color: capsuleShadowColor, radius: 12, x: 0, y: 3)
+        }
         .overlay(
             shape.strokeBorder(capsuleBorderColor, lineWidth: 1)
         )
-        .shadow(color: capsuleShadowColor, radius: 12, x: 0, y: 3)
         .animation(.easeOut(duration: 0.15), value: isInputFocused)
     }
 
@@ -420,7 +441,7 @@ struct MinimalCapsuleComposer: View {
                     }
                 }
                 .padding(6)
-                if !rows.isEmpty { popoverHairline }
+                if !rows.isEmpty { PopoverHairline() }
             }
             ForEach(rows, id: \.self) { item in
                 plusActionRow(title: item.title, symbol: item.symbol,
@@ -515,12 +536,12 @@ struct MinimalCapsuleComposer: View {
             .accessibilityIdentifier(accessibilityID)
 
             if showDivider {
-                popoverHairline
+                PopoverHairline()
             }
         }
     }
 
-    // MARK: Center Input Field
+    // MARK: Top Full-Width Input Field
 
     private var inputField: some View {
         TextField(
@@ -535,20 +556,20 @@ struct MinimalCapsuleComposer: View {
         .font(EloTypography.bodyInput)
         .foregroundStyle(palette.ink)
         .tint(palette.ink)
-        .lineLimit(1...4)
+        .lineLimit(1...6)
         .focused($isInputFocused)
         .submitLabel(.send)
         .onSubmit {
             triggerSendIfAllowed()
         }
-        .padding(.leading, 3)
-        .padding(.trailing, 2)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+        .padding(.horizontal, 17)
+        .padding(.top, 13)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("composer.input")
     }
 
-    // MARK: Right-Inner Model & Effort Pill + Popover
+    // MARK: Model & Effort Pill
 
     private var modelPillButton: some View {
         Button {
@@ -556,7 +577,7 @@ struct MinimalCapsuleComposer: View {
             showPlusPopover = false
             showModelPopover.toggle()
         } label: {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 5) {
                 MinimalAgentBrandGlyph(
                     brand: activeModel.brand,
                     isClaude: isClaudeSelected,
@@ -570,16 +591,19 @@ struct MinimalCapsuleComposer: View {
                     .lineLimit(stacked ? 2 : 1)
                     .truncationMode(.tail)
             }
-            .padding(.leading, 7)
-            .padding(.trailing, 8)
+            .padding(.leading, 9)
+            .padding(.trailing, 10)
             .padding(.vertical, 4)
+            // `fixedSize` keeps the pill at its label's width; `maxWidth` alone would stretch it to
+            // the cap. It also stops a slot rounded to whole pixels from clipping the last word.
+            .frame(maxWidth: stacked ? nil : 180)
+            .fixedSize(horizontal: !stacked, vertical: false)
             .frame(minHeight: 28)
-            .frame(maxWidth: stacked ? .infinity : 120)
             .background(showModelPopover ? palette.fill : palette.bgSoft, in: Capsule())
+            .overlay { Capsule().strokeBorder(palette.subtleLine, lineWidth: 0.5) }
             .controlHitTarget()
         }
         .buttonStyle(CapsulePressButtonStyle(pressedScale: 0.96))
-        .layoutPriority(1)
         .accessibilityLabel("模型与思考深度")
         .accessibilityValue(activeModel.supportedEfforts.isEmpty ? activeModel.displayName
             : "\(activeModel.displayName)，思考深度\(activeModel.validEffort(effort).label)")
@@ -602,161 +626,17 @@ struct MinimalCapsuleComposer: View {
     }
 
     private var modelPopoverContent: some View {
-        let trackColor = palette.dark ? Color.black.opacity(0.24) : palette.fill
-        let activeSegmentColor = palette.dark ? palette.fill2 : palette.card
-
-        return VStack(spacing: 0) {
-            if !activeModel.supportedEfforts.isEmpty {
-                let levels = activeModel.effortOptions
-                let current = activeModel.validEffort(effort)
-                HStack {
-                    Text("思考深度")
-                        .font(.system(.caption2, weight: .semibold))
-                        .foregroundStyle(palette.secondary)
-                    Spacer(minLength: 8)
-                    Text(current.label)
-                        .font(.system(.caption2, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 11)
-                .padding(.bottom, 7)
-
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
-                                           count: stacked ? 2 : levels.count), spacing: 2) {
-                    ForEach(levels) { level in
-                        let isSelected = current == level
-                        Button {
-                            guard current != level else { return }
-                            Haptics.select()
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                effort = level
-                            }
-                        } label: {
-                            Text(level.label)
-                                .font(.caption.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? palette.ink : palette.secondary)
-                                .lineLimit(stacked ? 2 : 1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: 26)
-                                .background {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                            .fill(activeSegmentColor)
-                                            .shadow(
-                                                color: Color.black.opacity(palette.dark ? 0.28 : 0.09),
-                                                radius: 3,
-                                                x: 0,
-                                                y: 1
-                                            )
-                                    }
-                                }
-                                .controlHitTarget()
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("composer.effort.\(level.rawValue)")
-                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                    }
-                }
-                .padding(2.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(trackColor)
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 11)
-
-                popoverHairline
-            }
-
-            // Section 2: 模型 list (selecting dismisses popover)
-            HStack {
-                Text("模型")
-                    .font(.system(.caption2, weight: .semibold))
-                    .foregroundStyle(palette.secondary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-
-            if availableModels.count > 7, !typeSize.isAccessibilitySize {
-                ScrollView {
-                    modelListRows
-                }
-                .scrollIndicators(.hidden)
-                .frame(maxHeight: 294)
-            } else {
-                modelListRows
-            }
-        }
-        .frame(width: typeSize.isAccessibilitySize ? nil : 278)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var modelListRows: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(availableModels.enumerated()), id: \.element.id) { index, option in
-                let isSelected = option.id == activeModel.id
-                let optionIsClaude = option.isClaude || option.brand
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                    .hasPrefix("claude")
-
-                Button {
-                    Haptics.select()
-                    selectedModelID = option.id
-                    showModelPopover = false
-                } label: {
-                    HStack(spacing: 10) {
-                        HStack(spacing: 9) {
-                            MinimalAgentBrandGlyph(
-                                brand: option.brand,
-                                isClaude: optionIsClaude,
-                                size: 16
-                            )
-
-                            let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-                                                 : AnyLayout(HStackLayout(spacing: 4))
-                            layout {
-                                Text(option.provider)
-                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                                    .tracking(-0.15)
-                                    .foregroundStyle(palette.ink)
-
-                                if !option.model.isEmpty {
-                                    Text(option.model)
-                                        .font(.system(.footnote, weight: .regular))
-                                        .tracking(-0.15)
-                                        .foregroundStyle(palette.secondary)
-                                }
-                            }
-                            .lineLimit(stacked ? 2 : 1)
-                            .truncationMode(.tail)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.system(.footnote, weight: .semibold))
-                                .foregroundStyle(palette.ink)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PopoverSurfaceButtonStyle(cornerRadius: 0, highlight: palette.fill))
-                .accessibilityIdentifier("composer.model.\(option.id)")
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-
-                if index < availableModels.count - 1 {
-                    popoverHairline
-                }
-            }
+        MinimalModelPopover(
+            models: availableModels,
+            activeModel: activeModel,
+            effort: $effort,
+            isLoading: isLoadingModels,
+            onRefresh: onRefreshModels
+        ) { option in
+            // Leave `effort` alone: hosts store it per model and clamp it when read. A write here can
+            // still resolve to the previous model, and `setEffort(_:for:)` would then reselect it.
+            selectedModelID = option.id
+            showModelPopover = false
         }
     }
 
@@ -772,7 +652,7 @@ struct MinimalCapsuleComposer: View {
                 Image(systemName: "stop.fill")
                     .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(Color.white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 34, height: 34)
                     .background(palette.bad, in: Circle())
                     .controlHitTarget()
             }
@@ -786,7 +666,7 @@ struct MinimalCapsuleComposer: View {
                 background: voiceBackground,
                 foreground: voiceForeground,
                 recordingBackground: palette.bad,
-                size: 44,
+                size: 34,
                 canEdit: voiceConfig.canEdit,
                 releaseTitle: voiceConfig.releaseTitle,
                 context: voiceConfig.context,
@@ -794,6 +674,7 @@ struct MinimalCapsuleComposer: View {
                 onQuickTap: voiceConfig.onSwitchToTalkBar,
                 isTapRecording: $isTapRecording
             )
+            .controlHitTarget()
             .disabled(isTapRecording && VoiceInput.shared.phase == .finishing)
             .animation(.easeInOut(duration: 0.18), value: isClaudeSelected)
         } else {
@@ -810,7 +691,7 @@ struct MinimalCapsuleComposer: View {
                 Image(systemName: "arrow.up")
                     .font(.system(.subheadline, weight: .semibold))
                     .foregroundStyle(sendForeground)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 34, height: 34)
                     .background(sendBackground, in: Circle())
                     .opacity(buttonOpacity)
                     .controlHitTarget()
@@ -826,12 +707,6 @@ struct MinimalCapsuleComposer: View {
 
     // MARK: Helpers
 
-    private var popoverHairline: some View {
-        Rectangle()
-            .fill(palette.subtleLine)
-            .frame(height: 0.5)
-    }
-
     private func triggerSendIfAllowed() {
         guard isSendEnabled else { return }
         if playsSendHaptic { MoshiHaptics.play(.send) }
@@ -844,6 +719,449 @@ struct MinimalCapsuleComposer: View {
         Haptics.tap()
         pendingPlusAction = action
         showPlusPopover = false
+    }
+}
+
+// MARK: - Model Popover
+
+/// Thinking effort on top, then a two-level picker: providers first, one provider's models second.
+///
+/// This is a view of its own because a popover is hosted apart from its presenter, without the
+/// presenter's transaction: `withAnimation` only reaches state that lives in here. Each opening
+/// also starts with a fresh `drilledBrand`, and so at the provider list.
+private struct MinimalModelPopover: View {
+    let models: [MinimalAgentOption]
+    let activeModel: MinimalAgentOption
+    @Binding var effort: MinimalEffortLevel
+    let isLoading: Bool
+    let onRefresh: (() -> Void)?
+    let onSelect: (MinimalAgentOption) -> Void
+
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var stacked: Bool { typeSize >= .xxLarge }
+    /// Row padding only shows once text outgrows the minimum heights.
+    private var rowPadding: CGFloat { stacked ? 9 : 5 }
+    @ScaledMetric(relativeTo: .caption) private var chevronSize: CGFloat = 10.5
+    @ScaledMetric(relativeTo: .caption) private var refreshSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var dotSize: CGFloat = 4.5
+    @Namespace private var effortSegments
+    /// Provider whose models are showing; `nil` shows the provider list.
+    @State private var drilledBrand: String? = nil
+    /// Height the current rows want, up to `maxListHeight`; `nil` until they are first measured.
+    @State private var listHeight: CGFloat? = nil
+    /// Bumped once a resize settles, to flash the indicator only on lists that really scroll.
+    @State private var settledLists = 0
+
+    private static let maxListHeight: CGFloat = 260
+    private static let headerHeight: CGFloat = 44
+    private static let defaultModelTitle = "默认"
+
+    private struct BrandGroup: Identifiable {
+        let brand: String
+        let provider: String
+        let isClaude: Bool
+        var models: [MinimalAgentOption]
+        var id: String { brand }
+    }
+
+    private var brandGroups: [BrandGroup] {
+        var groups: [BrandGroup] = []
+        var positions: [String: Int] = [:]
+        for option in models {
+            let brand = brandKey(option)
+            if let position = positions[brand] {
+                groups[position].models.append(option)
+            } else {
+                positions[brand] = groups.count
+                groups.append(BrandGroup(brand: brand, provider: option.provider,
+                                         isClaude: option.isClaude || brand.hasPrefix("claude"), models: [option]))
+            }
+        }
+        return groups
+    }
+
+    private func brandKey(_ option: MinimalAgentOption) -> String {
+        let key = option.brand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return key.isEmpty ? option.provider.lowercased() : key
+    }
+
+    var body: some View {
+        let groups = brandGroups
+        // A lone provider has nothing to choose at the first level.
+        let drilled = groups.count > 1 ? groups.first { $0.brand == drilledBrand } : groups.first
+
+        return VStack(spacing: 0) {
+            if !activeModel.supportedEfforts.isEmpty {
+                effortSection
+                PopoverHairline()
+            }
+
+            Group {
+                if let drilled {
+                    modelLevel(drilled, showsBack: groups.count > 1)
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                } else {
+                    providerLevel(groups)
+                        .transition(reduceMotion ? .opacity : .move(edge: .leading))
+                }
+            }
+            .clipped()
+        }
+        .frame(width: typeSize.isAccessibilitySize ? nil : 252)
+    }
+
+    /// The popover's only flexible part: it scrolls past about six rows, and gives up height
+    /// first when a small screen with the keyboard up cannot fit the whole popover.
+    @ViewBuilder
+    private func popoverList<Rows: View>(focus id: String, @ViewBuilder rows: () -> Rows) -> some View {
+        let rows = rows()
+        if typeSize.isAccessibilitySize {
+            rows // The sheet already scrolls.
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        withAnimation(listHeight == nil || reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            listHeight = min(height, Self.maxListHeight)
+                        } completion: {
+                            settledLists += 1
+                        }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicatorsFlash(trigger: settledLists)
+                .modifier(ListHeight(height: listHeight ?? Self.maxListHeight, isMeasured: listHeight != nil))
+                .clipped() // Otherwise rows scroll into the popover's arrow.
+                .onAppear { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+    }
+
+    /// Interpolates the height in layout, not just on screen, so the popover resizes along with it.
+    private struct ListHeight: ViewModifier, Animatable {
+        var height: CGFloat
+        let isMeasured: Bool
+        nonisolated var animatableData: CGFloat {
+            get { height }
+            set { height = newValue }
+        }
+
+        func body(content: Content) -> some View {
+            content.frame(idealHeight: isMeasured ? height : nil, maxHeight: height)
+        }
+    }
+
+    private func drill(into brand: String?) {
+        Haptics.select()
+        withAnimation(.easeOut(duration: 0.16)) { drilledBrand = brand }
+    }
+
+    private func select(_ option: MinimalAgentOption) {
+        Haptics.select()
+        onSelect(option)
+    }
+
+    // MARK: Effort Section
+
+    private var effortSection: some View {
+        let trackColor = palette.dark ? Color.black.opacity(0.24) : palette.fill
+        let activeSegmentColor = palette.dark ? palette.fill2 : palette.card
+        let levels = activeModel.effortOptions
+        let current = activeModel.validEffort(effort)
+
+        return VStack(spacing: 0) {
+            HStack {
+                Text("思考深度")
+                    .font(.system(.caption2, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                Spacer(minLength: 8)
+                Text(current.label)
+                    .font(.system(.caption2, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, typeSize.isAccessibilitySize ? 20 : 13)
+
+            // Six levels share 224pt, so a segment cannot be 44pt wide. It is 44pt tall instead,
+            // most of the extra height being touch area outside the track.
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0),
+                                     count: stacked ? 2 : levels.count), spacing: 0) {
+                ForEach(levels) { level in
+                    let isSelected = current == level
+                    Button {
+                        guard current != level else { return }
+                        Haptics.select()
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                            effort = level
+                        }
+                    } label: {
+                        Text(level.label)
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? palette.ink : palette.secondary)
+                            .lineLimit(stacked ? 2 : 1)
+                            .minimumScaleFactor(0.85)
+                            .padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .matchedGeometryEffect(id: level, in: effortSegments)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("composer.effort.\(level.rawValue)")
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+            // One thumb behind every label, so it slides under the ones it passes.
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(activeSegmentColor)
+                    .shadow(color: Color.black.opacity(palette.dark ? 0.28 : 0.09), radius: 3, x: 0, y: 1)
+                    .matchedGeometryEffect(id: current, in: effortSegments, isSource: false)
+            }
+            .padding(.horizontal, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(trackColor)
+                    .padding(.vertical, 6)
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 5)
+            // The host owns `effort`, so its change arrives here without the tap's transaction.
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.86), value: current)
+        }
+    }
+
+    // MARK: Level 1 — Providers
+
+    private func providerLevel(_ groups: [BrandGroup]) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("模型")
+                    .font(.system(.caption2, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                refreshControl
+            }
+            .padding(.leading, 16)
+            .frame(minHeight: Self.headerHeight)
+
+            popoverList(focus: brandKey(activeModel)) {
+                VStack(spacing: 0) {
+                    ForEach(groups) { providerRow($0) }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func providerRow(_ group: BrandGroup) -> some View {
+        let isActive = group.brand == brandKey(activeModel)
+        let drills = group.models.count > 1
+        // The preview names a real model where it can; most lists open with a bare 「默认」.
+        let preview = isActive ? activeModel
+            : group.models.first { modelTitle($0) != Self.defaultModelTitle } ?? group.models[0]
+
+        return Button {
+            if drills { drill(into: group.brand) } else { select(group.models[0]) }
+        } label: {
+            HStack(spacing: 9) {
+                MinimalAgentBrandGlyph(brand: group.brand, isClaude: group.isClaude, size: 16)
+
+                Text(group.provider)
+                    .font(.subheadline.weight(isActive ? .semibold : .medium))
+                    .tracking(-0.15)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(stacked ? 2 : 1)
+                    .layoutPriority(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 5) {
+                    if isActive {
+                        Circle()
+                            .fill(palette.ink)
+                            .frame(width: dotSize, height: dotSize)
+                    }
+                    // `Neon` reads better than a clipped `Gemini 4 Ne…`.
+                    ViewThatFits(in: .horizontal) {
+                        Text(modelTitle(preview))
+                        Text(preview.shortLabel)
+                    }
+                    .font(.system(.caption))
+                    .foregroundStyle(isActive ? palette.secondary : palette.muted)
+                    .lineLimit(1)
+                    // A single-model row picks directly; the slot stays so previews line up.
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: chevronSize, weight: .semibold))
+                        .foregroundStyle(palette.muted)
+                        .opacity(drills ? 1 : 0)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, rowPadding)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PopoverSurfaceButtonStyle(cornerRadius: 0, highlight: palette.fill))
+        .accessibilityHint(drills ? "查看可选模型" : "")
+        .accessibilityIdentifier(drills ? "composer.agentTab.\(group.brand)" : "composer.model.\(group.models[0].id)")
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+    }
+
+    // MARK: Level 2 — Models
+
+    private func modelLevel(_ group: BrandGroup, showsBack: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                if showsBack {
+                    Button {
+                        drill(into: nil)
+                    } label: {
+                        HStack(spacing: 9) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: chevronSize, weight: .semibold))
+                                Text("返回")
+                                    .font(.system(.caption, weight: .medium))
+                            }
+                            .foregroundStyle(palette.secondary)
+                            modelLevelTitle(group)
+                        }
+                        .padding(.leading, 16)
+                        .frame(maxWidth: .infinity, minHeight: Self.headerHeight, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                    .accessibilityValue(group.provider)
+                    .accessibilityIdentifier("composer.model.back")
+                } else {
+                    modelLevelTitle(group)
+                        .padding(.leading, 16)
+                        .frame(maxWidth: .infinity, minHeight: Self.headerHeight, alignment: .leading)
+                }
+                refreshControl
+            }
+            // Over the edge, not below it, so both levels' headers are the same height.
+            .overlay(alignment: .bottom) { PopoverHairline() }
+
+            popoverList(focus: activeModel.id) {
+                VStack(spacing: 0) {
+                    ForEach(group.models) { modelRow($0, in: group) }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func modelLevelTitle(_ group: BrandGroup) -> some View {
+        HStack(spacing: 5) {
+            MinimalAgentBrandGlyph(brand: group.brand, isClaude: group.isClaude, size: 13)
+            Text(group.provider)
+                .font(.system(.caption, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+        }
+    }
+
+    private func modelRow(_ option: MinimalAgentOption, in group: BrandGroup) -> some View {
+        let isSelected = option.id == activeModel.id
+
+        return Button {
+            select(option)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(modelTitle(option))
+                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                        .tracking(-0.15)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(stacked ? 2 : 1)
+                        .truncationMode(.middle)
+
+                    if let subtitle = modelSubtitle(option, in: group) {
+                        Text(subtitle)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(.footnote, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, rowPadding)
+            .frame(minHeight: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PopoverSurfaceButtonStyle(cornerRadius: 0, highlight: palette.fill))
+        .accessibilityIdentifier("composer.model.\(option.id)")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private func modelTitle(_ option: MinimalAgentOption) -> String {
+        let name = option.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? Self.defaultModelTitle : name
+    }
+
+    /// Only what the title and header leave out: another provider filed under the same brand
+    /// (an API key beside the CLI), or an id carrying a snapshot date or a `[1m]` variant.
+    private func modelSubtitle(_ option: MinimalAgentOption, in group: BrandGroup) -> String? {
+        func words(_ text: String) -> Set<Substring> {
+            Set(text.lowercased().split { !$0.isLetter && !$0.isNumber })
+        }
+        let known = words("\(option.brand) \(option.provider) \(modelTitle(option))")
+        let details = [
+            option.provider == group.provider ? nil : option.provider,
+            words(option.cliModel).isSubset(of: known) ? nil : option.cliModel
+        ].compactMap { $0 }
+        return details.isEmpty ? nil : details.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var refreshControl: some View {
+        // Both states fill the same slot, with the glyph on the rows' trailing edge.
+        if isLoading {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(palette.secondary)
+                .frame(width: 44, height: Self.headerHeight)
+        } else if let onRefresh {
+            Button {
+                Haptics.tap()
+                onRefresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: refreshSize, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 44, height: Self.headerHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("刷新模型列表")
+            .accessibilityIdentifier("composer.model.refresh")
+        }
+    }
+}
+
+private struct PopoverHairline: View {
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        Rectangle()
+            .fill(palette.subtleLine)
+            .frame(height: 0.5)
     }
 }
 
@@ -900,9 +1218,16 @@ enum PendingPlusAction: Hashable, Sendable, CaseIterable {
 private struct MinimalAgentBrandGlyph: View {
     let brand: String
     let isClaude: Bool
-    let size: CGFloat
+    /// Given at the default text size; grows with the label beside it.
+    @ScaledMetric private var size: CGFloat
 
     @Environment(\.moshiPalette) private var palette
+
+    init(brand: String, isClaude: Bool, size: CGFloat) {
+        self.brand = brand
+        self.isClaude = isClaude
+        _size = ScaledMetric(wrappedValue: size, relativeTo: .caption)
+    }
 
     private var normalizedBrand: String {
         brand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

@@ -82,10 +82,16 @@ struct GitDiffView: View {
         .toolbar {
             if let diff, let source {
                 ToolbarItem(placement: .principal) {
+                    let maxWidth = SessionTitleView.maxTitleWidth(containerWidth: HoldToTalkButton.screenSize.width, trailingButtonCount: 1)
                     VStack(spacing: 1) {
-                        Text((file.gitPath as NSString).lastPathComponent).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text((file.gitPath as NSString).lastPathComponent)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         GitChangeCounts(additions: diff.additions, deletions: diff.deletions)
                     }
+                    .frame(minWidth: 0, maxWidth: maxWidth)
+                    .clipped()
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("差异操作", systemImage: "ellipsis.circle") {

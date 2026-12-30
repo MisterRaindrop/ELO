@@ -664,8 +664,7 @@ extension WorkHomeEngine {
 
         inbox.sort { left, right in
             if left.priorityRank != right.priorityRank { return left.priorityRank < right.priorityRank }
-            if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
-            return left.title < right.title
+            return inboxRecentFirst(left, right)
         }
         working.sort(by: inboxRecentFirst)
         archived.sort(by: inboxRecentFirst)
@@ -674,7 +673,9 @@ extension WorkHomeEngine {
 
     private static func inboxRecentFirst(_ left: WorkInboxRowItem, _ right: WorkInboxRowItem) -> Bool {
         if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
-        return left.title < right.title
+        if left.title != right.title { return left.title < right.title }
+        if left.id != right.id { return left.id < right.id }
+        return false
     }
 
     private static func isItemLocallyArchived(
@@ -776,8 +777,11 @@ final class WorkInboxStore {
     // Timestamp-only polls do not invalidate the shared inbox and archive projection.
     private(set) var revision: UInt64 = 0
     private var connection: UUID?
+    private(set) var hasLiveSnapshot = false
     private(set) var inboxSnapshot: MobileInboxSnapshot? {
         didSet {
+            let live = inboxSnapshot?.isFallback == false
+            if live != hasLiveSnapshot { hasLiveSnapshot = live }
             if oldValue?.isFallback != inboxSnapshot?.isFallback || oldValue?.items != inboxSnapshot?.items {
                 revision &+= 1
             }
@@ -804,11 +808,20 @@ final class WorkInboxStore {
         return inboxSnapshot
     }
 
+    func isLiveSnapshotReady(for store: WorkspaceStore) -> Bool {
+        store.isRemote && connection == store.connectionGeneration && inboxClient === store.macClient && hasLiveSnapshot
+    }
+
+    func activeErrorMessage(for store: WorkspaceStore) -> String? {
+        store.isRemote && connection == store.connectionGeneration && inboxClient === store.macClient ? errorMessage : nil
+    }
+
     func syncClientIfNeeded(_ store: WorkspaceStore) {
         if connection != store.connectionGeneration || inboxClient !== store.macClient {
             connection = store.connectionGeneration
             loading = false
             inboxClient = store.macClient
+            if hasLiveSnapshot { hasLiveSnapshot = false }
             inboxSnapshot = nil
             errorMessage = nil
             optimisticallyArchivedIDs.removeAll()
@@ -831,9 +844,9 @@ final class WorkInboxStore {
         do {
             let next = try await store.mobileInbox()
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
-            inboxClient = client
+            if inboxClient !== client { inboxClient = client }
             inboxSnapshot = next
-            errorMessage = nil
+            if errorMessage != nil { errorMessage = nil }
             SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
@@ -861,6 +874,7 @@ final class WorkInboxStore {
     }
 
     func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        guard item.canArchive else { return }
         let generation = store.connectionGeneration
         guard connection == generation else { return }
         optimisticallyUnarchivedIDs.remove(item.id)
@@ -903,6 +917,7 @@ final class WorkInboxStore {
     }
 
     func unarchive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        guard item.canUnarchive else { return }
         let generation = store.connectionGeneration
         guard connection == generation else { return }
         optimisticallyArchivedIDs.remove(item.id)

@@ -313,6 +313,7 @@ struct HoldToTalkButton: View {
     typealias Completion = @MainActor (String?, VoiceZone) -> Void
     var background: Color
     var foreground: Color
+    var terminal: Bool = false
     var height: CGFloat = 40
     /// "按住 接着说" once the input box has words, so the next stretch is added to them.
     var title = "按住 说话"
@@ -321,17 +322,48 @@ struct HoldToTalkButton: View {
     let context: () -> VoiceContext
     var finished: ((String, VoiceZone) -> Void)?
     var captureCompletion: (() -> Completion)?
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// True while a finger is down; the gesture resets it itself, even when the system cancels the touch.
     @GestureState private var pressed = false
     /// A press began a recording that has not been released yet.
     @State private var press: (id: UUID, completion: Completion)?
 
+    /// Visible capsule border for both light and dark modes (and increased-contrast accessibility).
+    static func borderColor(for palette: Palette, terminal: Bool = false) -> Color {
+        var resolved = terminal ? Palette(dark: palette.terminalDark) : palette
+        resolved.increasedContrast = palette.increasedContrast
+        if resolved.increasedContrast { return resolved.ink2 }
+        return resolved.dark ? Color.white.opacity(0.22) : Color.black.opacity(0.15)
+    }
+
+    static func borderWidth(for palette: Palette) -> CGFloat {
+        palette.increasedContrast ? 2 : 1
+    }
+
     var body: some View {
+        let resolvedPalette: Palette = {
+            var p = terminal ? Palette(dark: palette.terminalDark) : palette
+            p.increasedContrast = palette.increasedContrast
+            return p
+        }()
+        let shape = Capsule()
+        let border = Self.borderColor(for: palette, terminal: terminal)
+        let borderWidth = Self.borderWidth(for: palette)
+
         Text(pressed ? "松开 结束" : title)
             .font(.system(.callout, weight: .bold))
-            .frame(maxWidth: .infinity, minHeight: height)
+            .frame(maxWidth: .infinity, minHeight: max(44, height))
             .foregroundStyle(foreground)
-            .background(pressed ? background.opacity(0.6) : background, in: Capsule())
+            .background(pressed ? resolvedPalette.fill2 : background, in: shape)
+            .overlay {
+                shape
+                    .strokeBorder(border, lineWidth: borderWidth)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Color.black.opacity(resolvedPalette.dark ? 0.36 : 0.05), radius: 10, y: 2)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
             .controlHitTarget()
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
@@ -405,8 +437,11 @@ struct VoiceDraftPreview: View {
     var foreground: Color
     var secondary: Color
     var background: Color
+    var terminal: Bool = false
     let edit: () -> Void
+    @Environment(\.moshiPalette) private var palette
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         Button(action: edit) {
             HStack(alignment: .top, spacing: 8) {
                 ScrollView {
@@ -415,7 +450,12 @@ struct VoiceDraftPreview: View {
                 Text("点一下改").font(.caption).foregroundStyle(secondary)
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(background, in: .rect(cornerRadius: 12))
+            .background(background, in: shape)
+            .overlay {
+                shape
+                    .strokeBorder(HoldToTalkButton.borderColor(for: palette, terminal: terminal), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }.buttonStyle(.plain)
             .accessibilityLabel("输入框里的字：\(text)").accessibilityHint("切回键盘修改")
             .accessibilityIdentifier("voice.draft")
