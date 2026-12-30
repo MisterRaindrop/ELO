@@ -941,9 +941,12 @@ app.whenReady().then(async () => {
     // Pasted images stay in this user's private, per-profile directory.
     localImageDirectory: localImageDirectory(runtimeProfile.sshControlDirectoryPrefix),
   };
+  // Session chat is constructed before IPC registration. Resolve its input guard at paste time.
+  let ipc: ReturnType<typeof registerIpcHandlers>;
   const sessionChat = new MobileSessionChat(() => coordinator.getSnapshot(), sessionBackends, hostCommands, {
     launchDefaults: () => agentLaunchDefaults.get(),
     ...cloudLaunchServices,
+    guardTerminalAction: (id, write, options) => ipc?.guardTerminalAction(id, write, options) ?? write(),
     // Only the in-process launcher can persist cloud and account metadata.
     createInternalSession: async (host, input) => {
       const session = await manualSessionStore.create(host, input);
@@ -2716,6 +2719,8 @@ app.whenReady().then(async () => {
     }),
     getAppSnapshot: () => coordinator.getSnapshot(),
     terminal: sessionBackends,
+    // Polling starts after IPC registration, when the session input guard is available.
+    guardTerminalAction: (id, write, options) => ipc.guardTerminalAction(id, write, options),
     structuredChats: workspaceChats,
     notify: ({ title, body }) => {
       if (!testRoot && Notification.isSupported()) {
@@ -2847,7 +2852,7 @@ app.whenReady().then(async () => {
   commandRegistry.set("mobile:pr-watch-upsert", mobilePrFlywheel.upsertWatch);
   commandRegistry.set("mobile:pr-watch-remove", mobilePrFlywheel.removeWatch);
   commandRegistry.set("mobile:pr-distill", mobilePrFlywheel.distillPr);
-  const ipc = registerIpcHandlers({
+  ipc = registerIpcHandlers({
     trySendPort: (contents, channel, payload) => coreBridge?.trySendPort(contents, channel, payload) ?? false,
     getMainWindow,
     runtimeProfile: runtimeProfile.userDataDirectoryName,
@@ -2933,6 +2938,7 @@ app.whenReady().then(async () => {
       worktreeCommands: chatCommands,
       worktreeOverview,
       sessionBackends,
+      guardTerminalAction: ipc.guardTerminalAction,
       startSession: (request) => ipc.startSession(request),
       endSession: (sessionId) => ipc.endSession(sessionId),
       deleteSession: (sessionId) => ipc.removeConnection(sessionId),
@@ -2957,7 +2963,7 @@ app.whenReady().then(async () => {
   const voice = voiceModule = createDesktopVoice({
     voiceOptions, voiceRuntime, geminiSocket, readPluginModelSecret, dailyChats, dataDirectory,
     coreDatabase, coordinator, runtimeProfile, terminalBackend, sessionChat, taskStore, boardStageStore,
-    botRepository, executionStore, supervisor, sessionBackends,
+    botRepository, executionStore, supervisor, sessionBackends, guardTerminalAction: ipc.guardTerminalAction,
     isDeviceAuthorized: (id) => mobile?.isDeviceAuthorized(id) ?? false,
   });
   const { service: voiceService } = voice;
@@ -3059,7 +3065,8 @@ app.whenReady().then(async () => {
       sessionTitlesRevision,
     ]),
     sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
-    dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity: phoneActivity.terminalActivity,
+    dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput: ipc.terminalInput,
+    terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),
     localUser, mobileVoiceLibrary, voiceService, fileTransfers, checkpoints,
     subscribeEvents: (emit) => {

@@ -51,6 +51,7 @@ import type { BotScheduleStore } from "../schedules/BotScheduleStore";
 import type { SecretRequestService } from "../secrets/SecretRequestService";
 import type { SecretRequestCancelInput, SecretRequestSubmitInput } from "../../shared/secret-requests";
 import { sessionTarget, type SessionBackend, type SessionBackends } from "../sessions";
+import type { GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import type { BoardStageStore, TaskStore } from "../tasks";
 import { LocalVoiceStackManager } from "../voice/local-voice-stack";
 import { ProjectReader } from "../voice/project-reader";
@@ -372,13 +373,14 @@ interface DesktopVoiceDependencies {
   executionStore: ExecutionStore;
   supervisor: BotSupervisor;
   sessionBackends: SessionBackends;
+  guardTerminalAction?: GuardTerminalAction;
   isDeviceAuthorized(id: string): boolean;
 }
 
 export function createDesktopVoice({
   voiceOptions, voiceRuntime, geminiSocket, readPluginModelSecret, dailyChats, dataDirectory,
   coreDatabase, coordinator, runtimeProfile, terminalBackend, sessionChat, taskStore, boardStageStore,
-  botRepository, executionStore, supervisor, sessionBackends, isDeviceAuthorized,
+  botRepository, executionStore, supervisor, sessionBackends, guardTerminalAction, isDeviceAuthorized,
 }: DesktopVoiceDependencies): VoiceModule {
   // Resolver and Gemini share this reference. Runtime users await the same
   // preparation barrier before reading PATH, mirror overrides or credentials.
@@ -413,7 +415,8 @@ export function createDesktopVoice({
     auditContext: (event) => console.info("[voice context]", event),
     actions: {
       boardId: "board", tasks: taskStore, stages: boardStageStore, snapshot: () => coordinator.getSnapshot(),
-      reloadTasks: () => coordinator.reloadTasks(), bots: botRepository, executions: executionStore, supervisor, terminal: sessionBackends,
+      reloadTasks: () => coordinator.reloadTasks(), bots: botRepository, executions: executionStore, supervisor,
+      terminal: sessionBackends, guardTerminalAction,
       canAccessTarget: (_sessionId, target) => {
         if (target.kind === "board") return target.id === "board";
         const snapshot = coordinator.getSnapshot();
@@ -502,6 +505,7 @@ interface MobileRuntimeDependencies {
   initialLanguage: Language;
   commandRegistry: CommandRegistry;
   mobileTerminal: MobileServerOptions["terminal"];
+  terminalInput?: MobileServerOptions["terminalInput"];
   terminalActivity: TerminalActivity;
   keychain: KeychainService;
   localCliHost(): Promise<HostRecord>;
@@ -523,11 +527,12 @@ interface MobileRuntimeDependencies {
 }
 
 export function createMobileRuntime({
-  dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity, keychain, localCliHost,
+  dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
   checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion, sessionTitleFor,
 }: MobileRuntimeDependencies): MobileRuntime {
-  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
+  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal,
+    terminalInput, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
     secrets: {
       get: (ref) => keychain.getSecret(keychain.referenceForMobile(ref)),
       set: (ref, value) => keychain.setSecret(keychain.referenceForMobile(ref), value),

@@ -11,6 +11,7 @@ import type { AppSnapshot, HostRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import type { AgentTerminal } from "../executions/AgentTerminal";
 import { paneForTarget } from "../hooks/pane-state";
+import { CodexCloudInputBlockedError, type GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import { isTmuxPaneId, tmuxStateKey } from "../sessions/tmux-ids";
 import { DaemonBackend } from "../sessions/DaemonBackend";
 import { SessionBackends } from "../sessions/SessionBackends";
@@ -865,13 +866,38 @@ describe("filling a review or conclusion into the session's Agent", () => {
     for (const operation of Object.values(terminal)) expect(operation).not.toHaveBeenCalled();
   });
 
+  it.each(["reconnecting", "unconfirmed"] as const)("blocks direct mobile paste before pane lookup while %s", async (reason) => {
+    const blocked = new CodexCloudInputBlockedError(reason);
+    const guardTerminalAction = vi.fn(async () => { throw blocked; });
+    const terminal = { ...tmuxRules, panes: vi.fn(), resolveTarget: vi.fn(), pasteText: vi.fn() };
+    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider: "codex" } }),
+      terminal as unknown as AgentTerminal, { run: vi.fn() }, { guardTerminalAction });
+    await expect(chat.paste({ hostId: host.id, sessionId: "s1", text: "draft" })).rejects.toBe(blocked);
+    expect(guardTerminalAction).toHaveBeenCalledExactlyOnceWith("s1", expect.any(Function));
+    expect(terminal.panes).not.toHaveBeenCalled();
+    expect(terminal.resolveTarget).not.toHaveBeenCalled();
+    expect(terminal.pasteText).not.toHaveBeenCalled();
+  });
+
   it.each(["codex", "agy"])("allows checked text paste for %s cloud without reading the local transcript", async (provider) => {
-    const pasteText = vi.fn(async () => "sent" as const);
+    const steps: string[] = [];
+    const guardTerminalAction: GuardTerminalAction = async (id, write, options) => {
+      expect(id).toBe("s1");
+      expect(options).toBeUndefined();
+      steps.push("guard");
+      const result = await write();
+      steps.push("release");
+      return result;
+    };
+    const pasteText = vi.fn(async () => { steps.push("paste"); return "sent" as const; });
     const run = vi.fn();
-    const terminal = { ...tmuxRules, panes: async () => [{ ...pane, currentCommand: provider }], pasteText };
-    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider } }), terminal as unknown as AgentTerminal, { run });
+    const panes = async () => { steps.push("panes"); return [{ ...pane, currentCommand: provider }]; };
+    const terminal = { ...tmuxRules, panes, pasteText };
+    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider } }),
+      terminal as unknown as AgentTerminal, { run }, { guardTerminalAction });
     const text = "Review the screenshot at https://example.org/screen.png";
     await expect(chat.paste({ hostId: host.id, sessionId: "s1", text })).resolves.toBe("sent");
+    expect(steps).toEqual(["guard", "panes", "paste", "release"]);
     expect(pasteText).toHaveBeenCalledExactlyOnceWith(host, "%7", text);
     expect(run).not.toHaveBeenCalled();
   });

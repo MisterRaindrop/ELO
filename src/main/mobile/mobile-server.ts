@@ -29,6 +29,7 @@ import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
 import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
 import { currentLocalUser } from "../local-user";
 import { hostRoutedRunner, LocalCommandRunner } from "../remote/local-runner";
+import type { TerminalInputGuard } from "../sessions/codex-cloud-auto-reconnect";
 import { parseStartSessionInput, startNewSession, type NewSessionDependencies } from "../sessions/new-session";
 import { MOBILE_PROTOCOL, mobileCommands, mobilePathWithin, mobileProjectScope, mobileReadCommands, publicResult, type mobileSnapshot, type ResolveMobileProject } from "./protocol";
 import { FOLDER_BYTES, FOLDER_CONTENT_TYPE, FOLDER_WIRE_BYTES, packFolder, unpackFolder } from "./folder-bundle";
@@ -180,6 +181,7 @@ export interface MobileServerOptions {
   /** Resolve desktop-configured project IDs to their authoritative host and root path. */
   resolveProject?: ResolveMobileProject;
   terminal: MobileTerminal; now?: () => number;
+  terminalInput?: TerminalInputGuard;
   terminalActivity?: (sessionId: string, event: "open" | "close" | "output" | "input" | "bell") => void;
   /** How long one HTTP caller waits for a write that may still be running remotely. */
   requestWaitMs?: number;
@@ -779,6 +781,7 @@ export class MobileServer {
         const stream = this.streams.get(connectionId);
         if (!stream) return;
         stream.exitCode = exitCode;
+        this.options.terminalInput?.clearPasteSource?.(stream.sessionId, `mobile:${stream.connectionId}`);
         stream.wake?.();
         stream.subscriber?.schedule();
       }),
@@ -1009,7 +1012,11 @@ export class MobileServer {
     const stream = this.streams.get(id);
     stream?.subscriber?.destroy();
     stream?.wake?.();
-    if (stream) { stream.unsubscribeShell?.(); stream.replay.clear(); }
+    if (stream) {
+      this.options.terminalInput?.clearPasteSource?.(stream.sessionId, `mobile:${stream.connectionId}`);
+      stream.unsubscribeShell?.();
+      stream.replay.clear();
+    }
     this.streams.delete(id);
     this.terminalMirrors.close(id);
     if (stream) this.options.terminalActivity?.(stream.sessionId, "close");
@@ -1105,6 +1112,20 @@ export class MobileServer {
       provider = live ?? attachedProvider;
     }
     return sessionCapabilities(provider ? { cloud: { provider } } : undefined);
+  }
+  private writeTerminal(stream: TerminalStream, data: string): void {
+    const { connectionId, hostId, sessionId } = stream;
+    // Rejected input must not interrupt a probe.
+    if (stream.exitCode !== undefined || this.streams.get(connectionId) !== stream) throw terminalAttachmentExpired();
+    const capabilities = this.terminalCapabilities(hostId, sessionId, stream.cloudProvider);
+    stream.cloudProvider = capabilities.cloudProvider;
+    if (!canWriteMobileTerminal(capabilities, data)) throw cloudReadOnly(capabilities);
+    const write = () => {
+      this.options.terminal.write(connectionId, data);
+      if (/[\r\n]/u.test(data)) this.options.terminalActivity?.(sessionId, "input");
+    };
+    if (this.options.terminalInput) this.options.terminalInput.writeForSession(sessionId, data, write, `mobile:${connectionId}`);
+    else write();
   }
   private async scopedFilePath(scope: ProjectScope, hostId: unknown, path: unknown): Promise<string> {
     // This resolver runs on the Mac. An SSH host requires a scope-aware filesystem adapter.
@@ -1879,13 +1900,7 @@ export class MobileServer {
           case "/v1/terminal/write": {
             const { data } = body;
             if (typeof data !== "string" || !data.length || data.length > 64_000) throw new RequestError(400, "终端输入无效");
-            await this.once(device, body, async () => {
-              const capabilities = this.terminalCapabilities(stream.hostId, stream.sessionId, stream.cloudProvider);
-              stream.cloudProvider = capabilities.cloudProvider;
-              if (!canWriteMobileTerminal(capabilities, data)) throw cloudReadOnly(capabilities);
-              this.options.terminal.write(id, data);
-              if (/[\r\n]/u.test(data)) this.options.terminalActivity?.(stream.sessionId, "input");
-            });
+            await this.once(device, body, async () => this.writeTerminal(stream, data));
             break;
           }
           case "/v1/terminal/resize": {

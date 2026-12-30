@@ -82,6 +82,9 @@ export class TmuxBackend implements SessionBackend {
 
   // Screen and history
   capture(host: HostRecord, paneId: string, options?: { escapes?: boolean; lines?: number }): Promise<string> { return this.terminal.capture(host, paneId, options); }
+  captureNormalScreen(host: HostRecord, paneId: string, options?: { lines?: number }): Promise<string | null | undefined> {
+    return this.terminal.captureNormalScreen(host, paneId, options);
+  }
   captureHistory(host: HostRecord, target: string): Promise<string> { return this.service.captureHistory(host, target); }
   captureContext(host: HostRecord, target: string): Promise<string> { return this.service.captureContext(host, target); }
   captureRecent(host: HostRecord, target: string, lines: number): Promise<string> { return this.service.captureRecent(host, target, lines); }
@@ -97,6 +100,12 @@ export class TmuxBackend implements SessionBackend {
   }
   pasteText(host: HostRecord, paneId: string, text: string): Promise<PasteResult> { return this.terminal.pasteText(host, paneId, text); }
   typeCommand(host: HostRecord, paneId: string, command: string): Promise<TypeCommandResult> { return this.terminal.typeCommand(host, paneId, command); }
+  sendEof(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult> {
+    return this.terminal.sendEof(host, paneId, expectedCommand);
+  }
+  sendCancel(host: HostRecord, paneId: string): Promise<"sent" | "copy_mode"> {
+    return this.terminal.sendCancel(host, paneId);
+  }
   sendApprovalKey(host: HostRecord, paneId: string, key: string, permissionSeq: string, workingSeq?: number): Promise<"sent" | "stale" | "copy_mode"> {
     return this.terminal.sendApprovalKey(host, paneId, key, permissionSeq, workingSeq);
   }

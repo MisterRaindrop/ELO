@@ -53,6 +53,7 @@ export const AUTHORITATIVE_SCREEN_CAPABILITY = 'terminal.authoritative-screen.v1
 
 /** `write` with `binary: true` writes each character of `data` as one byte, not UTF-8 encoded. */
 export const BINARY_WRITE_CAPABILITY = 'binary-write'
+export const GUARDED_FOREGROUND_COMMAND_CAPABILITY = 'guarded-write.foreground-command.v1'
 /**
  * `restoreOrphans` restores only terminals whose daemon is proven gone (history-owner.ts). Older
  * daemons took a running daemon of another build for dead and restored its terminals a second
@@ -60,7 +61,13 @@ export const BINARY_WRITE_CAPABILITY = 'binary-write'
  */
 export const OWNER_PROOF_CAPABILITY = 'history.owner-proof.v1'
 export const MCP_REVERSE_CAPABILITY = 'mcp.reverse.v1'
-export const DAEMON_CAPABILITIES: readonly string[] = [BINARY_WRITE_CAPABILITY, 'terminal.program-status.v1', OWNER_PROOF_CAPABILITY, MCP_REVERSE_CAPABILITY]
+export const DAEMON_CAPABILITIES: readonly string[] = [
+  BINARY_WRITE_CAPABILITY,
+  GUARDED_FOREGROUND_COMMAND_CAPABILITY,
+  'terminal.program-status.v1',
+  OWNER_PROOF_CAPABILITY,
+  MCP_REVERSE_CAPABILITY
+]
 
 export type HelloResponse =
   | { type: 'hello'; ok: true; daemon: DaemonIdentity; capabilities?: string[] }
@@ -147,8 +154,9 @@ export type GuardedWriteResult = { result: 'sent' } | { result: 'stale'; options
 /**
  * What a guarded write requires of the terminal, all checked in the daemon in one synchronous turn
  * right before the first byte is written (the tmux version checked in a shell script right before
- * pasting). Failing checks answer, in this order: foreground → "shell" (wanted an Agent, found a
- * shell) or "busy" (wanted a shell); agentInTree → "not_agent"; state/seq/permissionSeq → "stale".
+ * pasting). An exact command mismatch returns "busy" first. The foreground check then returns
+ * "shell" for an unexpected shell or "busy" when a shell was required. Agent tree checks can
+ * return "not_agent" and state or sequence checks can return "stale".
  */
 export type GuardedWriteExpect = {
   /** A restore must not deliver an old process's input into a new generation with reused seq. */
@@ -167,6 +175,8 @@ export type GuardedWriteExpect = {
    * (startAgent); "any" (default): no check.
    */
   foreground?: 'agent' | 'shell' | 'any'
+  /** Exact normalized foreground command name required at write time. */
+  foregroundCommand?: string
   /**
    * A claude or codex program must run: as the foreground program (claude*, codex*, or Claude's
    * native build named by its version x.y.z), or anywhere under the terminal's root process

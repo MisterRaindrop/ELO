@@ -605,6 +605,7 @@ export interface SplitTerminalInput {
 
 export interface TerminalErrorEvent {
   connectionId?: string;
+  kind?: "transport" | "input-blocked";
   message: string;
 }
 

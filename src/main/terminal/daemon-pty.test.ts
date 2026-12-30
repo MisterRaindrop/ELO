@@ -3,7 +3,7 @@ import headless from "@xterm/headless";
 import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
 import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
 import type { TerminalChunk } from "../../shared/contracts";
-import { DAEMON_LOST_EXIT_CODE, isTerminalProtocolReply, openDaemonPty, snapshotText, type DaemonPtyClient } from "./daemon-pty";
+import { DAEMON_LOST_EXIT_CODE, daemonViewSizing, isTerminalProtocolReply, openDaemonPty, snapshotText, type DaemonPtyClient } from "./daemon-pty";
 import { DaemonBackend } from "../sessions/DaemonBackend";
 import { TerminalManager } from "./TerminalManager";
 import { screenAttachmentObserver } from "./terminal-screen-source";
@@ -139,10 +139,12 @@ describe("daemon PTY adapter", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(() => first.write("\n")).toThrow("interrupted");
     first.kill();
+    expect(daemonViewSizing(daemon.client).hasPendingInput(id)).toBe(true);
     expect(() => other.write("run\r")).toThrow("interrupted");
     expect(writes.join("") === paste).toBe(true);
     expect(daemon.notifications).toEqual([]);
     other.kill();
+    expect(daemonViewSizing(daemon.client).hasPendingInput(id)).toBe(false);
     daemon.client.request = request;
     const reconnected = await openDaemonPty(daemon.client, id, 80, 24);
     reconnected.write("\x03");
@@ -270,6 +272,29 @@ describe("daemon terminal sizing across views", () => {
     ...daemon.requests.filter(([type]) => type === "resize").map(([, payload]) => ["open", payload]),
     ...daemon.notifications.filter(([type]) => type === "resize").map(([, payload]) => ["resize", payload]),
   ];
+
+  it("reports a phone paste to the desktop backend until its last slice drains, even during detach", async () => {
+    const daemon = new FakeDaemon();
+    const backend = new DaemonBackend(daemon.client as never, { localUser: "me" });
+    const id = "d0000000001";
+    const desktop = await openDaemonPty(daemon.client, id, 80, 24);
+    const phone = await openDaemonPty(daemon.client, id, 80, 24);
+    let acknowledge!: () => void;
+    const writes = vi.spyOn(daemon.client, "request").mockResolvedValueOnce({ written: true })
+      .mockReturnValueOnce(new Promise((resolve) => { acknowledge = () => resolve({ written: true }); }));
+    expect(backend.hasPendingInput(local, id)).toBe(false);
+    phone.write("x".repeat(64 * 1024 + 1));
+    expect(backend.hasPendingInput(local, id)).toBe(true);
+    expect(backend.hasPendingInput(local, "d0000000002")).toBe(false);
+    await vi.waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    phone.kill();
+    expect(daemon.detached).toBe(0);
+    expect(backend.hasPendingInput(local, id)).toBe(true);
+    acknowledge();
+    await vi.waitFor(() => expect(daemon.detached).toBe(1));
+    expect(backend.hasPendingInput(local, id)).toBe(false);
+    desktop.kill();
+  });
 
   it("does not cache a refused resize and retries only the latest size until accepted", async () => {
     const daemon = new FakeDaemon();

@@ -86,6 +86,9 @@ export function checkExpectations(
   foreground: string,
   agentTree: boolean | undefined
 ): Failure | 'needs_tree' | undefined {
+  if (expect.foregroundCommand !== undefined && foreground !== expect.foregroundCommand) {
+    return 'busy'
+  }
   const shell = isShellCommand(foreground)
   if (expect.foreground === 'agent' && shell) {
     return 'shell'
@@ -149,6 +152,12 @@ function validateRequest(request: GuardedWriteRequest): void {
   }
   if (expect.foreground !== undefined && !['agent', 'shell', 'any'].includes(expect.foreground)) {
     throw new Error('guardedWrite: expect.foreground must be agent, shell or any')
+  }
+  if (
+    expect.foregroundCommand !== undefined &&
+    (typeof expect.foregroundCommand !== 'string' || !expect.foregroundCommand.trim() || /\p{Cc}/u.test(expect.foregroundCommand))
+  ) {
+    throw new Error('guardedWrite: expect.foregroundCommand must be a non-empty string without control characters')
   }
   if (
     expect.command !== undefined &&

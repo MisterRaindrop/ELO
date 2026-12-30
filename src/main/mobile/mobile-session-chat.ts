@@ -4,11 +4,12 @@ import type { AppSnapshot, CreateSessionInput, HostRecord, SessionRecord } from 
 import {
   agentLooksIdle, agentLooksWorking, agentQuestions, approvalKeys, approveKeyFor, keysForChoice, parseAntigravityQuestions, parseChoiceMenu, permissionOptions,
   questionKeys, screenApprovalDescription, showsAnyPrompt, showsApprovalPrompt, showsChoiceMenu, submitAnswersKey, terminalAgent,
-  type AgentChoiceMenu, type AgentQuestion, type AgentTerminal,
+  type AgentChoiceMenu, type AgentQuestion, type AgentTerminal, type PasteResult,
 } from "../executions/AgentTerminal";
 import type { RemoteCommandRunner } from "../remote";
 import type { CloudExecutionPolicyStore } from "../sandbox/CloudExecutionPolicyStore";
 import type { CloudProjectStore } from "../sessions/CloudProjectStore";
+import type { GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import type { NewSessionDependencies } from "../sessions/new-session";
 import { SessionBackends } from "../sessions/SessionBackends";
 import { sessionBackendId, sessionTarget, type SessionBackendId } from "../sessions/session-backend";
@@ -237,7 +238,11 @@ export class MobileSessionChat {
   /** host:pane → the turn the chat view last pressed Esc in, and when: a second Esc in Claude Code opens its rewind menu. */
   private interrupted = new Map<string, { seq: number; at: number }>();
   constructor(private snapshot: () => AppSnapshot, private terminal: AgentTerminal, private runner: RemoteCommandRunner,
-    private options: MobileLaunchServices & { promptGoneConfirmMs?: number; keyGapMs?: number } = {}) {}
+    private options: MobileLaunchServices & {
+      promptGoneConfirmMs?: number;
+      keyGapMs?: number;
+      guardTerminalAction?: GuardTerminalAction;
+    } = {}) {}
   /**
    * The session's pane, for a pane whose Agent Moshi Hooks recognized. Reading a record (`read`)
    * also accepts a pane without hook state that is not at a shell: the host then finds the Agent
@@ -428,23 +433,26 @@ export class MobileSessionChat {
    * Fills a Bot review or a voice conclusion into the session's Agent input, without pressing
    * Enter. The host re-checks right before pasting that the pane runs Claude Code or Codex.
    */
-  async paste(value: unknown): Promise<"sent" | "not_agent" | "copy_mode"> {
-    const input = object(value);
-    if (typeof input.text !== "string" || !input.text.trim()) throw new Error("没有要填入的内容");
-    if (input.text.length > 200_000) throw new Error("要填入的内容太长");
-    const host = this.snapshot().hosts.find((h) => h.host.id === input.hostId);
-    const session = host?.sessions.find((s) => s.id === input.sessionId);
+  async paste(value: unknown): Promise<PasteResult> {
+    const { hostId, sessionId, text } = object(value);
+    if (typeof text !== "string" || !text.trim()) throw new Error("没有要填入的内容");
+    if (text.length > 200_000) throw new Error("要填入的内容太长");
+    const host = this.snapshot().hosts.find((h) => h.host.id === hostId);
+    const session = host?.sessions.find((s) => s.id === sessionId);
     const capabilities = sessionCapabilities(session);
-    if (!canWriteMobileTerminal(capabilities, input.text)) {
+    if (!canWriteMobileTerminal(capabilities, text)) {
       throw new Error(mobileCloudReadOnlyMessage(capabilities));
     }
     // ccmux sessions run in tmux panes too: their Agent can be filled the same way.
     const backend = session && sessionBackendId(session, { includeCcmux: true });
     if (!host || !session || !backend) return "not_agent";
-    if (!this.terminal.pasteText) throw new Error("填入会话不可用");
-    const pane = this.terminal.resolveTarget(await this.terminal.panes(host.host), sessionTarget(session), backend);
-    if (!pane) return "not_agent";
-    return this.terminal.pasteText(host.host, pane.paneId, input.text);
+    const paste = async (): Promise<PasteResult> => {
+      if (!this.terminal.pasteText) throw new Error("填入会话不可用");
+      const pane = this.terminal.resolveTarget(await this.terminal.panes(host.host), sessionTarget(session), backend);
+      if (!pane) return "not_agent";
+      return this.terminal.pasteText(host.host, pane.paneId, text);
+    };
+    return this.options.guardTerminalAction ? this.options.guardTerminalAction(session.id, paste) : paste();
   }
   /**
    * Presses the verified approve key, or Esc, only while the same request is still open.
