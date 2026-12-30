@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Language } from "../../../shared/contracts";
+import { type Language, ipcChannels } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type {
   UplinkCreateUpCommandInput,
@@ -226,12 +226,27 @@ export function UplinkAddHostModal({
 
   const handleCopy = async (): Promise<void> => {
     if (!ticket?.command || expiresAt <= Date.now()) return;
+    let wrote = false;
     try {
-      await navigator.clipboard.writeText(ticket.command);
+      await invoke(ipcChannels.clipboardWriteText, { text: ticket.command });
+      wrote = true;
+    } catch {
+      // Fall back to browser clipboard API when Electron IPC is unavailable.
+    }
+    if (!wrote && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(ticket.command);
+        wrote = true;
+      } catch {
+        wrote = false;
+      }
+    }
+    if (wrote) {
+      setError(undefined);
       setCopied(true);
       if (copyTimer.current) clearTimeout(copyTimer.current);
       copyTimer.current = setTimeout(() => setCopied(false), 2000);
-    } catch {
+    } else {
       setError(zh ? "复制失败，请手动选中命令复制。" : "Could not copy automatically. Please copy the command manually.");
     }
   };

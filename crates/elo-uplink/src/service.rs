@@ -483,8 +483,9 @@ impl RemoteServiceManager {
                 .try_exists()?
                 .then(|| self.store.config())
                 .transpose()?;
-            report["installed"] =
-                json!(self.root().join("current/elo-uplink").is_file() || cfg.is_some());
+            let binary_installed = self.root().join("current/elo-uplink").is_file();
+            report["installed"] = json!(binary_installed);
+            report["configured"] = json!(cfg.is_some());
             report["host_id"] = json!(cfg.as_ref().map(|c| &c.host_id).filter(|x| !x.is_empty()));
             report["space_id"] = json!(cfg.as_ref().map(|c| &c.space_id));
             report["relay_url"] = json!(cfg.as_ref().map(|c| &c.relay_url));
@@ -806,10 +807,25 @@ impl RemoteServiceManager {
         };
         let local_bin = self.home.join(".local/bin");
         let link = local_bin.join("elo-uplink");
+        let program = current.join("elo-uplink");
+        let mut publish_local_link = false;
+        let mut preserved_local_bin = false;
         if mode == Start::Up {
-            fs::create_dir_all(&local_bin)?;
-            if link.try_exists()? && !link.is_symlink() {
-                return Err(format!("refusing to overwrite {}", link.display()).into());
+            match fs::symlink_metadata(&link) {
+                Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&link) {
+                    Ok(target) if target == program => publish_local_link = true,
+                    _ => preserved_local_bin = true,
+                },
+                Ok(_) => {
+                    // Preserve any pre-existing file or directory at ~/.local/bin/elo-uplink
+                    // instead of aborting `up` after relay registration.
+                    preserved_local_bin = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&local_bin)?;
+                    publish_local_link = true;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         let env_file = self.store.path("service.env");
@@ -842,13 +858,12 @@ impl RemoteServiceManager {
             Backend::Ephemeral
         };
         let first_up = mode == Start::Up && old.is_none();
-        let program = current.join("elo-uplink");
         let attempt: Result<_> = async {
             let control = self.launch(&dir, backend, first_up, None).await?;
             if install {
                 let previous = root.join("previous");
                 let mut links = Vec::new();
-                if mode == Start::Up {
+                if publish_local_link {
                     links.push((link.as_path(), program.as_path()));
                 }
                 if let Some(prev) = &old
@@ -858,6 +873,13 @@ impl RemoteServiceManager {
                 }
                 links.push((current.as_path(), dir.as_path()));
                 publish(&links)?;
+                if preserved_local_bin {
+                    eprintln!(
+                        "Preserving existing {}. Run {} to manage this uplink.",
+                        link.display(),
+                        program.display()
+                    );
+                }
             }
             Ok(control)
         }

@@ -1105,9 +1105,11 @@ class UpWatcher {
 
   private async space(ticket?: PendingUpTicket) {
     const space = await this.store.getSpace();
-    if (!this.available() || !space?.enabled || !space.clientId || (ticket && !this.matches(space, ticket))) {
-      throw new Error("Uplink Space is unavailable or has changed");
-    }
+    if (!space) throw new Error("Uplink Space is not configured. Configure and save your Uplink Space first.");
+    if (!space.enabled) throw new Error("Uplink Space is disabled. Enable and save your Uplink Space first.");
+    if (!space.clientId) throw new Error("Uplink Space is not enrolled yet. Click Save Space to complete enrollment.");
+    if (!this.available()) throw new Error("Uplink runtime is unavailable");
+    if (ticket && !this.matches(space, ticket)) throw new Error("Uplink Space has changed since this ticket was created");
     return { ...space, clientId: space.clientId };
   }
 
@@ -1280,10 +1282,14 @@ class UpWatcher {
       const saved = await this.options.saveHost({
         ...existing, ...target, id: existing?.id ?? randomUUID(), displayName: existing?.displayName || meta.hostname || address,
         authKind: key ? "private-key" : "ssh-agent", privateKeyPath: key?.privateKeyPath, authRef: undefined,
-        preferredTransport: "ssh", createdAt: existing?.createdAt ?? now, updatedAt: now,
+        preferredTransport: "ssh",
+        // Keep ordinary SSH polling off until the remote elo-uplink service is verified online.
+        ...(existing ? {} : { autoConnect: false }),
+        createdAt: existing?.createdAt ?? now, updatedAt: now,
       });
       if (targetSignature(saved) !== targetSignature(target)) throw new Error("Uplink SSH target changed");
       summary.localHostId = saved.id;
+      if (!existing) ticket.restoreAutoConnect = true;
       const binding = await this.store.saveBinding({
         bindingId: summary.ticketId, bindingRevision: previous?.bindingRevision ?? 0, localHostId: saved.id,
         boundTarget: target, spaceId: space.spaceId, relayUrl: space.relayUrl, fingerprint: space.fingerprint,
@@ -1308,10 +1314,28 @@ class UpWatcher {
     // Retry a lost roster PUT from the attested checkpoint, without reusing the token.
     await this.roster.publishDiscoveredHost(space, binding, summary.hostname, ticket);
     signal.throwIfAborted();
-    const capabilities = await this.orchestrator.verifyUpHost(host, binding, space, summary.ticketId, checkpoint, signal);
+    let capabilities: Awaited<ReturnType<UplinkOrchestrator["verifyUpHost"]>>;
+    try {
+      capabilities = await this.orchestrator.verifyUpHost(host, binding, space, summary.ticketId, checkpoint, signal);
+    } catch (error) {
+      if (!signal.aborted && summary.stage === "verified") {
+        await checkpoint(
+          "verified",
+          "Remote host registered, but elo-uplink service is not online yet. Check the remote up command output.",
+        );
+      }
+      throw error;
+    }
     const ready = capabilities.sshLogin && capabilities.remoteExec && capabilities.interactiveTerminal &&
       capabilities.daemonSocketForward && capabilities.previewForward && capabilities.autopilotReverseForward;
     signal.throwIfAborted();
+    if (ticket.restoreAutoConnect) {
+      const latest = await this.options.getHost(host.id);
+      if (latest && latest.autoConnect === false && targetSignature(latest) === targetSignature(binding.boundTarget)) {
+        await this.options.saveHost({ ...latest, autoConnect: true, updatedAt: new Date().toISOString() });
+        await this.options.hostsChanged();
+      }
+    }
     await this.tickets.remove(summary.ticketId);
     return this.remember({ ...summary, command: "", stage: ready ? "ready" : "partial", capabilities });
   }
@@ -1553,6 +1577,10 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
         } catch (error) {
           status.relayHostOnline = false;
           status.identityConflict = error instanceof Error && /identity_conflict|revoked/u.test(error.message);
+        }
+        if (!status.relayHostOnline && status.activeRoute === "uplink") {
+          status.activeRoute = "none";
+          status.routeStatus = status.identityConflict ? "blocked" : "offline";
         }
       }
       return status;

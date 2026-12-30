@@ -97,6 +97,7 @@ let rosterId: string;
 let epoch: number;
 let badReply: boolean;
 let rosterPadding: number;
+let hostOnline: boolean;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -104,6 +105,7 @@ beforeEach(async () => {
   mock.fetch.mockReset();
   mock.tls.mockReset();
   rosterPadding = 0;
+  hostOnline = true;
   mock.root = await mkdtemp(join(tmpdir(), "uplink-bootstrap-"));
   clean.add(mock.root);
   directory = join(mock.root, profile);
@@ -130,7 +132,7 @@ beforeEach(async () => {
       const replies = {
         health: { healthy: true, profile, helperEpoch: epoch, lastError: null },
         set_proxy_config: { updated: true },
-        list_hosts: { online: true, hosts: [{ host_id: rosterId, online: true, status: "active", noise_pub_key: key,
+        list_hosts: { online: true, hosts: [{ host_id: rosterId, online: hostOnline, status: hostOnline ? "active" : "offline", noise_pub_key: key,
           name: "x".repeat(rosterPadding) }] },
         resolve_uplink_lease: { ...req.params, profile, route: "uplink", leaseId: "lease", generation: epoch },
       };
@@ -1027,9 +1029,13 @@ describe.skipIf(process.platform !== "darwin")("zero-touch up", () => {
     subsystem.dispose();
     badReply = false;
     const next = await install();
-    await vi.waitFor(async () => expect((await next.store.getOperation(ticket.ticketId))?.stage).toBe("committed"));
+    await vi.waitFor(async () => {
+      expect((await next.store.getOperation(ticket.ticketId))?.stage).toBe("committed");
+      expect(await invoke(ch.upListTickets)).toEqual([]);
+    });
     expect(byToken).toHaveBeenCalledOnce();
     expect(await hosts.list()).toHaveLength(1);
+    expect((await hosts.list())[0].autoConnect).toBe(true);
   });
 });
 
@@ -1191,5 +1197,47 @@ describe.skipIf(process.platform !== "darwin")("Phase 1.5B Main wiring", () => {
       rosterVersion: 4, steps: { relayClientRevoked: "done", hostsAppliedRemoval: [{ status: "done" }], uplinkTunnelsTerminated: "done" },
     });
     expect(calls.at(-1)?.input.trim()).toBe(signed[2].roster.devices[1].ssh_pub?.split(" ")[1]);
+  });
+
+  it("reports specific Space errors, reconciles offline uplink runtime state, and gates autoConnect during up verification", async () => {
+    const { subsystem, hosts, byToken, create } = await setupUp();
+    await subsystem.store.saveSpace(undefined);
+    await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/not configured/i);
+    await subsystem.store.saveSpace({ ...space, enabled: false });
+    await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/disabled/i);
+    await subsystem.store.saveSpace({ ...space, clientId: undefined, enabled: true });
+    await expect(invoke(ch.upCreateCommand)).rejects.toThrow(/not enrolled/i);
+    await subsystem.store.saveSpace(space);
+
+    const { found, poll } = await create();
+    byToken.mockResolvedValueOnce(found);
+    const verifySpy = vi.spyOn(subsystem.orchestrator, "verifyUpHost").mockRejectedValueOnce(new Error("Uplink operation timed out"));
+    await expect(poll()).rejects.toThrow("Uplink operation timed out");
+
+    const pending = await invoke(ch.upListTickets) as UplinkUpTicketSummary[];
+    expect(pending).toHaveLength(1);
+    expect(pending[0].stage).toBe("verified");
+    expect(pending[0].lastError).toContain("elo-uplink service is not online yet");
+    const provisional = await hosts.get(pending[0].localHostId!);
+    expect(provisional?.autoConnect).toBe(false);
+
+    // A stale uplink lease state must report offline when live presence is false.
+    hostOnline = false;
+    vi.spyOn(subsystem.orchestrator, "getState").mockReturnValueOnce({
+      localHostId: provisional!.id, routeStatus: "uplink-ready", activeRoute: "uplink",
+      routePolicy: "uplink-only", relayHostOnline: true, bindingValid: true,
+    });
+    const offlineStatus = await invoke(ch.hostStatus, { hostId: provisional!.id }) as {
+      runtime?: { activeRoute: string; routeStatus: string; relayHostOnline: boolean };
+    };
+    expect(offlineStatus.runtime).toMatchObject({
+      relayHostOnline: false, activeRoute: "none", routeStatus: "offline",
+    });
+
+    hostOnline = true;
+    verifySpy.mockRestore();
+    const settled = await poll();
+    expect(settled.stage).toBe("ready");
+    expect((await hosts.get(provisional!.id))?.autoConnect).toBe(true);
   });
 });

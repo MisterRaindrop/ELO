@@ -1116,3 +1116,36 @@ fn down_removes_both_managed_formats_only_for_this_space() {
         );
     }
 }
+
+#[test]
+fn up_preserves_existing_regular_file_at_local_bin_and_starts_service() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let _guard = launchctl(home);
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let existing = local_bin.join("elo-uplink");
+    fs::write(&existing, b"pre-existing-local-binary").unwrap();
+
+    let before = read(home, &["inspect"]);
+    assert_eq!(before["configured"], true);
+    assert_eq!(before["installed"], false);
+
+    let out = command(home).arg("up").output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"pre-existing-local-binary");
+    assert!(!existing.is_symlink());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("Preserving existing {}", existing.display()))
+    );
+    assert!(home.join(".moshi/uplink/current/elo-uplink").is_file());
+    let after = read(home, &["inspect"]);
+    assert_eq!(after["configured"], true);
+    assert_eq!(after["installed"], true);
+    assert_eq!(after["launchd_active"], true);
+}

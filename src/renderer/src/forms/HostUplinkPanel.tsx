@@ -71,7 +71,7 @@ function statusBadge(data: HostUplinkStatusResponse | undefined, loading: boolea
   if (!data.binding) return { text: en ? "Not enabled" : "未开启", on: false };
   if (rt?.identityConflict) return { text: en ? "Identity conflict" : "身份冲突", on: false, warn: true };
   if (rt?.credentialState === "locked") return { text: en ? "Keychain locked" : "钥匙串已锁定", on: false, warn: true };
-  if (rt?.activeRoute === "uplink") return { text: en ? "Active · Uplink" : "运行中 · 中继", on: true };
+  if (rt?.activeRoute === "uplink" && rt.relayHostOnline) return { text: en ? "Active · Uplink" : "运行中 · 中继", on: true };
   if (rt?.relayHostOnline) {
     return isSyntheticUplinkAddress(data.binding.boundTarget.address)
       ? { text: en ? "Ready · Relay" : "就绪 · 中继", on: true }

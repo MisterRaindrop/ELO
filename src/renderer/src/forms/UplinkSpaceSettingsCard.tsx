@@ -219,10 +219,16 @@ export function UplinkSpaceSettingsCard({
           </p>
         </div>
         {enrolledClientId ? (
-          <span className="settings-chip settings-chip--ok">
-            <i className="settings-dot settings-dot--ok" aria-hidden="true" />
-            {zh ? "已接入" : "Enrolled"}
-          </span>
+          enabled ? (
+            <span className="settings-chip settings-chip--ok">
+              <i className="settings-dot settings-dot--ok" aria-hidden="true" />
+              {zh ? "已接入" : "Enrolled"}
+            </span>
+          ) : (
+            <span className="settings-chip">
+              {zh ? "已停用" : "Disabled"}
+            </span>
+          )
         ) : null}
       </header>
 
