@@ -31,6 +31,7 @@ import {
 import { resolveLocalAgentEnv } from "../agents/agent-launch-env";
 import { currentAiProxySettings } from "../login-environment";
 import { MobileFileSearch } from "../mobile/mobile-file-search";
+import { hasActiveRunningItems, isChatWorking } from "../../shared/structured-chat";
 import type {
   ChatContextUsage,
   ChatEvent,
@@ -42,6 +43,9 @@ import type {
   ChatTurnDiff,
   ChatPlanStep,
   ChatRecovery,
+  ChatRunningSummary,
+  StructuredChatRunningItemsResult,
+  StructuredChatRunningItemDetail,
   ChatSlashCommand,
   ChatSnapshot,
   ChatStopReason,
@@ -64,7 +68,8 @@ import type { RemoteProcessSpawner } from "../providers/ccmux/ssh-runner";
 import { freeSessionName, parseStartSessionInput } from "../sessions/new-session";
 import { prepareSessionWorktree } from "../sessions/session-worktree";
 import type { WorktreeRepoSettings } from "../../shared/worktrees";
-import { AcpTranscriptStore } from "./acp-transcript-store";
+import { AntigravitySideband, antigravityBrainRoot, type AntigravityTurn } from "./antigravity-sideband";
+import { ACTIVE_EVENTS, AcpTranscriptStore, type LocalTranscriptPage } from "./acp-transcript-store";
 import type { AgentRelayClient } from "./agent-relay-client";
 import type { AgentProcessOptions } from "./agent-process";
 import type { StructuredAutoReviewerFn } from "./auto-review";
@@ -72,7 +77,7 @@ import { buildBackgroundHandoff } from "./background-handoff";
 import { ChatMessageQueue, type QueuedMessageEntry } from "./chat-queue";
 import { isChatPromptAnswerOutcome } from "../../shared/chat-interaction";
 import { ChatTimeline, PromptQueue, type PendingPrompt } from "./chat-timeline";
-import { AcpChat } from "./acp-chat";
+import { AcpChat, parseAntigravitySteps } from "./acp-chat";
 import { ClaudeChat } from "./claude-chat";
 import { CodexChat } from "./codex-chat";
 import {
@@ -240,7 +245,7 @@ export interface StructuredChatServiceOptions {
   findExecutable: (agent: StructuredChatAgent) => Promise<string | undefined>;
   /** A chat made here has its Agent really running (it answered): 「已启动 Agent」 counts it, once per chat. */
   onAgentStarted?: () => void;
-  /** Emitted when a turn records file edits, PR links, or checks (used by AI line attribution). */
+  /** Only newly collected edits, with the current PR links and checks (used by AI line attribution). */
   onTurnActivity?: (record: StructuredChatRecord, activity: ChatTurnActivity) => void;
   /** Tests stand in their own connections. */
   connect?: (agent: StructuredChatAgent, launch: ConnectionLaunch, sink: ChatSink) => ChatConnection;
@@ -271,6 +276,7 @@ export interface StructuredChatServiceOptions {
   ledger?: StructuredChatLedger;
   /** Optional injected local ACP JSONL transcript store (defaults to `<storeDir>/chat-transcripts`). */
   acpTranscripts?: AcpTranscriptStore;
+  sideband?: AntigravitySideband;
   /** Optional isolated Agent Relay client (RFC 0005) for local cross-restart process persistence. */
   agentRelay?: Pick<AgentRelayClient, "list" | "attach" | "detach" | "ack" | "stop" | "close">;
 }
@@ -285,6 +291,8 @@ export interface ChatActivityChange {
 
 type ActivityHead = Pick<ChatSnapshot, "status" | "reason" | "lastTurn" | "recovery" | "effort"> & {
   prompt?: StructuredChatSummary["prompt"];
+  backgroundWorking?: boolean;
+  completionPending?: boolean;
 };
 
 // Keep only fields exposed to the inbox. In particular, never retain timeline chunks or queue DTOs.
@@ -297,8 +305,11 @@ function classifyChange(
     || previous?.prompt?.kind !== head.prompt?.kind
     || previous?.prompt?.title !== head.prompt?.title;
   if (promptChanged && head.prompt?.kind === "permission") return "approval-required";
-  if (head.lastTurn?.status === "done" && head.lastTurn !== previous?.lastTurn) return "completed";
-  if (promptChanged || previous?.status !== head.status || previous?.reason !== head.reason
+  if (head.lastTurn?.status === "done" && !head.backgroundWorking && !head.completionPending
+    && (head.lastTurn !== previous?.lastTurn || (head.status === "idle" && (previous?.backgroundWorking || previous?.completionPending)))) {
+    return "completed";
+  }
+  if (previous?.backgroundWorking !== head.backgroundWorking || promptChanged || previous?.status !== head.status || previous?.reason !== head.reason
     || previous?.lastTurn !== head.lastTurn || previous?.recovery !== head.recovery) return "activity-changed";
   if (recordChanged || previous?.effort !== head.effort) return "metadata-changed";
   return "timeline-delta";
@@ -346,9 +357,20 @@ interface Chat {
   /** Active segment sequence number in SQLite ledger. */
   segmentSeq: number;
   /** Last finalized event IDs already persisted to local ACP JSONL. */
-  persistedEventIds: Set<string>;
-  /** Tracks which ACP segment file still has earlier bytes to page backward. */
-  localEarlierOffset?: number;
+  persistedEventIds: Map<string, string>;
+  localAcp?: boolean;
+  brainRoot?: string;
+  brainPosition?: Awaited<ReturnType<AntigravitySideband["position"]>>;
+  runningSummary?: ChatRunningSummary;
+  acpActive?: boolean;
+  /** Recovery rows remain provisional until an actual provider update replaces them. */
+  acpProvisional?: WeakSet<ChatEvent>;
+  acpWrites?: Promise<void>;
+  snapshotTimer?: ReturnType<typeof setTimeout>;
+  snapshotWriting?: boolean;
+  snapshotDirty?: boolean;
+  acpWriteFailed?: boolean;
+  earlierSegments?: { seq: number; offset: number; firstId?: string }[];
   /** Pre-rewind conversation context handed off to the fresh agent session on the next send. */
   pendingRewindHandoff?: string;
   contextUsage?: ChatContextUsage;
@@ -464,7 +486,8 @@ function requireChatId(value: unknown): string {
   return id;
 }
 
-function summarizeChat(record: StructuredChatRecord, { status, reason, prompt, lastTurn, recovery, effort }: Pick<ChatSnapshot, "status" | "reason" | "prompt" | "lastTurn" | "recovery" | "effort">): StructuredChatSummary {
+function summarizeChat(record: StructuredChatRecord, { status, reason, prompt, lastTurn, recovery, effort, runningSummary }:
+  Pick<ChatSnapshot, "status" | "reason" | "prompt" | "lastTurn" | "recovery" | "effort" | "runningSummary">): StructuredChatSummary {
   const summaryEffort = effort && effort !== "auto" ? effort : record.effort;
   return {
     ...record, status,
@@ -473,7 +496,30 @@ function summarizeChat(record: StructuredChatRecord, { status, reason, prompt, l
     ...(prompt ? { prompt: { id: prompt.id, kind: prompt.kind, title: prompt.title } } : {}),
     ...(lastTurn ? { lastTurn } : {}),
     ...(recovery ? { recovery } : {}),
+    ...(runningSummary ? { runningSummary } : {}),
   };
+}
+
+// Timeline updates replace objects. Hash each version once without retaining the object after trimming.
+const eventVersions = new WeakMap<ChatEvent, string>();
+function eventVersion(event: ChatEvent): string {
+  const cached = eventVersions.get(event);
+  if (cached) return cached;
+  const version = createHash("sha256").update(JSON.stringify(event)).digest("hex");
+  eventVersions.set(event, version);
+  return version;
+}
+
+function lastPlan(events: readonly ChatEvent[]): readonly ChatPlanStep[] | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind === "user" || /^(?:clear|rewind|switch):/u.test(event.id)) break;
+    if (event.kind !== "tool" || event.toolStatus === "failed"
+      || (event.metaTool !== "plan" && !/^(?:run\s+)?update_steps$/iu.test(event.name ?? ""))) continue;
+    const steps = parseAntigravitySteps(event.text);
+    if (steps) return steps;
+  }
+  return undefined;
 }
 
 export class StructuredChatService {
@@ -485,6 +531,14 @@ export class StructuredChatService {
   private readonly ownsLedger: boolean;
   private ledgerClosed = false;
   private readonly acpTranscripts: AcpTranscriptStore;
+  private readonly sideband: AntigravitySideband;
+  private nativeTitleObserver?: (chat: StructuredChatSummary, title: string | null, current: () => boolean) => void;
+
+  observeNativeTitles(observer: NonNullable<StructuredChatService["nativeTitleObserver"]>): () => void {
+    this.nativeTitleObserver = observer;
+    return () => { if (this.nativeTitleObserver === observer) this.nativeTitleObserver = undefined; };
+  }
+
   private readonly listeners = new Set<(patch: StructuredChatPatch) => void>();
   private readonly activityListeners = new Set<(change: ChatActivityChange) => void>();
   private readonly runtimeSettingsListeners = new Set<(settings: StructuredChatRuntimeSettings) => void>();
@@ -502,6 +556,7 @@ export class StructuredChatService {
     this.ownsLedger = !options.ledger;
     this.ledgerFilePath = path.join(storeDir, "structured-chat-ledger.sqlite");
     if (options.ledger) this.ledgerInstance = options.ledger;
+    this.sideband = options.sideband ?? new AntigravitySideband();
     this.acpTranscripts = options.acpTranscripts ?? new AcpTranscriptStore(path.join(storeDir, "chat-transcripts"));
     if (options.runtimeSettingsFile) {
       try {
@@ -589,18 +644,160 @@ export class StructuredChatService {
     this.schedule(chat, true);
   }
 
-  private async persistLocalAcpEvents(chat: Chat, events?: readonly ChatEvent[]): Promise<void> {
-    if (chat.removed || (this.ledgerOpen() && this.ledger.isDeleted(chat.record.id))) return;
-    if (chat.record.agent === "claude" || chat.record.agent === "codex") return;
-    const host = await this.options.host(chat.record.hostId).catch(() => undefined);
-    if (!host || !this.options.isLocal(host)) return;
-    const source = events ?? chat.timeline.events;
-    const fresh = source.filter((event) => !event.pending && !chat.persistedEventIds.has(event.id));
-    if (!fresh.length) return;
-    for (const event of fresh) chat.persistedEventIds.add(event.id);
-    await this.acpTranscripts.append(chat.record.id, chat.segmentSeq, fresh).catch(() => {
-      for (const event of fresh) chat.persistedEventIds.delete(event.id);
+  private revokeRunningItems(chat: Chat): void {
+    this.sideband.revoke(chat.record.id);
+    chat.runningSummary = undefined;
+    chat.brainPosition = undefined;
+  }
+
+  private invalidateConnection(chat: Chat): void {
+    this.revokeRunningItems(chat);
+    chat.brainRoot = undefined;
+    chat.acpActive = false;
+    clearTimeout(chat.snapshotTimer);
+    chat.snapshotTimer = undefined;
+    chat.generation += 1;
+  }
+
+  private runningTurn(chat: Chat | undefined): AntigravityTurn | undefined {
+    if (!chat?.localAcp || !chat.brainRoot || chat.record.agent !== "antigravity" || !chat.record.agentSessionId
+      || this.quitting || chat.ending || chat.removed || chat.stopReason === "user_closed") return;
+    return {
+      chatId: chat.record.id, hostId: chat.record.hostId, accountId: chat.record.accountId,
+      agentSessionId: chat.record.agentSessionId, generation: chat.generation, segmentSeq: chat.segmentSeq, turnSeq: chat.turnSeq,
+    };
+  }
+
+  private watchRunningItems(chat: Chat): void {
+    const turn = this.runningTurn(chat);
+    if (!turn || !chat.brainRoot || !chat.acpActive || !chat.activeTurn || !turn.turnSeq) return;
+    this.sideband.start(turn, chat.brainRoot, summary => {
+      const prevActive = hasActiveRunningItems(chat.runningSummary);
+      const nextActive = hasActiveRunningItems(summary);
+      chat.runningSummary = summary;
+      if (prevActive !== nextActive) this.syncIdleTimer(chat);
+      this.schedule(chat, prevActive !== nextActive);
+    }, chat.activeTurn.startedAt, chat.brainPosition, () => {
+      // Empty turns and expired unverified children can settle without changing the public roster.
+      this.syncIdleTimer(chat);
+      if (chat.activityHead?.completionPending) this.schedule(chat, true);
     });
+    chat.brainPosition = undefined;
+  }
+
+  listRunningItems(chatId: string): StructuredChatRunningItemsResult {
+    const turn = this.runningTurn(this.chats.get(chatId));
+    return turn ? this.sideband.list(turn) : { chatId, revision: 0, items: [] };
+  }
+
+  async inspectRunningItem(chatId: string, inspectId: string, tailLines?: number): Promise<StructuredChatRunningItemDetail> {
+    const turn = this.runningTurn(this.chats.get(chatId));
+    if (!turn) throw new Error("运行项已失效或暂时无法读取");
+    return this.sideband.inspect(turn, inspectId, tailLines);
+  }
+
+  private scheduleAcpSnapshot(chat: Chat): void {
+    if (!chat.localAcp || !chat.acpActive || chat.snapshotTimer || this.quitting || chat.ending) return;
+    if (chat.snapshotWriting) {
+      chat.snapshotDirty = true;
+      return;
+    }
+    const { generation, segmentSeq, turnSeq } = chat;
+    chat.snapshotTimer = setTimeout(() => {
+      chat.snapshotTimer = undefined;
+      if (generation !== chat.generation || segmentSeq !== chat.segmentSeq || turnSeq !== chat.turnSeq || !chat.acpActive) return;
+      chat.snapshotWriting = true;
+      void this.persistLocalAcpEvents(chat).finally(() => {
+        chat.snapshotWriting = false;
+        if (!chat.snapshotDirty) return;
+        chat.snapshotDirty = false;
+        this.scheduleAcpSnapshot(chat);
+      });
+    }, 750);
+    chat.snapshotTimer.unref();
+  }
+
+  private endAcpTurn(chat: Chat, disconnected = false): void {
+    clearTimeout(chat.snapshotTimer);
+    chat.snapshotTimer = undefined;
+    if (disconnected && chat.acpActive) {
+      // The process disappeared mid-prompt. No final reply receipt, even on app shutdown.
+      void this.persistLocalAcpEvents(chat);
+      chat.acpProvisional ??= new WeakSet();
+      const rows = chat.timeline.events;
+      for (let i = rows.length - 1; i >= 0 && rows[i].kind !== "user"; i--) chat.acpProvisional.add(rows[i]);
+      chat.acpActive = undefined;
+      return;
+    }
+    chat.acpActive = false;
+    void this.persistLocalAcpEvents(chat);
+  }
+
+  /** Capture immutable row versions before awaiting anything, including a later queued turn. */
+  private persistLocalAcpEvents(chat: Chat, events?: readonly ChatEvent[]): Promise<void> {
+    const { id, hostId, agent } = chat.record;
+    if (chat.removed || agent === "claude" || agent === "codex" || chat.localAcp === false) return Promise.resolve();
+    // A stopped chat opened just for history must never rewrite a recovery snapshot.
+    if (!events && chat.acpActive === undefined) return chat.acpWrites ?? Promise.resolve();
+    const { generation, segmentSeq, turnSeq } = chat;
+    const current = () => !chat.removed && chat.record.id === id && chat.generation === generation
+      && chat.segmentSeq === segmentSeq && chat.turnSeq === turnSeq && !(this.ledgerOpen() && this.ledger.isDeleted(id));
+    const active = !events && chat.acpActive;
+    if (active && chat.snapshotTimer) {
+      clearTimeout(chat.snapshotTimer);
+      chat.snapshotTimer = undefined;
+    }
+    const plan = agent === "antigravity" ? chat.plan ?? [] : [];
+    const timeline = chat.timeline.events;
+    let start = timeline.length;
+    while (!events && start > 0) {
+      const event = timeline[--start];
+      if ((active && event.kind === "user") || /^(?:clear|switch):/u.test(event.id)) break;
+      if (active && timeline.length - start >= ACTIVE_EVENTS) break;
+    }
+    const source = events ?? timeline.slice(start);
+    const previous = chat.acpWrites ?? Promise.resolve();
+    const work = previous.then(async () => {
+      if (!current()) return;
+      if (chat.localAcp === undefined) {
+        const host = await this.options.host(hostId);
+        if (!host || !this.options.isLocal(host) || !current()) return;
+      }
+      if (active) {
+        await this.acpTranscripts.writeActiveTurnSnapshot(id, segmentSeq,
+          { generation, turnSeq, events: source, plan }, current);
+        return;
+      }
+      // A completed prompt may arrive before send() returns. It already confirms its user row.
+      const fresh: ChatEvent[] = [];
+      for (const row of source) {
+        if (chat.acpProvisional?.has(row) || row.id.startsWith("submission:")) continue;
+        if (row.pending && (events || row.kind !== "user")) continue;
+        const event = row.pending ? { ...row, pending: undefined } : row;
+        if (event.toolStatus === "running" || event.id === "acp-persistence-warning") continue;
+        if (chat.persistedEventIds.get(event.id) !== eventVersion(event)) fresh.push(event);
+      }
+      if (fresh.length) {
+        await this.acpTranscripts.append(id, segmentSeq, fresh, plan);
+        if (!current()) return;
+        for (const event of fresh) chat.persistedEventIds.set(event.id, eventVersion(event));
+      }
+      if (!events) {
+        if (source.some(event => event.toolStatus === "running" && !chat.acpProvisional?.has(event))) {
+          await this.acpTranscripts.writeActiveTurnSnapshot(id, segmentSeq, { generation, turnSeq, events: source, plan }, current);
+        } else if (!chat.acpProvisional || fresh.length) {
+          await this.acpTranscripts.clearActiveTurnSnapshot(id, segmentSeq, current);
+        }
+      }
+      if (current()) chat.acpWriteFailed = false;
+    }).catch(() => {
+      if (!current() || chat.acpWriteFailed) return;
+      chat.acpWriteFailed = true;
+      chat.timeline.upsert({ id: "acp-persistence-warning", kind: "notice", text: "本轮记录未能完整保存在本机，将在下次写入时重试。" });
+      this.schedule(chat);
+    });
+    chat.acpWrites = work;
+    return work;
   }
 
   /** Looks up the persisted/in-memory record for a chat id (used by terminal continuation). */
@@ -717,6 +914,8 @@ export class StructuredChatService {
       && Boolean(chat.record.agentSessionId && AGENT_SESSION_ID.test(chat.record.agentSessionId))
       && chat.queue.isEmpty
       && chat.activity === "idle"
+      && !hasActiveRunningItems(chat.runningSummary)
+      && !this.sideband.isActive(chat.record.id)
       && chat.prompts.size === 0
       && chat.outstanding.length === 0;
     if (!eligible()) {
@@ -770,8 +969,8 @@ export class StructuredChatService {
   activeBusyChatCount(): number {
     let count = 0;
     for (const chat of this.chats.values()) {
-      const { status, prompt } = this.head(chat);
-      if (status === "starting" || status === "working" || (status === "waiting" && prompt)) count += 1;
+      const { status, prompt, runningSummary } = this.head(chat);
+      if (status === "starting" || isChatWorking({ status, runningSummary }) || (status === "waiting" && prompt)) count += 1;
     }
     return count;
   }
@@ -1215,14 +1414,18 @@ export class StructuredChatService {
       at: this.now().toISOString(),
     };
     chat.timeline.upsert(receiptEvent);
-    void this.persistLocalAcpEvents(chat, [receiptEvent]);
+    if (chat.acpActive) this.scheduleAcpSnapshot(chat);
+    else void this.persistLocalAcpEvents(chat, [receiptEvent]);
     this.syncIdleTimer(chat);
     this.schedule(chat, true);
   }
 
   async interrupt(value: unknown): Promise<void> {
     const chat = await this.chat(requireChatId(value));
-    if (chat.connection && !chat.connection.ended) await chat.connection.interrupt();
+    if (chat.connection && !chat.connection.ended) {
+      this.sideband.finish(chat.record.id);
+      await chat.connection.interrupt();
+    }
   }
 
   async setPermission(value: unknown): Promise<{ applied: "immediate" | "next_turn" | "next_restart" }> {
@@ -1392,7 +1595,8 @@ export class StructuredChatService {
           throw new Error("当前回合正在运行，请等待完成后再重新连接");
         }
         const old = chat.connection;
-        chat.generation += 1;
+        await chat.acpWrites;
+        this.invalidateConnection(chat);
         chat.connection = undefined;
         old.close();
         await old.waitExit?.(3_000);
@@ -1428,13 +1632,14 @@ export class StructuredChatService {
       }
       if (chat.connection && !chat.connection.ended) {
         const old = chat.connection;
-        chat.generation += 1;
+        await chat.acpWrites;
+        this.invalidateConnection(chat);
         chat.connection = undefined;
         old.close();
         await old.waitExit?.(3_000);
       } else {
         // Bump generation even when a start is in flight so stale connects abort cleanly.
-        chat.generation += 1;
+        this.invalidateConnection(chat);
       }
 
       this.clearIdleTimer(chat);
@@ -1585,13 +1790,14 @@ export class StructuredChatService {
       }
       if (chat.connection && !chat.connection.ended) {
         const old = chat.connection;
-        chat.generation += 1;
+        await chat.acpWrites;
+        this.invalidateConnection(chat);
         chat.connection = undefined;
         old.close();
         await old.waitExit?.(3_000);
       } else {
         // Bump generation even when a start is in flight so stale connects abort cleanly.
-        chat.generation += 1;
+        this.invalidateConnection(chat);
       }
 
       this.clearIdleTimer(chat);
@@ -1645,6 +1851,7 @@ export class StructuredChatService {
       const nextEvents = [...keptEvents, rewindNotice];
       chat.timeline.replaceAll(nextEvents, [], chat.timeline.earlier);
       chat.persistedEventIds.clear();
+      chat.earlierSegments = undefined;
       await this.persistLocalAcpEvents(chat, nextEvents);
       this.schedule(chat, true);
     });
@@ -1672,14 +1879,30 @@ export class StructuredChatService {
     if (chat.history === "loading") await chat.historyLoad;
     if (chat.earlierLoad) return chat.earlierLoad;
     // Local ACP JSONL reverse byte-offset paging.
-    if (chat.localEarlierOffset !== undefined && chat.localEarlierOffset > 0) {
+    const cursor = chat.earlierSegments?.at(-1);
+    if (cursor) {
       chat.earlierLoad = (async () => {
         try {
-          const page = await this.acpTranscripts.readPage(chat.record.id, chat.segmentSeq, {
-            beforeOffset: chat.localEarlierOffset,
-          });
-          chat.localEarlierOffset = page.hasEarlier ? page.startOffset : undefined;
-          chat.timeline.prepend(page.events, [], undefined);
+          const page = await this.acpTranscripts.readPage(chat.record.id, cursor.seq, { beforeOffset: cursor.offset });
+          if (chat.removed || cursor !== chat.earlierSegments?.at(-1)) return;
+          const rows = chat.timeline.events;
+          const index = cursor.firstId ? rows.findIndex(row => row.id === cursor.firstId) : 0;
+          if (index < 0) {
+            chat.earlierSegments = undefined;
+            return;
+          }
+          // Earlier copies determine position, the already loaded newer copies determine content.
+          const pageIds = new Set(page.events.map(event => event.id));
+          const older = page.events.map(event => chat.timeline.get(event.id) ?? event);
+          for (const event of older) {
+            if (!chat.persistedEventIds.has(event.id)) chat.persistedEventIds.set(event.id, eventVersion(event));
+          }
+          if (index || older.some(event => chat.timeline.has(event.id))) {
+            chat.timeline.replaceAll([...rows.slice(0, index), ...older, ...rows.slice(index).filter(e => !pageIds.has(e.id))], [], undefined);
+          } else chat.timeline.prepend(older, [], undefined);
+          cursor.firstId = older[0]?.id ?? cursor.firstId;
+          cursor.offset = page.startOffset;
+          if (!page.hasEarlier || (cursor.firstId && !chat.timeline.has(cursor.firstId))) chat.earlierSegments?.pop();
           this.schedule(chat, true);
         } finally {
           chat.earlierLoad = undefined;
@@ -1715,6 +1938,7 @@ export class StructuredChatService {
       // One still starting is closed once it has started.
       const connection = chat?.connection ?? (chat?.starting ? await chat.starting.catch(() => undefined) : undefined);
       if (chat) {
+        this.revokeRunningItems(chat);
         chat.restartHandled = true;
         chat.stopReason = "user_closed";
         this.clearRecovery(chat);
@@ -1732,6 +1956,7 @@ export class StructuredChatService {
       }
       connection?.close(waitExit ? 1_000 : undefined);
       if (waitExit && connection) await connection.waitExit?.(2_500).catch(() => undefined);
+      if (chat) await chat.acpWrites;
       if (!forget) return;
       if (this.ledgerOpen()) this.ledger.markDeleted(id, this.now().toISOString());
       if (chat?.queueRetryTimer) clearTimeout(chat.queueRetryTimer);
@@ -1772,6 +1997,7 @@ export class StructuredChatService {
         chat.stopReason = "app_quit";
         if (this.ledgerOpen()) this.ledger.upsertState(chat.record.id, { stopReason: "app_quit" });
       }
+      this.revokeRunningItems(chat);
       persistTasks.push(this.persistLocalAcpEvents(chat));
     }
     const detachTasks: Array<Promise<void>> = [];
@@ -1800,7 +2026,7 @@ export class StructuredChatService {
       this.runtimeWriteQueue,
       new Promise<void>((resolve) => { runtimeWriteTimer = setTimeout(resolve, RUNTIME_WRITE_SHUTDOWN_TIMEOUT_MS); }),
     ]).finally(() => clearTimeout(runtimeWriteTimer));
-    await Promise.all([this.options.store.flush(), runtimeWrites, ...persistTasks]);
+    await Promise.all([this.options.store.flush(), runtimeWrites, ...persistTasks, ...[...this.chats.values()].map(chat => chat.acpWrites)]);
     if (this.ownsLedger && this.ledgerInstance) {
       this.ledgerClosed = true;
       this.ledgerInstance.close();
@@ -1884,7 +2110,7 @@ export class StructuredChatService {
         },
       } : {}),
       segmentSeq: segment?.seq ?? 1,
-      persistedEventIds: new Set(),
+      persistedEventIds: new Map(),
       history: record.agentSessionId || isAcp || hasSegments ? "none" : "loaded",
       version: 0,
       dirty: false,
@@ -1957,6 +2183,7 @@ export class StructuredChatService {
       ...(chat.liveOptions ? { liveOptions: chat.liveOptions } : {}),
       ...(chat.optionState ? { optionState: chat.optionState } : {}),
       ...(chat.plan && chat.plan.length > 0 ? { plan: chat.plan } : {}),
+      ...(chat.runningSummary ? { runningSummary: chat.runningSummary } : {}),
       ...(chat.availableCommands && chat.availableCommands.length > 0 ? { availableCommands: chat.availableCommands } : {}),
       ...(chat.contextUsage ? { contextUsage: chat.contextUsage } : {}),
       ...(chat.pendingSubmission ? { pendingSubmission: chat.pendingSubmission } : {}),
@@ -1968,7 +2195,7 @@ export class StructuredChatService {
       ...(status === "stopped" && !this.quitting && !chat.removed ? { resumable: true } : {}),
       ...(chat.recovery && status !== "working" && status !== "starting" && !this.quitting ? { recovery: chat.recovery } : {}),
       ...(chat.lastTurn ? { lastTurn: chat.lastTurn } : {}),
-      hasEarlier: chat.timeline.hasEarlier || (chat.localEarlierOffset !== undefined && chat.localEarlierOffset > 0),
+      hasEarlier: chat.timeline.hasEarlier || Boolean(chat.earlierSegments?.length),
       ...(prompt ? { prompt } : {}),
       ...(chat.prompts.size > 0 ? { pendingPromptCount: chat.prompts.size } : {}),
       ...(chat.turnDiff ? { turnDiff: chat.turnDiff } : {}),
@@ -2002,11 +2229,16 @@ export class StructuredChatService {
     chat.version += 1;
     const head = this.head(chat);
     const { status, reason, lastTurn, recovery, effort, prompt } = head;
-    const type = classifyChange(chat.activityHead, head, chat.recordChanged === true);
-    chat.activityHead = {
+    const backgroundWorking = hasActiveRunningItems(head.runningSummary);
+    const activityHead: ActivityHead = {
       status, reason, lastTurn, recovery, effort,
+      backgroundWorking,
+      // ACP can turn idle before the first task poll or a child's first verifiable record.
+      completionPending: !backgroundWorking && status === "idle" && this.sideband.isActive(chat.record.id),
       ...(prompt ? { prompt: { id: prompt.id, title: prompt.title, kind: prompt.kind } } : {}),
     };
+    const type = classifyChange(chat.activityHead, activityHead, chat.recordChanged === true);
+    chat.activityHead = activityHead;
     const record = chat.recordChanged ? {
       agent: chat.record.agent,
       ...(chat.record.accountId ? { accountId: chat.record.accountId } : {}),
@@ -2104,7 +2336,7 @@ export class StructuredChatService {
 
     // Stop outgoing connection and wait for it to exit cleanly.
     const oldConnection = chat.connection;
-    chat.generation += 1;
+    this.invalidateConnection(chat);
     chat.connection = undefined;
     chat.activeTurn = undefined;
     chat.activity = "idle";
@@ -2177,6 +2409,7 @@ export class StructuredChatService {
 
     await this.options.store.update(chat.record.id, () => ({ ...chat.record })).catch(() => undefined);
 
+    chat.localAcp = chat.record.agent !== "claude" && chat.record.agent !== "codex";
     const dividerText = `已切换至 ${targetLabel}${nextModel ? ` · ${nextModel}` : ""}${backgroundPrefix ? "（已自动交接前文背景）" : ""}`;
     const dividerEvent: ChatEvent = {
       id: `switch:${randomUUID()}`,
@@ -2211,6 +2444,7 @@ export class StructuredChatService {
     if (chat.permissionPendingRestart && chat.connection && !chat.connection.ended) {
       throw new Error("权限已变更，需先重启/重新连接当前 Agent 后才能继续发送");
     }
+    if (chat.acpWrites) await chat.acpWrites;
     const clientMessageId = options.clientMessageId ?? randomUUID();
     const pendingHandoff = !options.handoffPending && this.ledgerOpen()
       ? this.ledger.hasPendingHandoff(chat.record.id)
@@ -2296,6 +2530,7 @@ export class StructuredChatService {
     };
     // The turn is marked running, on disk, before the Agent is told: a quit or crash then leaves it
     // marked as cut, and its end may be read before the send itself returns.
+    this.revokeRunningItems(chat);
     const entry: Outstanding = {
       userEventId: rowId, seq: ++chat.turnSeq, auto: options.auto === true, state: "sending", clientMessageId, queued: options.queued === true,
     };
@@ -2316,6 +2551,12 @@ export class StructuredChatService {
     let steered = false;
     const priorTurn = chat.outstanding.find((other) => other.state === "turn");
     try {
+      const turn = this.runningTurn(chat);
+      if (turn && chat.brainRoot) {
+        const position = await this.sideband.position(chat.brainRoot, turn.agentSessionId);
+        if (chat.generation !== turn.generation || chat.turnSeq !== turn.turnSeq || this.quitting || chat.removed) throw new Error(ENDING);
+        chat.brainPosition = position;
+      }
       if (this.ledgerOpen()) {
         this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "sent_unknown", { now: this.now().toISOString() });
       }
@@ -2461,7 +2702,9 @@ export class StructuredChatService {
       } else {
         delete launch.reviewAutoAction;
       }
-      chat.generation += 1;
+      this.invalidateConnection(chat);
+      chat.localAcp = launch.local && chat.record.agent !== "claude" && chat.record.agent !== "codex";
+      if (chat.localAcp && chat.record.agent === "antigravity") chat.brainRoot = antigravityBrainRoot(launch.env ?? {});
       const sink = this.sink(chat, chat.generation);
       const connect = this.options.connect ?? ((agent, connectionLaunch, connectionSink) => agent === "claude"
         ? new ClaudeChat(connectionLaunch, connectionSink)
@@ -2503,6 +2746,8 @@ export class StructuredChatService {
   private sink(chat: Chat, generation: number): ChatSink {
     const current = (): boolean => chat.generation === generation && !chat.removed;
     const ownedPromptIds = new Set<string>();
+    // A long streaming turn can evict its original activity row before the final receipt.
+    const attributedEdits = new Map<string, number>();
     const scopedTimeline: ScopedTimeline = {
       get events() {
         return current() ? chat.timeline.events : [];
@@ -2511,7 +2756,12 @@ export class StructuredChatService {
       has: (id) => (current() ? chat.timeline.has(id) : false),
       upsert: (event) => {
         if (!current()) return;
+        const late = chat.localAcp && chat.acpActive === false && chat.timeline.has(event.id);
         chat.timeline.upsert(event);
+        this.scheduleAcpSnapshot(chat);
+        if (late && (event.kind === "tool" || event.kind === "result") && event.toolStatus !== "running") {
+          void this.persistLocalAcpEvents(chat);
+        }
       },
       update: (id, change) => {
         if (!current()) return false;
@@ -2570,6 +2820,7 @@ export class StructuredChatService {
       prompts: scopedPrompts,
       changed: () => {
         if (!current()) return;
+        this.scheduleAcpSnapshot(chat);
         this.syncIdleTimer(chat);
         this.schedule(chat);
       },
@@ -2605,9 +2856,15 @@ export class StructuredChatService {
         chat.turnDiff = diff;
         this.schedule(chat);
       },
+      sessionTitle: (title) => {
+        const sessionId = chat.record.agentSessionId;
+        const valid = () => current() && chat.record.agentSessionId === sessionId && (title === null || this.isAutoNameEnabled());
+        if (sessionId && valid()) this.nativeTitleObserver?.(summarizeChat(chat.record, this.head(chat)), title, valid);
+      },
       plan: (steps) => {
         if (!current()) return;
         chat.plan = steps;
+        this.scheduleAcpSnapshot(chat);
         this.schedule(chat);
       },
       commands: (commands) => {
@@ -2627,7 +2884,9 @@ export class StructuredChatService {
       },
       session: (id) => {
         if (!current() || !AGENT_SESSION_ID.test(id) || chat.record.agentSessionId === id) return;
+        this.revokeRunningItems(chat);
         chat.record = { ...chat.record, agentSessionId: id };
+        this.watchRunningItems(chat);
         if (this.ledgerOpen()) this.ledger.updateSegmentSessionId(chat.record.id, chat.segmentSeq, id);
         this.syncIdleTimer(chat);
         chat.recordChanged = true;
@@ -2649,7 +2908,12 @@ export class StructuredChatService {
         if (!current() || chat.activity === activity) return;
         if (activity === "working" && chat.activity === "idle") chat.turnDiff = undefined;
         chat.activity = activity;
+        if (activity === "working" && chat.localAcp) {
+          chat.acpActive = true;
+          this.scheduleAcpSnapshot(chat);
+        }
         this.syncActiveTurn(chat);
+        if (activity === "working") this.watchRunningItems(chat);
         if (activity === "idle") chat.idleSince = this.now().getTime();
         else chat.idleSince = undefined;
         this.syncIdleTimer(chat);
@@ -2657,10 +2921,20 @@ export class StructuredChatService {
       },
       turnActivity: (anchor, activity) => {
         if (!current()) return;
-        chat.timeline.upsert({ id: `turn-activity:${anchor}`, kind: "notice", text: "", turnActivity: activity });
+        const id = `turn-activity:${anchor}`;
+        const previous = chat.timeline.get(id)?.turnActivity;
+        chat.timeline.upsert({ id, kind: "notice", text: "", turnActivity: activity });
+        this.scheduleAcpSnapshot(chat);
         this.schedule(chat);
         try {
-          this.options.onTurnActivity?.(chat.record, activity);
+          // Collector snapshots append operations in call order, including distinct identical edits.
+          const consumed = attributedEdits.get(anchor) ?? previous?.edits.length ?? 0;
+          const added = activity.edits.slice(consumed);
+          if (added.length) attributedEdits.set(anchor, activity.edits.length);
+          if (added.length || !previous || previous.pullRequests.length !== activity.pullRequests.length
+            || JSON.stringify(previous.checks) !== JSON.stringify(activity.checks)) {
+            this.options.onTurnActivity?.(chat.record, { ...activity, edits: added });
+          }
         } catch {
           // Observer errors must not disrupt structured chat persistence.
         }
@@ -2672,7 +2946,12 @@ export class StructuredChatService {
       },
       turnEnded: (outcome, seq) => {
         if (!current()) return;
-        void this.persistLocalAcpEvents(chat);
+        if (seq === undefined || seq === chat.turnSeq) {
+          if (outcome.kind === "completed") void this.sideband.onTurnEnded(chat.record.id);
+          else this.sideband.finish(chat.record.id);
+          this.endAcpTurn(chat);
+        }
+        attributedEdits.clear();
         this.turnEnded(chat, outcome, seq);
         this.syncIdleTimer(chat);
         this.flush(chat);
@@ -2681,7 +2960,8 @@ export class StructuredChatService {
         if (!current()) return;
         this.clearIdleTimer(chat);
         chat.idleSince = undefined;
-        void this.persistLocalAcpEvents(chat);
+        this.revokeRunningItems(chat);
+        this.endAcpTurn(chat, true);
         // A turn the Agent's own exit cut is offered to pick up; one Moshi's quit cut stays marked for the next start.
         chat.outstanding = [];
         chat.turnDiff = undefined;
@@ -3123,7 +3403,7 @@ export class StructuredChatService {
       });
 
       // Detach old connection cleanly so its `ended` callback is ignored and clear stale outstanding marks.
-      chat.generation += 1;
+      this.invalidateConnection(chat);
       const oldConnection = chat.connection;
       chat.connection = undefined;
       chat.outstanding = [];
@@ -3336,28 +3616,38 @@ export class StructuredChatService {
           const localSeqs = segments.length > 0
             ? segments.filter((seg) => seg.transcriptSource === "local-jsonl").map((seg) => seg.seq)
             : [chat.segmentSeq];
-          const segmentPages: Array<{ seq: number; events: ChatEvent[]; startOffset: number; hasEarlier: boolean }> = [];
-          for (const seq of localSeqs) {
+          chat.localAcp = !isNativeAgent && this.options.isLocal(host);
+          const activePages: Array<LocalTranscriptPage & { seq: number }> = [];
+          for (const seq of localSeqs.reverse()) {
             const page = await this.acpTranscripts.readPage(chat.record.id, seq);
-            segmentPages.push({ seq, ...page });
+            activePages.unshift({ seq, ...page });
+            if (page.rewind) break;
           }
-          let baselineIdx = 0;
-          for (let i = segmentPages.length - 1; i >= 0; i -= 1) {
-            if (segmentPages[i]!.events.some((e) => e.kind === "notice" && e.id.startsWith("rewind:"))) {
-              baselineIdx = i;
-              break;
-            }
-          }
-          const activePages = segmentPages.slice(baselineIdx);
-          const allEvents: ChatEvent[] = [];
-          let earlierOffset: number | undefined;
-          activePages.forEach((page, idx) => {
-            if (idx === 0 && page.hasEarlier) earlierOffset = page.startOffset;
+          const merged = new Map<string, ChatEvent>();
+          chat.earlierSegments = [];
+          for (const page of activePages) {
+            if (page.hasEarlier) chat.earlierSegments.push({ seq: page.seq, offset: page.startOffset, firstId: page.events[0]?.id });
             for (const event of page.events) {
-              chat.persistedEventIds.add(event.id);
-              allEvents.push(event);
+              chat.persistedEventIds.set(event.id, eventVersion(event));
+              merged.set(event.id, event);
             }
-          });
+            if (page.seq !== chat.segmentSeq || !chat.localAcp) continue;
+            const snapshot = await this.acpTranscripts.readActiveTurnSnapshot(chat.record.id, page.seq);
+            const active = snapshot && snapshot.baseOffset >= (page.finalizedOffset ?? 0) ? snapshot : undefined;
+            if (active) for (const event of active.events) {
+              // Even a partially appended final batch may contain a newer version of this ID.
+              if (event.pending || (page.eventOffsets?.get(event.id) ?? 0) > active.baseOffset) continue;
+              merged.set(event.id, event);
+              if (event.kind !== "user") {
+                chat.acpProvisional ??= new WeakSet();
+                chat.acpProvisional.add(event);
+              }
+            }
+            if (chat.record.agent === "antigravity") {
+              chat.plan = active ? active.plan ?? lastPlan(active.events) : page.plan ?? lastPlan(page.events);
+            }
+          }
+          const allEvents = [...merged.values()];
           // Restore any persisted ACP TurnActivity anchors referenced in events.
           const activityAnchors = allEvents
             .filter((e) => e.id.startsWith("turn-activity:") && !e.turnActivity)
@@ -3374,6 +3664,7 @@ export class StructuredChatService {
           }
           // Ledger-to-JSONL crash gap recovery: surface any submitted user prompt that didn't reach JSONL.
           if (chat.pendingSubmission && !allEvents.some((e) => e.kind === "user" && e.text === chat.pendingSubmission!.text)) {
+            chat.plan = undefined;
             allEvents.push({
               id: `submission:${chat.pendingSubmission.clientMessageId}`,
               kind: "user",
@@ -3382,7 +3673,6 @@ export class StructuredChatService {
           }
           const storedCheckpoints = await this.options.store.readTurnCheckpoints(chat.record.id).catch(() => []);
           const decorated = attachStoredCheckpoints(allEvents, storedCheckpoints);
-          chat.localEarlierOffset = earlierOffset;
           if (decorated.length > 0) {
             if (chat.timeline.size === 0) chat.timeline.replaceAll(decorated, [], undefined);
             else chat.timeline.prepend(decorated, [], undefined);

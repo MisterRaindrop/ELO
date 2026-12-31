@@ -293,3 +293,18 @@ describe("LineAttributionService", () => {
     expect(attr.ranges[0]?.agent).toBe("codex");
   });
 });
+
+it("applies Antigravity multi-hunk edits in original and shifted line coordinates", async () => {
+  const svc = new LineAttributionService({ dataDirectory: makeTempDir() });
+  const edits = acpFileEdits("/repo", "edit", {
+    Path: "/repo/file.txt",
+    Edits: [
+      { StartLine: 2, Target: "a", Replacement: "first\nsecond" },
+      { StartLine: 8, Target: "old", Replacement: "last" },
+    ],
+  }, {});
+  await svc.recordAiPatch("mac", "/repo", edits, { agent: "antigravity", sessionId: "chat" });
+  expect(svc.getFileAttribution("mac", "/repo", "file.txt").ranges).toMatchObject([
+    { startLine: 2, endLine: 3 }, { startLine: 9, endLine: 9 },
+  ]);
+});

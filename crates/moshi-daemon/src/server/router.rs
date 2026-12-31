@@ -79,9 +79,10 @@ impl Server {
         let lineage = session.identity.clone();
         let pid = session.pty.pid;
         let group = session.pty.foreground();
+        let brain = process::TerminalBrain::capture(&self.config.home, &session);
         drop(session);
 
-        let flight = self.process_cache.flight(pid, group);
+        let flight = self.process_cache.flight(pid, group, brain.as_ref());
         let server = Arc::downgrade(self);
         let writer = Arc::downgrade(writer);
         let id = id.to_owned();
@@ -94,11 +95,20 @@ impl Server {
                 let Some(server) = server.upgrade() else {
                     return;
                 };
-                let info = flight.get_or_init(|| server.process_cache.read(pid, group));
+                let mut info = flight
+                    .get_or_init(|| server.process_cache.read(pid, group, brain.as_ref()))
+                    .clone();
                 let current = {
                     let session = terminal.lock();
                     if !session.closed && session.identity == lineage {
-                        session.observe_process_info(info, probe_started);
+                        // A new hook can arrive while a worker reads the previous idle turn.
+                        if brain.is_some()
+                            && brain
+                                != process::TerminalBrain::capture(&server.config.home, &session)
+                        {
+                            info.as_object_mut().unwrap().remove("nestedAgents");
+                        }
+                        session.observe_process_info(&info, probe_started);
                         true
                     } else {
                         false
@@ -108,7 +118,7 @@ impl Server {
                     && let Some(writer) = writer.upgrade()
                 {
                     let result = if current {
-                        Ok(info.clone())
+                        Ok(info)
                     } else {
                         Err(Error::missing(&id))
                     };

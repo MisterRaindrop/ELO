@@ -1379,6 +1379,36 @@ describe("IPC handlers", () => {
     disposeFallback();
   });
 
+  it("keeps running item inspection main-window-only, even without a trust predicate", () => {
+    const values = dependencies();
+    const commands = new Map<string, (value: unknown) => unknown>();
+    values.commandRegistry = commands;
+    const listRunningItems = vi.fn();
+    const inspectRunningItem = vi.fn();
+    values.structuredChats = { listRunningItems, inspectRunningItem, subscribe: () => () => undefined } as unknown as IpcDependencies["structuredChats"];
+    const main = { sender: { id: 1 } };
+    const popout = { sender: { id: 2 } };
+    const payload = { chatId: "chat", inspectId: "opaque", tailLines: 900, path: "/ignored" };
+    for (const trusted of [undefined, (event: typeof main) => event === main]) {
+      values.trustedSender = () => true;
+      values.trustedMainWindowSender = trusted;
+      const dispose = registerIpcHandlers(values);
+      for (const channel of [ipcChannels.structuredChatRunningItems, ipcChannels.structuredChatInspectRunningItem]) {
+        const invoke = electron.handlers.get(channel)!;
+        expect(commands.has(channel)).toBe(false);
+        expect(() => invoke(popout, payload)).toThrow("Untrusted IPC request");
+        if (!trusted) expect(() => invoke(main, payload)).toThrow("Untrusted IPC request");
+        else {
+          expect(() => invoke(main, {})).toThrow();
+          invoke(main, payload);
+        }
+      }
+      dispose();
+    }
+    expect(listRunningItems).toHaveBeenCalledExactlyOnceWith("chat");
+    expect(inspectRunningItem).toHaveBeenCalledExactlyOnceWith("chat", "opaque", 200);
+  });
+
   it("handles the structured chat's channels for the window only, and pushes its patches to the windows", async () => {
     const commands = new Map<string, (value: unknown) => unknown>();
     const values = dependencies();

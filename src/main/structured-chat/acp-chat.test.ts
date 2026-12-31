@@ -635,7 +635,7 @@ rl.on("line", (line) => {
 });
 
 // Exercise both directions of JSON-RPC without a CLI installation or timers.
-async function acpFixture(agentCapabilities = {}, permission: "default" | "read-only" | "auto" = "default") {
+async function acpFixture(agentCapabilities = {}, permission: "default" | "read-only" | "auto" = "default", agent: "antigravity" | "gemini" = "antigravity", replay?: object[]) {
   const state = makeSink();
   const sent: Array<{ id: number; method?: string; params?: unknown; result?: unknown }> = [];
   const processStub = Object.assign(new EventEmitter(), {
@@ -651,13 +651,17 @@ async function acpFixture(agentCapabilities = {}, permission: "default" | "read-
   };
   const start = vi.spyOn(AgentProcess, "start").mockReturnValue(processStub as unknown as AgentProcess);
   const reviewAutoAction = vi.fn(async () => ({ allow: true, reason: "approved by reviewer" }));
-  const chat = new AcpChat("antigravity", {
-    host: localHost, local: true, cwd: "/project", permission, reviewAutoAction, process: {},
+  state.sink.plan = vi.fn();
+  state.sink.sessionTitle = vi.fn();
+  const chat = new AcpChat(agent, {
+    host: localHost, local: true, cwd: "/project", permission, reviewAutoAction, process: {}, resume: replay ? "parent" : undefined,
   }, state.sink);
   start.mockRestore();
   const respond = (result: unknown): void => receive({ id: sent.at(-1)!.id, result });
   respond({ agentCapabilities });
-  await vi.waitFor(() => expect(sent.at(-1)?.method).toBe("session/new"));
+  await vi.waitFor(() => expect(sent.at(-1)?.method).toBe(replay ? "session/load" : "session/new"));
+  for (const update of replay ?? []) receive({ method: "session/update", params: { sessionId: "parent", update } });
+  expect(state.sink.plan).not.toHaveBeenCalled();
   respond({ sessionId: "parent" });
   await vi.waitFor(() => expect(state.sessions).toEqual(["parent"]));
   const update = (data: object): void => receive({ method: "session/update", params: { sessionId: "parent", update: data } });
@@ -1023,4 +1027,93 @@ describe("Agy ACP interactions", () => {
       chat.kill();
     }
   });
+});
+
+describe("Antigravity plan synchronization", () => {
+  const plan = (title: string) => ({ steps: [{ title, status: "done" }] });
+  const call = (toolCallId: string, rawInput?: unknown) => ({
+    sessionUpdate: "tool_call", title: "Run update_steps", toolCallId, rawInput,
+  });
+  const patch = (toolCallId: string, rawInput?: unknown, status?: string) => ({
+    sessionUpdate: "tool_call_update", toolCallId, rawInput, status,
+  });
+
+  it("orders sparse calls by first observation, rolls back failures and keeps both raw rows", async () => {
+    const { chat, update, timeline, sink } = await acpFixture();
+    try {
+      update(call("a"));
+      update(call("b", JSON.stringify(plan("new"))));
+      update(patch("b", undefined, "completed"));
+      update(patch("a", plan("old"), "completed"));
+      expect(sink.plan).toHaveBeenCalledTimes(1);
+      expect(sink.plan).toHaveBeenCalledWith([{ title: "new", status: "completed" }]);
+      expect(timeline.events.filter(e => e.metaTool === "plan")).toHaveLength(4);
+      update({ ...call("c", plan("temporary")), title: "UPDATE_STEPS" });
+      update(patch("c", undefined, "failed"));
+      expect(sink.plan).toHaveBeenLastCalledWith([{ title: "new", status: "completed" }]);
+      expect(timeline.events.filter(e => e.callID === "c").every(e => !e.metaTool)).toBe(true);
+      update(patch("b", { ArtifactMetadata: { ArtifactType: "plan", Summary: "review" }, TargetFile: "/project/plan.md" }));
+      expect(timeline.get("acp-tool:b")?.artifacts).toBeDefined();
+      expect(timeline.events.filter(e => e.callID === "b").every(e => !e.metaTool)).toBe(true);
+      update(call("d", { steps: [] }));
+      expect(sink.plan).toHaveBeenLastCalledWith(undefined);
+    } finally { chat.kill(); }
+  });
+
+  it("rejects unrelated tools, malformed inputs and byte/step overflows; cleans native titles", async () => {
+    const { chat, update, timeline, sink } = await acpFixture();
+    try {
+      for (const title of ["TodoWrite", "update_plan", "run update_steps now"]) update({ ...call(title, plan(title)), title });
+      for (const [i, bad] of ["{", "[]", { steps: [null] }, plan("字".repeat(24_000)), { steps: Array(65).fill({ title: "x" }) }].entries()) {
+        update(call(String(i), bad));
+      }
+      expect(sink.plan).not.toHaveBeenCalled();
+      expect(timeline.events.some(e => e.metaTool)).toBe(false);
+      for (const title of ["  first\n title  ", "    ", undefined, null]) update({ sessionUpdate: "session_info_update", title });
+      expect(vi.mocked(sink.sessionTitle!).mock.calls).toEqual([["first title"], [null]]);
+    } finally { chat.kill(); }
+    const other = await acpFixture({}, "default", "gemini");
+    try {
+      other.update(call("x", plan("ignore")));
+      expect(other.sink.plan).not.toHaveBeenCalled();
+      expect(other.timeline.get("acp-tool:x")?.metaTool).toBeUndefined();
+    } finally { other.chat.kill(); }
+  });
+
+  it("publishes only the newest replayed turn and clears on actual send, excluding late previous updates", async () => {
+    const user = { sessionUpdate: "user_message_chunk", content: { type: "text", text: "q" } };
+    const { chat, update, sink } = await acpFixture({}, "default", "antigravity", [
+      user, call("a", plan("before")), user, call("b", plan("after")),
+    ]);
+    try {
+      expect(vi.mocked(sink.plan!).mock.calls).toEqual([[[{ title: "after", status: "completed" }]]]);
+      await chat.send("next", [], 1);
+      update(patch("b", plan("late"), "completed"));
+      expect(sink.plan).toHaveBeenCalledTimes(2);
+      expect(sink.plan).toHaveBeenLastCalledWith(undefined);
+    } finally { chat.kill(); }
+  });
+});
+
+it("keeps sparse plan metadata through cache churn, and only records successful Antigravity edits", async () => {
+  const { chat, update, sink, timeline } = await acpFixture();
+  sink.turnActivity = vi.fn();
+  try {
+    await chat.send("edit", []);
+    update({ sessionUpdate: "tool_call", toolCallId: "p", name: "update_steps",
+      rawInput: JSON.stringify({ steps: [{ title: "task", status: "done" }] }) });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "p", rawInput: { extra: 1 } });
+    for (let i = 0; i < 70; i++) update({ sessionUpdate: "tool_call", toolCallId: "read" + i, kind: "read" });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "p", status: "completed" });
+    expect(timeline.get("acp-result:p")?.metaTool).toBe("plan");
+    expect(sink.plan).toHaveBeenCalledTimes(2);
+    for (const status of ["failed", "completed"]) {
+      update({ sessionUpdate: "tool_call", toolCallId: status, kind: "edit", status });
+      update({ sessionUpdate: "tool_call_update", toolCallId: status, rawInput: {
+        Path: "/project/a.ts", Target: "a", Replacement: "b",
+      } });
+    }
+    expect(sink.turnActivity).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sink.turnActivity!).mock.calls[0][1].edits).toMatchObject([{ path: "a.ts", added: 1, removed: 1 }]);
+  } finally { chat.kill(); }
 });

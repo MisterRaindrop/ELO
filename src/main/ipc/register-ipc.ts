@@ -278,7 +278,7 @@ export interface IpcDependencies {
   rateLimits?: RateLimitsIpcService;
   /** Structured chats (Claude Code / Codex with no terminal); without it their channels are not handled. */
   structuredChats?: Pick<StructuredChatService, "list" | "create" | "snapshot" | "send" | "answer" | "interrupt" | "loadEarlier" | "close" | "subscribe">
-    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume">> & {
+    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume" | "listRunningItems" | "inspectRunningItem">> & {
       configureRuntime?(value: unknown): StructuredChatRuntimeSettings | Promise<StructuredChatRuntimeSettings>;
     };
   /** Shared turn-level shadow checkpoints store (desktop only). */
@@ -2064,6 +2064,28 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const chats = dependencies.structuredChats;
   if (chats) {
     handle(ipcChannels.structuredChatList, () => chats.list());
+    // Never pass an optional predicate directly: undefined selects the broader default sender.
+    const mainOnly = (event: IpcMainInvokeEvent) => dependencies.trustedMainWindowSender?.(event) === true;
+    const runningRequest = (value: unknown) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("无效的运行项请求");
+      const { chatId, inspectId, tailLines } = value as Record<string, unknown>;
+      if (typeof chatId !== "string" || !chatId || chatId.length > 200) throw new Error("无效的聊天");
+      return { chatId, inspectId, tailLines };
+    };
+    if (chats.listRunningItems) {
+      handle(ipcChannels.structuredChatRunningItems, (_event, value: unknown) =>
+        chats.listRunningItems!(runningRequest(value).chatId), mainOnly);
+    }
+    if (chats.inspectRunningItem) {
+      handle(ipcChannels.structuredChatInspectRunningItem, (_event, value: unknown) => {
+        const { chatId, inspectId, tailLines } = runningRequest(value);
+        if (typeof inspectId !== "string" || !inspectId || inspectId.length > 128
+          || (tailLines !== undefined && (typeof tailLines !== "number" || !Number.isSafeInteger(tailLines) || tailLines < 1))) {
+          throw new Error("无效的运行项请求");
+        }
+        return chats.inspectRunningItem!(chatId, inspectId, tailLines === undefined ? undefined : Math.min(tailLines, 200));
+      }, mainOnly);
+    }
     // 「已启动 Agent」 counts a structured chat once its Agent answers (StructuredChatService.onAgentStarted), not here.
     handle(ipcChannels.structuredChatCreate, (_event, value: unknown) => chats.create(value));
     handle(ipcChannels.structuredChatSnapshot, (_event, value: unknown) => chats.snapshot(value));

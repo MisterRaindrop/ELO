@@ -23,6 +23,8 @@ export interface ChatFindBarProps {
   open: boolean;
   events: readonly ChatEvent[];
   language: Language;
+  /** Optional map/set of event IDs present in rendered rows so presentation-hidden meta-tools are skipped cleanly. */
+  navigableEventIds?: ReadonlyMap<string, string> | ReadonlySet<string>;
   onJumpToEvent(eventId: string): void;
   onClose(): void;
 }
@@ -31,6 +33,7 @@ export function ChatFindBar({
   open,
   events,
   language,
+  navigableEventIds,
   onJumpToEvent,
   onClose,
 }: ChatFindBarProps): React.JSX.Element | null {
@@ -53,6 +56,7 @@ export function ChatFindBar({
     const ids: string[] = [];
     if (!needle) return ids;
     for (const event of events) {
+      if (navigableEventIds && !navigableEventIds.has(event.id)) continue;
       let hit = hits.get(event);
       if (hit === undefined) {
         hit = `${event.name ?? ""}\n${event.text}`.toLowerCase().includes(needle);
@@ -61,7 +65,7 @@ export function ChatFindBar({
       if (hit) ids.push(event.id);
     }
     return ids;
-  }, [events, needle, hits]);
+  }, [events, needle, hits, navigableEventIds]);
 
   const clamped = Math.min(index, Math.max(0, matches.length - 1));
   const current = matches[clamped];

@@ -4,7 +4,7 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import type { Language, SessionRecord } from "../../../shared/contracts";
-import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorkspaceBoardDirectoryDepth } from "../../../shared/worktrees";
 import { CloudSessionBadge } from "../app/WorkspaceTitlebar";
 import { sessionDisplayName } from "../session/labels";
@@ -139,7 +139,7 @@ function sessionTone(session: SessionRecord, unread: boolean): "done" | "working
 }
 
 function chatTone(chat: StructuredChatSummary): "done" | "working" | "waiting" | "failed" | "idle" {
-  if (chat.status === "working" || chat.status === "starting") return "working";
+  if (isChatWorking(chat) || chat.status === "starting") return "working";
   if (chat.status === "waiting") return "waiting";
   if (chat.status === "unavailable") return "failed";
   return "done";

@@ -16,6 +16,8 @@ import type {
   CreateStructuredChatResult,
   SetStructuredChatOptionsResult,
   StructuredChatPatch,
+  StructuredChatRunningItemDetail,
+  StructuredChatRunningItemsResult,
   StructuredChatSnapshotResult,
   StructuredChatSummary,
 } from "../../../shared/structured-chat";
@@ -27,8 +29,8 @@ import { applyRows } from "./chat-rows";
 export { applyRows } from "./chat-rows";
 
 // Main builds snapshots with shared/structured-chat.ts's copies of these types; this stops the
-// build if the two ever differ.
-type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+// build if the two ever differ (including optional keys added to only one side).
+type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 const contractsMatch: [
   Same<ChatEvent, SharedChatEvent>, Same<ChatPrompt, SharedChatPrompt>, Same<ChatStatus, SharedChatStatus>,
   Same<ChatSnapshot, SharedChatSnapshot>, Same<ChatImage, SharedChatImage>,
@@ -287,6 +289,26 @@ export class StructuredChatFeed implements ChatFeed {
   async queueResume(): Promise<void> {
     try {
       await this.bridge.invoke(ipcChannels.structuredChatQueueResume, { chatId: this.chatId });
+    } catch (error) {
+      throw userError(error);
+    }
+  }
+
+  async listRunningItems(): Promise<StructuredChatRunningItemsResult> {
+    try {
+      return await this.bridge.invoke<StructuredChatRunningItemsResult>(ipcChannels.structuredChatRunningItems, { chatId: this.chatId });
+    } catch (error) {
+      throw userError(error);
+    }
+  }
+
+  async inspectRunningItem(inspectId: string, options?: { tailLines?: number }): Promise<StructuredChatRunningItemDetail> {
+    try {
+      return await this.bridge.invoke<StructuredChatRunningItemDetail>(ipcChannels.structuredChatInspectRunningItem, {
+        chatId: this.chatId,
+        inspectId,
+        ...(options?.tailLines !== undefined ? { tailLines: options.tailLines } : {}),
+      });
     } catch (error) {
       throw userError(error);
     }

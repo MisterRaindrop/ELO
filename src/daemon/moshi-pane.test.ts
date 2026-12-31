@@ -129,6 +129,23 @@ describe("moshi-pane control connection", () => {
     for (const file of files) expect(readFileSync(file, "utf8")).toBe("parent facts");
   });
 
+  it("routes a dedicated agent-router Codex stdio hook to the nested roster without overwriting agy's transcript", async () => {
+    hookRows.set(100, { ppid: 1, command: "zsh" });
+    hookRows.set(110, { ppid: 100, command: "agy" });
+    hookRows.set(120, { ppid: 110, command: "node /opt/homebrew/bin/agent-router run codex --session abc" });
+    hookRows.set(130, { ppid: 120, command: "codex app-server --stdio" });
+    const t = hookHarness(JSON.stringify({ session_id: "child" }));
+    const dir = hookStateDir(root);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, daemonStateKey("d1") + ".transcript.json");
+    writeFileSync(path, "parent facts");
+    expect(await runHook(["codex", "SessionStart", "130"], t.env)).toBe(0);
+    expect(t.requests.find(request => request.type === "hookEvent")?.payload).toMatchObject({
+      id: "d1", agentPid: 130, subagent: { kind: "nested", pid: 130 },
+    });
+    expect(readFileSync(path, "utf8")).toBe("parent facts");
+  });
+
   it.each(["outside", "served parent", "served child"])("keeps the process ownership check for %s hooks", async (kind) => {
     hookRows.set(120, { ppid: kind === "outside" ? 1 : 100, command: kind.startsWith("served") ? "codex app-server" : "codex" });
     const t = hookHarness(JSON.stringify(kind === "served child" ? { agent_id: "child" } : {}));

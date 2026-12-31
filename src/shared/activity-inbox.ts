@@ -12,7 +12,7 @@ import { programStatusAttentionLabel, programStatusTooltip } from "./program-sta
 import { isTerminalAgentId, terminalAgent } from "./agent-catalog";
 import { boardCompletionCopy } from "./bot-items";
 import type { HostSnapshot, Language, SessionDirectories, SessionRecord } from "./contracts";
-import type { StructuredChatSummary } from "./structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "./structured-chat";
 import type { DailyChatSummary } from "./daily-chat";
 import type { NeedsYouRow } from "./needs-you";
 import { ACCESS_SOURCE_NAMES, type BotAccessRequest } from "./bot-connectors";
@@ -320,7 +320,7 @@ function threadShelf(
 
 function structuredChatActivity(chat: StructuredChatSummary, seen: boolean): { status: ActivityStatus; at: number; event?: string } | undefined {
   const at = time(chat.updatedAt ?? chat.createdAt);
-  if (chat.status === "working") return { status: "working", at };
+  if (isChatWorking(chat)) return { status: "working", at };
   if (chat.status === "waiting") return { status: "waiting", at, event: chat.prompt ? `prompt:${chat.prompt.id}` : `waiting:${at}` };
   if (chat.status === "starting" || chat.status === "unavailable") return undefined;
   // Older main processes have no outcome in their patch. Follow an observed turn to idle

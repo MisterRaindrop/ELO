@@ -15,6 +15,7 @@ import { ipcChannels } from "../../../shared/contracts";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import type { PromptLinkDraft } from "../../../shared/prompt-links";
 import type { ProviderQuotaSnapshot } from "../../../shared/rate-limits";
+import { hasActiveRunningItems } from "../../../shared/structured-chat";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
 import {
   AttachmentDropOverlay,
@@ -32,7 +33,7 @@ import { PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
 import { ComposerIdleScene } from "../composer-idle-scene";
 import { useFocusScope } from "../focus-scope";
 import { AgentGlyph, MicroChevronIcon, MicroSteerIcon } from "../shell/icons";
-import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot, QueuedChatMessage } from "./chat-feed";
+import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatPlanStep, ChatRunningItem, ChatRunningSummary, ChatSlashCommand, ChatSnapshot, QueuedChatMessage } from "./chat-feed";
 import { ChatFileOpener, resolveChatFilePath } from "./chat-file-links";
 import { ChatArtifactCard } from "./ChatArtifactCard";
 import { ChatContextRing } from "./ChatContextRing";
@@ -40,15 +41,17 @@ import { ChatDictationButton, type DictationAdapter } from "./ChatDictationButto
 import { ChatDiffView } from "./ChatDiffView";
 import { ChatFindBar } from "./ChatFindBar";
 import { ChatInteractionDock } from "./ChatInteractionDock";
+import { ChatLiveStatusBar } from "./ChatLiveStatusBar";
 import { ChatMentionMenu, extractMentionToken } from "./ChatMentionMenu";
 import { ChatPermissionPicker } from "./ChatPermissionPicker";
-import { ChatPlanDock } from "./ChatPlanDock";
+import { ChatPlanDock, StepPlanChip } from "./ChatPlanDock";
+import { ChatRunningItemDrawer } from "./ChatRunningItemDrawer";
 import { ChatTurnDiffPanel } from "./ChatTurnDiffPanel";
 import { ChatTurnRail } from "./ChatTurnRail";
 import { deriveChatTurns, type ChatTurnNode } from "./chat-turns";
 import { buildSlashCandidates, ChatSlashMenu, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
 import { fitStructuredChatImage, type StructuredChatFileMatch } from "./structured-chat-feed";
-import { chatDraft } from "./chat-draft";
+import { appendChatDraftText, chatDraft, getSideChatParentDraftKey } from "./chat-draft";
 import { TurnActivityCard } from "./TurnActivityCard";
 import { ChatMessageActions, type RewindOutcome } from "./ChatMessageActions";
 import { ChatMarkdownContent, extractMcpAppFromToolOutput, type McpAppChatHandlers } from "./ChatMarkdownContent";
@@ -306,6 +309,8 @@ const copy = {
     working: "正在工作…", waiting: "等你回答", starting: "正在连接 Agent…", stopped: "Agent 已停止", unavailable: "无法显示聊天",
     empty: "还没有对话。", emptyHint: "在下面输入消息开始。", latest: "回到最新",
     placeholder: (agent: string) => `给 ${agent} 发消息`, send: "发送", stop: "停止", stopping: "正在停止…", sending: "发送中…",
+    stopConfirmTitle: "停止主会话，关联后台任务或子 Agent 可能仍在运行",
+    stopConfirmProceed: "确认停止", stopConfirmCancel: "取消",
     newline: "⏎ 发送 · ⇧⏎ 换行", removeImage: "移去图片", previewImage: "放大查看图片", image: "图片",
     add: "附件与工具", attachImage: "添加图片",
     imageCount: (count: number) => `${count} / ${MAX_IMAGES} 张图片`,
@@ -329,6 +334,8 @@ const copy = {
     working: "Working…", waiting: "Waiting for you", starting: "Connecting to the Agent…", stopped: "The Agent stopped", unavailable: "The chat cannot be shown",
     empty: "No conversation yet.", emptyHint: "Type a message below to start.", latest: "Jump to latest",
     placeholder: (agent: string) => `Message ${agent}`, send: "Send", stop: "Stop", stopping: "Stopping…", sending: "Sending…",
+    stopConfirmTitle: "Stop the main session? Linked background tasks or subagents may keep running.",
+    stopConfirmProceed: "Stop session", stopConfirmCancel: "Cancel",
     newline: "⏎ send · ⇧⏎ new line", removeImage: "Remove image", previewImage: "Preview image", image: "Image",
     add: "Attachments and tools", attachImage: "Attach image",
     imageCount: (count: number) => `${count} / ${MAX_IMAGES} images`,
@@ -448,6 +455,68 @@ export function ChatView({
     [snapshot?.events, snapshot?.status, snapshot?.activeTurn, snapshot?.lastTurn]);
   const rows = useMemo(() => (tail ? [...history, tail] : history), [history, tail]);
   const status = snapshot?.status ?? "starting";
+  const hasActiveProcessStatusRole = useMemo(
+    () => rows.some((row) => row.kind === "process" && row.placeholder),
+    [rows],
+  );
+  const lastRow = rows.at(-1);
+  const hasTrailingActiveProcessRow = status === "working"
+    && lastRow?.kind === "process"
+    && lastRow.running;
+  const turnActive = status === "working" || status === "waiting";
+  const latestTurnStart = useMemo(() => latestTurnStartIndex(rows), [rows]);
+  const latestTurnProcessRowId = useMemo(() => {
+    const from = Math.max(0, latestTurnStart);
+    for (let i = rows.length - 1; i >= from; i--) {
+      const candidate = rows[i];
+      if (candidate?.kind === "process" && !candidate.placeholder) return candidate.id;
+    }
+    return undefined;
+  }, [rows, latestTurnStart]);
+  const activeInlinePlan = snapshot?.plan?.length ? snapshot.plan : undefined;
+  const standaloneLatestPlan = Boolean(activeInlinePlan && !latestTurnProcessRowId);
+  const [planExpanded, setPlanExpanded] = useState(() => !Boolean(snapshot?.prompt));
+  const collapsedForPromptRef = useRef(false);
+  const [runningPopoverOpen, setRunningPopoverOpen] = useState(false);
+  const [inspectedRunningItem, setInspectedRunningItem] = useState<ChatRunningItem | null>(null);
+  const handleToggleActivePlan = useCallback((next?: boolean): void => {
+    collapsedForPromptRef.current = false;
+    setPlanExpanded((open) => (typeof next === "boolean" ? next : !open));
+  }, []);
+  useEffect(() => {
+    collapsedForPromptRef.current = false;
+    setPlanExpanded(!Boolean(feed.getSnapshot?.()?.prompt));
+    setRunningPopoverOpen(false);
+    setInspectedRunningItem(null);
+  }, [feed, feed.draftKey]);
+  useEffect(() => {
+    if (!snapshot?.activeTurn?.id) return;
+    collapsedForPromptRef.current = false;
+    if (!snapshot.prompt) setPlanExpanded(true);
+  }, [snapshot?.activeTurn?.id]);
+  useEffect(() => {
+    if (!visible) {
+      setRunningPopoverOpen(false);
+      setInspectedRunningItem(null);
+    }
+  }, [visible]);
+  useEffect(() => {
+    if (snapshot?.prompt) {
+      setPlanExpanded((wasExpanded) => {
+        if (wasExpanded) collapsedForPromptRef.current = true;
+        return false;
+      });
+    } else if (collapsedForPromptRef.current) {
+      collapsedForPromptRef.current = false;
+      setPlanExpanded(true);
+    }
+  }, [snapshot?.prompt?.id]);
+  useEffect(() => {
+    if (!snapshot?.runningSummary || snapshot.runningSummary.totalCount === 0) {
+      setRunningPopoverOpen(false);
+    }
+  }, [snapshot?.runningSummary?.totalCount]);
+
   const tailKey = tail ? rowKey(tail) : undefined;
   const tailKind = tail?.kind;
   const tailEventKind = tail?.kind === "message" ? tail.event.kind : undefined;
@@ -863,6 +932,12 @@ export function ChatView({
     return onForkSideChat?.({ upToEventId: event.id });
   }, [onForkSideChat]);
 
+  const parentDraftKey = getSideChatParentDraftKey(feed.draftKey);
+  const handleInsertToParentDraft = useMemo(
+    () => (parentDraftKey ? (event: ChatEvent) => appendChatDraftText(parentDraftKey, event.text) : undefined),
+    [parentDraftKey],
+  );
+
   const [citations, setCitationsState] = useState<ChatCitation[]>(() => readDraftCitations(feed));
   useEffect(() => {
     setCitationsState(readDraftCitations(feed));
@@ -977,6 +1052,13 @@ export function ChatView({
       : `Please proceed with "${artifact.title}".`;
     await feed.send(text);
   }, [feed, language]);
+
+  const handleSubmitArtifactFeedback = useCallback(async (
+    _artifact: ChatArtifact,
+    formattedFeedback: string,
+  ): Promise<void> => {
+    await feed.send(formattedFeedback);
+  }, [feed]);
 
   const handleAnswerPrompt = useCallback((
     promptId: string,
@@ -1279,10 +1361,21 @@ export function ChatView({
   );
   const renderRow = (row: ChatRow) => {
     const key = rowKey(row);
+    const isLatestTurnProcess = row.kind === "process" && row.id === latestTurnProcessRowId;
+    const inlinePlan = row.kind === "process"
+      ? (isLatestTurnProcess ? (activeInlinePlan ?? row.plan) : row.plan)
+      : undefined;
+    const inlinePlanActive = Boolean(isLatestTurnProcess && turnActive);
+    const inlinePlanWorking = Boolean(isLatestTurnProcess && status === "working");
     return (
       <Row
         key={key}
         row={row}
+        inlinePlan={inlinePlan}
+        inlinePlanActive={inlinePlanActive}
+        inlinePlanWorking={inlinePlanWorking}
+        inlinePlanExpanded={inlinePlanActive ? planExpanded : undefined}
+        onToggleInlinePlan={inlinePlanActive ? () => handleToggleActivePlan() : undefined}
         isTurnEnd={turnEndRowKeys.has(key)}
         visible={visible}
         t={t}
@@ -1296,11 +1389,13 @@ export function ChatView({
         onEditFromHere={handleEditFromHere}
         canRewindConversation={typeof feed.rewind === "function" && status !== "working" && status !== "waiting"}
         onForkFromHere={onForkSideChat ? handleForkFromMessage : undefined}
+        onInsertToParentDraft={handleInsertToParentDraft}
         fetchCheckpointDiff={fetchCheckpointDiff}
         restoreCheckpoint={restoreCheckpoint}
         mcpAppHandlers={resolvedMcpAppHandlers}
         canProceedArtifact={!snapshot?.cannotSend && status === "idle"}
         onProceedArtifact={handleProceedArtifact}
+        onSubmitArtifactFeedback={handleSubmitArtifactFeedback}
       />
     );
   };
@@ -1337,7 +1432,7 @@ export function ChatView({
   };
   const view = (
     <section
-      className={`chat-view${hasHeader ? " chat-view--with-header" : ""}`}
+      className={`chat-view${hasHeader ? " chat-view--with-header" : ""}${inspectedRunningItem ? " chat-view--drawer-open" : ""}`}
       style={appearanceStyle(appearance)}
       data-chat-font={appearance?.terminal ? undefined : chatFontPresetAttr(appearance?.fontFamily)}
       data-matching-terminal={appearance?.terminal ? "true" : undefined}
@@ -1356,6 +1451,7 @@ export function ChatView({
       <ChatFindBar
         open={findOpen && visible}
         events={snapshot?.events ?? []}
+        navigableEventIds={eventToRowKey}
         language={language}
         onJumpToEvent={handleJumpToMessage}
         onClose={() => {
@@ -1480,9 +1576,103 @@ export function ChatView({
               {renderedRows.slice(0, latestTurnSplit).map(renderRow)}
               <div className="chat-turn chat-turn--latest">
                 {renderedRows.slice(latestTurnSplit).map(renderRow)}
+                {standaloneLatestPlan && activeInlinePlan ? (
+                  <div className="chat-inline-plan-standalone">
+                    <StepPlanChip
+                      plan={activeInlinePlan}
+                      language={language}
+                      expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                      working={status === "working"}
+                      variant="inline"
+                      testId={turnActive ? "step-plan-chip" : "inline-step-plan-chip"}
+                      onToggle={() => {
+                        if (turnActive) handleToggleActivePlan();
+                        else toggleDisclosure("latest:plan", getRowDisclosure("latest:plan") !== true);
+                      }}
+                    />
+                    <ChatPlanDock
+                      plan={activeInlinePlan}
+                      language={language}
+                      expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                      working={status === "working"}
+                      hideWhenCollapsed
+                      variant="inline"
+                      testId={turnActive ? "step-plan" : "inline-step-plan"}
+                      onExpandedChange={(open) => {
+                        if (turnActive) handleToggleActivePlan(open);
+                        else toggleDisclosure("latest:plan", open);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                <ChatLiveStatusBar
+                  snapshot={snapshot}
+                  feed={feed}
+                  language={language}
+                  visible={visible}
+                  hasActiveProcessStatusRole={hasActiveProcessStatusRole}
+                  hasTrailingActiveProcessRow={hasTrailingActiveProcessRow}
+                  runningPopoverOpen={runningPopoverOpen}
+                  selectedInspectId={inspectedRunningItem?.inspectId}
+                  onToggleRunningPopover={() => setRunningPopoverOpen((open) => !open)}
+                  onSelectRunningItem={(item) => {
+                    setInspectedRunningItem(item);
+                    setRunningPopoverOpen(false);
+                  }}
+                  onCloseRunningPopover={() => setRunningPopoverOpen(false)}
+                />
               </div>
             </>
-          ) : renderedRows.map(renderRow)}
+          ) : (
+            <>
+              {renderedRows.map(renderRow)}
+              {standaloneLatestPlan && activeInlinePlan ? (
+                <div className="chat-inline-plan-standalone">
+                  <StepPlanChip
+                    plan={activeInlinePlan}
+                    language={language}
+                    expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                    working={status === "working"}
+                    variant="inline"
+                    testId={turnActive ? "step-plan-chip" : "inline-step-plan-chip"}
+                    onToggle={() => {
+                      if (turnActive) handleToggleActivePlan();
+                      else toggleDisclosure("latest:plan", getRowDisclosure("latest:plan") !== true);
+                    }}
+                  />
+                  <ChatPlanDock
+                    plan={activeInlinePlan}
+                    language={language}
+                    expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                    working={status === "working"}
+                    hideWhenCollapsed
+                    variant="inline"
+                    testId={turnActive ? "step-plan" : "inline-step-plan"}
+                    onExpandedChange={(open) => {
+                      if (turnActive) handleToggleActivePlan(open);
+                      else toggleDisclosure("latest:plan", open);
+                    }}
+                  />
+                </div>
+              ) : null}
+              <ChatLiveStatusBar
+                snapshot={snapshot}
+                feed={feed}
+                language={language}
+                visible={visible}
+                hasActiveProcessStatusRole={hasActiveProcessStatusRole}
+                hasTrailingActiveProcessRow={hasTrailingActiveProcessRow}
+                runningPopoverOpen={runningPopoverOpen}
+                selectedInspectId={inspectedRunningItem?.inspectId}
+                onToggleRunningPopover={() => setRunningPopoverOpen((open) => !open)}
+                onSelectRunningItem={(item) => {
+                  setInspectedRunningItem(item);
+                  setRunningPopoverOpen(false);
+                }}
+                onCloseRunningPopover={() => setRunningPopoverOpen(false)}
+              />
+            </>
+          )}
           {virtualWindow.bottomSpacerPx > 0 ? (
             <div className="chat-view__virtual-spacer" aria-hidden="true" style={{ height: virtualWindow.bottomSpacerPx, marginTop: -rowGap }} />
           ) : null}
@@ -1550,7 +1740,6 @@ export function ChatView({
           </div>
         ) : null}
         <ChatTurnDiffPanel turnDiff={snapshot?.turnDiff} language={language} compact={Boolean(snapshot?.prompt)} />
-        <ChatPlanDock plan={snapshot?.plan} language={language} compact={Boolean(snapshot?.prompt)} />
         <ChatRecoveryBar snapshot={snapshot} feed={feed} language={language} />
         <ChatQueueBar
           queuedMessages={snapshot?.queuedMessages}
@@ -1604,6 +1793,7 @@ export function ChatView({
             onAnswer={handleAnswerPrompt}
             onOpenTerminal={onOpenTerminal}
             onOpenFile={onOpenFile}
+            dictationAdapter={dictationAdapter}
           />
         ) : null}
         <Composer
@@ -1618,6 +1808,7 @@ export function ChatView({
           agentId={snapshot?.agent ?? ""}
           permission={snapshot?.permission ?? "default"}
           contextUsage={snapshot?.contextUsage}
+          runningSummary={snapshot?.runningSummary}
           accountQuota={accountQuota}
           onOpenQuota={onOpenQuota}
           onAttachBrowserContext={onAttachBrowserContext}
@@ -1665,6 +1856,13 @@ export function ChatView({
         shareBaseUrl={guestShareBaseUrl}
         onClose={() => setGuestShareOpen(false)}
         onPendingMessagesChange={pendingGuestMessages === undefined ? setInternalPendingGuestMessages : undefined}
+      />
+      <ChatRunningItemDrawer
+        feed={feed}
+        item={inspectedRunningItem}
+        revision={snapshot?.runningSummary?.revision}
+        language={language}
+        onClose={() => setInspectedRunningItem(null)}
       />
     </section>
   );
@@ -1732,6 +1930,11 @@ function StatusLine({
 
 type RowProps = {
   row: ChatRow;
+  inlinePlan?: readonly ChatPlanStep[];
+  inlinePlanActive?: boolean;
+  inlinePlanWorking?: boolean;
+  inlinePlanExpanded?: boolean;
+  onToggleInlinePlan?(): void;
   isTurnEnd?: boolean;
   t: Copy;
   language: Language;
@@ -1745,11 +1948,13 @@ type RowProps = {
   onEditFromHere?(event: ChatEvent, outcome?: RewindOutcome): void | Promise<void>;
   canRewindConversation?: boolean;
   onForkFromHere?(event: ChatEvent): void | Promise<void>;
+  onInsertToParentDraft?(event: ChatEvent): void;
   fetchCheckpointDiff?(checkpointId: string): Promise<CheckpointDiffResult>;
   restoreCheckpoint?(checkpointId: string): Promise<CheckpointRestoreResult>;
   mcpAppHandlers?: McpAppChatHandlers;
   canProceedArtifact?: boolean;
   onProceedArtifact?(artifact: ChatArtifact): void | Promise<void>;
+  onSubmitArtifactFeedback?(artifact: ChatArtifact, formattedFeedback: string): void | Promise<void>;
 };
 /** Rows are rebuilt on every new event; one is drawn again only when its own events changed. */
 const sameRow = (before: RowProps, after: RowProps): boolean => {
@@ -1762,13 +1967,20 @@ const sameRow = (before: RowProps, after: RowProps): boolean => {
     || before.onOpenFile !== after.onOpenFile
     || before.onEditFromHere !== after.onEditFromHere || Boolean(before.canRewindConversation) !== Boolean(after.canRewindConversation)
     || before.onForkFromHere !== after.onForkFromHere
+    || before.onInsertToParentDraft !== after.onInsertToParentDraft
     || before.fetchCheckpointDiff !== after.fetchCheckpointDiff || before.restoreCheckpoint !== after.restoreCheckpoint
     || before.mcpAppHandlers !== after.mcpAppHandlers
     || Boolean(before.canProceedArtifact) !== Boolean(after.canProceedArtifact)
     || before.onProceedArtifact !== after.onProceedArtifact
+    || before.onSubmitArtifactFeedback !== after.onSubmitArtifactFeedback
     || before.row.kind !== after.row.kind) return false;
   if (before.row.kind === "process" && after.row.kind === "process") {
-    return before.row === after.row;
+    return before.row === after.row
+      && before.inlinePlan === after.inlinePlan
+      && Boolean(before.inlinePlanActive) === Boolean(after.inlinePlanActive)
+      && Boolean(before.inlinePlanWorking) === Boolean(after.inlinePlanWorking)
+      && before.inlinePlanExpanded === after.inlinePlanExpanded
+      && before.onToggleInlinePlan === after.onToggleInlinePlan;
   }
   if (before.row.kind === "artifact" && after.row.kind === "artifact") {
     return before.row.artifact === after.row.artifact && before.row.id === after.row.id;
@@ -1784,15 +1996,20 @@ const renderChatMarkdown = (md: string, key: string): ReactNode => <RichText key
 const renderStreamingChatMarkdown = (md: string, key: string): ReactNode => <RichText key={key} text={md} streaming />;
 
 const Row = memo(function Row({
-  row, isTurnEnd, t, language, cwd, streaming, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile,
-  onEditFromHere, canRewindConversation, onForkFromHere, fetchCheckpointDiff, restoreCheckpoint, mcpAppHandlers,
-  canProceedArtifact, onProceedArtifact,
+  row, inlinePlan, inlinePlanActive, inlinePlanWorking, inlinePlanExpanded, onToggleInlinePlan, isTurnEnd, t, language, cwd, streaming, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile,
+  onEditFromHere, canRewindConversation, onForkFromHere, onInsertToParentDraft, fetchCheckpointDiff, restoreCheckpoint, mcpAppHandlers,
+  canProceedArtifact, onProceedArtifact, onSubmitArtifactFeedback,
 }: RowProps): React.JSX.Element {
   if (row.kind === "process") {
     return (
       <ProcessRowBlock
         visible={visible}
         row={row}
+        inlinePlan={inlinePlan}
+        inlinePlanActive={inlinePlanActive}
+        inlinePlanWorking={inlinePlanWorking}
+        inlinePlanExpanded={inlinePlanExpanded}
+        onToggleInlinePlan={onToggleInlinePlan}
         t={t}
         language={language}
         cwd={cwd}
@@ -1813,6 +2030,7 @@ const Row = memo(function Row({
           canProceed={canProceedArtifact}
           onOpenFile={onOpenFile}
           onProceed={onProceedArtifact}
+          onSubmitArtifactFeedback={onSubmitArtifactFeedback}
         />
       </div>
     );
@@ -1857,6 +2075,7 @@ const Row = memo(function Row({
             variant={isTurnEnd ? "turn-end" : "inline"}
             language={language}
             onForkFromHere={onForkFromHere}
+            onInsertToParentDraft={onInsertToParentDraft}
           />
         </div>
       );
@@ -1919,11 +2138,20 @@ function ElapsedClock({ row, visible }: { row: ProcessRow; visible: boolean }): 
 }
 
 function ProcessRowBlock({
-  row, t, language, cwd, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile, mcpAppHandlers,
+  row, inlinePlan, inlinePlanActive, inlinePlanWorking, inlinePlanExpanded: activePlanExpandedProp, onToggleInlinePlan, t, language, cwd, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile, mcpAppHandlers,
 }: RowProps & { row: ProcessRow }): React.JSX.Element {
   const expanded = disclosureOpen === true;
   const zh = language === "zh-CN";
   const settled = !row.running && !row.waiting;
+  const planDisclosureKey = `${row.id}:plan`;
+  const showInlinePlan = Boolean(inlinePlan?.length) && (settled || Boolean(inlinePlanActive));
+  const inlinePlanExpanded = inlinePlanActive
+    ? Boolean(activePlanExpandedProp)
+    : getDisclosure?.(planDisclosureKey) === true;
+  const handleTogglePlan = (): void => {
+    if (inlinePlanActive && onToggleInlinePlan) onToggleInlinePlan();
+    else onSetDisclosure?.(planDisclosureKey, !inlinePlanExpanded);
+  };
   const pageKey = row.id + ":earlier";
   const showAll = getDisclosure?.(pageKey) === true;
   // Pin the earliest visible tail step while an expanded running process grows past 12 steps
@@ -1984,37 +2212,68 @@ function ProcessRowBlock({
   );
   return (
     <div className={`chat-row chat-row--process${row.running ? " is-running" : ""}`} data-row={row.id}>
-      {row.placeholder ? (
-        <div className="chat-process__summary" role="status">{label}</div>
-      ) : (
-        <button
-          type="button"
-          className="chat-process__summary"
-          aria-expanded={expanded}
-          aria-label={summaryAccessibleLabel}
-          title={summaryAccessibleLabel}
-          onClick={() => onSetDisclosure?.(row.id, !expanded)}
-        >
-          {label}
-          {settled && !expanded && !compressDetail && detailText ? (
-            <span className="chat-process__detail">
-              · {detailText}
-            </span>
-          ) : null}
-          {failureSummaryText ? (
-            isRecoveredFailure ? (
-              <span className="chat-process__recovered">
-                · {failureSummaryText}
+      <div className="chat-process__header">
+        {row.placeholder ? (
+          <div className="chat-process__summary" role="status">{label}</div>
+        ) : (
+          <button
+            type="button"
+            className="chat-process__summary"
+            aria-expanded={expanded}
+            aria-label={summaryAccessibleLabel}
+            title={summaryAccessibleLabel}
+            onClick={() => onSetDisclosure?.(row.id, !expanded)}
+          >
+            {label}
+            {settled && !expanded && !compressDetail && detailText ? (
+              <span className="chat-process__detail">
+                · {detailText}
               </span>
-            ) : (
-              <span className="chat-line__failed">
-                {failureSummaryText}
-              </span>
-            )
-          ) : null}
-          <span className="chat-process__arrow" aria-hidden="true"><MicroChevronIcon size={12} /></span>
-        </button>
-      )}
+            ) : null}
+            {failureSummaryText ? (
+              isRecoveredFailure ? (
+                <span className="chat-process__recovered">
+                  · {failureSummaryText}
+                </span>
+              ) : (
+                <span className="chat-line__failed">
+                  {failureSummaryText}
+                </span>
+              )
+            ) : null}
+            <span className="chat-process__arrow" aria-hidden="true"><MicroChevronIcon size={12} /></span>
+          </button>
+        )}
+        {showInlinePlan ? (
+          <StepPlanChip
+            plan={inlinePlan}
+            language={language}
+            expanded={inlinePlanExpanded}
+            working={Boolean(inlinePlanWorking)}
+            variant="inline"
+            testId={inlinePlanActive ? "step-plan-chip" : "inline-step-plan-chip"}
+            onToggle={handleTogglePlan}
+          />
+        ) : null}
+      </div>
+      {showInlinePlan && inlinePlanExpanded ? (
+        <ChatPlanDock
+          plan={inlinePlan}
+          language={language}
+          expanded
+          working={Boolean(inlinePlanWorking)}
+          hideWhenCollapsed
+          variant="inline"
+          testId={inlinePlanActive ? "step-plan" : "inline-step-plan"}
+          onExpandedChange={(open) => {
+            if (inlinePlanActive && onToggleInlinePlan) {
+              if (open !== inlinePlanExpanded) onToggleInlinePlan();
+            } else {
+              onSetDisclosure?.(planDisclosureKey, open);
+            }
+          }}
+        />
+      ) : null}
       {segments.length > 0 ? (
         <div className="chat-process__items">
           {detailText ? <div className="chat-process__meta">{detailText}</div> : null}
@@ -2397,7 +2656,7 @@ export function ComposerTools({
 }
 
 function Composer({
-  feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, accountQuota, onOpenQuota,
+  feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, runningSummary, accountQuota, onOpenQuota,
   onAttachBrowserContext, dropFilesRef, draggingFiles = false,
   status, cannotSend, resumable = false, supportsSteer = false, availableCommands, onSearchFiles, onForkSideChat,
   dictationAdapter, onPermissionChange, permissionChangePending,
@@ -2414,6 +2673,7 @@ function Composer({
   agentId: string;
   permission?: NewSessionPermission;
   contextUsage?: ChatContextUsage;
+  runningSummary?: ChatRunningSummary;
   accountQuota?: ProviderQuotaSnapshot;
   onOpenQuota?(): void;
   onAttachBrowserContext?(): void | Promise<void>;
@@ -2567,6 +2827,7 @@ function Composer({
     }
   }, [visible]);
   const [stopping, setStopping] = useState(false);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [stopGuarded, setStopGuarded] = useState(false);
   const [stopHint, setStopHint] = useState("");
   const stopGuardUntilRef = useRef(0);
@@ -2682,6 +2943,10 @@ function Composer({
       : !closed && !cannotSend && !sending && !restoring && !failed && hasDraftContent;
   const working = status === "working";
   const activeTurn = status === "working" || status === "waiting";
+  const hasActiveBackgroundWork = ((runningSummary?.backgroundTaskCount ?? 0) + (runningSummary?.subagentCount ?? 0)) > 0;
+  useEffect(() => {
+    if (!visible || !activeTurn || !hasActiveBackgroundWork) setStopConfirmOpen(false);
+  }, [visible, activeTurn, hasActiveBackgroundWork]);
   useEffect(() => {
     if (!activeTurn && stopHint) setStopHint("");
   }, [activeTurn, stopHint]);
@@ -2845,13 +3110,8 @@ function Composer({
       onSent?.();
     }
   };
-  const stop = async (): Promise<void> => {
-    if (Date.now() < stopGuardUntilRef.current) {
-      stopGuardUntilRef.current = 0;
-      setStopGuarded(false);
-      showStopHint(t.stopGuardedHint);
-      return;
-    }
+  const executeStop = async (): Promise<void> => {
+    setStopConfirmOpen(false);
     setStopHint("");
     setStopping(true);
     setError("");
@@ -2862,6 +3122,20 @@ function Composer({
     } finally {
       setStopping(false);
     }
+  };
+  const stop = async (): Promise<void> => {
+    if (Date.now() < stopGuardUntilRef.current) {
+      stopGuardUntilRef.current = 0;
+      setStopGuarded(false);
+      showStopHint(t.stopGuardedHint);
+      return;
+    }
+    setStopHint("");
+    if (hasActiveBackgroundWork && !stopConfirmOpen) {
+      setStopConfirmOpen(true);
+      return;
+    }
+    await executeStop();
   };
   const attach = (files: File[]): void => {
     setError("");
@@ -2905,6 +3179,40 @@ function Composer({
         hideWhenEmpty
         onRestore={applyRestoredStash}
       />
+      {stopConfirmOpen ? (
+        <div
+          className="chat-stop-confirm"
+          data-testid="stop-confirm-bar"
+          role="alertdialog"
+          aria-label={t.stopConfirmTitle}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setStopConfirmOpen(false);
+            }
+          }}
+        >
+          <span className="chat-stop-confirm__text">{t.stopConfirmTitle}</span>
+          <div className="chat-stop-confirm__actions">
+            <button
+              type="button"
+              className="chat-button"
+              disabled={stopping}
+              onClick={() => setStopConfirmOpen(false)}
+            >
+              {t.stopConfirmCancel}
+            </button>
+            <button
+              type="button"
+              className="chat-button chat-button--danger"
+              disabled={stopping}
+              onClick={() => void executeStop()}
+            >
+              {stopping ? t.stopping : t.stopConfirmProceed}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {failed ? (
         <div className="chat-composer__failure">
           <small className="chat-composer__failed-message" title={failed.text}>{[failed.text, ...failed.images.map((image) => image.name)].filter(Boolean).join(" · ")}</small>
@@ -3135,7 +3443,9 @@ function Composer({
         eligible={
           visible
           && !readOnly
-          && status !== "waiting"
+          && !activeTurn
+          && status !== "starting"
+          && !hasActiveRunningItems(runningSummary)
           && !draft.trim()
           && images.length === 0
           && attachmentsCtrl.attachments.length === 0

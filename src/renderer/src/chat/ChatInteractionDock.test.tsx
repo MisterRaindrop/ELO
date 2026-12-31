@@ -6,9 +6,13 @@ import { createRef } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatInteraction, ChatQuestion, ChatReviewInteraction } from "../../../shared/chat-interaction";
+import type { DictationAdapter } from "./ChatDictationButton";
 import { ChatInteractionDock, type ChatInteractionDockProps } from "./ChatInteractionDock";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const base = { id: "interaction", revision: 1, title: "Request", source: { agent: "codex", transport: "codex" } } as const;
 const first: ChatQuestion = {
@@ -339,6 +343,83 @@ describe("ChatInteractionDock", () => {
     expect(screen.getByRole("radio", { name: "Blue" })).toBeChecked();
     click(/Submit/);
     expect(onAnswer).toHaveBeenCalledTimes(2);
+  });
+
+  it("auto-advances non-last single-choice questions after 200ms, cancels on manual navigation/unmount, and never auto-submits the last question", () => {
+    vi.useFakeTimers();
+    const { onAnswer, unmount } = setup({
+      ...questions,
+      questions: [first, { ...first, id: "second", question: "Size?" }],
+    });
+
+    // Picking a single-choice option on page 1 auto-advances after 200ms.
+    fireEvent.click(screen.getByText("Red"));
+    expect(screen.getByText("Color?")).toBeVisible();
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(screen.getByText("Size?")).toBeVisible();
+
+    // Picking an option on the LAST question NEVER auto-submits!
+    fireEvent.click(screen.getByText("Blue"));
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(onAnswer).not.toHaveBeenCalled();
+
+    // Navigating back and clicking a choice, then clicking Previous/Other before 200ms cancels the timer cleanly.
+    click("Previous");
+    fireEvent.click(screen.getByText("Green"));
+    fireEvent.click(screen.getByRole("radio", { name: /Other/ }));
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(screen.getByText("Color?")).toBeVisible();
+    unmount();
+  });
+
+  it("clamps long option descriptions with hover title and expands/collapses without selecting the option", () => {
+    const longDesc = "This is a very detailed option explanation that exceeds ninety characters so the user can expand or collapse it cleanly without selecting the choice.";
+    setup({
+      ...questions,
+      questions: [{
+        ...first,
+        options: [{ id: "long", label: "Detailed option", description: longDesc }, { id: "short", label: "Short" }],
+      }],
+    });
+    const descEl = screen.getByTitle(longDesc);
+    expect(descEl).toHaveClass("ci-description--clamped");
+    const moreBtn = screen.getByRole("button", { name: "More" });
+    fireEvent.click(moreBtn);
+    expect(descEl).not.toHaveClass("ci-description--clamped");
+    expect(screen.getByRole("button", { name: "Less" })).toBeVisible();
+    // Clicking More must NOT select the option.
+    expect(screen.getByRole("radio", { name: /Detailed option/ })).not.toBeChecked();
+  });
+
+  it("enables voice dictation in Other custom answers for non-secret questions and strictly hides it for secret questions", () => {
+    let emitFinal: ((text: string) => void) | undefined;
+    const dictationAdapter: DictationAdapter = {
+      supported: true,
+      start: vi.fn(({ onFinal }) => {
+        emitFinal = onFinal;
+        return { stop: vi.fn() };
+      }),
+    };
+
+    const { rerender, props } = setup(questions, { dictationAdapter });
+    fireEvent.click(screen.getByRole("radio", { name: /Other/ }));
+    const dictateBtn = screen.getByRole("button", { name: "Voice dictation" });
+    fireEvent.click(dictateBtn);
+    act(() => { emitFinal?.("spoken answer"); });
+    expect(screen.getByRole("textbox")).toHaveValue("spoken answer");
+
+    // Secret question MUST NOT render dictation button!
+    rerender(
+      <ChatInteractionDock
+        {...props}
+        prompt={{
+          ...props.prompt,
+          id: "secret-p",
+          interaction: { ...questions, id: "secret-i", questions: [{ ...first, isSecret: true }] },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
   });
 
   it("moves focus cleanly to the summary button when Escape collapses the focused body", () => {

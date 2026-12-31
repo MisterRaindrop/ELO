@@ -7,7 +7,7 @@ import type {
   SessionRecord,
   SidebarProjectDirectory,
 } from "../../../shared/contracts";
-import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "../../../shared/structured-chat";
 
 /**
  * One directory on one host, with the sessions working there. Projects are derived from where each
@@ -178,6 +178,6 @@ export type ProjectState = "waiting" | "active" | "idle";
 export function projectState(project: Pick<SidebarProject, "sessions"> & Partial<Pick<SidebarProject, "chats">>, unread: ReadonlySet<string>): ProjectState {
   const chats = project.chats ?? [];
   if (project.sessions.some((session) => session.runtimeState === "waiting") || chats.some((chat) => chat.status === "waiting")) return "waiting";
-  if (project.sessions.some((session) => session.runtimeState === "working" || unread.has(session.id)) || chats.some((chat) => chat.status === "working")) return "active";
+  if (project.sessions.some((session) => session.runtimeState === "working" || unread.has(session.id)) || chats.some((chat) => isChatWorking(chat))) return "active";
   return "idle";
 }

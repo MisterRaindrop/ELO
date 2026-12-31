@@ -83,6 +83,32 @@ describe("ChatQueueBar", () => {
     await waitFor(() => expect(onRemove).toHaveBeenCalledWith("q2"));
   });
 
+  it("toggles collapsed header while preserving expansion during active editing", () => {
+    render(
+      <ChatQueueBar
+        queuedMessages={items}
+        language="zh-CN"
+        onEdit={vi.fn(async () => undefined)}
+      />,
+    );
+    const toggle = screen.getByTestId("queue-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("排队中 (2)");
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+
+    // Collapse hides the list.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+
+    // Re-expand and start editing: clicking header toggle while editing keeps list open!
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]!);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("textbox", { name: "编辑排队消息" })).toBeVisible();
+  });
+
   it("renders a subtle grip handle when reorderable and runs WAAPI FLIP translateY animation on reorder while respecting reduced effects", () => {
     const onReorder = vi.fn(async () => undefined);
     const animateMock = vi.fn(() => ({ cancel: vi.fn(), onfinish: null, oncancel: null }));

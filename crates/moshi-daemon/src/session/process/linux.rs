@@ -22,6 +22,46 @@ pub fn process_name(pid: u32) -> String {
     normalise(&comm(pid))
 }
 
+fn live_fields(stat: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    // The parenthesized comm field can itself contain spaces or ')'.
+    let tail = stat.rsplit(|&b| b == b')').next()?;
+    let mut fields = tail
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty());
+    (!matches!(fields.next()?, b"Z" | b"X" | b"x")).then_some(fields)
+}
+
+pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = live_fields(&stat)?;
+    if std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<u32>()
+        .ok()?
+        != parent
+    {
+        return None;
+    }
+    // After ppid (field 4), skip fields 5..=21. starttime is in ticks since boot.
+    let ticks = std::str::from_utf8(fields.nth(17)?)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let mut uptime = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: sysconf takes a constant selector and clock_gettime writes one timespec.
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut uptime) } != 0 {
+        return None;
+    }
+    let elapsed = uptime.tv_sec as u64 * 1000 + uptime.tv_nsec as u64 / 1_000_000;
+    crate::protocol::now_ms()
+        .checked_sub(elapsed)?
+        .checked_add(ticks.checked_mul(1000)?.checked_div(hz)?)
+}
+
 pub(super) fn snapshot() -> Rows {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Rows::new();
@@ -34,18 +74,8 @@ pub(super) fn snapshot() -> Rows {
         let Ok(stat) = fs::read(entry.path().join("stat")) else {
             continue;
         };
-        // The parenthesized comm field can itself contain spaces or ')'.
-        let Some(tail) = stat.rsplit(|&b| b == b')').next() else {
-            continue;
-        };
-        let mut fields = tail
-            .split(|b| b.is_ascii_whitespace())
-            .filter(|s| !s.is_empty());
-        if fields.next() == Some(b"Z") {
-            continue;
-        }
-        if let Some(ppid) = fields
-            .next()
+        if let Some(ppid) = live_fields(&stat)
+            .and_then(|mut fields| fields.next())
             .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
         {
             children.entry(ppid).or_default().push(pid);

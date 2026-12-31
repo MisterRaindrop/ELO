@@ -51,6 +51,33 @@ pub fn process_name(pid: u32) -> String {
     normalise(&String::from_utf8_lossy(&path[..len as usize]))
 }
 
+fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: proc_bsdinfo is a plain C record and matches PROC_PIDTBSDINFO.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&info) as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    (read == size && info.pbi_pid == pid as u32 && info.pbi_status != libc::SZOMB).then_some(info)
+}
+
+// Recheck after disk I/O. The shared process table can be up to 500 ms old.
+pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
+    let info = bsd_info(pid.try_into().ok()?)?;
+    if info.pbi_ppid != parent || info.pbi_start_tvsec == 0 {
+        return None;
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1000)?
+        .checked_add(info.pbi_start_tvusec / 1000)
+}
+
 pub(super) fn snapshot() -> Rows {
     let mut pids = vec![0i32; 4096];
     loop {
@@ -72,19 +99,7 @@ pub(super) fn snapshot() -> Rows {
     }
     let mut children = HashMap::<u32, Vec<u32>>::new();
     for pid in pids {
-        // SAFETY: proc_bsdinfo is a plain C record and matches PROC_PIDTBSDINFO.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = size_of_val(&info) as i32;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                ptr::from_mut(&mut info).cast(),
-                size,
-            )
-        };
-        if read == size && info.pbi_status != libc::SZOMB {
+        if let Some(info) = bsd_info(pid) {
             children
                 .entry(info.pbi_ppid)
                 .or_default()

@@ -141,7 +141,7 @@ function directoryItems(
       const key = `chat:${chat.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const { state } = chatRowState(chat.status, input.language);
+      const { state } = chatRowState(chat.status, input.language, chat.runningSummary);
       const semanticTitle = input.sessionTitlesById?.get(`chat:${chat.id}`)?.trim();
       const title = semanticTitle || chat.title;
       const tooltip = semanticTitle && semanticTitle !== chat.title ? `${semanticTitle}\n${chat.title}` : undefined;

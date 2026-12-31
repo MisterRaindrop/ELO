@@ -92,6 +92,132 @@ describe("ChatArtifactCard", () => {
     expect(screen.getByText("Chart")).toBeVisible();
   });
 
+  it("supports multi-comment review popup, edits/deletes comments, guards against revision drift, and sends structured feedback", async () => {
+    const onSubmitArtifactFeedback = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <ChatArtifactCard
+        artifact={plan}
+        language="zh-CN"
+        canProceed
+        onProceed={vi.fn()}
+        onSubmitArtifactFeedback={onSubmitArtifactFeedback}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("artifact-review-btn"));
+    expect(screen.getByTestId("artifact-review-popup")).toBeVisible();
+
+    // Add two comments (one with quote).
+    fireEvent.change(screen.getByLabelText("可选：引用段落 / 定位说明"), { target: { value: "# Steps" } });
+    fireEvent.change(screen.getByLabelText("输入修改意见…"), { target: { value: "补充回滚步骤" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
+
+    fireEvent.change(screen.getByLabelText("输入修改意见…"), { target: { value: "加上单测验收" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
+
+    expect(screen.getByTestId("artifact-review-preview")).toHaveTextContent("补充回滚步骤");
+    expect(screen.getByTestId("artifact-review-preview")).toHaveTextContent("加上单测验收");
+
+    // Edit second comment and delete first comment.
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[1]!);
+    fireEvent.change(screen.getByLabelText("编辑"), { target: { value: "补充 Vitest 验收" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]!);
+    expect(screen.getByTestId("artifact-review-preview")).not.toHaveTextContent("补充回滚步骤");
+    expect(screen.getByTestId("artifact-review-preview")).toHaveTextContent("补充 Vitest 验收");
+
+    // Revision changes from "1" -> "2": must warn and block silent submission!
+    const updatedPlan: ChatArtifact = { ...plan, revision: "2" };
+    rerender(
+      <ChatArtifactCard
+        artifact={updatedPlan}
+        language="zh-CN"
+        canProceed
+        onProceed={vi.fn()}
+        onSubmitArtifactFeedback={onSubmitArtifactFeedback}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("1 → 2");
+    expect(screen.getByTestId("artifact-review-submit")).toBeDisabled();
+
+    // Explicitly adopt comments for revision 2, then submit.
+    fireEvent.click(screen.getByRole("button", { name: "确认适用于新版" }));
+    expect(screen.getByTestId("artifact-review-submit")).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("artifact-review-submit"));
+    });
+    expect(onSubmitArtifactFeedback).toHaveBeenCalledOnce();
+    expect(onSubmitArtifactFeedback.mock.calls[0]?.[0]).toEqual(updatedPlan);
+    expect(onSubmitArtifactFeedback.mock.calls[0]?.[1]).toContain("补充 Vitest 验收");
+    expect(screen.queryByTestId("artifact-review-popup")).toBeNull();
+  });
+
+  it("displays long SHA-256 revisions as compact 8-char tags while keeping full-hash stale detection", () => {
+    const revA = "9f562e297a87f9ab6bc7f901db91468a73739961bc8f4a2a4eb099bb3b2e6623";
+    const revB = "9f562e297a87f9ab6bc7f901db91468a73739961bc8f4a2a4eb099bb3b2e6624";
+    const plan: ChatArtifact = {
+      id: "plan-sha",
+      revision: revA,
+      title: "SHA Plan",
+      mimeType: "text/markdown",
+      kind: "markdown",
+      requestFeedback: true,
+      reviewState: "pending",
+    };
+    const { rerender } = render(
+      <ChatArtifactCard
+        artifact={plan}
+        language="zh-CN"
+        canProceed
+        onProceed={vi.fn()}
+        onSubmitArtifactFeedback={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("artifact-review-btn"));
+    const popup = screen.getByTestId("artifact-review-popup");
+    expect(popup).toHaveTextContent("版本 9f562e29");
+    expect(popup).not.toHaveTextContent(revA);
+
+    fireEvent.change(screen.getByLabelText("输入修改意见…"), { target: { value: "检查版本截短" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
+    expect(screen.getByTestId("artifact-review-preview")).toHaveTextContent("版本 9f562e29");
+    expect(screen.getByTestId("artifact-review-preview")).not.toHaveTextContent(revA);
+
+    // Even when the first 8 hex chars match, changing the last hex char MUST still trigger stale-revision blocking!
+    rerender(
+      <ChatArtifactCard
+        artifact={{ ...plan, revision: revB }}
+        language="zh-CN"
+        canProceed
+        onProceed={vi.fn()}
+        onSubmitArtifactFeedback={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(`${revA} → ${revB}`);
+    expect(screen.getByTestId("artifact-review-submit")).toBeDisabled();
+  });
+
+  it("does not duplicate the filename badge when the artifact title is already the filename", () => {
+    const onOpenFile = vi.fn();
+    render(
+      <ChatArtifactCard
+        artifact={{
+          ...plan,
+          title: "elo-v4-demo-plan.md",
+          fileName: "elo-v4-demo-plan.md",
+          path: "/tmp/elo-v4-demo-plan.md",
+        }}
+        language="zh-CN"
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const matches = screen.getAllByText("elo-v4-demo-plan.md");
+    expect(matches).toHaveLength(1);
+    fireEvent.click(matches[0]!);
+    expect(onOpenFile).toHaveBeenCalledWith("/tmp/elo-v4-demo-plan.md");
+  });
+
   it("triggers proceed on scoped Cmd/Ctrl+Enter when focused and ignores IME, repeat, nested inputs, and ineligible cards", async () => {
     const onProceed = vi.fn().mockResolvedValue(undefined);
     const { rerender } = render(<ChatArtifactCard artifact={plan} language="en" canProceed onProceed={onProceed} />);
