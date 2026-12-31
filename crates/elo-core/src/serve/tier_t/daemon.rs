@@ -22,6 +22,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::terminal::{Action, Control, Delta, Output, Request, apply_input};
 use super::{owned_bytes, random_id, session};
+use crate::serve::tier_a::{canonical_agent, hook_identity};
 
 const MAX_DAEMONS: usize = 32;
 
@@ -262,6 +263,21 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0'))
 }
 
+fn launch_wrapper(title: &str) -> bool {
+    if title.contains("MOSHI_LAUNCH_ID=") {
+        return true;
+    }
+    let mut words = title.split_whitespace();
+    words.next() == Some("env")
+        && words
+            .filter_map(|word| word.split_once('='))
+            .any(|(key, _)| {
+                key.starts_with("AGY_CLI_")
+                    || key.starts_with("CLAUDE_")
+                    || key.starts_with("CODEX_")
+            })
+}
+
 fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target> {
     let id = field(info, "id").filter(|s| s.len() <= 128 && !s.chars().any(char::is_control))?;
     let name = field(info, "name").unwrap_or(id);
@@ -289,12 +305,14 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
         .or_else(|| field(options, "@moshi_agent"))
         .or_else(|| field(program, "app").filter(|_| active))
         .or_else(|| field(program, "agentType").filter(|_| active))
-        .or_else(|| kind.filter(|k| active && matches!(*k, "claude-code" | "claude" | "codex")));
+        .or_else(|| {
+            kind.filter(|k| active && (*k == "claude-code" || canonical_agent(k).is_some()))
+        });
     if let Some(agent) = app {
         row["agentType"] = json!(if agent == "claude-code" {
             "claude"
         } else {
-            agent
+            canonical_agent(agent).unwrap_or(agent)
         });
     }
     if let Some(native) = field(info, "agentSessionID")
@@ -308,15 +326,13 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
         row["agentSessionID"] = json!(native);
     } else if !id.contains('/')
         && let Some(pid) = info["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
-        && let Some((agent, native)) = crate::serve::tier_a::hook_identity(
-            &state_dir.join(format!("moshi-{id}.transcript.json")),
-            pid,
-        )
+        && let Some((agent, native)) =
+            hook_identity(&state_dir.join(format!("moshi-{id}.transcript.json")), pid)
     {
         row["agentType"] = json!(agent);
         row["agentSessionID"] = json!(native);
     }
-    if let Some(title) = field(info, "title") {
+    if let Some(title) = field(info, "title").filter(|title| !launch_wrapper(title)) {
         row["title"] = json!(title);
     }
     if let Some(status) = field(info, "status") {
@@ -1064,13 +1080,159 @@ mod tests {
         assert_eq!(explicit.session["agentType"], "codex");
     }
 
+    #[test]
+    fn daemon_ignores_launch_wrappers_but_keeps_descriptive_osc_titles() {
+        let row = |title: &str| {
+            let info = json!({"id":"d1","title":title,"programStatus":{"app":"agy"}});
+            target(Path::new("."), &Endpoint::default(), &info)
+                .unwrap()
+                .session
+        };
+        for title in [
+            "env MOSHI_LAUNCH_ID=7961f1fdedde468d AGY_CLI_DISABLE_AUTO_UPDATE=true agy    ",
+            "cd /work && env MOSHI_LAUNCH_ID=abc agy",
+            "  env AGY_CLI_DISABLE_AUTO_UPDATE=true agy",
+            "env FOO=1 CLAUDE_CONFIG_DIR=/tmp claude",
+            "env CODEX_HOME=/tmp codex",
+            " \t ",
+        ] {
+            assert!(row(title).get("title").is_none(), "{title:?}");
+        }
+        assert_eq!(row("Review search")["agentType"], "antigravity");
+        assert_eq!(
+            row("env variables in CODEX_HOME")["title"],
+            "env variables in CODEX_HOME"
+        );
+    }
+
+    fn daemon_host(home: &Path, reports: Value) -> super::super::HostHandlers {
+        use super::super::{Agents, Discovery, Files, HostHandlers, HostSessionMetaV1, Summarizer};
+        use std::sync::Arc;
+
+        let daemons = collect_targets(
+            &home.join(".moshi/state"),
+            vec![(0, Endpoint::default(), reports)],
+        );
+        let meta = HostSessionMetaV1::new(home, "h");
+        HostHandlers {
+            home: home.to_owned(),
+            display_name: "Test".into(),
+            address: String::new(),
+            username: String::new(),
+            host_id: "h".into(),
+            always_on: true,
+            discovery: tokio::sync::Mutex::new(Some(Arc::new(Discovery {
+                completed: std::time::Instant::now(),
+                tmux: vec![],
+                daemons,
+            }))),
+            terminals: Default::default(),
+            files: Files::new(vec![], home).unwrap(),
+            agents: Agents::new(home.to_owned(), Arc::default(), None),
+            summaries: Summarizer::new(home, meta.clone(), Arc::default()),
+            meta,
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_sessions_and_inbox_share_native_titles_and_program_state() {
+        use super::super::{MobileHandlers, RequestContext};
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let state = home.join(".moshi/state");
+        let cli = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cli).unwrap();
+        let first = "0011ac34-14de-4756-bb54-3e5bd92cd0cb";
+        let second = "d576e891-51ed-44ea-a600-59309fcd4303";
+        let english = "Remove sidebar docking and optimize code search…";
+        let chinese = "调研外部和本地网页无法打开问题";
+        let db = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+            [first, english],
+        )
+        .unwrap();
+        let meta = json!({"v":1,"hostId":"h","entries":{
+            format!("antigravity:{first}"):{"title":"Earlier title","titleSource":"native","titleLocked":true},
+            format!("antigravity:{second}"):{"title":chinese,"titleSource":"native","titleLocked":true}
+        }});
+        fs::write(state.join("host-session-meta.json"), meta.to_string()).unwrap();
+        for (daemon, pid, id) in [
+            ("d8152622c7b", 55807, first),
+            ("d15ed0e3cf6", 55806, second),
+        ] {
+            let hook = json!({"panePid":pid,"agent":"antigravity","payload":{"conversationId":id}});
+            fs::write(
+                state.join(format!("moshi-{daemon}.transcript.json")),
+                hook.to_string(),
+            )
+            .unwrap();
+        }
+        let endpoint = Endpoint::default();
+        let wrapper =
+            "env MOSHI_LAUNCH_ID=4e2cf92ba78ba611 AGY_CLI_DISABLE_AUTO_UPDATE=true agy    ";
+        for (a, b) in [("done", "idle"), ("running", "waiting")] {
+            let host = daemon_host(
+                &home,
+                json!([
+                    {"id":"d8152622c7b","name":"ELO-2191161b-antigravity","pid":55807,"title":wrapper,
+                     "status":"running","programStatus":{"app":"antigravity","state":a}},
+                    {"id":"d15ed0e3cf6","name":"ELO-9782f9c5-antigravity","pid":55806,"title":wrapper,
+                     "status":"running","programStatus":{"app":"agy","state":b}}
+                ]),
+            );
+            let sessions = host.sessions().await;
+            let inbox = host
+                .command(
+                    RequestContext {
+                        device_id: "test",
+                        relay: true,
+                    },
+                    elo_mobile::firewall::lookup("mobile:inbox").unwrap(),
+                    json!({}),
+                )
+                .await
+                .unwrap();
+            let items = inbox["items"].as_array().unwrap();
+            assert_eq!(sessions.len(), 2);
+            assert_eq!(items.len(), 2);
+            for (daemon, id, title, state) in [
+                ("d8152622c7b", first, english, a),
+                ("d15ed0e3cf6", second, chinese, b),
+            ] {
+                let route = endpoint.route(daemon);
+                let row = sessions.iter().find(|r| r["id"] == route).unwrap();
+                let item = items.iter().find(|i| i["sessionId"] == route).unwrap();
+                assert_eq!(row["agentType"], "antigravity");
+                assert_eq!(row["agentSessionID"], id);
+                assert_eq!(
+                    host.binding(&route).await,
+                    Some(format!("antigravity:{id}"))
+                );
+                assert_eq!(row["title"], title);
+                assert_eq!(row["state"], state);
+                assert_eq!(item["agentType"], "antigravity");
+                assert_eq!(item["title"], title);
+                assert_eq!(item["summaryTitle"], title);
+                assert_eq!(
+                    item["state"],
+                    if state == "done" { "completed" } else { state }
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn daemon_program_status_and_inferred_chat_share_the_live_route() {
-        use super::super::{
-            Agents, Discovery, Files, HostHandlers, HostSessionMetaV1, MobileHandlers,
-            RequestContext, Summarizer,
-        };
-        use std::{fs, sync::Arc};
+        use super::super::{MobileHandlers, RequestContext};
+        use std::fs;
 
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
@@ -1100,26 +1262,7 @@ mod tests {
             {"id":"new-hook","options":{"@moshi_state":"waiting_permission","@moshi_seq":"7"},
              "programStatus":{"state":"working","hookSeq":6}}
         ]);
-        let daemons = collect_targets(&home, vec![(0, endpoint.clone(), reports)]);
-        let meta = HostSessionMetaV1::new(&home, "h");
-        let host = HostHandlers {
-            home: home.clone(),
-            display_name: "Test".into(),
-            address: String::new(),
-            username: String::new(),
-            host_id: "h".into(),
-            always_on: true,
-            discovery: tokio::sync::Mutex::new(Some(Arc::new(Discovery {
-                completed: std::time::Instant::now(),
-                tmux: vec![],
-                daemons,
-            }))),
-            terminals: Default::default(),
-            files: Files::new(vec![], &home).unwrap(),
-            agents: Agents::new(home.clone(), Arc::default(), None),
-            summaries: Summarizer::new(&home, meta.clone(), Arc::default()),
-            meta,
-        };
+        let host = daemon_host(&home, reports);
         let sessions = host.sessions().await;
         let inbox = host.inbox().await;
         let items = inbox["items"].as_array().unwrap();

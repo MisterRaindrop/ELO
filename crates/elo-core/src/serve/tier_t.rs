@@ -7,7 +7,7 @@ mod session_meta;
 mod summarizer;
 mod terminal;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::future::Future;
 use std::io::{self, Read};
@@ -259,6 +259,21 @@ struct Discovery {
     daemons: Vec<daemon::Target>,
 }
 
+struct SessionSources {
+    transcripts: Arc<Vec<Transcript>>,
+    antigravity_titles: HashMap<String, String>,
+}
+
+impl SessionSources {
+    fn lookup(&self, key: &str) -> (Option<&Transcript>, Option<&str>) {
+        let transcript = self.transcripts.iter().find(|t| t.id == key);
+        let native = transcript
+            .and_then(|t| t.native_title.as_deref())
+            .or_else(|| self.antigravity_titles.get(key).map(String::as_str));
+        (transcript, native)
+    }
+}
+
 struct HostHandlers {
     meta: Arc<HostSessionMetaV1>,
     summaries: Arc<Summarizer>,
@@ -346,7 +361,7 @@ impl HostHandlers {
         found
     }
 
-    async fn session_rows(&self) -> (Vec<Value>, Arc<Vec<Transcript>>) {
+    async fn session_rows(&self) -> (Vec<Value>, SessionSources) {
         let found = self.discover().await;
         let mut sessions = found.tmux.clone();
         sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
@@ -356,10 +371,17 @@ impl HostHandlers {
             }
         }
         let transcripts = self.agents.project(&mut sessions).await;
+        let antigravity_titles = self.agents.antigravity_titles(&sessions).await;
         for session in &mut sessions {
             session["hostID"] = json!(self.host_id);
         }
-        (sessions, transcripts)
+        (
+            sessions,
+            SessionSources {
+                transcripts,
+                antigravity_titles,
+            },
+        )
     }
 
     async fn prompt(&self, owner: &str, input: Value) -> CoreResult<Value> {

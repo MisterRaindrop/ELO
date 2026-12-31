@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::session_meta::{conversation_key, resolve_title};
 use super::summarizer::Provider;
-use super::{HostHandlers, Transcript, owned_bytes, session_meta, summarizer};
+use super::{HostHandlers, owned_bytes, session_meta, summarizer};
 use crate::serve::tier_a;
 
 const TASKS: &str = ".moshi/state/host-tasks.json";
@@ -134,12 +134,10 @@ fn rule_title(row: &Value) -> &str {
 
 fn display_title(
     entry: &Value,
-    transcript: Option<&Transcript>,
-    fallback: &str,
+    native: Option<&str>,
+    rule: &str,
     provider: Option<&Provider>,
 ) -> String {
-    let native = transcript.and_then(|t| t.native_title.as_deref());
-    let rule = transcript.map_or(fallback, |t| t.rule_title.as_str());
     let (title, _) = resolve_title(entry, native, rule);
     Provider::display_title(provider, title)
 }
@@ -365,7 +363,12 @@ impl HostHandlers {
             .take(limit)
             .map(|t| {
                 let entry = &metadata["entries"][&t.id];
-                let title = display_title(entry, Some(t), &t.rule_title, provider.as_ref());
+                let title = display_title(
+                    entry,
+                    t.native_title.as_deref(),
+                    &t.rule_title,
+                    provider.as_ref(),
+                );
                 json!({"id":t.id, "agent":t.agent, "title":title, "directory":t.cwd,
                     "updatedAt":gateway_timestamp(t.updated)})
             })
@@ -374,7 +377,7 @@ impl HostHandlers {
     }
 
     async fn projected(&self, schedule: bool) -> Projection {
-        let ((mut rows, transcripts), metadata, provider) = tokio::join!(
+        let ((mut rows, sources), metadata, provider) = tokio::join!(
             self.session_rows(),
             self.meta.snapshot(),
             self.summaries.config()
@@ -386,13 +389,9 @@ impl HostHandlers {
         for row in &mut rows {
             let key = conversation_key(row);
             let entry = &metadata["entries"][&key];
-            let transcript = transcripts.iter().find(|t| t.id == key);
-            row["title"] = json!(display_title(
-                entry,
-                transcript,
-                rule_title(row),
-                provider.as_ref()
-            ));
+            let (transcript, native) = sources.lookup(&key);
+            let rule = transcript.map_or_else(|| rule_title(row), |t| t.rule_title.as_str());
+            row["title"] = json!(display_title(entry, native, rule, provider.as_ref()));
             let archived = archived(row, entry, now);
             row["archived"] = json!(archived);
             if can_schedule
@@ -465,12 +464,12 @@ impl HostHandlers {
             Value::Null => "",
             _ => return Err(CoreError::invalid_argument("invalid session title")),
         };
-        let ((rows, transcripts), provider) =
+        let ((rows, sources), provider) =
             tokio::join!(self.session_rows(), self.summaries.config());
         let title = Provider::display_title(provider.as_ref(), title);
         let row = rows.iter().find(|row| row["id"] == id);
         let key = row.map_or_else(|| id.to_owned(), conversation_key);
-        let transcript = transcripts.iter().find(|t| t.id == key);
+        let (transcript, native) = sources.lookup(&key);
         // A history ID remains editable without synthesizing a terminal row.
         if row.is_none() && transcript.is_none() {
             return Err(CoreError::not_found("unknown session"));
@@ -498,8 +497,8 @@ impl HostHandlers {
             .await?;
         let resolved = display_title(
             &doc["entries"][&key],
-            transcript,
-            row.map_or(id, rule_title),
+            native,
+            transcript.map_or_else(|| row.map_or(id, rule_title), |t| t.rule_title.as_str()),
             provider.as_ref(),
         );
         Ok(json!({"ok":true,"sessionId":id,"conversationKey":key,"title":resolved}))

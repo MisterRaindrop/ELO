@@ -17,18 +17,14 @@ use serde_json::{Value, json};
 
 use super::{owned_bytes, random_id};
 use crate::io_error;
+use crate::serve::tier_a;
 
 pub(super) const PATH: &str = ".moshi/state/host-session-meta.json";
 const LIMIT: usize = 2 * 1024 * 1024;
 type Stamp = (SystemTime, u64, u64, u64);
 
 pub(super) fn conversation_key(row: &Value) -> String {
-    if let Some(agent @ ("claude" | "codex" | "antigravity")) = row["agentType"].as_str()
-        && let Some(native) = row["agentSessionID"]
-            .as_str()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-    {
+    if let Some((agent, native)) = tier_a::agent_identity(row) {
         return format!("{agent}:{native}");
     }
     row["id"].as_str().unwrap_or_default().to_owned()
@@ -62,12 +58,11 @@ pub(super) fn resolve_title<'a>(
     if let Some(title) = native.filter(|s| !s.trim().is_empty()) {
         return (title, "native");
     }
-    if meta["titleSource"] == "llm"
-        && let Some(title) = saved
-    {
-        return (title, "llm");
+    match (meta["titleSource"].as_str(), saved) {
+        (Some("native"), Some(title)) => (title, "native"),
+        (Some("llm"), Some(title)) => (title, "llm"),
+        _ => (rule, "rule"),
     }
-    (rule, "rule")
 }
 
 fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
@@ -293,6 +288,8 @@ mod tests {
             let row = json!({"id":"daemon:route","agentType":agent,"agentSessionID":" abc "});
             assert_eq!(conversation_key(&row), format!("{agent}:abc"));
         }
+        let agy = json!({"id":"daemon:route","agentType":"agy","agentSessionID":"abc"});
+        assert_eq!(conversation_key(&agy), "antigravity:abc");
         for row in [
             json!({"id":"tmux:dev","agentType":"shell","agentSessionID":"abc"}),
             json!({"id":"tmux:dev","agentType":"claude","agentSessionID":" "}),
@@ -315,6 +312,21 @@ mod tests {
         assert_eq!(resolve_title(&rule, None, "Rule"), ("Rule", "rule"));
         assert_eq!(sanitize_title("   a\r\nb\0\t   "), "ab");
         assert_eq!(sanitize_title(&"会话".repeat(60)).chars().count(), 80);
+    }
+
+    #[test]
+    fn saved_native_title_survives_an_unavailable_live_source() {
+        let saved = json!({"title":"调研外部和本地网页无法打开问题","titleSource":"native","titleLocked":true});
+        for live in [None, Some("  ")] {
+            assert_eq!(
+                resolve_title(&saved, live, "Rule"),
+                ("调研外部和本地网页无法打开问题", "native")
+            );
+        }
+        assert_eq!(
+            resolve_title(&saved, Some("Updated"), "Rule"),
+            ("Updated", "native")
+        );
     }
 
     #[tokio::test]

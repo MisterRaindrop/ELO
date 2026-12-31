@@ -1,4 +1,4 @@
-//! Local, bounded projections of Claude and Codex JSONL. A phone can select
+//! Local, bounded projections of agent identities, titles and JSONL. A phone can select
 //! an indexed session, never supply a transcript path or a tmux target.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -8,8 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use elo_mobile::handlers::{OpenedEntry, approvals::MobileApprovals, sha256_hex};
+use elo_mobile::relay::uplink_uds::effective_uid;
 use elo_mobile::server::gateway_timestamp;
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -113,8 +115,24 @@ impl Agents {
         self.cache.lock().await.completed = None;
     }
 
+    pub(super) async fn antigravity_titles(&self, rows: &[Value]) -> HashMap<String, String> {
+        let ids: HashSet<_> = rows
+            .iter()
+            .filter_map(agent_identity)
+            .filter(|(agent, _)| *agent == "antigravity")
+            .map(|(_, id)| id.to_owned())
+            .collect();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || read_antigravity_titles(&home, ids))
+            .await
+            .unwrap_or_default()
+    }
+
     pub async fn qualify(&self, key: String) -> Option<String> {
-        if key.starts_with("claude:") || key.starts_with("codex:") {
+        if qualified_id(&key).is_some() {
             return Some(key);
         }
         let index = self.index().await;
@@ -414,6 +432,15 @@ impl Agents {
     }
 }
 
+pub(super) fn canonical_agent(name: &str) -> Option<&'static str> {
+    match name {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "antigravity" | "agy" => Some("antigravity"),
+        _ => None,
+    }
+}
+
 // The hook payload is advisory. Only its identity and the live PTY PID
 // are used. In particular, never open the supplied transcript path.
 pub(super) fn hook_identity(path: &Path, pid: u32) -> Option<(&'static str, String)> {
@@ -422,11 +449,7 @@ pub(super) fn hook_identity(path: &Path, pid: u32) -> Option<(&'static str, Stri
     if pid == 0 || meta["panePid"] != pid {
         return None;
     }
-    let agent = match meta["agent"].as_str()? {
-        "claude" => "claude",
-        "codex" => "codex",
-        _ => return None,
-    };
+    let agent = canonical_agent(meta["agent"].as_str()?)?;
     let sid = [
         "session_id",
         "sessionId",
@@ -450,18 +473,30 @@ fn add_card(row: &mut Value, card: Option<Value>) {
     }
 }
 
+fn native_id(row: &Value) -> Option<&str> {
+    row["agentSessionID"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn qualified_id(id: &str) -> Option<(&'static str, &str)> {
+    let (agent, native) = id.split_once(':')?;
+    Some((canonical_agent(agent)?, native))
+}
+
+pub(super) fn agent_identity(row: &Value) -> Option<(&'static str, &str)> {
+    let agent = canonical_agent(row["agentType"].as_str()?)?;
+    let native = native_id(row)?;
+    Some(qualified_id(native).unwrap_or((agent, native)))
+}
+
 pub(super) fn binding(row: &Value) -> Option<String> {
     // A coincidental tmux display name is not proof of a binding.
-    let native = row["agentSessionID"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())?;
-    if native.starts_with("claude:") || native.starts_with("codex:") {
-        return Some(native.to_owned());
+    if let Some((agent, native)) = agent_identity(row) {
+        return Some(format!("{agent}:{native}"));
     }
-    Some(match row["agentType"].as_str() {
-        Some(agent @ ("claude" | "codex")) => format!("{agent}:{native}"),
-        _ => native.to_owned(),
-    })
+    native_id(row).map(str::to_owned)
 }
 
 // Resolve every explicit identity first, including PID-checked pane hooks.
@@ -625,6 +660,63 @@ fn clean_native(text: &str) -> Option<String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     (!text.trim().is_empty()).then(|| clipped(text.trim()))
+}
+
+fn open_antigravity_db(path: &Path) -> Option<Connection> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.uid() != effective_uid() {
+        return None;
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    // A busy CLI must not hold up the mobile snapshot. Saved titles still work.
+    db.busy_timeout(Duration::ZERO).ok()?;
+    Some(db)
+}
+
+fn read_antigravity_titles(home: &Path, mut ids: HashSet<String>) -> HashMap<String, String> {
+    let env_dir = |name: &str| {
+        std::env::var_os(name)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    let dirs = [
+        env_dir("ANTIGRAVITY_HOME"),
+        env_dir("GEMINI_CLI_HOME").map(|dir| dir.join("antigravity-cli")),
+        env_dir("GEMINI_CONFIG_DIR").map(|dir| dir.join("antigravity-cli")),
+        Some(home.join(".gemini/antigravity-cli")),
+        Some(home.join(".gemini/antigravity")),
+    ];
+    let mut titles = HashMap::new();
+    for dir in dirs.into_iter().flatten() {
+        let Some(db) = open_antigravity_db(&dir.join("conversation_summaries.db")) else {
+            continue;
+        };
+        let Ok(mut query) =
+            db.prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?1")
+        else {
+            continue;
+        };
+        // Query only live IDs, once per database. Earlier directories win per conversation.
+        ids.retain(|id| {
+            let title = query
+                .query_row([id], |row| row.get::<_, String>(0))
+                .ok()
+                .and_then(|text| clean_native(&text));
+            if let Some(title) = title {
+                titles.insert(format!("antigravity:{id}"), title);
+                return false;
+            }
+            true
+        });
+        if ids.is_empty() {
+            break;
+        }
+    }
+    titles
 }
 
 fn git_title(text: &str) -> Option<String> {
@@ -1366,6 +1458,62 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>, include_tools
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn antigravity_hook_binds_the_live_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("moshi-d1.transcript.json");
+        let id = "0011ac34-14de-4756-bb54-3e5bd92cd0cb";
+        for agent in ["antigravity", "agy"] {
+            let hook = json!({"panePid":55807,"agent":agent,"payload":{"conversationId":id}});
+            fs::write(&path, hook.to_string()).unwrap();
+            assert_eq!(
+                hook_identity(&path, 55807),
+                Some(("antigravity", id.into()))
+            );
+            assert!(hook_identity(&path, 55806).is_none());
+            let row = json!({"agentType":agent,"agentSessionID":id});
+            assert_eq!(binding(&row), Some(format!("antigravity:{id}")));
+        }
+    }
+
+    #[test]
+    fn antigravity_sqlite_is_read_only_and_skips_unavailable_titles() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = home.join(".gemini/antigravity");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("conversation_summaries.db");
+        let lookup = || {
+            let ids = HashSet::from(["agy-test".into(), "blank".into(), "absent".into()]);
+            read_antigravity_titles(home, ids)
+        };
+        assert!(lookup().is_empty());
+        assert!(!path.exists());
+        let writer = Connection::open(&path).unwrap();
+        assert!(lookup().is_empty()); // No summaries table yet.
+        writer
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT);
+             INSERT INTO conversation_summaries VALUES
+                ('agy-test', '  Native title '), ('blank', '   '), ('unrelated', 'Other');",
+            )
+            .unwrap();
+        let reader = open_antigravity_db(&path).unwrap();
+        assert!(reader.is_readonly("main").unwrap());
+        drop(reader);
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(lookup().is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            lookup(),
+            HashMap::from([("antigravity:agy-test".into(), "Native title".into())])
+        );
+    }
 
     #[test]
     fn last_valid_claude_title_by_priority_in_both_windows() {

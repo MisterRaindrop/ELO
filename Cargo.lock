@@ -858,6 +858,7 @@ dependencies = [
  "elo-terminal-delivery",
  "elo-voice-control",
  "elo-workspace",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
