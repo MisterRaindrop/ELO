@@ -74,9 +74,6 @@ struct MinimalWorkBoardView: View {
             )
 
             ScrollView(.vertical) {
-                if store.isFederated, !store.workTasks.isEmpty {
-                    FederatedTasksView(coordinator: coordinator).padding(.horizontal, 18)
-                }
                 if board == nil {
                     ProgressView().padding()
                 } else if visibleSessions.isEmpty {
@@ -290,42 +287,5 @@ private struct BoardCardButtonStyle: ButtonStyle {
             .contentShape(shape)
             .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-/// Keep projected and cached cards reachable even when their host has no live sessions.
-struct FederatedTasksView: View {
-    let coordinator: NavigationCoordinator
-    @Environment(WorkspaceStore.self) private var store
-    @Environment(\.moshiPalette) private var palette
-    @Environment(\.eloLanguage) private var lang
-    @State private var selected: WorkTask?
-
-    var body: some View {
-        DisclosureGroup(lang.t("Board tasks · \(store.workTasks.count)", zh: "看板任务 · \(store.workTasks.count)")) {
-            ForEach(store.workTasks) { task in
-                let host = store.hostForTask(task)
-                let stage = store.stages.first { $0.id == task.stageID }?.title ?? task.stageID
-                Button {
-                    if let session = store.session(task.sessionID), host?.online == true {
-                        coordinator.openProjectedSession(session.id, hostID: session.hostID,
-                            connection: store.connectionGeneration, store: store)
-                    } else { selected = task }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(task.title).lineLimit(2).foregroundStyle(palette.ink)
-                        Text([stage, host?.name, host?.online == false ? lang.t("Offline", zh: "离线") : nil]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(palette.muted)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .font(.subheadline.weight(.medium))
-        .padding(.vertical, 8)
-        .sheet(item: $selected) { task in NavigationStack { TaskInfoView(taskID: task.id) } }
     }
 }

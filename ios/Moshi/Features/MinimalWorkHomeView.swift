@@ -52,13 +52,6 @@ struct MinimalWorkHomeView: View {
             }
 
             List {
-                if store.isFederated {
-                    FederationStatusButton(coordinator: coordinator)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 22, bottom: 2, trailing: 22))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(palette.background)
-                }
-
                 if let connectionError = store.connectionError {
                     connectionWarningBanner(errorText: connectionError)
                         .listRowInsets(EdgeInsets(top: 10, leading: 22, bottom: 8, trailing: 22))
@@ -66,12 +59,6 @@ struct MinimalWorkHomeView: View {
                         .listRowBackground(palette.background)
                 }
                 WorkInboxNotice(state: state, coordinator: coordinator, showsConnectionError: false)
-                if store.isFederated, !store.workTasks.isEmpty {
-                    FederatedTasksView(coordinator: coordinator)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 22, bottom: 2, trailing: 22))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(palette.background)
-                }
 
                 if let projection = state.projection, state.phase != .connecting {
                     buckets(projection, connection: state.connection, showEmpty: state.canShowEmpty)
@@ -436,7 +423,7 @@ private extension WorkInboxRowItem {
     }
 }
 
-// MARK: - Shared compact row with optional summary
+// MARK: - Shared Compact 2-Line Row
 
 private struct WorkInboxCompactRow: View {
     let item: WorkInboxRowItem
@@ -475,8 +462,6 @@ struct WorkHomeRowLabel: View, Equatable {
         lhs.dimmed == rhs.dimmed
             && lhs.item.id == rhs.item.id
             && lhs.item.title == rhs.item.title
-            && lhs.item.summaryText == rhs.item.summaryText
-            && lhs.item.summaryProgress == rhs.item.summaryProgress
             && lhs.item.unread == rhs.item.unread
             && lhs.item.projectLabel == rhs.item.projectLabel
             && lhs.item.hostLabel == rhs.item.hostLabel
@@ -517,7 +502,7 @@ struct WorkHomeRowLabel: View, Equatable {
             VStack(alignment: .leading, spacing: 4) {
                 layout {
                     Text(item.title)
-                        .font(.subheadline.weight(item.unread ? .bold : dimmed ? .medium : .semibold))
+                        .font(.subheadline.weight(dimmed ? .medium : .semibold))
                         .foregroundStyle(palette.ink)
                         .lineLimit(stacked ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -526,19 +511,6 @@ struct WorkHomeRowLabel: View, Equatable {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                if let summary = item.summaryText {
-                    Text(summary)
-                        .font(.footnote)
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(stacked ? nil : 2)
-                }
-                if let progress = item.summaryProgress {
-                    Text(progress)
-                        .font(.caption.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(stacked ? nil : 1)
                 }
                 layout {
                     Text(item.metaMonoText)
@@ -777,51 +749,5 @@ private struct WorkInboxNotice: View {
         .listRowSeparator(.hidden)
         .listRowBackground(palette.background)
         .accessibilityIdentifier(retry ? "workHome.syncIssue" : "workHome.syncing")
-    }
-}
-
-struct FederationStatusButton: View {
-    let coordinator: NavigationCoordinator
-    var compact = false
-    @Environment(WorkspaceStore.self) private var store
-    @Environment(\.moshiPalette) private var palette
-    @Environment(\.eloLanguage) private var lang
-
-    var body: some View {
-        let total = store.federation.nodes.count
-        let count = store.isFederated ? store.federatedClientsByHostID.count :
-            store.federation.nodes.count { node in
-                guard let uid = node.uplinkHostID else { return false }
-                return store.federation.discovery.discoveredHost(for: uid)?.online == true
-            }
-        Button {
-            coordinator.closeDrawer()
-            coordinator.openFullSettings(initialRoute: .connection)
-        } label: {
-            HStack(spacing: 6) {
-                EloStatusDot(tone: count > 0 ? .ok : .off, size: 6)
-                if store.federation.phoneOffline {
-                    Text(lang.t("iPhone offline", zh: "手机离线"))
-                } else if !store.isFederated {
-                    Text(lang.t("\(count) online", zh: "\(count) 台在线"))
-                } else if compact {
-                    Text(lang.t("\(count)/\(total) direct", zh: "\(count)/\(total) 直连"))
-                } else if store.primaryMacClient != nil {
-                    Text(lang.t("Primary Mac offline · \(count) direct", zh: "主力 Mac 离线 · 已直连 \(count) 台在线主机"))
-                } else {
-                    Text(lang.t("\(count) direct hosts", zh: "已直连 \(count) 台在线主机"))
-                }
-                if !compact { Image(systemName: "chevron.right").font(.caption2) }
-            }
-            .font(.caption.weight(.medium))
-            .monospacedDigit()
-            .foregroundStyle(palette.secondary)
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(palette.fill, in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(compact ? "drawer.federation" : "workHome.federation")
     }
 }

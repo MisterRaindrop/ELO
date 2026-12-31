@@ -455,9 +455,6 @@ private struct MinimalSidebarDrawerPanel: View {
                 .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: 4)
-            if !store.federation.nodes.isEmpty {
-                FederationStatusButton(coordinator: coordinator, compact: true)
-            }
 
             Button {
                 MoshiHaptics.play(.selection)
@@ -496,27 +493,6 @@ private struct MinimalSidebarDrawerPanel: View {
         .padding(.bottom, 6)
         .padding(.leading, 10)
         .padding(.trailing, 8)
-
-        if store.isFederated {
-            ForEach(store.hosts.filter { host in
-                host.uplinkHostID != nil && !groups.contains { $0.items.contains { $0.hostID == host.id } }
-            }) { host in
-                Button {
-                    coordinator.closeDrawer()
-                    coordinator.openFullSettings(initialRoute: .connection)
-                } label: {
-                    HStack(spacing: 8) {
-                        EloLineIcon(kind: .server, size: 14)
-                        Text(host.name).lineLimit(1)
-                        Spacer()
-                        EloStatusDot(tone: host.online ? .ok : .off, size: 6)
-                    }
-                    .foregroundStyle(palette.secondary).font(.footnote)
-                    .frame(minHeight: 40).padding(.horizontal, 10)
-                }
-                .buttonStyle(.plain)
-            }
-        }
 
         // Collapsible Folder Tree
         if drawer == nil {
