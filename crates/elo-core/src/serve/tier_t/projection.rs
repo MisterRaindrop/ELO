@@ -9,7 +9,7 @@ use elo_mobile::auth::now_ms;
 use elo_mobile::events::EventHub;
 use elo_mobile::handlers::sha256_hex;
 use elo_mobile::relay::uplink_uds::effective_uid;
-use elo_mobile::server::{gateway_timestamp, valid_gateway_timestamp};
+use elo_mobile::server::{gateway_timestamp, gateway_timestamp_nanos, valid_gateway_timestamp};
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -104,6 +104,58 @@ struct Projection {
     now: i64,
 }
 
+// Keep archived rows in the shared projection for inbox actions. Only the
+// workspace/sidebar filters them out, after applying host metadata.
+pub(super) fn merge_chats(rows: &mut Vec<Value>, chats: Vec<Value>) {
+    let mut seen: HashSet<_> = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    for chat in chats {
+        let Some(chat_id) = chat["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let id = format!("chat:{chat_id}");
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let cwd = chat["cwd"].as_str().unwrap_or("~");
+        let name = chat["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| Path::new(cwd).file_name()?.to_str())
+            .unwrap_or(cwd);
+        let state = match chat["status"].as_str() {
+            Some("working" | "starting") => "running",
+            Some("waiting") => "waiting",
+            Some("unavailable") => "unavailable",
+            _ if chat["lastTurn"]["status"] == "failed" => "failed",
+            _ => "done",
+        };
+        let time = chat["updatedAt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(chat["createdAt"].as_str());
+        let mut row = json!({
+            "id":id, "chatID":chat_id, "remoteSessionID":id, "kind":"structured_chat",
+            "directory":cwd, "name":name, "title":name, "agentType":chat["agent"],
+            "state":state, "preview":chat["preview"], "lastActivityAt":time,
+            "lastActivityAtMs":time.and_then(gateway_timestamp_nanos).map(|ns| (ns / 1_000_000) as i64),
+            "archived":chat["archived"] == true,
+        });
+        if let Some(native) = chat["agentSessionId"].as_str().filter(|s| !s.is_empty()) {
+            row["agentSessionID"] = json!(native);
+        }
+        if state == "waiting" {
+            row["attentionType"] = chat["prompt"]["kind"].clone();
+            row["pendingTool"] = chat["prompt"]["title"].clone();
+            row["promptId"] = chat["prompt"]["id"].clone();
+        }
+        rows.push(row);
+    }
+}
+
 fn waiting(row: &Value) -> bool {
     matches!(
         row["state"].as_str(),
@@ -143,6 +195,9 @@ fn display_title(
 }
 
 fn archived(row: &Value, meta: &Value, now: i64) -> bool {
+    if row["kind"] == "structured_chat" {
+        return row["archived"] == true || meta["archived"] == true;
+    }
     !waiting(row)
         && !running(row)
         && meta["archived"].as_bool().unwrap_or_else(|| {
@@ -189,19 +244,22 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
         } else {
             "idle"
         };
-        let (priority, bucket) = if waiting {
+        let (priority, bucket) = if archived {
+            (3, "settled")
+        } else if waiting {
             (0, "inbox")
         } else if state == "running" {
             (2, "working")
-        } else if archived {
-            (3, "settled")
         } else {
             (1, "inbox")
         };
         let event = format!(
             "{thread}:{state}:{}:{}",
             time.unwrap_or(0),
-            row["approvalId"].as_str().unwrap_or_default()
+            row["approvalId"]
+                .as_str()
+                .or(row["promptId"].as_str())
+                .unwrap_or_default()
         );
         let unread = !archived
             && meta["readEventId"] != event
@@ -231,8 +289,18 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
             "summaryProgress":meta["progress"].as_str(),
             "summarySource":if meta["summarySource"] == "llm" { "llm" } else { "rule" },
         });
+        if row["kind"] == "structured_chat" {
+            item["source"] = json!("structured_chat");
+            item["chatId"] = row["chatID"].clone();
+            item["detail"] = if waiting {
+                row["pendingTool"].clone()
+            } else {
+                row["preview"].clone()
+            };
+        }
         if waiting {
             item["waitingKind"] = json!(match row["attentionType"].as_str() {
+                Some("permission") => "permission",
                 _ if row["state"] == "waiting_permission" => "permission",
                 Some("question") => "question",
                 _ => "waiting",
@@ -287,11 +355,26 @@ fn action_targets(
         .collect();
     refs.iter()
         .map(|reference| {
-            let thread = reference["threadKey"].as_str().ok_or_else(invalid)?;
-            let event = reference["eventId"].as_str().ok_or_else(invalid)?;
+            let by_chat = reference["sessionId"]
+                .as_str()
+                .filter(|id| id.starts_with("chat:"))
+                .and_then(|id| items.iter().find(|item| item["sessionId"] == id));
+            let thread = reference["threadKey"]
+                .as_str()
+                .or_else(|| by_chat?["threadKey"].as_str())
+                .ok_or_else(invalid)?;
+            let event = reference["eventId"]
+                .as_str()
+                .or_else(|| by_chat?["eventId"].as_str())
+                .ok_or_else(invalid)?;
             let item = events
                 .get(thread)
-                .filter(|item| item["eventId"] == event)
+                .filter(|item| {
+                    item["eventId"] == event
+                        && reference
+                            .get("sessionId")
+                            .is_none_or(|id| id == &item["sessionId"])
+                })
                 .ok_or_else(|| CoreError::new(ErrorCode::Conflict, "inbox event has changed"))?;
             let key = keys
                 .get(item["sessionId"].as_str().ok_or_else(invalid)?)
@@ -414,7 +497,21 @@ impl HostHandlers {
     }
 
     pub(super) async fn sessions(&self) -> Vec<Value> {
-        self.projected(true).await.rows
+        let mut rows = self.projected(true).await.rows;
+        rows.retain_mut(|row| {
+            if row["kind"] != "structured_chat" {
+                return true;
+            }
+            if row["archived"] == true {
+                return false;
+            }
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("archived");
+            fields.remove("lastActivityAtMs");
+            fields.remove("promptId");
+            true
+        });
+        rows
     }
 
     pub(super) async fn inbox(&self) -> Value {
@@ -438,6 +535,16 @@ impl HostHandlers {
         let snapshot = inbox_snapshot(&view, &self.host_id, &self.display_name);
         // Validate every event before touching the file, including bulk edits.
         let targets = action_targets(&view, &snapshot, input, bulk)?;
+        if let Some(archived) = archive {
+            for (key, _) in &targets {
+                if let Some(id) = key.strip_prefix("chat:") {
+                    self.agents
+                        .chat_host
+                        .call("archive", &json!({"chatId":id,"archived":archived}))
+                        .await?;
+                }
+            }
+        }
         self.meta
             .update(move |entries, now| {
                 for (key, event) in &targets {
@@ -448,8 +555,7 @@ impl HostHandlers {
                         item["readAt"] = json!(read.then_some(now));
                     }
                     if let Some(archive) = archive {
-                        item["archived"] = json!(archive);
-                        item["archivedAt"] = json!(archive.then_some(now));
+                        session_meta::edit_archive(item, archive, now);
                     }
                 }
             })
@@ -474,34 +580,79 @@ impl HostHandlers {
         if row.is_none() && transcript.is_none() {
             return Err(CoreError::not_found("unknown session"));
         }
+        let reset = if id.starts_with("chat:") && title.is_empty() {
+            let fallback = row
+                .and_then(|r| Path::new(r["directory"].as_str()?).file_name()?.to_str())
+                .unwrap_or("Chat");
+            self.meta.reset_chat_title(&key, fallback).await?
+        } else {
+            None
+        };
+        let name = reset.as_deref().unwrap_or(&title);
+        if let Some(chat_id) = id.strip_prefix("chat:")
+            && !name.is_empty()
+        {
+            self.agents
+                .chat_host
+                .call("rename", &json!({"chatId":chat_id,"title":name}))
+                .await?;
+        }
         let edit_key = key.clone();
         let doc = self
             .meta
             .update(move |entries, now| {
-                if title.is_empty() && entries[&edit_key]["titleSource"] != "custom" {
-                    return;
-                }
-                let item = &mut entries[&edit_key];
-                if title.is_empty() {
-                    let fields = item.as_object_mut().unwrap();
-                    fields.remove("title");
-                    fields.remove("titleSource");
-                    item["titleLocked"] = json!(false);
-                } else {
-                    item["title"] = json!(title);
-                    item["titleSource"] = json!("custom");
-                    item["titleLocked"] = json!(true);
-                }
-                item["updatedAt"] = json!(now);
+                session_meta::edit_title(entries, &edit_key, &title, now);
             })
             .await?;
         let resolved = display_title(
             &doc["entries"][&key],
             native,
-            transcript.map_or_else(|| row.map_or(id, rule_title), |t| t.rule_title.as_str()),
+            reset.as_deref().unwrap_or_else(|| {
+                transcript.map_or_else(|| row.map_or(id, rule_title), |t| t.rule_title.as_str())
+            }),
             provider.as_ref(),
         );
         Ok(json!({"ok":true,"sessionId":id,"conversationKey":key,"title":resolved}))
+    }
+
+    pub(super) async fn sync_chat_meta(
+        &self,
+        method: &str,
+        input: &Value,
+        result: &Value,
+    ) -> CoreResult<()> {
+        let id = input["chatId"]
+            .as_str()
+            .ok_or_else(|| CoreError::invalid_argument("missing chatId"))?;
+        let key = format!("chat:{id}");
+        let title = if method == "rename" {
+            let title = result["chat"]["title"]
+                .as_str()
+                .or(input["title"].as_str())
+                .unwrap_or_default();
+            Some(Provider::display_title(
+                self.summaries.config().await.as_ref(),
+                title,
+            ))
+        } else {
+            None
+        };
+        let archived = (method == "archive")
+            .then(|| input["archived"].as_bool())
+            .flatten();
+        let delete = method == "delete";
+        self.meta
+            .update(move |entries, now| {
+                if let Some(title) = &title {
+                    session_meta::edit_title(entries, &key, title, now);
+                } else if let Some(archived) = archived {
+                    session_meta::edit_archive(&mut entries[&key], archived, now);
+                } else if delete {
+                    entries.as_object_mut().unwrap().remove(&key);
+                }
+            })
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn tasks(&self) -> (Vec<Value>, Vec<Value>) {

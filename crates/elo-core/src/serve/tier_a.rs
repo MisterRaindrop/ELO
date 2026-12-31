@@ -5,17 +5,19 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use elo_mobile::handlers::{OpenedEntry, approvals::MobileApprovals, sha256_hex};
 use elo_mobile::relay::uplink_uds::effective_uid;
-use elo_mobile::server::gateway_timestamp;
+use elo_mobile::server::{gateway_timestamp, gateway_timestamp_nanos};
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::tier_f::Files;
+use super::tier_t::{chat_host::ChatHost, terminal_command};
 use crate::io_error;
 
 const PAGE: u64 = 1024 * 1024;
@@ -33,6 +35,7 @@ struct Index {
 }
 
 pub(super) struct Agents {
+    pub(super) chat_host: ChatHost,
     home: PathBuf,
     scope: Option<Files>,
     cache: Mutex<Index>,
@@ -48,9 +51,17 @@ struct Pane {
 }
 
 #[derive(Clone)]
+enum Source {
+    Jsonl(PathBuf),
+    SummaryOnly,
+    // A later turn or a deletion invalidates a queued or in-flight summary.
+    Chat(Arc<AtomicBool>),
+}
+
+#[derive(Clone)]
 pub(super) struct Transcript {
     pub(super) agent: &'static str,
-    path: PathBuf,
+    source: Source,
     native: String,
     pub(super) id: String,
     pub(super) cwd: String,
@@ -82,6 +93,7 @@ pub(super) fn session_id(input: &Value) -> CoreResult<&str> {
 impl Agents {
     pub fn new(home: PathBuf, approvals: Arc<MobileApprovals>, scope: Option<Files>) -> Self {
         Self {
+            chat_host: ChatHost::new(&home),
             home,
             scope,
             approvals,
@@ -279,7 +291,7 @@ impl Agents {
     // Never trust transcript_path in a hook. Match its ID to our own index,
     // and require the live PID so tmux pane number reuse cannot redirect text.
     async fn panes(&self) -> Vec<Pane> {
-        let mut cmd = tokio::process::Command::new("tmux");
+        let mut cmd = terminal_command("tmux");
         cmd.kill_on_drop(true).args(["list-panes","-a","-F",
             "#{pane_id}\t#{pane_pid}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{pane_current_command}\t#{@moshi_state}\t#{session_name}"]);
         let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await
@@ -367,6 +379,11 @@ impl Agents {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "idle".into())
         };
+        if matches!(index[pos].source, Source::SummaryOnly) {
+            return Ok(
+                json!({"available":false,"reason":"Only a conversation summary is available","events":[]}),
+            );
+        }
         tokio::task::spawn_blocking(move || index[pos].page(&input, &state))
             .await
             .map_err(|_| stale())?
@@ -389,7 +406,10 @@ impl Agents {
             if self.card(&t.id).is_some() {
                 return Err(stale());
             }
-            let meta = tokio::fs::symlink_metadata(&t.path)
+            let Source::Jsonl(path) = &t.source else {
+                return Err(stale());
+            };
+            let meta = tokio::fs::symlink_metadata(path)
                 .await
                 .map_err(|_| stale())?;
             if !meta.is_file()
@@ -556,6 +576,11 @@ async fn bind_daemons(rows: &mut [Value], index: &[Transcript], panes: &[Pane]) 
 }
 
 fn find(index: &[Transcript], id: &str) -> Option<usize> {
+    if let Some(native) = id.strip_prefix("agy:") {
+        return index
+            .iter()
+            .position(|s| s.agent == "antigravity" && s.native == native);
+    }
     if let Some(pos) = index.iter().position(|s| s.id == id) {
         return Some(pos);
     }
@@ -663,13 +688,18 @@ fn clean_native(text: &str) -> Option<String> {
 }
 
 fn open_antigravity_db(path: &Path) -> Option<Connection> {
+    // Resolve platform aliases such as /var -> /private/var before asking
+    // SQLite to reject symlinks. Never canonicalize the database file itself.
+    let path = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.uid() != effective_uid() {
         return None;
     }
     let db = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .ok()?;
     // A busy CLI must not hold up the mobile snapshot. Saved titles still work.
@@ -717,6 +747,272 @@ fn read_antigravity_titles(home: &Path, mut ids: HashSet<String>) -> HashMap<Str
         }
     }
     titles
+}
+
+#[derive(Default)]
+struct AgySummary {
+    title: Option<String>,
+    cwd: Option<String>,
+    updated: Option<i64>,
+    excluded: bool,
+}
+
+fn agy_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with(['-', '.'])
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+fn agy_directory(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let dir = if raw.starts_with("file://") {
+        let url = elo_core_net::proxy::parse_pac_url(raw).ok()?;
+        url.to_file_path()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?
+    } else {
+        raw.to_owned()
+    };
+    (dir.starts_with('/') && dir.len() <= 4096 && !dir.chars().any(char::is_control)).then_some(dir)
+}
+
+fn agy_timestamp(value: &str) -> Option<i64> {
+    // The CLI stores SQLite datetimes with a space before the time and
+    // microsecond precision. Older builds used epoch seconds or milliseconds.
+    let ms = if let Ok(value) = value.parse::<i64>() {
+        if value < 10_000_000_000 {
+            value.checked_mul(1000)?
+        } else {
+            value
+        }
+    } else {
+        let iso = value.replacen(' ', "T", 1);
+        let ns = gateway_timestamp_nanos(&iso)
+            .or_else(|| gateway_timestamp_nanos(&format!("{iso}Z")))?;
+        i64::try_from(ns / 1_000_000).ok()?
+    };
+    (0..=253_402_300_799_999).contains(&ms).then_some(ms)
+}
+
+fn agy_summaries(dir: &Path, scope: Option<&Files>) -> HashMap<String, AgySummary> {
+    let mut summaries = HashMap::new();
+    let Some(db) = open_antigravity_db(&dir.join("conversation_summaries.db")) else {
+        return summaries;
+    };
+    // Only select known scalar columns. In particular never load raw_summary
+    // (a potentially large protobuf). Fallbacks cover older CLI schemas.
+    let Ok(schema) = db.prepare("SELECT * FROM conversation_summaries LIMIT 0") else {
+        return summaries;
+    };
+    let column = |names: &[&'static str]| {
+        names
+            .iter()
+            .copied()
+            .find(|key| schema.column_index(key).is_ok())
+            .unwrap_or("NULL")
+    };
+    let cwd = column(&[
+        "workspace_uris",
+        "cwd",
+        "directory",
+        "workspace_uri",
+        "workspace_path",
+    ]);
+    let time = column(&[
+        "last_modified_time",
+        "updated_at",
+        "updated_at_ms",
+        "last_user_input_time",
+    ]);
+    let title = column(&["title"]);
+    let parent = column(&["parent_conversation_id"]);
+    let nested = column(&["non_top_level", "nesting_depth"]);
+    let sql = format!(
+        "SELECT conversation_id, substr({title},1,512), substr({cwd},1,8192),
+        CAST({time} AS TEXT), coalesce({parent},'') != '' OR coalesce({nested},0) != 0
+        FROM conversation_summaries ORDER BY {time} DESC, conversation_id ASC LIMIT 500"
+    );
+    let Ok(mut query) = db.prepare(&sql) else {
+        return summaries;
+    };
+    let Ok(mut rows) = query.query([]) else {
+        return summaries;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(id) = row.get::<_, String>(0) else {
+            continue;
+        };
+        if !agy_id(&id) {
+            continue;
+        }
+        let raw = row.get::<_, String>(2).unwrap_or_default();
+        let uris = if raw.trim_start().starts_with('[') {
+            serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_| vec![String::new()])
+        } else if matches!(raw.trim(), "" | "null") {
+            vec![]
+        } else {
+            vec![raw]
+        };
+        // A conversation may span several workspaces. Reject it if any
+        // recorded directory is malformed or outside an explicit root.
+        let directories = uris
+            .iter()
+            .map(|uri| agy_directory(uri))
+            .collect::<Option<Vec<_>>>();
+        let excluded = directories.as_ref().is_none_or(|dirs| {
+            scope.is_some_and(|files| dirs.iter().any(|dir| files.directory(dir).is_err()))
+        });
+        let cwd = directories.and_then(|dirs| dirs.into_iter().next());
+        summaries.insert(
+            id,
+            AgySummary {
+                title: row.get::<_, String>(1).ok().and_then(|s| clean_native(&s)),
+                updated: row.get::<_, String>(3).ok().and_then(|s| agy_timestamp(&s)),
+                excluded: row.get::<_, bool>(4).unwrap_or(true) || excluded,
+                cwd,
+            },
+        );
+    }
+    summaries
+}
+
+fn discover_antigravity(
+    home: &Path,
+    scope: Option<&Files>,
+    previous: &Index,
+    sessions: &mut Vec<Transcript>,
+) {
+    let dir = home.join(".gemini/antigravity-cli");
+    if OpenedEntry::walk(&dir, Path::new(""), true).is_err() {
+        return;
+    }
+    let mut summaries = agy_summaries(&dir, scope);
+    let brain = dir.join("brain");
+    let mut logs = Vec::new();
+    if let Ok(root) = OpenedEntry::walk(&brain, Path::new(""), true)
+        && let Ok(entries) = root.children()
+    {
+        for entry in entries.take(2000).flatten() {
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !agy_id(&id)
+                || summaries.get(&id).is_some_and(|s| s.excluded)
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let folder = brain.join(&id).join(".system_generated/logs");
+            for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let path = folder.join(name);
+                if let Ok(meta) = path.symlink_metadata()
+                    && meta.is_file()
+                    && meta.uid() == effective_uid()
+                    && meta.len() > 0
+                {
+                    logs.push((file_stamp(&meta).0, id, path));
+                    break;
+                }
+            }
+        }
+    }
+    logs.sort_unstable_by(|a, b| b.cmp(a));
+    let start = sessions.len();
+    for (_, mut native, path) in logs.into_iter().take(100) {
+        let Ok(entry) = open_transcript(&path) else {
+            continue;
+        };
+        if entry.metadata.uid() != effective_uid() {
+            continue;
+        }
+        let stamp = file_stamp(&entry.metadata);
+        let summary = summaries.remove(&native).unwrap_or_default();
+        let id = format!("antigravity:{native}");
+        let overview = if let Some(old) = previous.items.iter().find(|t| {
+            t.id == id
+                && t.stamp == stamp
+                && matches!(&t.source, Source::Jsonl(old) if old == &path)
+        }) {
+            Overview {
+                cwd: old.cwd.clone(),
+                native_title: None,
+                rule_title: old.rule_title.clone(),
+                excerpt: old.excerpt.clone(),
+            }
+        } else {
+            let Some(overview) = summarize(entry, &mut native, "antigravity") else {
+                continue;
+            };
+            overview
+        };
+        if let Some(files) = scope
+            && overview.cwd != "~"
+            && files.directory(&overview.cwd).is_err()
+        {
+            continue;
+        }
+        let cwd = summary.cwd.unwrap_or(overview.cwd);
+        let canonical_cwd = canonical_cwd(&cwd, scope);
+        if scope.is_some() && cwd != "~" && canonical_cwd.is_none() {
+            continue;
+        }
+        let updated = summary.updated.unwrap_or_else(|| {
+            stamp
+                .0
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(253_402_300_799_999) as i64
+        });
+        sessions.push(Transcript {
+            agent: "antigravity",
+            source: Source::Jsonl(path),
+            native,
+            id,
+            cwd,
+            canonical_cwd,
+            updated,
+            stamp,
+            native_title: summary.title,
+            rule_title: overview.rule_title,
+            content_hash: sha256_hex(overview.excerpt.as_bytes()),
+            excerpt: overview.excerpt,
+        });
+    }
+    // A summary may outlive the brain log. Such a row is discoverable and
+    // resumable with a known directory, but the database is never a chat log.
+    for (native, summary) in summaries {
+        if summary.excluded {
+            continue;
+        }
+        let cwd = summary.cwd.unwrap_or_else(|| "~".into());
+        let canonical_cwd = canonical_cwd(&cwd, scope);
+        if scope.is_some() && cwd != "~" && canonical_cwd.is_none() {
+            continue;
+        }
+        let updated = summary.updated.unwrap_or(0);
+        sessions.push(Transcript {
+            agent: "antigravity",
+            source: Source::SummaryOnly,
+            id: format!("antigravity:{native}"),
+            cwd,
+            canonical_cwd,
+            updated,
+            stamp: (UNIX_EPOCH, 0, 0, 0),
+            native_title: summary.title,
+            rule_title: format!("Antigravity · {native}"),
+            native,
+            content_hash: String::new(),
+            excerpt: String::new(),
+        });
+    }
+    sessions[start..].sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+    sessions.truncate(start + 100);
 }
 
 fn git_title(text: &str) -> Option<String> {
@@ -1063,8 +1359,19 @@ fn summarize(mut entry: OpenedEntry, native: &mut String, agent: &str) -> Option
     let mut titles = [None, None, None];
     let mut order = 0;
     let size = entry.metadata.len();
-    let head = if size <= PAGE + TAIL { size } else { PAGE };
-    for (start, end) in [(0, head), (size.saturating_sub(TAIL).max(head), size)] {
+    // Brain logs can include large planner and tool records. The conversation
+    // identity already comes from the directory, so a smaller prefix suffices.
+    let (prefix, suffix) = if agent == "antigravity" {
+        (64 * 1024, 64 * 1024)
+    } else {
+        (PAGE, TAIL)
+    };
+    let head = if size <= prefix + suffix {
+        size
+    } else {
+        prefix
+    };
+    for (start, end) in [(0, head), (size.saturating_sub(suffix).max(head), size)] {
         if start >= end {
             continue;
         }
@@ -1103,13 +1410,19 @@ fn summarize(mut entry: OpenedEntry, native: &mut String, agent: &str) -> Option
                 Some("turn_context") => (&record["payload"], "sessionId"),
                 _ => (&record, "sessionId"),
             };
-            if start == 0
+            if agent != "antigravity"
+                && start == 0
                 && primary.first.is_none()
                 && let Some(name) = meta[key]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control))
             {
                 *native = name.to_owned();
+            }
+            if agent == "antigravity" && cwd.is_none() {
+                cwd = ["cwd", "directory", "workspace_uri", "workspaceUri"]
+                    .iter()
+                    .find_map(|key| meta[*key].as_str().and_then(agy_directory));
             }
             if cwd.is_none()
                 && let Some(dir) = meta["cwd"].as_str().filter(|s| {
@@ -1129,7 +1442,15 @@ fn summarize(mut entry: OpenedEntry, native: &mut String, agent: &str) -> Option
     Some(Overview {
         cwd: cwd.unwrap_or_else(|| "~".into()),
         native_title: titles.into_iter().flatten().next(),
-        rule_title: primary.title(&fallback)?,
+        rule_title: if agent == "antigravity" {
+            primary
+                .first
+                .as_deref()
+                .map(clipped)
+                .unwrap_or_else(|| format!("Antigravity · {native}"))
+        } else {
+            primary.title(&fallback)?
+        },
         excerpt: primary.excerpt(&fallback),
     })
 }
@@ -1181,11 +1502,9 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
             };
             let stamp = file_stamp(&entry.metadata);
             let time = stamp.0;
-            if let Some(old) = previous
-                .items
-                .iter()
-                .find(|t| t.path == path && t.stamp == stamp)
-            {
+            if let Some(old) = previous.items.iter().find(|t| {
+                matches!(&t.source, Source::Jsonl(old) if old == &path) && t.stamp == stamp
+            }) {
                 let canonical_cwd = canonical_cwd(&old.cwd, scope);
                 if (scope.is_none() || canonical_cwd.is_some())
                     && !sessions.iter().any(|t: &Transcript| t.id == old.id)
@@ -1253,7 +1572,7 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
             let content_hash = sha256_hex(format!("{nanos}:{}:{excerpt}", stamp.3).as_bytes());
             sessions.push(Transcript {
                 agent,
-                path,
+                source: Source::Jsonl(path),
                 native,
                 id,
                 cwd,
@@ -1267,19 +1586,65 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
             });
         }
     }
-    sessions.sort_by(|a, b| b.stamp.0.cmp(&a.stamp.0).then_with(|| a.id.cmp(&b.id)));
+    discover_antigravity(home, scope, previous, &mut sessions);
+    sessions.sort_by(|a, b| {
+        b.updated
+            .cmp(&a.updated)
+            .then_with(|| b.stamp.0.cmp(&a.stamp.0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     sessions
 }
 
 impl Transcript {
+    pub(super) fn chat_turn(id: &str, result: &Value, current: Arc<AtomicBool>) -> Option<Self> {
+        let chat = &result["chat"];
+        if chat["id"] != id || chat["archived"] == true {
+            return None;
+        }
+        let mut conversation = Conversation::default();
+        for (i, event) in result["snapshot"]["events"].as_array()?.iter().enumerate() {
+            if matches!(event["kind"].as_str(), Some("user" | "assistant"))
+                && let Some(text) = event["text"].as_str()
+            {
+                conversation.observe(
+                    i,
+                    &json!({"type":event["kind"], "message":{"content":text}}),
+                );
+            }
+        }
+        if conversation.users + conversation.replies == 0 {
+            return None;
+        }
+        let excerpt = conversation.excerpt(&Conversation::default());
+        Some(Self {
+            agent: canonical_agent(chat["agent"].as_str()?).unwrap_or("agent"),
+            source: Source::Chat(current),
+            native: id.to_owned(),
+            id: format!("chat:{id}"),
+            cwd: chat["cwd"].as_str().unwrap_or("~").into(),
+            canonical_cwd: None,
+            updated: elo_mobile::auth::now_ms(),
+            stamp: (UNIX_EPOCH, 0, 0, 0),
+            native_title: None,
+            rule_title: chat["title"].as_str().unwrap_or("Chat").to_owned(),
+            content_hash: sha256_hex(excerpt.as_bytes()),
+            excerpt,
+        })
+    }
+
     fn title(&self) -> &str {
         self.native_title.as_deref().unwrap_or(&self.rule_title)
     }
 
     pub(super) fn current(&self) -> bool {
-        self.path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && file_stamp(&m) == self.stamp)
+        match &self.source {
+            Source::Jsonl(path) => path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && file_stamp(&m) == self.stamp),
+            Source::SummaryOnly => false,
+            Source::Chat(current) => current.load(Ordering::Acquire),
+        }
     }
 
     fn identity(&self, meta: &std::fs::Metadata) -> String {
@@ -1287,7 +1652,10 @@ impl Transcript {
     }
 
     fn page(&self, input: &Value, state: &str) -> CoreResult<Value> {
-        let mut entry = open_transcript(&self.path)?;
+        let Source::Jsonl(path) = &self.source else {
+            return Err(stale());
+        };
+        let mut entry = open_transcript(path)?;
         let identity = self.identity(&entry.metadata);
         let size = entry.metadata.len();
         let cursor: Value = input["cursor"]
@@ -1383,6 +1751,7 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>, include_tools
     let msg = match kind {
         "user" | "assistant" => &record["message"],
         "response_item" | "event_msg" => &record["payload"],
+        "USER_INPUT" | "PLANNER_RESPONSE" => record,
         _ => return,
     };
     let mut push = |i: usize, kind: &str, text: String, block: &Value| {
@@ -1390,7 +1759,7 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>, include_tools
             return;
         }
         let role = if kind == "result" { "tool" } else { kind };
-        let timestamp = match &record["timestamp"] {
+        let timestamp = match record.get("timestamp").unwrap_or(&record["created_at"]) {
             value @ Value::Number(_) => value,
             value @ Value::String(s) if s.len() <= 80 => value,
             _ => &Value::Null,
@@ -1414,6 +1783,20 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>, include_tools
         events.push(event);
     };
     match msg["type"].as_str().unwrap_or_default() {
+        "USER_INPUT" => {
+            let text = msg["content"].as_str().unwrap_or_default();
+            let text = text
+                .split_once("<USER_REQUEST>")
+                .map_or(text, |(_, body)| body);
+            let text = text
+                .split_once("</USER_REQUEST>")
+                .map_or(text, |(body, _)| body);
+            let text = text
+                .split_once("<ADDITIONAL_METADATA>")
+                .map_or(text, |(body, _)| body);
+            push(0, "user", text.trim().chars().take(24000).collect(), msg);
+        }
+        "PLANNER_RESPONSE" => push(0, "assistant", display(&msg["content"]), msg),
         "function_call" | "custom_tool_call" | "local_shell_call" if include_tools => {
             let v = msg
                 .get("arguments")

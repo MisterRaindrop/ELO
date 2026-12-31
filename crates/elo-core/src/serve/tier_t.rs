@@ -1,4 +1,5 @@
 //! Host-native mobile mode. No profile, desktop services, IPC or TCP listeners.
+pub(super) mod chat_host;
 mod daemon;
 mod launch;
 mod projection;
@@ -6,6 +7,8 @@ mod pty;
 mod session_meta;
 mod summarizer;
 mod terminal;
+
+pub(super) use pty::terminal_command;
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -203,7 +206,13 @@ impl UplinkHost {
         let address = address.unwrap_or_else(|| format!("uplink-{host_id}"));
         let username = os_value("id", &["-un"]).unwrap_or_else(|| effective_uid().to_string());
         let scoped = !roots.is_empty();
-        let files = Files::new(roots, &home)?;
+        let files = Files::new(roots.clone(), &home)?;
+        let mut agents = Agents::new(
+            home.clone(),
+            approvals.clone(),
+            scoped.then(|| files.clone()),
+        );
+        agents.chat_host.set_roots(roots)?;
         let meta = HostSessionMetaV1::new(&home, &host_id);
         let handlers = Arc::new(HostHandlers {
             summaries: Summarizer::new(&home, meta.clone(), pending.clone()),
@@ -216,7 +225,7 @@ impl UplinkHost {
             always_on,
             terminals: Mutex::default(),
             discovery: tokio::sync::Mutex::default(),
-            agents: Agents::new(home, approvals.clone(), scoped.then(|| files.clone())),
+            agents,
             files,
         });
         let server = MobileServer::new(
@@ -233,6 +242,7 @@ impl UplinkHost {
             Arc::new(AuthService::new(Arc::new(store))),
             handlers.clone(),
         );
+        handlers.watch_chat_host(server.events().clone(), wake.clone());
         handlers.watch(server.events().clone(), pending);
         Ok(Self {
             server,
@@ -267,9 +277,11 @@ struct SessionSources {
 impl SessionSources {
     fn lookup(&self, key: &str) -> (Option<&Transcript>, Option<&str>) {
         let transcript = self.transcripts.iter().find(|t| t.id == key);
-        let native = transcript
-            .and_then(|t| t.native_title.as_deref())
-            .or_else(|| self.antigravity_titles.get(key).map(String::as_str));
+        let native = self
+            .antigravity_titles
+            .get(key)
+            .map(String::as_str)
+            .or_else(|| transcript.and_then(|t| t.native_title.as_deref()));
         (transcript, native)
     }
 }
@@ -315,7 +327,7 @@ fn session(id: &str, name: &str, kind: &str, dir: &str) -> Value {
 }
 
 async fn tmux_sessions() -> Vec<Value> {
-    let mut cmd = tokio::process::Command::new("tmux");
+    let mut cmd = terminal_command("tmux");
     cmd.kill_on_drop(true)
         .args(["list-sessions", "-F",
             "#{session_name}\t#{session_path}\t#{@moshi_agent}\t#{@moshi_agent_session_id}\t#{@moshi_state}"]);
@@ -362,7 +374,7 @@ impl HostHandlers {
     }
 
     async fn session_rows(&self) -> (Vec<Value>, SessionSources) {
-        let found = self.discover().await;
+        let (found, chats) = tokio::join!(self.discover(), self.agents.chat_host.list_cached());
         let mut sessions = found.tmux.clone();
         sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
         for term in self.terminals.lock().unwrap().values() {
@@ -372,6 +384,7 @@ impl HostHandlers {
         }
         let transcripts = self.agents.project(&mut sessions).await;
         let antigravity_titles = self.agents.antigravity_titles(&sessions).await;
+        projection::merge_chats(&mut sessions, chats);
         for session in &mut sessions {
             session["hostID"] = json!(self.host_id);
         }
@@ -425,7 +438,7 @@ impl HostHandlers {
             };
             // tmux's command parser also treats a trailing ';' in an argv
             // element as a separator. Hex keys keep all text literal.
-            let mut cmd = tokio::process::Command::new("tmux");
+            let mut cmd = terminal_command("tmux");
             cmd.kill_on_drop(true)
                 .args(["send-keys", "-t", &address, "-H"])
                 .args(text.bytes().map(|byte| format!("{byte:02x}")))
@@ -618,6 +631,9 @@ impl MobileHandlers for HostHandlers {
                 "mobile:session-title-set" => self.set_session_title(&input).await,
                 "mobile:session-start" => self.start(&input).await,
                 "mobile:session-resume" => self.resume(&input).await,
+                name if command.host_agent() && name.starts_with("remote-chat:") => {
+                    self.remote_chat(&name["remote-chat:".len()..], input).await
+                }
                 "mobile:session-chat" => {
                     let bound = self.binding(super::tier_a::session_id(&input)?).await;
                     self.agents.chat(input, bound.as_deref()).await
@@ -634,10 +650,24 @@ impl MobileHandlers for HostHandlers {
                         .await
                 }
                 name if command.host_files() => self.files.command(name, input).await,
-                "mobile:health" | "mobile:server-info" => Ok(json!({
-                    "hostId":self.host_id,"alwaysOn":self.always_on,"version":CORE_VERSION,
-                    "protocol":MOBILE_PROTOCOL,"minCompatibleProtocol":1,
-                })),
+                "mobile:health" | "mobile:server-info" => {
+                    let mut info = json!({
+                        "hostId":self.host_id,"alwaysOn":self.always_on,"version":CORE_VERSION,
+                        "protocol":MOBILE_PROTOCOL,"minCompatibleProtocol":1,
+                    });
+                    if command.name() == "mobile:server-info" {
+                        // The snapshot lists authorized RPC names. This separate
+                        // marker describes the runtime and is never dispatchable.
+                        let health = self.agents.chat_host.health().await;
+                        info["capabilities"] = if health["available"] == true {
+                            json!(["remote-chat:host"])
+                        } else {
+                            json!([])
+                        };
+                        info["chatHost"] = health;
+                    }
+                    Ok(info)
+                }
                 _ => Err(CoreError::not_found("unsupported host command")),
             }
         })

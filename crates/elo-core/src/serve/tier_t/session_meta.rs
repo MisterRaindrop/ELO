@@ -24,10 +24,41 @@ const LIMIT: usize = 2 * 1024 * 1024;
 type Stamp = (SystemTime, u64, u64, u64);
 
 pub(super) fn conversation_key(row: &Value) -> String {
+    // Structured chats keep the same identity across agent switches, imports
+    // and the first turn (which may not have a provider session ID yet).
+    if row["kind"] == "structured_chat"
+        && let Some(id) = row["id"].as_str()
+    {
+        return id.to_owned();
+    }
     if let Some((agent, native)) = tier_a::agent_identity(row) {
         return format!("{agent}:{native}");
     }
     row["id"].as_str().unwrap_or_default().to_owned()
+}
+
+pub(super) fn edit_title(entries: &mut Value, key: &str, title: &str, now: &str) {
+    if title.is_empty() && entries[key]["titleSource"] != "custom" {
+        return;
+    }
+    let item = &mut entries[key];
+    if title.is_empty() {
+        let fields = item.as_object_mut().unwrap();
+        fields.remove("title");
+        fields.remove("titleSource");
+        item["titleLocked"] = json!(false);
+    } else {
+        item["title"] = json!(title);
+        item["titleSource"] = json!("custom");
+        item["titleLocked"] = json!(true);
+    }
+    item["updatedAt"] = json!(now);
+}
+
+pub(super) fn edit_archive(item: &mut Value, archived: bool, now: &str) {
+    item["archived"] = json!(archived);
+    item["archivedAt"] = json!(archived.then_some(now));
+    item["updatedAt"] = json!(now);
 }
 
 pub(super) fn sanitize_title(title: &str) -> String {
@@ -135,6 +166,26 @@ impl HostSessionMetaV1 {
         tokio::task::spawn_blocking(move || store.load(&mut store.cache.lock().unwrap()))
             .await
             .map_err(|_| CoreError::internal("session metadata worker failed"))?
+    }
+
+    // V1 has no separate original-title field. When clearing an override,
+    // propagate the same generated title that commit() will restore locally.
+    pub(super) async fn reset_chat_title(
+        self: &Arc<Self>,
+        key: &str,
+        fallback: &str,
+    ) -> CoreResult<Option<String>> {
+        let store = self.clone();
+        let key = key.to_owned();
+        let fallback = fallback.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut cache = store.cache.lock().unwrap();
+            let doc = store.load(&mut cache)?;
+            Ok((doc["entries"][&key]["titleSource"] == "custom")
+                .then(|| cache.generated.get(&key).cloned().unwrap_or(fallback)))
+        })
+        .await
+        .map_err(|_| CoreError::internal("session metadata worker failed"))?
     }
 
     pub(super) async fn update(

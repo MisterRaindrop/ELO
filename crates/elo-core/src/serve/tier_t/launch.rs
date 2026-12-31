@@ -5,10 +5,9 @@ use std::time::Duration;
 
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::{HostHandlers, daemon, io_error, random_id};
+use super::{HostHandlers, daemon, io_error, random_id, terminal_command};
 use crate::serve::tier_a::session_id;
 
 fn invalid() -> CoreError {
@@ -93,12 +92,12 @@ fn flags(argv: &mut Vec<String>, args: &[&str]) {
 }
 
 fn agent_argv(input: &Value) -> CoreResult<Vec<String>> {
-    let agent = field(input, "agent")?;
-    match agent {
+    let agent = match field(input, "agent")? {
         "" | "shell" => return Ok(Vec::new()),
-        "claude" | "codex" => (),
+        agent @ ("claude" | "codex") => agent,
+        "antigravity" | "agy" => "agy",
         _ => return Err(invalid()),
-    }
+    };
     let mut argv = vec![agent.to_owned()];
     let model = field(input, "model")?;
     if !model.is_empty() {
@@ -121,7 +120,8 @@ fn agent_argv(input: &Value) -> CoreResult<Vec<String>> {
             return Err(invalid());
         }
         match agent {
-            "claude" => flags(&mut argv, &["--effort", effort]),
+            "agy" if effort == "minimal" => flags(&mut argv, &["--effort", "none"]),
+            "claude" | "agy" => flags(&mut argv, &["--effort", effort]),
             _ => flags(
                 &mut argv,
                 &["-c", &format!("model_reasoning_effort={effort}")],
@@ -134,6 +134,10 @@ fn agent_argv(input: &Value) -> CoreResult<Vec<String>> {
         ("claude", "read-only" | "plan") => &["--permission-mode", "plan"],
         ("claude", "auto" | "acceptEdits") => &["--permission-mode", permission],
         ("claude", "full") => &["--dangerously-skip-permissions"],
+        ("agy", "read-only" | "plan") => &["--mode", "plan"],
+        ("agy", "auto") => &["--mode", "auto"],
+        ("agy", "acceptEdits") => &["--mode", "accept-edits"],
+        ("agy", "full") => &["--dangerously-skip-permissions"],
         ("codex", "read-only") => &["--sandbox", "read-only", "--ask-for-approval", "on-request"],
         ("codex", "auto" | "workspace-write") => &[
             "--sandbox",
@@ -153,6 +157,25 @@ fn agent_argv(input: &Value) -> CoreResult<Vec<String>> {
     Ok(argv)
 }
 
+fn resume_argv(agent: &str, native: &str) -> CoreResult<Vec<String>> {
+    if native.is_empty()
+        || native.starts_with('-')
+        || native.len() > 200
+        || !native
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    {
+        return Err(invalid());
+    }
+    let (program, command) = match agent {
+        "claude" => ("claude", "--resume"),
+        "codex" => ("codex", "resume"),
+        "antigravity" | "agy" => ("agy", "--resume"),
+        _ => return Err(invalid()),
+    };
+    Ok(vec![program.into(), command.into(), native.into()])
+}
+
 async fn tmux(name: &str, cwd: &Path, argv: &[String]) -> CoreResult<String> {
     // tmux expands formats in -c. Double '#' and quote its special trailing
     // semicolon in argv. With multiple command arguments tmux uses execvp.
@@ -161,7 +184,7 @@ async fn tmux(name: &str, cwd: &Path, argv: &[String]) -> CoreResult<String> {
         Some(s) => format!("{s}\\;"),
         None => s.to_owned(),
     };
-    let mut cmd = Command::new("tmux");
+    let mut cmd = terminal_command("tmux");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .env_remove("TMUX")
@@ -198,7 +221,12 @@ impl HostHandlers {
         } else if text.is_empty() {
             "started"
         } else {
-            flags(&mut argv, &["--", text]);
+            let flag = if argv[0] == "agy" {
+                "--prompt-interactive"
+            } else {
+                "--"
+            };
+            flags(&mut argv, &[flag, text]);
             "sent"
         };
         let id = match daemon::create(&self.home, name, dir, &argv)
@@ -246,28 +274,40 @@ impl HostHandlers {
 
     pub(super) async fn resume(&self, input: &Value) -> CoreResult<Value> {
         let (agent, native, cwd) = self.agents.resume(session_id(input)?).await?;
-        if native.is_empty()
-            || native.starts_with('-')
-            || native.len() > 200
-            || !native
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-        {
-            return Err(invalid());
-        }
+        let argv = resume_argv(agent, &native)?;
         let dir = self.files.directory(&cwd)?;
         let mut text = prompt(input, "prompt")?;
         if text.is_empty() {
             text = prompt(input, "message")?;
         }
-        let command = match agent {
-            "claude" => "--resume",
-            "codex" => "resume",
-            _ => return Err(invalid()),
-        };
-        let argv = vec![agent.to_owned(), command.to_owned(), native];
         let mut result = self.launch(&session_name(input)?, &dir, argv, text).await?;
         result["resumed"] = json!(true);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_start_and_resume_are_literal_argv() {
+        for agent in ["agy", "antigravity"] {
+            assert_eq!(agent_argv(&json!({"agent":agent})).unwrap(), ["agy"]);
+            assert_eq!(agent_argv(&json!({"agent":agent,"model":"gemini","effort":"high","permission":"read-only"})).unwrap(),
+                ["agy","--model","gemini","--effort","high","--mode","plan"]);
+            assert_eq!(
+                resume_argv(agent, "a-123").unwrap(),
+                ["agy", "--resume", "a-123"]
+            );
+            for bad in ["", "-p", "a b", "x;echo", "../other"] {
+                assert!(resume_argv(agent, bad).is_err());
+            }
+        }
+        assert_eq!(
+            resume_argv("claude", "s").unwrap(),
+            ["claude", "--resume", "s"]
+        );
+        assert_eq!(resume_argv("codex", "s").unwrap(), ["codex", "resume", "s"]);
     }
 }

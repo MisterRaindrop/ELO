@@ -246,6 +246,20 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                     | "remote-git:checkout"
                     | "remote-git:branches"
                     | "remote-git-commit:read"
+                    | "remote-chat:list"
+                    | "remote-chat:models"
+                    | "remote-chat:snapshot"
+                    | "remote-chat:create"
+                    | "remote-chat:send"
+                    | "remote-chat:answer"
+                    | "remote-chat:stop"
+                    | "remote-chat:options"
+                    | "remote-chat:rename"
+                    | "remote-chat:archive"
+                    | "remote-chat:delete"
+                    | "remote-chat:recover"
+                    | "remote-chat:runtime-settings"
+                    | "remote-chat:import"
                     | "mobile:agent-history"
                     | "mobile:inbox"
                     | "mobile:inbox-action"
@@ -277,13 +291,14 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
             "stage:create",
             "mobile:autopilot-summary",
             "mobile:hosts",
+            "structured-chat:list",
         ] {
             peer.request("/v1/commands", Some(json!({"command":name})), 404)
                 .await;
         }
         peer.request("/v1/guest/links", None, 404).await;
         if scope == "terminal-only" {
-            for name in ["mobile:agent-history", "mobile:inbox"] {
+            for name in ["mobile:agent-history", "mobile:inbox", "remote-chat:list"] {
                 peer.request("/v1/command", Some(json!({"command":name})), 404)
                     .await;
             }
@@ -295,6 +310,8 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                 "remote-git:discard",
                 "remote-git:commit",
                 "remote-git:checkout",
+                "remote-chat:answer",
+                "remote-chat:import",
                 "mobile:session-start",
                 "mobile:inbox-action",
                 "mobile:session-title-set",

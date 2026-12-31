@@ -397,9 +397,11 @@ fn create_payload(name: &str, cwd: &Path, argv: &[String]) -> io::Result<Value> 
         // Daemon v1 only accepts a login-shell command string. Keep that
         // program entirely static: untrusted argv values travel via env,
         // quoted once at expansion and removed from the child's environment.
-        if !matches!(program.as_str(), "codex" | "claude") {
-            return Err(invalid());
-        }
+        let program = match program.as_str() {
+            program @ ("codex" | "claude") => program,
+            "antigravity" | "agy" => "agy",
+            _ => return Err(invalid()),
+        };
         let mut command = String::from("exec /usr/bin/env");
         let mut vars = json!({});
         for (index, arg) in args.iter().enumerate() {
@@ -1392,29 +1394,40 @@ mod tests {
     fn daemon_launch_passes_literal_arguments_through_the_real_shell_contract() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let exe = home.path().join("claude");
-        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let text = "'$HOME; $(touch unexpected)\n--another-option";
-        let args = ["claude", "--resume", "one", "--", text].map(String::from);
-        let payload = create_payload("n", home.path(), &args).unwrap();
-        assert!(!payload["command"].as_str().unwrap().contains(text));
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(payload["command"].as_str().unwrap())
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
-            .current_dir(home.path());
-        for (key, value) in payload["env"].as_object().unwrap() {
-            cmd.env(key, value.as_str().unwrap());
+        for program in ["claude", "agy"] {
+            let exe = home.path().join(program);
+            std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let result = cmd.output().unwrap();
-        assert!(result.status.success());
-        assert_eq!(
-            result.stdout,
-            format!("--resume\0one\0--\0{text}\0").as_bytes()
-        );
-        assert!(!home.path().join("unexpected").exists());
+        let text = "'$HOME; $(touch unexpected)\n--another-option";
+        for (agent, program, flag) in [
+            ("claude", "claude", "--"),
+            ("agy", "agy", "--prompt-interactive"),
+            ("antigravity", "agy", "--prompt-interactive"),
+        ] {
+            let start = create_payload("n", home.path(), &[agent.into()]).unwrap();
+            assert_eq!(start["command"], format!("exec /usr/bin/env {program}"));
+            let args = [agent, "--resume", "one", flag, text].map(String::from);
+            let payload = create_payload("n", home.path(), &args).unwrap();
+            assert!(!payload["command"].as_str().unwrap().contains(text));
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(payload["command"].as_str().unwrap())
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+                .current_dir(home.path());
+            for (key, value) in payload["env"].as_object().unwrap() {
+                cmd.env(key, value.as_str().unwrap());
+            }
+            let result = cmd.output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(
+                result.stdout,
+                format!("--resume\0one\0{flag}\0{text}\0").as_bytes()
+            );
+            assert!(!home.path().join("unexpected").exists());
+        }
+        assert!(create_payload("n", home.path(), &["agy --resume".into()]).is_err());
     }
 
     async fn binary(stream: &mut UnixStream, kind: u8, seq: u64, payload: &[u8]) {
