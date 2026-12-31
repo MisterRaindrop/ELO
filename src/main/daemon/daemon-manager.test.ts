@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Terminal } from "@xterm/headless";
+import headless from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonServer } from "../../daemon/server/daemon-server";
 import { daemonEndpointPaths } from "../../daemon/daemon-paths";
@@ -186,7 +186,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager views with POSIX sh
     const secondOut = collect(second);
     await until(() => secondOut.text(), (text) => text.includes("FLOOD-2-DONE\r\n"), 20_000);
 
-    const term = new Terminal({ cols: 80, rows: 24, scrollback: 20_000, allowProposedApi: true });
+    const term = new headless.Terminal({ cols: 80, rows: 24, scrollback: 20_000, allowProposedApi: true });
     await new Promise<void>((resolve) => term.write(secondOut.text(), resolve));
     const numbers: number[] = [];
     for (let row = 0; row < term.buffer.active.length; row += 1) {

@@ -1,11 +1,16 @@
 use std::collections::VecDeque;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use elo_protocol::traits::{RemoteEntry, RemoteReadResult};
 use serde::Deserialize;
+#[cfg(unix)]
+use walkdir::os::unix::MetadataExt as _;
 
 use crate::io_error;
 
@@ -17,25 +22,11 @@ pub(super) struct FileMetadata {
     inode: Option<u64>,
 }
 
-impl From<Metadata> for FileMetadata {
-    fn from(info: Metadata) -> Self {
-        #[cfg(unix)]
-        let inode = {
-            use std::os::unix::fs::MetadataExt;
-            Some(info.ino())
-        };
-        #[cfg(not(unix))]
-        let inode = None;
-        let mtime_ms = info.modified().ok().map_or(0, |time| {
-            let time = time::OffsetDateTime::from(time);
-            (time.unix_timestamp_nanos() / 1_000_000) as i64
-        });
-        Self {
-            size: info.len(),
-            mtime_ms,
-            inode,
-        }
-    }
+fn mtime_ms(modified: std::io::Result<SystemTime>) -> i64 {
+    modified.map_or(0, |time| {
+        let time = time::OffsetDateTime::from(time);
+        (time.unix_timestamp_nanos() / 1_000_000) as i64
+    })
 }
 
 pub(super) fn validate_path(path: &str) -> CoreResult<()> {
@@ -84,8 +75,8 @@ pub(super) async fn list_local(
                 }
                 let path = child.into_path();
                 let Some(name) = path.to_str() else { continue };
-                let metadata = FileMetadata::from(info);
-                if !is_dir && since.is_some_and(|since| metadata.mtime_ms <= since) {
+                let mtime_ms = mtime_ms(info.modified());
+                if !is_dir && since.is_some_and(|since| mtime_ms <= since) {
                     continue;
                 }
                 if entries.len() == limit {
@@ -93,9 +84,12 @@ pub(super) async fn list_local(
                 }
                 entries.push(RemoteEntry {
                     path: name.into(),
-                    size: metadata.size,
-                    mtime_ms: metadata.mtime_ms,
-                    inode: metadata.inode,
+                    size: info.len(),
+                    mtime_ms,
+                    #[cfg(unix)]
+                    inode: Some(info.ino()),
+                    #[cfg(not(unix))]
+                    inode: None,
                     is_dir,
                 });
                 if is_dir && recursive {
@@ -125,7 +119,14 @@ pub(super) async fn read_local(
         if !info.is_file() {
             return Err(CoreError::invalid_argument("Path must be a regular file"));
         }
-        let metadata = FileMetadata::from(info);
+        let metadata = FileMetadata {
+            size: info.len(),
+            mtime_ms: mtime_ms(info.modified()),
+            #[cfg(unix)]
+            inode: Some(info.ino()),
+            #[cfg(not(unix))]
+            inode: None,
+        };
         let length = (max_bytes as u64).min(metadata.size.saturating_sub(offset));
         let mut bytes = Vec::with_capacity(length as usize);
         if length > 0 {
