@@ -464,6 +464,10 @@ async function mockSshHost(arch: "x64" | "arm64", {
         output = JSON.stringify({ v: 1, hostId: binding.uplinkHostId, updatedAt: "2026-01-01T00:00:00Z", entries: {} });
       } else if (args.includes("core-roots")) {
         output = "/home/dev\0/home/dev\0";
+      } else if (args.includes("chat-host-node")) {
+        output = "v22.5.0";
+      } else if (args.includes("install-chat-host")) {
+        output = "";
       } else if (args.includes("install-core")) {
         output = "0.1.0";
       } else if (args.includes("verify-core")) {
@@ -609,9 +613,14 @@ describe.skipIf(process.platform !== "darwin")("SSH enrollment", () => {
         file, arch: "x64", platform: "linux", binarySha256: digest("binary"), archiveSha256: digest("core archive"),
       }],
     }));
+    const chatHostDir = join(mock.root, "out", "chat-host");
+    const chatHost = "export {};\n";
+    await mkdir(chatHostDir, { recursive: true });
+    await writeFile(join(chatHostDir, "elo-chat-host.mjs"), chatHost);
     await expect(invoke(ch.hostDeployCore, input)).resolves.toEqual({
       ok: true, socketReady: true, coreVersion: "0.1.0", hooksInstalled: false, roots: ["/home/dev"],
     });
+    expect(calls.find(({ args }) => args.includes("install-chat-host"))?.input).toBe(chatHost);
     expect(calls.find(({ args }) => args.includes("install-core"))?.input).toBe("core archive");
     expect(calls.find(({ args }) => args.includes("core-service"))?.input).toContain('"--display-name" "Dev"');
   });
