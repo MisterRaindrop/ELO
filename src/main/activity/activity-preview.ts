@@ -203,6 +203,7 @@ export class ActivityPreviewReader {
       headBytes?: number;
       aiSummary?: Pick<ActivityAiSummaryService, "summarize">
         & Partial<Pick<ActivityAiSummaryService, "isEnabled" | "peekTitle" | "loadCachedSummaries" | "cachedHostSummary">>;
+      customTitleFor?: (sessionId: string) => string | undefined;
       getLanguage?: () => Language;
     } = {},
   ) {}
@@ -218,13 +219,20 @@ export class ActivityPreviewReader {
       }).catch(() => undefined);
       if (!cached?.summary) return preview;
       const clean = (text: string) => redact?.(text) ?? text;
+      const title = this.customTitle(input.sessionId, redact) ?? (cached.title && clean(cached.title));
       return {
         available: true, text: "", summarySource: "llm", summary: clean(cached.summary),
-        ...(cached.title && { title: clean(cached.title) }), ...(cached.progress && { progress: clean(cached.progress) }),
+        ...(title && { title }), ...(cached.progress && { progress: clean(cached.progress) }),
       };
     }).finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, pending);
     return pending;
+  }
+
+  private customTitle(sessionId: string, redact?: RedactText): string | undefined {
+    const title = this.options.customTitleFor?.(sessionId)?.trim();
+    if (!title) return undefined;
+    return (redact ? redact(title) : title).trim() || undefined;
   }
 
   private async readOnce(input: ActivityPreviewInput, language: Language, redact?: RedactText): Promise<ActivityPreview> {
@@ -232,6 +240,7 @@ export class ActivityPreviewReader {
     let page: RecordPage;
     let preview: Extract<ActivityPreview, { available: true }>;
     let conversationId: string | undefined;
+    let preferredTitle: string | undefined;
     try {
       page = await this.read({
         hostId: input.hostId,
@@ -251,9 +260,8 @@ export class ActivityPreviewReader {
         : typeof page.identity === "string" && page.identity.trim()
           ? page.identity.trim()
           : undefined;
-      const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
-      const ruleTitle = extractActivityTitle(page.headEvents, redact) ?? extractActivityTitle(page.events, redact);
-      const resolvedTitle = nativeTitle ?? ruleTitle;
+      preferredTitle = this.customTitle(input.sessionId, redact) ?? sanitizeNativeAgentTitle(page.nativeTitle, redact);
+      const resolvedTitle = preferredTitle ?? extractActivityTitle(page.headEvents, redact) ?? extractActivityTitle(page.events, redact);
       const summary = extractActivitySummary(latest.text);
       const model = extractActivityModel(page.events, redact);
       const progress = extractActivityProgress(page.events, latest.text, redact);
@@ -271,7 +279,6 @@ export class ActivityPreviewReader {
       this.release();
     }
 
-    const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
     const aiService = this.options.aiSummary;
     const redactEvents = (list: unknown) => (Array.isArray(list) ? list.map((event) => {
       if (!event || typeof event !== "object") return event;
@@ -300,20 +307,21 @@ export class ActivityPreviewReader {
         const summary = ai?.summary?.trim();
         const progress = ai?.progress?.trim();
         if (aiTitle || summary || progress) {
-          const title = nativeTitle ?? aiTitle;
-          return {
+          const title = preferredTitle ?? aiTitle;
+          preview = {
             ...preview,
             ...(title ? { title } : {}),
             ...(summary ? { summary } : {}),
             ...(progress ? { progress } : {}),
             summarySource: "llm",
           };
+          if (title) return preview;
         }
       } catch { /* Keep the rule-based preview if enrichment fails. */ }
     }
 
     // Preserve the conversation's locked initial AI title across working/waiting turns and fallback reads.
-    if (!nativeTitle && aiService?.isEnabled?.() && aiService.peekTitle) {
+    if (!preferredTitle && aiService?.isEnabled?.() && aiService.peekTitle) {
       try {
         await aiService.loadCachedSummaries?.();
         const lockedTitle = aiService.peekTitle({

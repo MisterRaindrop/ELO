@@ -282,6 +282,9 @@ struct TriageInboxView: View {
 
         return InboxSummaryCardRow(
             item: item,
+            sessionTitle: item.sessionId.flatMap { topology.sessionsByID[$0]?.session }.flatMap {
+                SessionTitleStore.cleanTitle($0.title, agentSessionID: $0.agentSessionID)
+            },
             preview: preview,
             isLoadingPreview: isLoadingPreview,
             displayMode: displayMode,

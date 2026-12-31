@@ -169,6 +169,7 @@ const copy = {
 export interface ActivityPanelProps {
   language: Language;
   threads: readonly ActivityThread[];
+  sessionTitlesById?: ReadonlyMap<string, string>;
   prefs: ActivityPrefs;
   hosts: readonly HostSnapshot[];
   /** The bell's count, shown on the bell that closes the view. */
@@ -262,6 +263,7 @@ function ThreadGlyph({ thread }: { thread: ActivityThread }): React.JSX.Element 
 export function ActivityPanel({
   language,
   threads,
+  sessionTitlesById,
   prefs,
   hosts,
   attention,
@@ -416,18 +418,22 @@ export function ActivityPanel({
     return () => observer.disconnect();
   }, [isCardMode, unfoldedVisible]);
 
+  const canonicalTitleFor = useCallback((thread: ActivityThread) => {
+    const key = thread.session?.id ?? (thread.chat ? `chat:${thread.chat.id}` : undefined);
+    return key ? sessionTitlesById?.get(key)?.trim() || undefined : undefined;
+  }, [sessionTitlesById]);
   const visible = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return baseVisible;
     const direct = new Set(filterActivityThreads(baseVisible, { query, unreadOnly: prefs.unreadOnly, hosts: prefs.hosts, selectedKey }, language).map((item) => item.key));
     return baseVisible.filter((thread) => {
-      if (direct.has(thread.key)) return true;
+      if (direct.has(thread.key) || canonicalTitleFor(thread)?.toLowerCase().includes(trimmed)) return true;
       const preview = previews.get(thread.key) ?? cachedActivityPreview(thread);
       if (!preview?.available) return false;
       const extra = [preview.title, preview.summary, preview.text, preview.model, preview.progress].filter(Boolean).join(" ").toLowerCase();
       return extra.includes(trimmed);
     });
-  }, [baseVisible, query, prefs.unreadOnly, prefs.hosts, selectedKey, language, previews]);
+  }, [baseVisible, query, prefs.unreadOnly, prefs.hosts, selectedKey, language, previews, canonicalTitleFor]);
   const groups = useMemo(() => groupActivityByShelf(visible, language, selectedKey), [visible, language, selectedKey]);
   const inboxThreads = groups.find((group) => group.shelf === "inbox")?.threads ?? [];
   const settleableInInbox = inboxThreads.filter(canSettle);
@@ -761,9 +767,11 @@ export function ActivityPanel({
                 const threadUseAi = aiSummaryActive && aiSummaryEligible(thread);
                 const preview: ActivityPreview | undefined = isCardMode ? (previews.get(thread.key) ?? cachedActivityPreview(thread, threadUseAi)) : undefined;
                 const previewPending = isCardMode && previewable(thread) && preview === undefined && isActivityPreviewPending(thread, threadUseAi);
-                const semanticTitle = cardFields.semanticTitle && preview?.available && preview.title ? preview.title : undefined;
-                const displayTitle = isCardMode && semanticTitle ? semanticTitle : thread.title;
-                const rawSubTitle = isCardMode && semanticTitle && semanticTitle !== thread.title ? thread.title : undefined;
+                const canonicalTitle = canonicalTitleFor(thread);
+                const previewTitle = preview?.available && preview.title ? preview.title : undefined;
+                const displayTitle = isCardMode && !cardFields.semanticTitle
+                  ? thread.title : canonicalTitle ?? previewTitle ?? thread.title;
+                const rawSubTitle = isCardMode && cardFields.semanticTitle && displayTitle !== thread.title ? thread.title : undefined;
                 const rowClassName = [
                   "activity-row",
                   isCardMode ? "activity-row--card" : "",
@@ -985,7 +993,9 @@ export function ActivityPanel({
         })() : filtering ? <p className="activity-panel__empty">{t.noMatch}</p> : inboxZero}
       </div>
 
-      {hoverThread && hover && !menu ? <ActivityHoverCard thread={hoverThread} anchor={hover.rect} language={language} now={now} /> : null}
+      {hoverThread && hover && !menu ? (
+        <ActivityHoverCard thread={hoverThread} sessionTitle={canonicalTitleFor(hoverThread)} anchor={hover.rect} language={language} now={now} />
+      ) : null}
 
       {menu && menuThread ? createPortal(
         <div

@@ -2272,6 +2272,7 @@ app.whenReady().then(async () => {
   });
   const activityPreview = new ActivityPreviewReader((input) => sessionChat.read(input), {
     aiSummary: activityAiSummary,
+    customTitleFor: (sessionId) => sessionTitles.peekCustomTitle(sessionId),
     getLanguage: () => coordinator.getSnapshot().language,
   });
   const sessionTitleChangeListeners = new Set<() => void>();
@@ -2746,6 +2747,7 @@ app.whenReady().then(async () => {
     dataDirectory,
     onSessionMarksChanged: uplink.scheduleSessionMeta,
     loadCachedSummaries: () => activityAiSummary.loadCachedSummaries(),
+    peekSessionTitle: (sessionId) => sessionTitles.peekTitle(sessionId),
     peekAiSummary: (input) => activityAiSummary.peekCached(input),
     peekAiTitle: (input) => activityAiSummary.peekTitle(input),
     isAiSummaryEnabled: () => activityAiSummary.isEnabled(),

@@ -473,7 +473,7 @@ extension WorkHomeEngine {
                     isArchivedBucket: resolvedBucket == .settled
                 )
 
-                let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }]
+                let resolvedTitle = [resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }, item.summaryTitle]
                     .lazy
                     .compactMap { SessionTitleStore.cleanTitle($0, agentSessionID: resolvedSession?.session.agentSessionID) }
                     .first ?? item.title

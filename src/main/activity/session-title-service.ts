@@ -190,6 +190,11 @@ export class SessionTitleService {
     return this.entries.get(sessionId)?.title;
   }
 
+  peekCustomTitle(sessionId: string): string | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry?.source === "custom" ? entry.title : undefined;
+  }
+
   peekConversationId(sessionId: string): string | undefined {
     const known = this.nativeIds.get(sessionId);
     if (known) return known;

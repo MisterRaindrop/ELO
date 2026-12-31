@@ -17,6 +17,7 @@ type InboxSources = Omit<ActivitySources, "marks" | "now" | "notes" | "unreadCom
 type InboxThreads = { threads: ActivityThread[]; language: Language };
 type PeekAiSummary = ActivityAiSummaryService["peekCached"];
 type PeekAiTitle = ActivityAiSummaryService["peekTitle"];
+type PeekSessionTitle = (sessionId: string) => string | undefined;
 type SessionMarks = Pick<HostSessionMetaEntryV1, "archived" | "archivedAt" | "readAt" | "readEventId" | "updatedAt">;
 type InboxSummary = {
   summaryTitle?: string;
@@ -72,25 +73,29 @@ function migrateMarks(existing: ActivityMarks, incoming: ActivityMarks, edited: 
 function publicItem(
   thread: ActivityThread,
   language: Language,
+  peekSessionTitle?: PeekSessionTitle,
   peekAiSummary?: PeekAiSummary,
   peekAiTitle?: PeekAiTitle,
   botDirectConversationId?: (botId: string) => string | undefined,
 ) {
   const { key, shelf, title, detail, at, unread, bell, settled, row, chat, request } = thread;
   const session = thread.session as InboxSession | undefined;
+  const titleKey = thread.kind === "session" ? session?.id
+    : thread.kind === "chat" && chat ? `chat:${chat.id}` : undefined;
+  const canonicalTitle = titleKey ? peekSessionTitle?.(titleKey)?.trim() || undefined : undefined;
   // The desktop preview uses the thread event and omits it for eventless threads.
-  const summary = session && (thread.status === "done" || thread.status === "failed" || thread.status === "interrupted")
-    ? peekAiSummary?.({ sessionId: session.id, language, eventId: thread.event }) : undefined;
-  const lockedTitle = !summary && session && (thread.status === "working" || thread.status === "waiting")
-    ? peekAiTitle?.({ sessionId: session.id, language })?.trim() || undefined : undefined;
-  const summaryFields: InboxSummary = summary ? {
-    ...(summary.title ? { summaryTitle: summary.title } : {}),
-    ...(summary.summary ? { summaryText: summary.summary } : {}),
-    ...(summary.progress ? { summaryProgress: summary.progress } : {}),
-    summarySource: "llm",
-  } : lockedTitle ? {
-    summaryTitle: lockedTitle,
-  } : {};
+  const summary = titleKey && (thread.status === "done" || thread.status === "failed" || thread.status === "interrupted")
+    ? peekAiSummary?.({ sessionId: titleKey, language, eventId: thread.event }) : undefined;
+  const lockedTitle = !summary && titleKey && (thread.status === "working" || thread.status === "waiting")
+    ? peekAiTitle?.({ sessionId: titleKey, language })?.trim() || undefined : undefined;
+  const aiTitle = summary?.title?.trim() || lockedTitle;
+  const summaryTitle = canonicalTitle ?? aiTitle;
+  const summaryFields: InboxSummary = {
+    ...(summaryTitle ? { summaryTitle } : {}),
+    ...(summary?.summary ? { summaryText: summary.summary } : {}),
+    ...(summary?.progress ? { summaryProgress: summary.progress } : {}),
+    ...(summary ? { summarySource: "llm" } : {}),
+  };
   const model = [session?.model, session?.programStatus?.model, session?.hookState?.model]
     .find((value) => typeof value === "string" && value.trim())?.trim();
   const branch = session?.gitBranch;
@@ -112,8 +117,10 @@ function publicItem(
     ...(gitBranch ? { gitBranch } : {}),
     canReviewDiff,
     waitingKind: thread.waitingKind === "approval" ? "permission" : thread.waitingKind === "generic" ? "waiting" : thread.waitingKind,
-    searchText: [activitySearchText(thread, language), (summary?.title ?? lockedTitle)?.toLowerCase(), summary?.summary?.toLowerCase()]
-      .filter(Boolean).join(" "),
+    searchText: [
+      activitySearchText(thread, language), summaryTitle?.toLowerCase(),
+      aiTitle !== summaryTitle ? aiTitle?.toLowerCase() : undefined, summary?.summary?.toLowerCase(),
+    ].filter(Boolean).join(" "),
     priority: shelf === "inbox" ? inboxPriorityRank(thread) : 0, timestamp: at,
     unread, bell, archived: settled, canApprove, permissionSeq,
     actions: ["open", unread || bell ? "markRead" : "markUnread",
@@ -152,6 +159,7 @@ export class ActivityInboxService {
     onSessionMarksChanged?: (hostId: string) => void;
     now?: () => number;
     loadCachedSummaries?: ActivityAiSummaryService["loadCachedSummaries"];
+    peekSessionTitle?: PeekSessionTitle;
     peekAiSummary?: PeekAiSummary;
     peekAiTitle?: PeekAiTitle;
     isAiSummaryEnabled?: () => boolean;
@@ -476,7 +484,7 @@ export class ActivityInboxService {
     const botDirectConversationId = this.options.botDirectConversationId;
     return {
       items: groupActivityByShelf(threads, language).flatMap(({ threads }) => threads.map((thread) =>
-        publicItem(thread, language, peekAiSummary, peekAiTitle, botDirectConversationId))),
+        publicItem(thread, language, this.options.peekSessionTitle, peekAiSummary, peekAiTitle, botDirectConversationId))),
       badgeCount: activityAttentionCount(threads), updatedAt: new Date(this.now()).toISOString(),
       ...(aiSummaryEnabled !== undefined ? { aiSummaryEnabled } : {}),
     };

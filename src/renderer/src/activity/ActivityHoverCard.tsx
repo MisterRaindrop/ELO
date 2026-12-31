@@ -18,8 +18,9 @@ const copy = {
 
 const CARD_WIDTH = 300;
 
-export function ActivityHoverCard({ thread, anchor, language, now }: {
+export function ActivityHoverCard({ thread, sessionTitle, anchor, language, now }: {
   thread: ActivityThread;
+  sessionTitle?: string;
   anchor: DOMRect;
   language: Language;
   now: number;
@@ -48,7 +49,7 @@ export function ActivityHoverCard({ thread, anchor, language, now }: {
   const lines = thread.row ? (thread.row.lines?.length ? thread.row.lines : [thread.row.detail]) : [];
   const modelLabel = preview?.available && preview.model ? formatActivityModelLabel(preview.model) : "";
   const agentHead = [activityAgentLabel(thread.agent) || thread.title, modelLabel].filter(Boolean).join(" · ");
-  const cardTitle = preview?.available && preview.title ? preview.title : thread.title;
+  const cardTitle = sessionTitle?.trim() || (preview?.available && preview.title ? preview.title : thread.title);
 
   return createPortal(
     <div className="activity-hover" role="tooltip" style={{ top, left, width: CARD_WIDTH }}>
