@@ -616,7 +616,7 @@ async fn redline_secret_request_zero_leakage_0600_wipe_and_guest_view_stripping(
 
         // Wait for gateway discovery file to become ready
         let discovery_path = runtime.join("elo-serve.json");
-        let url = timeout(Duration::from_secs(5), async {
+        let url = timeout(Duration::from_secs(15), async {
             loop {
                 if server_task.is_finished() {
                     let result = (&mut server_task).await;

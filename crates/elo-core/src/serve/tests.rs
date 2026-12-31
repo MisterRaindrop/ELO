@@ -996,9 +996,13 @@ mod remote_chat {
         let mut buffer = [0];
         let read = timeout(Duration::from_secs(2), subscription.read(&mut buffer))
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(read, 0, "gateway shutdown must only close the subscription");
+            .expect("timed out waiting for the gateway to close the subscription");
+        match read {
+            Ok(0) => {}
+            // Linux can report a reset when the gateway drops the socket.
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected gateway shutdown to close the subscription, got {other:?}"),
+        }
     }
 
     #[tokio::test]
