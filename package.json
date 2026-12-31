@@ -33,6 +33,7 @@
     "preview:themes": "node scripts/preview-themes.mjs",
     "build": "npm run typecheck && npm run build:app",
     "build:app": "electron-vite build",
+    "build:chat-host": "vite build -c vite.chat-host.config.ts",
     "postinstall": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/patch-xterm-daemon.cjs",
     "build:icon": "bash ./scripts/build-icon.sh",
     "build:remote-daemon": "node ./scripts/remote-daemon/build-remote-daemon.mjs",
@@ -162,6 +163,7 @@
       "node_modules/node-pty/**/*",
       "out/main/moshi-cli.js",
       "out/daemon/**/*",
+      "out/chat-host/**/*",
       "out/plugins/**/*"
     ],
     "files": [
@@ -337,6 +339,11 @@
           "SHA256SUMS",
           "*.tar.gz"
         ]
+      },
+      {
+        "from": "out/chat-host",
+        "to": "chat-host",
+        "filter": ["elo-chat-host.mjs"]
       },
       {
         "from": "services/qwen-voice",

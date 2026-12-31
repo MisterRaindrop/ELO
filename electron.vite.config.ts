@@ -15,6 +15,17 @@ function daemonEntryBuild(): Plugin {
   };
 }
 
+/** Ship the standalone Node chat host alongside the terminal daemon. */
+function chatHostEntryBuild(): Plugin {
+  return {
+    name: "elo-chat-host-entry",
+    apply: "build",
+    async closeBundle() {
+      await viteBuild({ configFile: resolve("vite.chat-host.config.ts") });
+    },
+  };
+}
+
 const MARKDOWN_VENDOR_PACKAGES = new Set([
   "react-markdown",
   "remark-gfm",
@@ -56,7 +67,7 @@ function isMarkdownModule(id: string): boolean {
 
 export default defineConfig({
   main: {
-    plugins: [daemonEntryBuild(), bundledPluginsBuild()],
+    plugins: [daemonEntryBuild(), chatHostEntryBuild(), bundledPluginsBuild()],
     build: {
       rolldownOptions: {
         input: {
