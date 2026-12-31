@@ -163,6 +163,37 @@ function fixture() {
 }
 
 describe("HostSessionMetaSync", () => {
+  it("publishes semantic chat titles by native ID without exporting another host's chats or raw records", async () => {
+    const { services, titles, run, flush } = fixture();
+    const chat = { id: "c", hostId: "a", agent: "antigravity", agentSessionId: "abc-12345", status: "idle",
+      cwd: "/private/path", title: "path-antigravity", createdAt: early, accountId: "private" } as const;
+    services.structuredChats = () => [
+      chat, { ...chat, id: "other", hostId: "b", agentSessionId: "elsewhere" },
+      { ...chat, id: "missing", agentSessionId: undefined },
+      { ...chat, id: "manual", agent: "claude", agentSessionId: "other-session", title: "手动命名" },
+    ];
+    titles.hostTitle.mockImplementation((id?: string) => id === "chat:c"
+      ? { ...ai, title: "终端字体渲染交互实现交接梳理" } : undefined);
+    await flush("a");
+    const raw = run.mock.calls[1][1]!;
+    expect(Object.keys(JSON.parse(raw).entries)).toEqual(["antigravity:abc-12345", "claude:other-session"]);
+    expect(JSON.parse(raw).entries["antigravity:abc-12345"]).toMatchObject({ title: "终端字体渲染交互实现交接梳理", titleSource: "llm" });
+    expect(JSON.parse(raw).entries["claude:other-session"]).toMatchObject({ title: "手动命名", titleSource: "custom" });
+    expect(raw).not.toMatch(/private|elsewhere|chat:c|chat:missing/);
+  });
+
+  it("imports a host rename into the structured title cache even with no tmux session", async () => {
+    const { hostId, snapshot, services, titles, run, flush } = fixture();
+    snapshot.hosts[0].sessions = [];
+    services.structuredChats = () => [{ id: "local-chat", hostId: "a", agent: "codex", agentSessionId: "native",
+      cwd: "/project", title: "project-codex", createdAt: early, status: "stopped" }];
+    titles.hostTitle.mockReturnValue(undefined);
+    run.mockResolvedValueOnce(JSON.stringify(doc(manual, hostId)));
+    await flush("a");
+    expect(titles.importHostTitle).toHaveBeenCalledWith("chat:local-chat", expect.objectContaining({ title: "Manual" }), "native");
+    expect(run).toHaveBeenCalledOnce();
+  });
+
   it("binds first-use preview events even before inbox threads exist", async () => {
     const { hostId, run, sync, services, titles } = fixture();
     titles.hostTitle.mockReturnValue(undefined);

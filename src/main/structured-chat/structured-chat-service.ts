@@ -296,7 +296,7 @@ type ActivityHead = Pick<ChatSnapshot, "status" | "reason" | "lastTurn" | "recov
 };
 
 // Keep only fields exposed to the inbox. In particular, never retain timeline chunks or queue DTOs.
-function classifyChange(
+export function classifyChange(
   previous: ActivityHead | undefined,
   head: ActivityHead,
   recordChanged: boolean,
@@ -480,13 +480,13 @@ function unpackAccountEnv(
   return { env: { ...(value as Record<string, string>) }, unset: [] };
 }
 
-function requireChatId(value: unknown): string {
+export function requireChatId(value: unknown): string {
   const id = isRecord(value) ? value.chatId : undefined;
   if (typeof id !== "string" || !id || id.length > 200) throw new Error("无效的聊天");
   return id;
 }
 
-function summarizeChat(record: StructuredChatRecord, { status, reason, prompt, lastTurn, recovery, effort, runningSummary }:
+export function summarizeChat(record: StructuredChatRecord, { status, reason, prompt, lastTurn, recovery, effort, runningSummary }:
   Pick<ChatSnapshot, "status" | "reason" | "prompt" | "lastTurn" | "recovery" | "effort" | "runningSummary">): StructuredChatSummary {
   const summaryEffort = effort && effort !== "auto" ? effort : record.effort;
   return {
@@ -804,6 +804,59 @@ export class StructuredChatService {
   async getRecord(chatId: string): Promise<StructuredChatRecord | undefined> {
     if (!chatId || chatId.length > 200) return undefined;
     return this.chats.get(chatId)?.record ?? await this.options.store.get(chatId);
+  }
+
+  /** Also gates delayed restart recovery and queue drains after a transfer of ownership. */
+  protected managedRemotely(_chatId: string): boolean { return false; }
+
+  /** Mobile send receipts only need the queue tail and the durable delivery state. */
+  localDeliveryState(id: string, clientMessageId: string) {
+    const status = this.ledgerOpen(false) ? this.ledger.getSubmission(id, clientMessageId)?.status : undefined;
+    return {
+      queuedId: this.chats.get(id)?.queue.items.at(-1)?.id,
+      deliveryPending: status === "sent_unknown" || status === "not_sent",
+    };
+  }
+
+  /** Quiesce a legacy SSH agent without deleting its record or transcript. A
+   * waitExit timeout resolves normally, so verify actual exit before import. */
+  protected releaseForMigration(id: string): Promise<StructuredChatRecord | undefined> {
+    return this.withChatLock(id, async () => {
+      if (this.quitting || (this.ledgerOpen(false) && this.ledger.isDeleted(id))) return;
+      const chat = this.chats.get(id);
+      if (chat) {
+        if (chat.relayId || chat.ownershipUnknown) throw new Error("无法确认旧 Agent 已退出");
+        this.clearIdleTimer(chat);
+        this.clearRecoveryTimer(chat);
+        clearTimeout(chat.queueRetryTimer);
+        chat.ending = true;
+        const connection = chat.connection ?? await chat.starting?.catch(() => undefined);
+        if (connection && !connection.ended) {
+          connection.close(1_000);
+          await connection.waitExit?.(7_000);
+          if (!connection.ended) throw new Error("旧 Agent 尚未退出");
+        }
+        await chat.acpWrites;
+        this.invalidateConnection(chat);
+        clearTimeout(chat.flushTimer);
+        chat.removed = true;
+        this.chats.delete(id);
+      }
+      return this.options.store.get(id);
+    });
+  }
+
+  protected renameLocalChat(id: string, title: string): Promise<StructuredChatSummary> {
+    return this.withChatLock(id, async () => {
+      const chat = await this.chat(id);
+      if (!title.trim() || title.length > 200 || /[\0\r\n]/u.test(title)) throw new Error("无效的标题");
+      const record = await this.options.store.update(id, (row) => ({ ...row, title }));
+      if (!record) throw new Error("找不到这段聊天");
+      chat.record.title = record.title;
+      chat.recordChanged = true;
+      this.schedule(chat, true);
+      return summarizeChat(chat.record, this.head(chat));
+    });
   }
 
   /** Syncs runtime preferences from Settings > Chat UI. */
@@ -1866,12 +1919,12 @@ export class StructuredChatService {
     const limit = typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1
       ? Math.min(input.limit, 100)
       : 40;
-    const chat = await this.chat(chatId);
-    if (chat.removed) throw new Error("这段聊天已关闭");
-    const host = await this.requireHost(chat.record.hostId);
+    const record = await this.getRecord(chatId);
+    if (!record || this.chats.get(chatId)?.removed) throw new Error("这段聊天已关闭");
+    const host = await this.requireHost(record.hostId);
     const runner = this.options.commands ?? this.options.records;
     const searcher = new MobileFileSearch(runner, (id) => id === host.id ? host : undefined);
-    return searcher.search({ hostId: host.id, directory: chat.record.cwd, query, limit });
+    return searcher.search({ hostId: host.id, directory: record.cwd, query, limit });
   }
 
   async loadEarlier(value: unknown): Promise<void> {
@@ -2033,12 +2086,12 @@ export class StructuredChatService {
     }
   }
 
-  private publish(patch: StructuredChatPatch): void {
+  protected publish(patch: StructuredChatPatch): void {
     this.options.publish?.(patch);
     for (const listener of this.listeners) listener(patch);
   }
 
-  private publishActivity(change: ChatActivityChange): void {
+  protected publishActivity(change: ChatActivityChange): void {
     for (const listener of this.activityListeners) listener(change);
   }
 
@@ -2059,6 +2112,7 @@ export class StructuredChatService {
   }
 
   private async chat(id: string): Promise<Chat> {
+    if (this.managedRemotely(id)) throw new Error("远程聊天主机暂不支持这项操作");
     const known = this.chats.get(id);
     if (known) return known;
     const record = await this.options.store.get(id);
@@ -2068,6 +2122,7 @@ export class StructuredChatService {
   }
 
   private adopt(record: StructuredChatRecord): Chat {
+    if (this.managedRemotely(record.id)) throw new Error("聊天已转移到远程主机");
     const ledgerState = this.ledgerOpen() ? this.ledger.getState(record.id) : undefined;
     const segment = this.ledgerOpen()
       ? this.ledger.ensureInitialSegment({
@@ -2628,6 +2683,7 @@ export class StructuredChatService {
 
   /** The chat's running connection, starting one (and reading its earlier rows) when there is none. */
   private async connect(chat: Chat, options: { strictResume?: boolean } = {}): Promise<ChatConnection> {
+    if (this.managedRemotely(chat.record.id)) throw new Error("聊天已转移到远程主机");
     if (chat.connection && !chat.connection.ended) return chat.connection;
     if (chat.starting) return chat.starting;
     const startGeneration = chat.generation;
@@ -3126,7 +3182,7 @@ export class StructuredChatService {
   }
 
   private resumeRecord(record: StructuredChatRecord): boolean {
-    if (this.quitting || (this.ledgerOpen(false) && this.ledger.isDeleted(record.id))) return false;
+    if (this.quitting || this.managedRemotely(record.id) || (this.ledgerOpen(false) && this.ledger.isDeleted(record.id))) return false;
     const chat = this.chats.get(record.id) ?? this.adopt(record);
     if (chat.restartHandled || chat.removed || chat.ending || chat.connection || chat.starting
       || chat.turnSeq || chat.ownershipUnknown || chat.relayId || chat.recovery) return false;

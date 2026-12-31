@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { basename, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { AppSnapshot, HostRecord, SidebarProjectsState } from "../../shared/contracts";
@@ -9,6 +9,7 @@ import { normalizeReleaseVersion } from "../agent-cli-update/agent-cli-update-re
 import { targetSignature } from "./host-binding";
 import { currentWorktree } from "./host-task-projection";
 import { wireId } from "./host-uplink-store";
+import { remoteNodePath } from "./remote-chat-transport";
 
 interface CoreRemote {
   host: HostRecord;
@@ -80,6 +81,22 @@ async function coreArchive(dirs: string[], platform: string, arch: string) {
   }
 }
 
+async function chatHostBundle(dirs: string[]) {
+  // The bootstrap supplies both Resources and Resources/core, or out/core in development.
+  const candidates = new Set(dirs.flatMap((dir) => [
+    join(dir, "chat-host", "elo-chat-host.mjs"),
+    ...(basename(dir) === "core" ? [join(dir, "..", "chat-host", "elo-chat-host.mjs")] : []),
+  ]));
+  for (const path of candidates) {
+    const bytes = await readFile(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!bytes) continue;
+    if (!bytes.length || bytes.length > 128 * 1024 * 1024) throw new Error("Invalid chat host bundle");
+    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+  }
+}
+
 // Only literal positional arguments cross the shell boundary. Canonicalize on the
 // remote filesystem, where $HOME, symlinks and directory existence are authoritative.
 const discoverRoots = String.raw`set -eu
@@ -94,6 +111,31 @@ for dir do
   [ "$resolved" = / ] || printf '%s\0' "$resolved"
 done`;
 
+const verifySha256 = String.raw`check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$1" "$2" | sha256sum -c - >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null
+  else
+    [ "$(openssl dgst -sha256 -r "$2" | awk '{print $1}')" = "$1" ]
+  fi
+}`;
+
+const installChatHost = String.raw`set -eu
+umask 077
+bin="$HOME/.moshi/bin"
+file="$bin/elo-chat-host.mjs"
+[ ! -L "$HOME/.moshi" ] && [ ! -L "$bin" ] && [ ! -L "$file" ] && [ ! -d "$file" ] || exit 1
+mkdir -p "$bin"
+cd "$bin"
+tmp=$(mktemp .chat-host.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+${verifySha256}
+check "$1" "$tmp"
+chmod 0755 "$tmp"
+mv -f "$tmp" "$file"`;
+
 const installBinary = String.raw`set -eu
 umask 077
 bin="$HOME/.local/bin"
@@ -103,15 +145,7 @@ tmp=$(mktemp -d "$bin/.core.XXXXXXXX")
 trap 'rm -f "$tmp/archive" "$tmp/elo-core"; rmdir "$tmp"' EXIT
 cd "$tmp"
 cat > archive
-check() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "$1" "$2" | sha256sum -c - >/dev/null
-  elif command -v shasum >/dev/null 2>&1; then
-    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null
-  else
-    [ "$(openssl dgst -sha256 -r "$2" | awk '{print $1}')" = "$1" ]
-  fi
-}
+${verifySha256}
 check "$1" archive
 tar -xOzf archive elo-core > elo-core
 check "$2" elo-core
@@ -338,6 +372,9 @@ export class UplinkCoreDeployer {
       error = "Invalid Core manifest or archive checksum";
       const artifact = await coreArchive(this.options.artifactDirs, platform, arch);
       if (!artifact) return { ...status, error: `Missing elo-core-${platform}-${arch}.tar.gz or core-manifest.json` };
+      error = "Missing or invalid chat-host/elo-chat-host.mjs";
+      const chatHost = await chatHostBundle(this.options.artifactDirs);
+      if (!chatHost) throw new Error();
 
       error = "No valid remote workspace roots";
       const candidates = options.roots ?? coreRootCandidates(host, this.options.getSnapshot?.(), await this.options.getProjects?.());
@@ -355,6 +392,12 @@ export class UplinkCoreDeployer {
         ...(name.startsWith("-") ? ["--display-name=" + name] : ["--display-name", name]), "--always-on", "true",
         ...roots.flatMap((dir) => ["--root", dir]),
       ]);
+      error = "Remote elo-chat-host requires Node.js >= 22.5";
+      const node = await remote.run(["sh", "-c", remoteNodePath + "\nnode -v", "chat-host-node"]);
+      const match = /^v(\d+)\.(\d+)\.\d+$/u.exec(node.trim());
+      if (!match || Number(match[1]) < 22 || (Number(match[1]) === 22 && Number(match[2]) < 5)) throw new Error();
+      error = "Chat host upload or SHA-256 verification failed";
+      await remote.run(["sh", "-c", installChatHost, "install-chat-host", chatHost.sha256], chatHost.bytes, 120_000);
       error = "Core upload or verification failed. Check that the archive supports --display-name";
       const version = await remote.run(["sh", "-c", installBinary, "install-core", artifact.archiveSha256,
         artifact.binarySha256, artifact.version], artifact.bytes, 120_000);

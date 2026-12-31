@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,7 +67,7 @@ async function fixture(platform = "linux", listen = true, supportsDisplayName = 
   });
   const script = async (exe: string, source: string) => writeFile(path(exe), "#!/bin/sh\n" + source + "\n", { mode: 0o755 });
   const project = "my 'project' $(touch NO) %n $x";
-  for (const dir of [".local/bin", ".moshi/run", ".claude", ".codex", project, "out/core", "bin"]) {
+  for (const dir of [".local/bin", ".moshi/run", ".claude", ".codex", project, "out/core", "out/chat-host", "bin"]) {
     await mkdir(path(dir), { recursive: true });
   }
   if (listen) {
@@ -78,6 +78,8 @@ async function fixture(platform = "linux", listen = true, supportsDisplayName = 
     await script("bin/" + tool, `echo "${tool} $*" >> "$HOME/manager"\n${tool === "loginctl" ? "exit 1" : "exit 0"}`);
   }
   await script("bin/sleep", "/bin/sleep 0.02");
+  await script("bin/node", 'test "$1" = -v && echo v22.5.0');
+  await writeFile(path("out/chat-host/elo-chat-host.mjs"), "// 远端聊天\n");
   await script(".local/bin/elo-uplink", 'echo "$*" > "$HOME/up"');
   await script("elo-core", `case "$1" in
     --version) echo 'elo-core 0.1.0' ;;
@@ -119,6 +121,38 @@ async function fixture(platform = "linux", listen = true, supportsDisplayName = 
 }
 
 describe.skipIf(process.platform === "win32")("Core SSH deployment scripts", () => {
+  it("finds the packaged chat host alongside Resources/core and accepts newer Node versions", async () => {
+    const { path, run, project } = await fixture();
+    await rename(path("out"), path("Resources"));
+    await writeFile(path("bin/node"), "#!/bin/sh\necho v24.0.0\n");
+    const deployer = new UplinkCoreDeployer({
+      artifactDirs: [path("Resources/core"), path("Resources")],
+      connect: async () => ({ host, binding, os: "Linux", machine: "x86_64", run }),
+    });
+    expect(await deployer.deployRemoteCore(host.id, { roots: [path(project)] })).toMatchObject({ ok: true });
+    expect(await readFile(path(".moshi/bin/elo-chat-host.mjs"), "utf8")).toBe("// 远端聊天\n");
+  });
+
+  it("checks Node before replacing an existing installation and rejects a missing bundle", async () => {
+    const { deployer, path, run } = await fixture();
+    await writeFile(path("bin/node"), "#!/bin/sh\necho v22.4.9\n");
+    expect(await deployer.deployRemoteCore(host.id)).toMatchObject({ ok: false, error: expect.stringContaining("22.5") });
+    expect(run.mock.calls.map(([args]) => args[3])).toEqual(["core-roots", "chat-host-node"]);
+    await rm(path("out/chat-host/elo-chat-host.mjs"));
+    expect((await deployer.deployRemoteCore(host.id)).error).toContain("elo-chat-host.mjs");
+  });
+
+  it("verifies the actual uploaded bytes before atomic replacement and cleans up a short transfer", async () => {
+    const { deployer, path, run } = await fixture();
+    await mkdir(path(".moshi/bin"));
+    await writeFile(path(".moshi/bin/elo-chat-host.mjs"), "old");
+    const execute = run.getMockImplementation()!;
+    run.mockImplementation((args, input, timeout) => execute(args, args[3] === "install-chat-host" ? "short" : input, timeout));
+    expect(await deployer.deployRemoteCore(host.id)).toMatchObject({ ok: false, error: expect.stringContaining("SHA-256") });
+    expect(await readFile(path(".moshi/bin/elo-chat-host.mjs"), "utf8")).toBe("old");
+    expect(await readdir(path(".moshi/bin"))).toEqual(["elo-chat-host.mjs"]);
+  });
+
   it("deploys and upgrades a verified binary and merges both agents' hooks idempotently", async () => {
     const { deployer, path, home, project, env, raw } = await fixture();
     const group = { matcher: "keep", hooks: [{ type: "command", command: "keep me" }] };
@@ -134,6 +168,8 @@ describe.skipIf(process.platform === "win32")("Core SSH deployment scripts", () 
       expect(result.roots).not.toContain(path("gone"));
     }
     expect(await readFile(path(".local/bin/elo-core"))).toEqual(raw);
+    expect(await readFile(path(".moshi/bin/elo-chat-host.mjs"), "utf8")).toBe("// 远端聊天\n");
+    expect((await stat(path(".moshi/bin/elo-chat-host.mjs"))).mode & 0o777).toBe(0o755);
     expect((await stat(path(".local/bin/elo-core"))).mode & 0o777).toBe(0o755);
     expect(await readFile(path("up"), "utf8")).toBe("up --with-core --core-uds " + path(".moshi/run/mobile.sock") + "\n");
     const unit = await readFile(path(".config/systemd/user/elo-serve.service"), "utf8");
