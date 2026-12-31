@@ -342,7 +342,8 @@ impl MobileServer {
         if !self.host_native() {
             return handlers::supports(self.0.handlers.as_ref(), command);
         }
-        // Fail closed even if a desktop adapter claims to support every command.
+        // Terminal-only grants get just the three commands below, never
+        // agent reads such as inbox or history, even on a permissive adapter.
         let allowed = match command.name() {
             "mobile:sessions" | "mobile:health" | "mobile:server-info" => true,
             _ if self.terminal_only() => false,
@@ -387,10 +388,9 @@ impl MobileServer {
             sessions.retain_mut(|s| {
                 // An agent may be running in a real terminal. Keep its route,
                 // but never expose the transcript, hook or permission metadata.
-                if s["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("daemon:") || id.starts_with("tmux:"))
-                {
+                if s["id"].as_str().is_some_and(|id| {
+                    id.starts_with("daemon:") || id.starts_with("tmux:") || id.starts_with("shell:")
+                }) {
                     s.as_object_mut().unwrap().retain(|key, _| {
                         matches!(
                             key.as_str(),

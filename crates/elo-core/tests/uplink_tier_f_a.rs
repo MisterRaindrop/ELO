@@ -86,12 +86,12 @@ async fn workspace_scopes_and_capabilities() {
         }
         let sessions = call(&mut peer, "mobile:sessions", json!({}), 200).await;
         for list in [&snap["workspace"]["sessions"], &sessions] {
-            assert_eq!(
-                list.as_array()
+            assert!(
+                !list
+                    .as_array()
                     .unwrap()
                     .iter()
-                    .any(|s| s["id"] == "claude:example"),
-                scope != "terminal-only"
+                    .any(|s| s["id"] == "claude:example")
             );
         }
         if scope == "terminal-only" {
@@ -99,6 +99,7 @@ async fn workspace_scopes_and_capabilities() {
                 "remote-directory:list",
                 "mobile:approvals",
                 "mobile:session-chat",
+                "mobile:agent-history",
                 "mobile:inbox",
                 "mobile:inbox-action",
                 "mobile:session-title-set",
@@ -113,6 +114,10 @@ async fn workspace_scopes_and_capabilities() {
                 404,
             )
             .await;
+        } else {
+            let history = call(&mut peer, "mobile:agent-history", json!({}), 200).await;
+            assert_eq!(history["sessions"][0]["id"], "claude:example");
+            assert_eq!(history["sessions"][0]["title"], "explain the parser");
         }
     }
 }
@@ -406,14 +411,18 @@ async fn claude_and_codex_jsonl_and_incremental_cursor() {
     let host = host(home.path(), None);
     let mut peer = connect(&host, "read-only").await;
     let list = call(&mut peer, "mobile:sessions", json!({}), 200).await;
-    assert_eq!(
-        list.as_array()
-            .unwrap()
-            .iter()
-            .filter(|s| s["agentType"].is_string())
-            .count(),
-        2
-    );
+    let history = call(&mut peer, "mobile:agent-history", json!({}), 200).await;
+    assert_eq!(history["sessions"].as_array().unwrap().len(), 2);
+    for id in ["claude:c1", "codex:x1"] {
+        assert!(!list.as_array().unwrap().iter().any(|s| s["id"] == id));
+        assert!(
+            history["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == id)
+        );
+    }
     let a = call(
         &mut peer,
         "mobile:session-chat",
@@ -1007,6 +1016,96 @@ fn transcript(home: &Path, agent: &str, id: &str, cwd: &Path, user: &str) -> std
 }
 
 #[tokio::test]
+async fn history_filters_before_limiting_and_uses_host_title_precedence() {
+    use std::time::UNIX_EPOCH;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let host = host(&home, None);
+    let root = home.join("workspace");
+    let other = home.join("other");
+    symlink(&other, root.join("alias")).unwrap();
+    let state = home.join(".moshi/state");
+    fs::create_dir_all(&state).unwrap();
+    let meta = json!({"v":1, "hostId":"host_test", "entries":{
+        "claude:t44":{"titleSource":"custom","title":"My title"},
+        "claude:t43":{"titleSource":"llm","title":"Superseded"},
+        "claude:t42":{"titleSource":"llm","title":"Generated"}
+    }});
+    fs::write(state.join("host-session-meta.json"), meta.to_string()).unwrap();
+    for n in 1..=44 {
+        let id = if n == 1 {
+            "one".to_owned()
+        } else {
+            format!("t{n}")
+        };
+        let cwd = if n == 1 { &other } else { &root };
+        let path = transcript(&home, "claude", &id, cwd, &format!("Review change {n}"));
+        if n >= 43 {
+            let text = fs::read_to_string(&path).unwrap();
+            let native = json!({"type":"ai-title","aiTitle":"Native title"});
+            fs::write(&path, format!("{text}\n{native}\n")).unwrap();
+        }
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(n))
+            .unwrap();
+    }
+    let mut peer = connect(&host, "read-only").await;
+    let cmd = "mobile:agent-history";
+    let history = call(&mut peer, cmd, json!({}), 200).await;
+    let sessions = history["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 40);
+    assert_eq!(
+        sessions[0],
+        json!({"id":"claude:t44","agent":"claude","title":"My title",
+        "directory":root,"updatedAt":"1970-01-01T00:00:44Z"})
+    );
+    assert_eq!(sessions[1]["title"], "Native title");
+    assert_eq!(sessions[2]["title"], "Generated");
+    assert_eq!(sessions[3]["title"], "Review change 41");
+    assert_eq!(sessions[39]["id"], "claude:t5");
+    let all = call(&mut peer, cmd, json!({"limit":999,"directory":""}), 200).await;
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 44);
+    let first = call(&mut peer, cmd, json!({"limit":0}), 200).await;
+    assert_eq!(first["sessions"], json!([sessions[0]]));
+    let filtered = call(&mut peer, cmd, json!({"directory":"alias/","limit":1}), 200).await;
+    assert_eq!(
+        filtered,
+        json!({"sessions":[{"id":"claude:one","agent":"claude",
+        "title":"Review change 1","directory":other,"updatedAt":"1970-01-01T00:00:01Z"}]})
+    );
+    call(&mut peer, cmd, json!({"directory":home}), 403).await;
+    call(&mut peer, cmd, json!({"directory":false}), 400).await;
+    call(&mut peer, cmd, json!({"hostId":"another"}), 404).await;
+
+    let mut writer = connect(&host, "full-control").await;
+    let rename = json!({"sessionId":"claude:t43","title":"Renamed in history"});
+    call(&mut peer, "mobile:session-title-set", rename.clone(), 403).await;
+    call(&mut writer, "mobile:session-title-set", rename, 200).await;
+    let renamed = call(&mut peer, cmd, json!({"limit":2}), 200).await;
+    assert_eq!(renamed["sessions"][1]["title"], "Renamed in history");
+
+    // Even a card outside the default history page must appear immediately.
+    let request = queue(&host).await;
+    let snapshot = peer.request("/v1/snapshot", None, 200).await;
+    let rows: Vec<_> = snapshot["workspace"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["agentType"] == "claude")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "claude:one");
+    assert_eq!(rows[0]["state"], "waiting_permission");
+    assert_eq!(rows[0]["pendingTool"], "Bash");
+    assert_eq!(rows[0]["archived"], false);
+    host.approvals
+        .resolve(&json!({"id":rows[0]["approvalId"],"allowed":false}))
+        .unwrap();
+    assert!(!request.await.unwrap());
+}
+
+#[tokio::test]
 async fn inbox_filters_probes_orphans_and_paths_and_counts_real_attention() {
     use std::time::UNIX_EPOCH;
     let tmp = tempfile::tempdir().unwrap();
@@ -1087,39 +1186,62 @@ async fn inbox_filters_probes_orphans_and_paths_and_counts_real_attention() {
                 && (i["state"] == "waiting" || i["unread"] == true || i["bell"] == true))
             .count()
     );
-    assert_eq!(inbox["badgeCount"], 2);
-    let history = items
+    assert_eq!(inbox["badgeCount"], 1);
+    let standalone = items
         .iter()
         .filter(|item| {
             item["sessionId"].as_str().unwrap().starts_with("claude:")
                 || item["sessionId"].as_str().unwrap().starts_with("codex:")
         })
         .collect::<Vec<_>>();
-    assert_eq!(history.len(), 3, "{history:#?}");
-    assert_eq!(history[0]["title"], "Review the changes");
-    assert_eq!(history[0]["state"], "waiting");
-    assert_eq!(history[0]["waitingKind"], "permission");
-    assert_eq!(history[0]["bell"], true);
-    assert_eq!(history[0]["canApprove"], true);
+    assert_eq!(standalone.len(), 1, "{standalone:#?}");
+    let waiting = standalone[0];
+    assert_eq!(waiting["sessionId"], "claude:one");
+    assert_eq!(waiting["title"], "Review the changes");
+    assert_eq!(waiting["state"], "waiting");
+    assert_eq!(waiting["waitingKind"], "permission");
+    assert_eq!(waiting["bell"], true);
+    assert_eq!(waiting["canApprove"], true);
     assert_eq!(
-        history[0]["actions"],
+        waiting["actions"],
         json!(["open", "markRead", "archive", "approve", "deny"])
     );
-    assert_eq!(history[1]["title"], "Investigate the build");
-    assert_eq!(history[1]["state"], "completed");
-    assert_eq!(history[1]["bucket"], "inbox");
-    assert_eq!(history[1]["unread"], true);
-    assert_eq!(history[2]["bucket"], "settled");
-    assert_eq!(history[2]["archived"], true);
+    let history = call(&mut reader, "mobile:agent-history", json!({}), 200).await;
+    let sessions = history["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3, "{sessions:#?}");
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["title"] == "Investigate the build")
+    );
+    assert_eq!(sessions[2]["id"], "claude:three");
+    assert_eq!(sessions[2]["updatedAt"], "1970-01-01T00:00:10Z");
     let mut feed = host.server.events().subscribe(None).unwrap();
     call(
         &mut writer,
         "mobile:approval-resolve",
-        json!({"id":history[0]["approvalId"],"allowed":true}),
+        json!({"id":waiting["approvalId"],"allowed":true}),
         200,
     )
     .await;
     assert!(request.await.unwrap());
+    let after = call(&mut reader, "mobile:inbox", json!({}), 200).await;
+    assert_eq!(after["badgeCount"], 0);
+    assert!(
+        !after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["sessionId"] == "claude:one")
+    );
+    let after = call(&mut reader, "mobile:sessions", json!({}), 200).await;
+    assert!(
+        !after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "claude:one")
+    );
     let event = timeout(Duration::from_millis(500), feed.next())
         .await
         .unwrap()
@@ -1504,8 +1626,48 @@ esac
     .await;
 }
 
+// Run the current test with live, explicitly bound tmux sessions. Keep PATH
+// isolated from the other tests and never query the developer's tmux server.
+fn run_with_live_sessions() -> bool {
+    if std::env::var_os("ELO_LIVE_SESSION_FIXTURE").is_some() {
+        return false;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let tmux = tmp.path().join("tmux");
+    fs::write(
+        &tmux,
+        r#"#!/bin/sh
+[ "$1" = list-sessions ] || exit 1
+printf 'one\t~\tclaude\tone\tidle\ntwo\t~\tcodex\ttwo\tidle\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.path().display()))
+        .env("ELO_LIVE_SESSION_FIXTURE", "1")
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
+
 #[tokio::test]
 async fn watcher_refreshes_transcript_summaries_without_a_hook() {
+    if run_with_live_sessions() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let host = host(&home, None);
@@ -1513,11 +1675,11 @@ async fn watcher_refreshes_transcript_summaries_without_a_hook() {
     let mut reader = connect(&host, "read-only").await;
     // Prime the shared cache so the watcher's first sample has a known baseline.
     let initial = reader.request("/v1/snapshot", None, 200).await;
-    assert!(!initial.to_string().contains("watch-demo"));
+    assert!(!initial.to_string().contains("Diagnose the failed build"));
     transcript(
         &home,
         "codex",
-        "watch-demo",
+        "two",
         &home.join("workspace"),
         "Diagnose the failed build",
     );
@@ -1535,7 +1697,7 @@ async fn watcher_refreshes_transcript_summaries_without_a_hook() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["id"] == "codex:watch-demo" && s["title"] == "Diagnose the failed build")
+            .any(|s| s["id"] == "tmux:two" && s["title"] == "Diagnose the failed build")
     );
 }
 
@@ -1554,6 +1716,9 @@ fn inbox_item<'a>(inbox: &'a Value, id: &str) -> &'a Value {
 
 #[tokio::test]
 async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation() {
+    if run_with_live_sessions() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let host = host(&home, None);
@@ -1568,7 +1733,7 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
     let mut events = host.server.events().subscribe(None).unwrap();
     let cmd = "mobile:session-title-set";
     let title = format!("  Test\u{0}{} \n", "改".repeat(100));
-    let input = json!({"sessionID":"claude:one","title":title});
+    let input = json!({"sessionID":"tmux:one","title":title});
     call(&mut reader, cmd, input.clone(), 403).await;
     call(
         &mut writer,
@@ -1580,14 +1745,14 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
     call(
         &mut writer,
         cmd,
-        json!({"sessionId":"claude:one","title":42}),
+        json!({"sessionId":"tmux:one","title":42}),
         400,
     )
     .await;
     let result = call(&mut writer, cmd, input, 200).await;
     assert_eq!(
         result,
-        json!({"ok":true,"sessionId":"claude:one","conversationKey":"claude:one",
+        json!({"ok":true,"sessionId":"tmux:one","conversationKey":"claude:one",
         "title":format!("Test{}","改".repeat(76))})
     );
     timeout(Duration::from_secs(1), events.next())
@@ -1599,7 +1764,7 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "claude:one")
+        .find(|s| s["id"] == "tmux:one")
         .unwrap();
     assert_eq!(row["agentSessionID"], "one");
     assert_eq!(row["title"], result["title"]);
@@ -1614,20 +1779,30 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
     fs::write(&other, doc.to_string()).unwrap();
     fs::rename(&other, &path).unwrap();
     let inbox = call(&mut reader, "mobile:inbox", json!({}), 200).await;
-    let one = inbox_item(&inbox, "claude:one");
+    let one = inbox_item(&inbox, "tmux:one");
     assert_eq!(one["title"], result["title"]);
     assert_eq!(one["summaryTitle"], one["title"]);
     assert_eq!(one["summarySource"], "rule");
-    let two = inbox_item(&inbox, "codex:two");
+    let two = inbox_item(&inbox, "tmux:two");
     assert_eq!(two["summaryTitle"], "Generated");
     assert_eq!(two["summaryText"], "Desktop summary");
     assert_eq!(two["summaryProgress"], "2/3");
     assert_eq!(two["summarySource"], "llm");
+    let history = call(&mut reader, "mobile:agent-history", json!({}), 200).await;
+    for (id, item) in [("claude:one", one), ("codex:two", two)] {
+        let record = history["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap();
+        assert_eq!(record["title"], item["title"]);
+    }
     assert_eq!(
         call(
             &mut writer,
             cmd,
-            json!({"sessionId":"claude:one","title":null}),
+            json!({"sessionId":"tmux:one","title":null}),
             200
         )
         .await["title"],
@@ -1636,7 +1811,7 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
     call(
         &mut writer,
         cmd,
-        json!({"sessionId":"codex:two","title":"Override"}),
+        json!({"sessionId":"tmux:two","title":"Override"}),
         200,
     )
     .await;
@@ -1644,7 +1819,7 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
         call(
             &mut writer,
             cmd,
-            json!({"sessionId":"codex:two","title":"   "}),
+            json!({"sessionId":"tmux:two","title":"   "}),
             200
         )
         .await["title"],
@@ -1657,6 +1832,9 @@ async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation(
 
 #[tokio::test]
 async fn host_inbox_actions_are_atomic_persistent_and_do_not_hide_waiting_or_old_sessions() {
+    if run_with_live_sessions() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let host = host(&home, None);
@@ -1671,8 +1849,8 @@ async fn host_inbox_actions_are_atomic_persistent_and_do_not_hide_waiting_or_old
     let mut reader = connect(&host, "read-only").await;
     let mut events = host.server.events().subscribe(None).unwrap();
     let inbox = call(&mut writer, "mobile:inbox", json!({}), 200).await;
-    let one = inbox_item(&inbox, "claude:one");
-    let two = inbox_item(&inbox, "codex:two");
+    let one = inbox_item(&inbox, "tmux:one");
+    let two = inbox_item(&inbox, "tmux:two");
     assert_eq!(one["actions"], json!(["open", "markRead", "archive"]));
     assert_eq!(two["actions"], json!(["open", "markUnread", "unarchive"]));
     let action = |item: &Value, action: &str| json!({"action":action,"threadKey":item["threadKey"],"eventId":item["eventId"]});
@@ -1684,15 +1862,15 @@ async fn host_inbox_actions_are_atomic_persistent_and_do_not_hide_waiting_or_old
         .unwrap()
         .unwrap();
     assert_eq!(
-        inbox_item(&read, "claude:one")["actions"],
+        inbox_item(&read, "tmux:one")["actions"],
         json!(["open", "markUnread", "archive"])
     );
     assert_eq!(read["badgeCount"], 0);
     let unread = call(&mut writer, cmd, action(one, "markUnread"), 200).await;
-    assert_eq!(inbox_item(&unread, "claude:one")["unread"], true);
+    assert_eq!(inbox_item(&unread, "tmux:one")["unread"], true);
     let unarchived = call(&mut writer, cmd, action(two, "unarchive"), 200).await;
-    assert_eq!(inbox_item(&unarchived, "codex:two")["bucket"], "inbox");
-    assert_eq!(inbox_item(&unarchived, "codex:two")["archived"], false);
+    assert_eq!(inbox_item(&unarchived, "tmux:two")["bucket"], "inbox");
+    assert_eq!(inbox_item(&unarchived, "tmux:two")["archived"], false);
     let path = home.join(".moshi/state/host-session-meta.json");
     let before = fs::read(&path).unwrap();
     call(&mut writer,cmd,json!({"action":"archiveAll","items":[one,{"threadKey":two["threadKey"],"eventId":"stale"}]}),409).await;
@@ -1704,29 +1882,29 @@ async fn host_inbox_actions_are_atomic_persistent_and_do_not_hide_waiting_or_old
         200,
     )
     .await;
-    assert_eq!(inbox_item(&partial, "claude:one")["unread"], false);
-    assert_eq!(inbox_item(&partial, "codex:two")["unread"], true);
+    assert_eq!(inbox_item(&partial, "tmux:one")["unread"], false);
+    assert_eq!(inbox_item(&partial, "tmux:two")["unread"], true);
     let all = call(&mut writer, cmd, json!({"action":"markAllRead"}), 200).await;
     assert_eq!(all["badgeCount"], 0);
     let settled = call(&mut writer, cmd, action(one, "archive"), 200).await;
-    let archived = inbox_item(&settled, "claude:one");
+    let archived = inbox_item(&settled, "tmux:one");
     assert_eq!(archived["bucket"], "settled");
     assert_eq!(archived["unread"], false);
     let rest = call(&mut writer, cmd, json!({"action":"archiveAll"}), 200).await;
-    assert_eq!(inbox_item(&rest, "codex:two")["archived"], true);
+    assert_eq!(inbox_item(&rest, "tmux:two")["archived"], true);
     let restarted =
         UplinkHost::new("host_test".into(), true, home.clone(), vec![root], None).unwrap();
     let mut client = connect(&restarted, "full-control").await;
     let after = call(&mut client, "mobile:inbox", json!({}), 200).await;
-    assert_eq!(inbox_item(&after, "claude:one")["archived"], true);
+    assert_eq!(inbox_item(&after, "tmux:one")["archived"], true);
     let approval = queue(&restarted).await;
     let waiting = call(&mut client, "mobile:inbox", json!({}), 200).await;
-    let item = inbox_item(&waiting, "claude:one");
+    let item = inbox_item(&waiting, "tmux:one");
     assert_eq!(item["state"], "waiting");
     assert_eq!(item["archived"], false);
     assert_eq!(item["unread"], true);
     let marked = call(&mut client, cmd, action(item, "markRead"), 200).await;
-    let read = inbox_item(&marked, "claude:one");
+    let read = inbox_item(&marked, "tmux:one");
     assert_eq!(read["unread"], false);
     assert_eq!(marked["badgeCount"], 1);
     assert_eq!(

@@ -920,7 +920,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let (service, mut rx) = fixture(&home);
-        for id in ["old", "archived", "active", "new"] {
+        for id in ["old", "archived", "active", "new", "closed"] {
             transcript(&home, id, &format!("Answer for {id}")).await;
             if matches!(id, "old" | "active") {
                 fs::File::open(home.join(format!(".claude/projects/work/{id}.jsonl")))
@@ -942,6 +942,9 @@ mod tests {
             completed: Instant::now(),
             tmux: vec![
                 json!({"id":"tmux:live","agentType":"claude","agentSessionID":"active","state":"working"}),
+                json!({"id":"tmux:new","agentType":"claude","agentSessionID":"new","state":"idle"}),
+                json!({"id":"tmux:old","agentType":"claude","agentSessionID":"old","state":"idle"}),
+                json!({"id":"tmux:archived","agentType":"claude","agentSessionID":"archived","state":"idle"}),
                 json!({"id":"tmux:plain","name":"Working shell","state":"running"}),
             ],
             daemons: vec![],
@@ -962,11 +965,16 @@ mod tests {
         });
         let events = Arc::new(EventHub::new(16));
         host.watch(events.clone(), service.changed.clone());
+        let history = host.agent_history(&json!({})).await.unwrap();
+        assert_eq!(history["sessions"].as_array().unwrap().len(), 5);
+        assert!(!history.to_string().contains(KEY));
+        assert!(service.jobs.lock().unwrap().is_empty());
         let ws = timeout(Duration::from_secs(1), host.workspace())
             .await
             .unwrap()
             .unwrap();
         assert!(!ws.to_string().contains(KEY));
+        assert!(!ws.to_string().contains("claude:closed"));
         let (first, tx1) = exchange(&mut rx).await;
         let (second, tx2) = exchange(&mut rx).await;
         let requests = format!("{first}{second}");

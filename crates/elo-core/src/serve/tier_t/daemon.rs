@@ -266,7 +266,9 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
     let id = field(info, "id").filter(|s| s.len() <= 128 && !s.chars().any(char::is_control))?;
     let name = field(info, "name").unwrap_or(id);
     let dir = field(info, "oscCwd")
+        .filter(|dir| *dir != "~")
         .or_else(|| field(info, "cwd"))
+        .or_else(|| field(info, "directory"))
         .unwrap_or("~");
     // MoshiCore uses the tmux kind for persistent, chat-capable terminals.
     // The daemon: ID, not the display kind, determines attachment routing.
@@ -274,14 +276,20 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
     let program = &info["programStatus"];
     let binding = &info["daemon"]["agentSession"];
     let options = &info["options"];
-    let state = field(options, "@moshi_state").or_else(|| field(info, "status"));
+    let hook_state = field(options, "@moshi_state");
+    let newer_hook = hook_state.is_some()
+        && field(options, "@moshi_seq")
+            .and_then(|s| s.parse::<u64>().ok())
+            .zip(program["hookSeq"].as_u64())
+            .is_some_and(|(hook, observed)| hook > observed);
+    let active = program["active"] != false && !newer_hook;
     let kind = field(program, "kind");
     let app = field(info, "agentType")
         .or_else(|| field(binding, "agent"))
         .or_else(|| field(options, "@moshi_agent"))
-        .or_else(|| field(program, "app"))
-        .or_else(|| field(program, "agentType"))
-        .or_else(|| kind.filter(|k| matches!(*k, "claude-code" | "claude" | "codex")));
+        .or_else(|| field(program, "app").filter(|_| active))
+        .or_else(|| field(program, "agentType").filter(|_| active))
+        .or_else(|| kind.filter(|k| active && matches!(*k, "claude-code" | "claude" | "codex")));
     if let Some(agent) = app {
         row["agentType"] = json!(if agent == "claude-code" {
             "claude"
@@ -293,6 +301,7 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
         .or_else(|| field(info, "agentSessionId"))
         .or_else(|| field(binding, "sessionId"))
         .or_else(|| field(binding, "sessionID"))
+        .or_else(|| field(options, "@moshi_agent_session_id"))
         .or_else(|| field(program, "agentSessionID"))
         .or_else(|| field(program, "agentSessionId"))
     {
@@ -333,19 +342,30 @@ fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target>
             row["programStatus"][key.to_lowercase()] = json!(value);
         }
     }
+    // A live PTY can be blocked or finished even when its transport is
+    // "running". A newer hook supersedes the last program report. The daemon
+    // retains a final done/error report when control returns to the shell.
+    let state = field(program, "state")
+        .filter(|state| {
+            active
+                || (!newer_hook
+                    && info["shellPromptReady"] == true
+                    && matches!(*state, "done" | "error"))
+        })
+        .or(hook_state)
+        .or_else(|| field(info, "status"));
     if let Some(state) = state {
-        row["state"] = json!(state);
-    }
-    if program["active"] != false {
-        if program["state"] == "waiting_permission"
-            || (kind == Some("permission")
-                && matches!(program["state"].as_str(), Some("blocked" | "waiting")))
+        row["state"] = json!(match state {
+            "blocked" | "waiting" if kind == Some("permission") => "waiting_permission",
+            "blocked" | "waiting" => "waiting",
+            "working" | "running" => "running",
+            "error" => "failed",
+            other => other,
+        });
+        if matches!(state, "blocked" | "waiting")
+            && let Some(attention @ ("permission" | "question")) = kind
         {
-            row["state"] = json!("waiting_permission");
-        } else if state.is_none()
-            && let Some(state) = field(program, "state")
-        {
-            row["state"] = json!(state);
+            row["attentionType"] = json!(attention);
         }
     }
     Some(Target {
@@ -1032,6 +1052,140 @@ mod tests {
         assert_eq!(row(42)["agentSessionID"], "abc");
         assert_eq!(row(42)["agentType"], "claude");
         assert!(row(41)["agentSessionID"].is_null());
+        let explicit = target(
+            &state,
+            &Endpoint::default(),
+            &json!({
+                "id":"d1","pid":42,"agentType":"codex","agentSessionID":"explicit"
+            }),
+        )
+        .unwrap();
+        assert_eq!(explicit.session["agentSessionID"], "explicit");
+        assert_eq!(explicit.session["agentType"], "codex");
+    }
+
+    #[tokio::test]
+    async fn daemon_program_status_and_inferred_chat_share_the_live_route() {
+        use super::super::{
+            Agents, Discovery, Files, HostHandlers, HostSessionMetaV1, MobileHandlers,
+            RequestContext, Summarizer,
+        };
+        use std::{fs, sync::Arc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let logs = home.join(".claude/projects/app");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("chat.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","cwd":home,"message":{"content":"Fix the live session"}}),
+                json!({"type":"assistant","message":{"content":"Ready"}})
+            ),
+        )
+        .unwrap();
+        let endpoint = Endpoint::default();
+        let reports = json!([
+            {"id":"live","status":"running","oscCwd":home,
+             "programStatus":{"state":"blocked","kind":"question","app":"claude-code"}},
+            {"id":"permission","programStatus":{"state":"blocked","kind":"permission"}},
+            {"id":"auth","programStatus":{"state":"blocked","kind":"auth"}},
+            {"id":"busy","status":"idle","programStatus":{"state":"working"}},
+            {"id":"running","programStatus":{"state":"running"}},
+            {"id":"done","status":"running","programStatus":{"state":"done"}},
+            {"id":"returned","shellPromptReady":true,"programStatus":{"state":"done","active":false}},
+            {"id":"idle","status":"running","programStatus":{"state":"idle"}},
+            {"id":"inactive","status":"running","programStatus":{"state":"blocked","active":false}},
+            {"id":"new-hook","options":{"@moshi_state":"waiting_permission","@moshi_seq":"7"},
+             "programStatus":{"state":"working","hookSeq":6}}
+        ]);
+        let daemons = collect_targets(&home, vec![(0, endpoint.clone(), reports)]);
+        let meta = HostSessionMetaV1::new(&home, "h");
+        let host = HostHandlers {
+            home: home.clone(),
+            display_name: "Test".into(),
+            address: String::new(),
+            username: String::new(),
+            host_id: "h".into(),
+            always_on: true,
+            discovery: tokio::sync::Mutex::new(Some(Arc::new(Discovery {
+                completed: std::time::Instant::now(),
+                tmux: vec![],
+                daemons,
+            }))),
+            terminals: Default::default(),
+            files: Files::new(vec![], &home).unwrap(),
+            agents: Agents::new(home.clone(), Arc::default(), None),
+            summaries: Summarizer::new(&home, meta.clone(), Arc::default()),
+            meta,
+        };
+        let sessions = host.sessions().await;
+        let inbox = host.inbox().await;
+        let items = inbox["items"].as_array().unwrap();
+        assert_eq!(sessions.len(), 10);
+        assert_eq!(items.len(), sessions.len());
+        for (name, state, projected) in [
+            ("live", "waiting", "waiting"),
+            ("permission", "waiting_permission", "waiting"),
+            ("auth", "waiting", "waiting"),
+            ("busy", "running", "running"),
+            ("running", "running", "running"),
+            ("done", "done", "completed"),
+            ("returned", "done", "completed"),
+            ("idle", "idle", "idle"),
+            ("inactive", "running", "running"),
+            ("new-hook", "waiting_permission", "waiting"),
+        ] {
+            let id = endpoint.route(name);
+            let row = sessions.iter().find(|s| s["id"] == id).unwrap();
+            let item = items.iter().find(|i| i["sessionId"] == id).unwrap();
+            assert_eq!(row["state"], state, "{name}");
+            assert_eq!(item["state"], projected, "{name}");
+            assert_eq!(item["canApprove"], false);
+            assert_eq!(item["bell"], projected == "waiting");
+            if name == "live" {
+                assert_eq!(row["agentSessionID"], "chat");
+                assert_eq!(row["title"], "Fix the live session");
+                assert_eq!(item["waitingKind"], "question");
+            }
+        }
+        let request = |name| {
+            host.command(
+                RequestContext {
+                    device_id: "test",
+                    relay: true,
+                },
+                elo_mobile::firewall::lookup(name).unwrap(),
+                json!({"sessionId":endpoint.route("live")}),
+            )
+        };
+        let chat = request("mobile:session-chat").await.unwrap();
+        assert_eq!(chat["agentSessionID"], "chat");
+        let mut pending = Box::pin(
+            host.agents.approvals.request(
+                json!({"sessionId":"claude:chat","tool":"Bash"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                std::future::pending(),
+            ),
+        );
+        tokio::select! {
+            _ = &mut pending => panic!("approval resolved early"),
+            _ = tokio::task::yield_now() => {},
+        }
+        let approval = request("mobile:session-approval").await.unwrap();
+        let inbox = host.inbox().await;
+        let items = inbox["items"].as_array().unwrap();
+        assert_eq!(items.len(), sessions.len());
+        let live = items
+            .iter()
+            .find(|i| i["sessionId"] == endpoint.route("live"))
+            .unwrap();
+        assert_eq!(live["canApprove"], true);
+        assert_eq!(live["approvalId"], approval["id"]);
+        assert_eq!(live["waitingKind"], "permission");
     }
 
     #[tokio::test]

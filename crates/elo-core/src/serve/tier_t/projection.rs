@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::session_meta::{conversation_key, resolve_title};
 use super::summarizer::Provider;
-use super::{HostHandlers, owned_bytes, session_meta, summarizer};
+use super::{HostHandlers, Transcript, owned_bytes, session_meta, summarizer};
 use crate::serve::tier_a;
 
 const TASKS: &str = ".moshi/state/host-tasks.json";
@@ -104,13 +104,23 @@ struct Projection {
     now: i64,
 }
 
+fn waiting(row: &Value) -> bool {
+    matches!(
+        row["state"].as_str(),
+        Some("waiting_permission" | "waiting" | "blocked")
+    )
+}
+
 fn running(row: &Value) -> bool {
     let id = row["id"].as_str().unwrap_or_default();
     let live = id.starts_with("tmux:") || id.starts_with("daemon:") || id.starts_with("shell:");
     match row["state"].as_str() {
         Some("running" | "working" | "active") => true,
-        Some("waiting_permission") => false,
-        Some("ended" | "completed" | "done" | "idle") => live && !row["agentSessionID"].is_string(),
+        Some("completed" | "done" | "failed" | "error") => false,
+        Some("ended" | "idle") => {
+            live && !id.starts_with("daemon:") && !row["agentSessionID"].is_string()
+        }
+        _ if waiting(row) => false,
         _ => live,
     }
 }
@@ -122,8 +132,20 @@ fn rule_title(row: &Value) -> &str {
         .unwrap_or("Session")
 }
 
+fn display_title(
+    entry: &Value,
+    transcript: Option<&Transcript>,
+    fallback: &str,
+    provider: Option<&Provider>,
+) -> String {
+    let native = transcript.and_then(|t| t.native_title.as_deref());
+    let rule = transcript.map_or(fallback, |t| t.rule_title.as_str());
+    let (title, _) = resolve_title(entry, native, rule);
+    Provider::display_title(provider, title)
+}
+
 fn archived(row: &Value, meta: &Value, now: i64) -> bool {
-    row["state"] != "waiting_permission"
+    !waiting(row)
         && !running(row)
         && meta["archived"].as_bool().unwrap_or_else(|| {
             row["lastActivityAtMs"]
@@ -149,7 +171,8 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
             .as_i64()
             .filter(|v| v.unsigned_abs() <= 8_640_000_000_000_000);
         let timestamp = time.unwrap_or(now);
-        let waiting = row["state"] == "waiting_permission";
+        let waiting = waiting(row);
+        let can_approve = waiting && row["approvalId"].is_string() && row["permissionSeq"].is_u64();
         let archived = row["archived"] == true;
         // An archive or read edit is not a new session event. In particular
         // the event ID must survive an archive/unarchive round trip.
@@ -157,7 +180,13 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
             "waiting"
         } else if running(row) {
             "running"
-        } else if now.saturating_sub(timestamp) <= DAY_MS {
+        } else if matches!(row["state"].as_str(), Some("failed" | "error")) {
+            "failed"
+        } else if row["state"] == "idle" && row["programStatusState"] == "idle" {
+            "idle"
+        } else if matches!(row["state"].as_str(), Some("done" | "completed"))
+            || now.saturating_sub(timestamp) <= DAY_MS
+        {
             "completed"
         } else {
             "idle"
@@ -190,7 +219,7 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
             },
             if archived { "unarchive" } else { "archive" },
         ];
-        if waiting {
+        if can_approve {
             actions.extend(["approve", "deny"]);
         }
         let title = rule_title(row);
@@ -199,13 +228,19 @@ fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
             "sessionId":id,"title":title,"directory":row["directory"].as_str().unwrap_or("~"),
             "agentType":row["agentType"].as_str().unwrap_or("shell"),"priority":priority,
             "timestamp":timestamp,"state":state,"bucket":bucket,"unread":unread,"bell":waiting,
-            "archived":archived,"actions":actions,"canApprove":waiting,
+            "archived":archived,"actions":actions,"canApprove":can_approve,
             "summaryTitle":title, "summaryText":meta["summary"].as_str(),
             "summaryProgress":meta["progress"].as_str(),
             "summarySource":if meta["summarySource"] == "llm" { "llm" } else { "rule" },
         });
         if waiting {
-            item["waitingKind"] = json!("permission");
+            item["waitingKind"] = json!(match row["attentionType"].as_str() {
+                _ if row["state"] == "waiting_permission" => "permission",
+                Some("question") => "question",
+                _ => "waiting",
+            });
+        }
+        if can_approve {
             item["permissionSeq"] = row["permissionSeq"].clone();
             item["approvalId"] = row["approvalId"].clone();
         }
@@ -278,26 +313,64 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 
 impl HostHandlers {
     pub(super) async fn binding(&self, id: &str) -> Option<String> {
-        let row = if id.starts_with("daemon:") {
-            self.discover()
-                .await
+        let daemon = id.starts_with("daemon:");
+        if !daemon && !id.starts_with("tmux:") {
+            return None;
+        }
+        let found = self.discover().await;
+        let row = if daemon {
+            &found
                 .daemons
                 .iter()
                 .find(|d| d.session["id"] == id)?
                 .session
-                .clone()
-        } else if id.starts_with("tmux:") {
-            self.discover()
-                .await
-                .tmux
-                .iter()
-                .find(|s| s["id"] == id)?
-                .clone()
         } else {
-            return None;
+            found.tmux.iter().find(|s| s["id"] == id)?
         };
-        let key = tier_a::binding(&row)?;
-        self.agents.qualify(key).await
+        if let Some(key) = tier_a::binding(row) {
+            return self.agents.qualify(key).await;
+        }
+        // Discovery has only explicit identities. Use the same set of live
+        // claims as the sidebar for chat, prompt and approval lookups.
+        if daemon && matches!(row["agentType"].as_str(), Some("claude" | "codex")) {
+            let (rows, _) = self.session_rows().await;
+            return tier_a::binding(rows.iter().find(|r| r["id"] == id)?);
+        }
+        None
+    }
+
+    pub(super) async fn agent_history(&self, input: &Value) -> CoreResult<Value> {
+        let invalid = || CoreError::invalid_argument("invalid agent history parameters");
+        let limit = match &input["limit"] {
+            Value::Null => 40,
+            value => value.as_i64().ok_or_else(invalid)?.clamp(1, 200) as usize,
+        };
+        let directory = match &input["directory"] {
+            Value::Null => None,
+            Value::String(dir) if dir.trim().is_empty() => None,
+            Value::String(dir) => Some(self.files.directory(dir.trim())?),
+            _ => return Err(invalid()),
+        };
+        let (index, metadata, provider) = tokio::join!(
+            self.agents.index(),
+            self.meta.snapshot(),
+            self.summaries.config()
+        );
+        let metadata = metadata.unwrap_or_default();
+        // The index is sorted by descending mtime, with ID as the tie-breaker.
+        // Reading history must not schedule summaries for closed sessions.
+        let sessions = index
+            .iter()
+            .filter(|t| directory.is_none() || t.canonical_cwd == directory)
+            .take(limit)
+            .map(|t| {
+                let entry = &metadata["entries"][&t.id];
+                let title = display_title(entry, Some(t), &t.rule_title, provider.as_ref());
+                json!({"id":t.id, "agent":t.agent, "title":title, "directory":t.cwd,
+                    "updatedAt":gateway_timestamp(t.updated)})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"sessions":sessions}))
     }
 
     async fn projected(&self, schedule: bool) -> Projection {
@@ -314,17 +387,19 @@ impl HostHandlers {
             let key = conversation_key(row);
             let entry = &metadata["entries"][&key];
             let transcript = transcripts.iter().find(|t| t.id == key);
-            let native = transcript.and_then(|t| t.native_title.as_deref());
-            let rule = transcript.map_or_else(|| rule_title(row), |t| t.rule_title.as_str());
-            let (title, _) = resolve_title(entry, native, rule);
-            row["title"] = json!(Provider::display_title(provider.as_ref(), title));
+            row["title"] = json!(display_title(
+                entry,
+                transcript,
+                rule_title(row),
+                provider.as_ref()
+            ));
             let archived = archived(row, entry, now);
             row["archived"] = json!(archived);
             if can_schedule
                 && !archived
                 && let Some(t) = transcript
             {
-                let active = running(row) || row["state"] == "waiting_permission";
+                let active = running(row) || waiting(row);
                 let updated = row["lastActivityAtMs"].as_i64().unwrap_or(t.updated);
                 if active || now.saturating_sub(updated) <= DAY_MS {
                     self.summaries.enqueue(t, entry);
@@ -393,11 +468,13 @@ impl HostHandlers {
         let ((rows, transcripts), provider) =
             tokio::join!(self.session_rows(), self.summaries.config());
         let title = Provider::display_title(provider.as_ref(), title);
-        let row = rows
-            .iter()
-            .find(|row| row["id"] == id)
-            .ok_or_else(|| CoreError::not_found("unknown session"))?;
-        let key = conversation_key(row);
+        let row = rows.iter().find(|row| row["id"] == id);
+        let key = row.map_or_else(|| id.to_owned(), conversation_key);
+        let transcript = transcripts.iter().find(|t| t.id == key);
+        // A history ID remains editable without synthesizing a terminal row.
+        if row.is_none() && transcript.is_none() {
+            return Err(CoreError::not_found("unknown session"));
+        }
         let edit_key = key.clone();
         let doc = self
             .meta
@@ -419,10 +496,12 @@ impl HostHandlers {
                 item["updatedAt"] = json!(now);
             })
             .await?;
-        let transcript = transcripts.iter().find(|t| t.id == key);
-        let native = transcript.and_then(|t| t.native_title.as_deref());
-        let (resolved, _) = resolve_title(&doc["entries"][&key], native, rule_title(row));
-        let resolved = Provider::display_title(provider.as_ref(), resolved);
+        let resolved = display_title(
+            &doc["entries"][&key],
+            transcript,
+            row.map_or(id, rule_title),
+            provider.as_ref(),
+        );
         Ok(json!({"ok":true,"sessionId":id,"conversationKey":key,"title":resolved}))
     }
 

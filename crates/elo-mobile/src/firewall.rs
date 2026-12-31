@@ -42,6 +42,7 @@ impl Command {
         matches!(
             self.name,
             "mobile:inbox"
+                | "mobile:agent-history"
                 | "mobile:inbox-action"
                 | "mobile:session-title-set"
                 | "mobile:session-start"

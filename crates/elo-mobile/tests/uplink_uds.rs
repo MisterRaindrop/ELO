@@ -28,7 +28,9 @@ struct Backend(mpsc::Sender<mpsc::Sender<TerminalFrame>>);
 impl MobileHandlers for Backend {
     async fn workspace(&self) -> CoreResult<Value> {
         Ok(
-            json!({"tasks":[1], "bots":[2], "inbox":[3], "sessions":[{"id":"local"},{"id":"claude:private","agentType":"claude"}]}),
+            json!({"tasks":[1], "bots":[2], "inbox":[3], "sessions":[{"id":"local"},
+                {"id":"claude:private","agentType":"claude"},
+                {"id":"shell:live","state":"waiting_permission","approvalId":"private"}]}),
         )
     }
     fn supports(&self, _: Command) -> bool {
@@ -167,7 +169,10 @@ async fn exercise(bind: bool) {
             "mobile:terminal-stream"
         ])
     );
-    assert_eq!(snapshot["workspace"]["sessions"], json!([{"id":"local"}]));
+    assert_eq!(
+        snapshot["workspace"]["sessions"],
+        json!([{"id":"local"},{"id":"shell:live","state":"running"}])
+    );
     assert_eq!(snapshot["workspace"]["tasks"], json!([]));
     assert_eq!(snapshot["workspace"]["bots"], json!([]));
     assert!(snapshot["workspace"].get("inbox").is_none());
@@ -241,6 +246,7 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                     | "remote-git:checkout"
                     | "remote-git:branches"
                     | "remote-git-commit:read"
+                    | "mobile:agent-history"
                     | "mobile:inbox"
                     | "mobile:inbox-action"
                     | "mobile:session-title-set"
@@ -276,6 +282,12 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                 .await;
         }
         peer.request("/v1/guest/links", None, 404).await;
+        if scope == "terminal-only" {
+            for name in ["mobile:agent-history", "mobile:inbox"] {
+                peer.request("/v1/command", Some(json!({"command":name})), 404)
+                    .await;
+            }
+        }
         if scope != "full-control" {
             for name in [
                 "remote-file:write",

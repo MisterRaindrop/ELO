@@ -350,13 +350,12 @@ impl HostHandlers {
         let found = self.discover().await;
         let mut sessions = found.tmux.clone();
         sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
-        let transcripts = self.agents.project(&mut sessions).await;
-        let terminals = self.terminals.lock().unwrap();
-        for term in terminals.values() {
+        for term in self.terminals.lock().unwrap().values() {
             if term.transport == "shell" && term.live() {
                 sessions.push(session(&term.source, "Login shell", "shell", "~"));
             }
         }
+        let transcripts = self.agents.project(&mut sessions).await;
         for session in &mut sessions {
             session["hostID"] = json!(self.host_id);
         }
@@ -591,6 +590,7 @@ impl MobileHandlers for HostHandlers {
         Box::pin(async move {
             match command.name() {
                 "mobile:sessions" => Ok(json!(self.sessions().await)),
+                "mobile:agent-history" => self.agent_history(&input).await,
                 "mobile:inbox" => Ok(self.inbox().await),
                 "mobile:inbox-action" => self.inbox_action(&input).await,
                 "mobile:session-title-set" => self.set_session_title(&input).await,

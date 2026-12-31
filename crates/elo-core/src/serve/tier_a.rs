@@ -19,6 +19,7 @@ use crate::io_error;
 const PAGE: u64 = 1024 * 1024;
 const TAIL: u64 = PAGE / 4;
 const EXCERPT_BYTES: usize = 6 * 1024;
+const BIND_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 type Stamp = (SystemTime, u64, u64, u64);
 
 #[derive(Default)]
@@ -46,11 +47,12 @@ struct Pane {
 
 #[derive(Clone)]
 pub(super) struct Transcript {
-    agent: &'static str,
+    pub(super) agent: &'static str,
     path: PathBuf,
     native: String,
     pub(super) id: String,
-    cwd: String,
+    pub(super) cwd: String,
+    pub(super) canonical_cwd: Option<PathBuf>,
     pub(super) updated: i64,
     stamp: Stamp,
     pub(super) native_title: Option<String>,
@@ -85,7 +87,7 @@ impl Agents {
         }
     }
 
-    async fn index(&self) -> Arc<Vec<Transcript>> {
+    pub(super) async fn index(&self) -> Arc<Vec<Transcript>> {
         let mut cache = self.cache.lock().await;
         if cache
             .completed
@@ -136,14 +138,11 @@ impl Agents {
         let (index, panes) = tokio::join!(self.index(), async {
             if tmux { self.panes().await } else { vec![] }
         });
-        let pending = self.approvals.list();
-        let lookup = |id: &str| Self::pending_card(&pending, id);
-        let mut live = HashSet::new();
         for row in rows.iter_mut() {
-            let id = row["id"].as_str().unwrap_or_default().to_owned();
+            let id = row["id"].as_str().unwrap_or_default();
             let mut matches = panes
                 .iter()
-                .filter(|p| p.active_session.as_deref() == Some(&id));
+                .filter(|p| p.active_session.as_deref() == Some(id));
             if let Some(pane) = matches.next()
                 && matches.next().is_none()
             {
@@ -155,18 +154,30 @@ impl Agents {
                     row["agentSessionID"] = json!(native);
                 }
             }
+        }
+        bind_daemons(rows, &index, &panes).await;
+        let pending = self.approvals.list();
+        let lookup = |id: &str| Self::pending_card(&pending, id);
+        let mut live = HashSet::new();
+        for row in rows.iter_mut() {
             let bound = binding(row);
-            let mut card = lookup(&id);
+            let mut card = row["id"].as_str().and_then(lookup);
             if let Some(pos) = bound.as_deref().and_then(|key| find(&index, key)) {
                 let t = &index[pos];
                 live.insert(pos);
                 row["agentType"] = json!(t.agent);
                 row["agentSessionID"] = json!(t.native);
                 row["title"] = json!(t.title());
-                if row["directory"] == "~" {
+                if row["directory"]
+                    .as_str()
+                    .is_none_or(|dir| matches!(dir, "" | "~"))
+                {
                     row["directory"] = json!(t.cwd);
                 }
-                if row["lastActivityAtMs"].as_i64().unwrap_or(0) < t.updated {
+                if row["lastActivityAtMs"]
+                    .as_i64()
+                    .is_none_or(|ms| ms < t.updated)
+                {
                     row["lastActivityAtMs"] = json!(t.updated);
                     row["lastActivityAt"] = json!(gateway_timestamp(t.updated));
                 }
@@ -177,18 +188,17 @@ impl Agents {
             }
             add_card(row, card);
         }
-        for (_, t) in index
-            .iter()
-            .enumerate()
-            .filter(|(pos, _)| !live.contains(pos))
-            .take(30)
-        {
-            // A transcript-only row enables chat, but never grants a PTY route.
+        // History belongs in mobile:agent-history. Only an unresolved approval
+        // needs a standalone row, even when it is deep in the index.
+        for (pos, t) in index.iter().enumerate() {
+            if live.contains(&pos) {
+                continue;
+            }
+            let Some(card) = lookup(&t.id) else { continue };
             let mut row = json!({"id":t.id,"remoteSessionID":t.id,"kind":"tmux","agentType":t.agent,
                 "agentSessionID":t.native,"name":format!("{} · {}",t.agent,t.native), "title":t.title(),
-                "directory":t.cwd,"lastActivityAt":gateway_timestamp(t.updated),"lastActivityAtMs":t.updated,
-                "state":"idle"});
-            add_card(&mut row, lookup(&t.id));
+                "directory":t.cwd,"lastActivityAt":gateway_timestamp(t.updated),"lastActivityAtMs":t.updated});
+            add_card(&mut row, Some(card));
             rows.push(row);
         }
         index
@@ -433,6 +443,7 @@ pub(super) fn hook_identity(path: &Path, pid: u32) -> Option<(&'static str, Stri
 fn add_card(row: &mut Value, card: Option<Value>) {
     if let Some(card) = card {
         row["state"] = json!("waiting_permission");
+        row["attentionType"] = json!("permission");
         row["pendingTool"] = card["tool"].clone();
         row["permissionSeq"] = card["permissionSeq"].clone();
         row["approvalId"] = card["id"].clone();
@@ -441,13 +452,72 @@ fn add_card(row: &mut Value, card: Option<Value>) {
 
 pub(super) fn binding(row: &Value) -> Option<String> {
     // A coincidental tmux display name is not proof of a binding.
-    let native = row["agentSessionID"].as_str()?;
+    let native = row["agentSessionID"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    if native.starts_with("claude:") || native.starts_with("codex:") {
+        return Some(native.to_owned());
+    }
     Some(match row["agentType"].as_str() {
-        Some(agent @ ("claude" | "codex")) if !native.starts_with(&format!("{agent}:")) => {
-            format!("{agent}:{native}")
-        }
+        Some(agent @ ("claude" | "codex")) => format!("{agent}:{native}"),
         _ => native.to_owned(),
     })
+}
+
+// Resolve every explicit identity first, including PID-checked pane hooks.
+// An inactive pane still owns its transcript even though it has no sidebar row.
+async fn bind_daemons(rows: &mut [Value], index: &[Transcript], panes: &[Pane]) {
+    if index.is_empty() {
+        return;
+    }
+    let mut claimed: HashSet<_> = panes.iter().map(|p| p.transcript.clone()).collect();
+    let mut unbound = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(id) = binding(row) {
+            claimed.insert(id);
+            continue;
+        }
+        if !row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("daemon:"))
+        {
+            continue;
+        }
+        let Some(dir) = row["directory"]
+            .as_str()
+            .filter(|dir| Path::new(dir).is_absolute())
+        else {
+            continue;
+        };
+        if let Ok(dir) = tokio::fs::canonicalize(dir).await {
+            unbound
+                .entry(dir)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+    }
+    for (dir, slot) in unbound {
+        let Some(i) = slot else { continue };
+        let row = &mut rows[i];
+        let Some(agent @ ("claude" | "codex")) = row["agentType"].as_str() else {
+            continue;
+        };
+        // The index is newest first. Never break a time tie by transcript ID.
+        let mut candidates = index.iter().filter(|t| {
+            t.agent == agent
+                && t.canonical_cwd.as_ref() == Some(&dir)
+                && !claimed.contains(&t.id)
+                && !claimed.contains(&t.native)
+        });
+        if let Some(t) = candidates.next()
+            && t.stamp.0.elapsed().is_ok_and(|age| age <= BIND_MAX_AGE)
+            && candidates
+                .next()
+                .is_none_or(|next| next.stamp.0 != t.stamp.0)
+        {
+            row["agentSessionID"] = json!(t.native);
+        }
+    }
 }
 
 fn find(index: &[Transcript], id: &str) -> Option<usize> {
@@ -972,6 +1042,19 @@ fn summarize(mut entry: OpenedEntry, native: &mut String, agent: &str) -> Option
     })
 }
 
+// Preserve the recorded path for history and resume. Only a concrete,
+// canonical directory can establish a match. Recheck symlinks on refresh.
+fn canonical_cwd(cwd: &str, scope: Option<&Files>) -> Option<PathBuf> {
+    let path = Path::new(cwd);
+    if !path.is_absolute() {
+        return None;
+    }
+    match scope {
+        Some(files) => files.directory(cwd).ok(),
+        None => path.canonicalize().ok(),
+    }
+}
+
 fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcript> {
     let mut sessions = Vec::new();
     for (agent, base) in [("claude", ".claude/projects"), ("codex", ".codex/sessions")] {
@@ -1011,10 +1094,12 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
                 .iter()
                 .find(|t| t.path == path && t.stamp == stamp)
             {
-                if scope.is_none_or(|files| files.directory(&old.cwd).is_ok())
+                let canonical_cwd = canonical_cwd(&old.cwd, scope);
+                if (scope.is_none() || canonical_cwd.is_some())
                     && !sessions.iter().any(|t: &Transcript| t.id == old.id)
                 {
                     let mut item = old.clone();
+                    item.canonical_cwd = canonical_cwd;
                     if agent == "codex" {
                         item.native_title = previous.codex_titles.get(&item.native).cloned();
                     }
@@ -1053,9 +1138,8 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
             else {
                 continue;
             };
-            if let Some(files) = scope
-                && (!Path::new(&cwd).is_absolute() || files.directory(&cwd).is_err())
-            {
+            let canonical_cwd = canonical_cwd(&cwd, scope);
+            if scope.is_some() && canonical_cwd.is_none() {
                 continue;
             }
             let id = format!("{agent}:{native}");
@@ -1081,6 +1165,7 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcr
                 native,
                 id,
                 cwd,
+                canonical_cwd,
                 updated: ms,
                 stamp,
                 native_title,
@@ -1451,7 +1536,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_live_daemon_row_keeps_its_route_and_only_thirty_history_rows_survive() {
+    async fn daemon_fallback_requires_an_unclaimed_recent_exact_directory_and_agent() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join("work");
+        let nested = project.join("sub");
+        let alias = home.join("alias");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(&project, &alias).unwrap();
+        let now = SystemTime::now();
+        for (base, id, cwd, age) in [
+            (".claude/projects/demo", "older", &alias, 100),
+            (".claude/projects/demo", "newest", &project, 50),
+            (".claude/projects/demo", "child", &nested, 10),
+            (".codex/sessions", "newest", &project, 5),
+            (".codex/sessions", "stale", &nested, 30 * 86_400),
+        ] {
+            let dir = home.join(base);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{id}.jsonl"));
+            fs::write(
+                &path,
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"user","cwd":cwd,"message":{"content":format!("Review {id}")}}),
+                    json!({"type":"assistant","message":{"content":"done"}})
+                ),
+            )
+            .unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        }
+        let agents = Agents::new(home.clone(), Arc::new(MobileApprovals::default()), None);
+        let daemon = json!({"id":"daemon:host:1","agentType":"claude","directory":alias});
+        let mut rows = vec![daemon.clone()];
+        let index = agents.project(&mut rows).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["agentSessionID"], "newest");
+        assert_eq!(rows[0]["title"], "Review newest");
+
+        // A native ID without an agent could belong to either index.
+        let mut rows = vec![
+            daemon.clone(),
+            json!({"id":"tmux:owner","agentSessionID":"newest"}),
+        ];
+        bind_daemons(&mut rows, &index, &[]).await;
+        assert_eq!(rows[0]["agentSessionID"], "older");
+
+        // Reserve all explicit bindings first, even those later in the list.
+        let owner = json!({"id":"daemon:host:2","agentType":"claude","directory":project,
+            "agentSessionID":"newest"});
+        let mut rows = vec![daemon.clone(), owner.clone()];
+        agents.project(&mut rows).await;
+        assert_eq!(rows[0]["agentSessionID"], "older");
+        assert_eq!(rows[1]["agentSessionID"], "newest");
+        let mut rows = vec![
+            daemon.clone(),
+            owner,
+            json!({"id":"tmux:owner","agentSessionID":"older"}),
+        ];
+        bind_daemons(&mut rows, &index, &[]).await;
+        assert!(rows[0]["agentSessionID"].is_null());
+        let mut rows = vec![
+            daemon,
+            json!({"id":"daemon:host:2","agentType":"claude","directory":project}),
+            json!({"id":"daemon:host:3","agentType":"codex","directory":nested}),
+            json!({"id":"daemon:host:4","agentType":"claude","directory":"~"}),
+            json!({"id":"shell:open","directory":project,"agentType":"claude"}),
+            json!({"id":"daemon:host:5","agentType":"claude","directory":project,"agentSessionID":"unknown"}),
+        ];
+        agents.project(&mut rows).await;
+        assert!(rows[..5].iter().all(|r| r["agentSessionID"].is_null()));
+        assert_eq!(rows[5]["agentSessionID"], "unknown");
+
+        fs::File::open(home.join(".claude/projects/demo/older.jsonl"))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(50))
+            .unwrap();
+        agents.invalidate().await;
+        rows.truncate(1);
+        agents.project(&mut rows).await;
+        assert!(rows[0]["agentSessionID"].is_null(), "timestamp tie");
+    }
+
+    #[tokio::test]
+    async fn one_live_daemon_keeps_its_route_and_history_stays_indexed() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         for n in 0..38 {
@@ -1470,21 +1643,29 @@ mod tests {
                 .set_modified(UNIX_EPOCH + Duration::from_secs(n))
                 .unwrap();
         }
-        let agents = Agents::new(home, Arc::new(MobileApprovals::default()), None);
+        let agents = Agents::new(home.clone(), Arc::new(MobileApprovals::default()), None);
         let route = "daemon:f00:d1";
         let mut rows = vec![
             json!({"id":route,"remoteSessionID":route,"name":"live","agentSessionID":"item36","state":"working"}),
         ];
-        agents.project(&mut rows).await;
-        assert_eq!(rows.len(), 31);
+        let index = agents.project(&mut rows).await;
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], route);
         assert_eq!(rows[0]["remoteSessionID"], route);
         assert_eq!(rows[0]["title"], "Review issue 36");
         assert_eq!(rows[0]["agentType"], "claude");
         assert_eq!(rows[0]["state"], "working");
-        assert_eq!(rows[1]["id"], "codex:item37");
-        assert_eq!(rows[2]["id"], "codex:item35");
-        assert_eq!(rows[30]["id"], "codex:item7");
+        assert_eq!(rows[0]["lastActivityAt"], "1970-01-01T00:00:36Z");
+        assert_eq!(rows[0]["lastActivityAtMs"], 36_000);
+        assert_eq!(rows[0]["directory"], json!(home));
+        assert_eq!(index.len(), 38);
+        assert_eq!(index[0].id, "codex:item37");
+        let closed = agents
+            .chat(json!({"sessionId":"codex:item37"}), None)
+            .await
+            .unwrap();
+        assert_eq!(closed["agentSessionID"], "item37");
+        assert_eq!(agents.resume("claude:item0").await.unwrap().1, "item0");
         let input = json!({"sessionId":route});
         let bound = agents.qualify(binding(&rows[0]).unwrap()).await;
         let page = agents.chat(input.clone(), bound.as_deref()).await.unwrap();
