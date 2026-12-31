@@ -72,6 +72,7 @@ export function ChatQueueBar({
   onResume,
 }: ChatQueueBarProps): React.JSX.Element | null {
   const t = copy[language] ?? copy["zh-CN"];
+  const [expanded, setExpanded] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -146,6 +147,8 @@ export function ChatQueueBar({
 
   if (!queuedMessages || queuedMessages.length === 0) return null;
 
+  const isExpanded = expanded || editingId !== null;
+
   const computeDropEdge = (element: HTMLElement, clientY: number): "before" | "after" => {
     const rect = element.getBoundingClientRect();
     if (rect.height > 0 && clientY < rect.top + rect.height / 2) return "before";
@@ -174,10 +177,26 @@ export function ChatQueueBar({
   };
 
   return (
-    <section className={`chat-queue${queuePaused ? " chat-queue--paused" : ""}`} aria-label={t.region}>
+    <section
+      className={`chat-queue${queuePaused ? " chat-queue--paused" : ""}${!isExpanded ? " chat-queue--collapsed" : ""}`}
+      data-testid="queued-messages-card"
+      aria-label={t.region}
+    >
       <header className="chat-queue__head">
         <div className="chat-queue__title">
-          <strong>{t.heading(queuedMessages.length)}</strong>
+          <button
+            type="button"
+            className="chat-queue__toggle"
+            data-testid="queue-toggle"
+            aria-expanded={isExpanded}
+            onClick={() => {
+              if (editingId !== null) return;
+              setExpanded((value) => !value);
+            }}
+          >
+            <span className="chat-queue__chevron" aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+            <strong>{t.heading(queuedMessages.length)}</strong>
+          </button>
           {queuePaused ? (
             <span className="chat-queue__paused-badge" role="status">
               {queuePauseReason || t.paused}
@@ -210,7 +229,7 @@ export function ChatQueueBar({
 
       {error ? <p className="chat-queue__error" role="alert">{error}</p> : null}
 
-      <ol className="chat-queue__list" ref={listRef}>
+      {isExpanded ? <ol className="chat-queue__list" ref={listRef}>
         {queuedMessages.map((item, index) => {
           const isEditing = editingId === item.id;
           const isDragOver = dragOver?.id === item.id && draggingId !== item.id;
@@ -402,7 +421,7 @@ export function ChatQueueBar({
             </li>
           );
         })}
-      </ol>
+      </ol> : null}
     </section>
   );
 }

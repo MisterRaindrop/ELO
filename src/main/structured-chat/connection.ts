@@ -69,8 +69,10 @@ export interface ChatSink {
   effort?(effort: NewSessionEffort | "auto"): void;
   /** Option application state (applied vs next_turn). */
   optionState?(state: ChatOptionState): void;
-  /** Structured plan steps for the active turn. */
-  plan?(steps: readonly ChatPlanStep[]): void;
+  /** Structured plan steps for the active turn (undefined clears the active turn plan). */
+  plan?(steps: readonly ChatPlanStep[] | undefined): void;
+  /** Native session title candidate advertised by the provider (e.g. ACP session_info_update; null clears native title). */
+  sessionTitle?(title: string | null): void;
   /** Live net diff snapshot for the active turn (undefined clears it). */
   turnDiff?(diff: ChatTurnDiff | undefined): void;
   /** Dynamic slash commands advertised by the agent. */

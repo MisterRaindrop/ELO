@@ -25,6 +25,8 @@ export interface ChatMessageActionsProps {
   canRewindConversation?: boolean;
   onEditFromHere?(event: ChatEvent, outcome?: RewindOutcome): void | Promise<void>;
   onForkFromHere?(event: ChatEvent): void | Promise<void>;
+  /** Inserts an assistant reply into the parent conversation's draft without auto-sending. */
+  onInsertToParentDraft?(event: ChatEvent): void;
   fetchCheckpointDiff?(checkpointId: string): Promise<CheckpointDiffResult>;
   restoreCheckpoint?(checkpointId: string): Promise<CheckpointRestoreResult>;
 }
@@ -40,10 +42,13 @@ const copy = {
     undoToHere: "撤销到此处",
     forkSideChat: "分叉侧聊",
     forking: "正在分叉…",
+    insertToParentDraft: "填入原会话草稿",
+    insertedToParentDraft: "已填入原会话草稿（未自动发送）",
     rewindTitle: "撤销到这条消息并重新编辑",
     loadingDiff: "正在检查工作区变更…",
     noFileChanges: "工作区文件与当时快照一致，无需还原文件。",
     diffStats: (files: number, add: number, del: number) => `之后变更了 ${files} 个文件（+${add} / -${del}）`,
+    diffTruncatedWarning: "变更预览已截断，完整文件变动未全部列出，还原前请谨慎核对。",
     showDiff: "查看变更预览",
     hideDiff: "收起变更预览",
     restoreToggle: "同时还原工作区文件",
@@ -56,6 +61,8 @@ const copy = {
     restoring: "正在还原…",
     cancel: "取消",
     restoredFeedback: (label: string) => `已还原工作区文件（安全备份：${label}）`,
+    partialFailure: (backupId: string, detail: string) =>
+      `工作区文件已还原成功，但对话回退失败（${detail}）。如需恢复还原前的文件，请使用安全备份 ID：${backupId}`,
   },
   en: {
     userActions: "Message actions",
@@ -67,10 +74,13 @@ const copy = {
     undoToHere: "Undo to here",
     forkSideChat: "Fork side chat",
     forking: "Forking…",
+    insertToParentDraft: "Insert into parent draft",
+    insertedToParentDraft: "Inserted into parent draft (not sent)",
     rewindTitle: "Undo to this message & edit",
     loadingDiff: "Checking workspace changes…",
     noFileChanges: "Workspace matches this turn's snapshot; no file changes to restore.",
     diffStats: (files: number, add: number, del: number) => `${files} file${files === 1 ? "" : "s"} changed since then (+${add} / -${del})`,
+    diffTruncatedWarning: "Diff preview is truncated; not all file changes are shown. Verify before restoring.",
     showDiff: "Show diff preview",
     hideDiff: "Hide diff preview",
     restoreToggle: "Also restore workspace files",
@@ -83,6 +93,8 @@ const copy = {
     restoring: "Restoring…",
     cancel: "Cancel",
     restoredFeedback: (label: string) => `Workspace restored (safety backup: ${label})`,
+    partialFailure: (backupId: string, detail: string) =>
+      `Workspace files were restored, but conversation rewind failed (${detail}). To recover prior files, use safety backup ID: ${backupId}`,
   },
 } as const;
 
@@ -134,6 +146,7 @@ export function ChatMessageActions({
   canRewindConversation = false,
   onEditFromHere,
   onForkFromHere,
+  onInsertToParentDraft,
   fetchCheckpointDiff = defaultFetchDiff,
   restoreCheckpoint = defaultRestore,
 }: ChatMessageActionsProps): React.JSX.Element | null {
@@ -159,6 +172,7 @@ export function ChatMessageActions({
   if (streaming || (!isUser && !isAssistant) || event.pending) return null;
   const canEdit = isUser && Boolean(onEditFromHere);
   const canFork = isAssistant && Boolean(onForkFromHere);
+  const canInsertToParent = isAssistant && Boolean(onInsertToParentDraft);
   const time = isAssistant && variant === "turn-end" && event.at ? relativeTime(event.at, language) : null;
   const copyLabel = isUser ? t.copyMessage : t.copyReply;
 
@@ -195,7 +209,8 @@ export function ChatMessageActions({
     try {
       const preview = await fetchCheckpointDiff(event.checkpointId);
       setDiffResult(preview);
-      setRestoreFiles(preview.filesChanged > 0);
+      // Conservative default: only pre-select file restore when changes exist and diff preview is not truncated.
+      setRestoreFiles(preview.filesChanged > 0 && !preview.truncated);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
       setRestoreFiles(false);
@@ -209,9 +224,11 @@ export function ChatMessageActions({
     const convoPatch = canRewindConversation ? { rewindConversation } : {};
     if (restoreFiles && event.checkpointId) {
       setRestoring(true);
+      let safetyBackup: { id: string; label: string } | undefined;
       try {
         const result = await restoreCheckpoint(event.checkpointId);
         const label = result.safetyBackup.label || result.safetyBackup.id.slice(0, 8);
+        safetyBackup = { id: result.safetyBackup.id, label };
         setFeedback(t.restoredFeedback(label));
         await onEditFromHere?.(event, {
           restoredFiles: true,
@@ -221,7 +238,14 @@ export function ChatMessageActions({
         });
         setRewindOpen(false);
       } catch (reason) {
-        setError(reason instanceof Error ? reason.message : String(reason));
+        const detail = reason instanceof Error ? reason.message : String(reason);
+        if (safetyBackup) {
+          // Files already restored; uncheck restoreFiles so a retry does not restore twice.
+          setRestoreFiles(false);
+          setError(t.partialFailure(safetyBackup.id, detail));
+        } else {
+          setError(detail);
+        }
       } finally {
         setRestoring(false);
       }
@@ -298,6 +322,23 @@ export function ChatMessageActions({
             </svg>
           </button>
         ) : null}
+        {canInsertToParent ? (
+          <button
+            type="button"
+            className="chat-row-actions__btn"
+            aria-label={t.insertToParentDraft}
+            title={t.insertToParentDraft}
+            onClick={() => {
+              onInsertToParentDraft?.(event);
+              setFeedback(t.insertedToParentDraft);
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M6.5 4.5 3 8l3.5 3.5" />
+              <path d="M3 8h7a3 3 0 0 1 3 3v1.5" />
+            </svg>
+          </button>
+        ) : null}
         {time ? <span className="chat-row-actions__time" title={event.at}>{time}</span> : null}
       </div>
 
@@ -318,6 +359,11 @@ export function ChatMessageActions({
                   ? t.diffStats(diffResult.filesChanged, diffResult.insertions, diffResult.deletions)
                   : t.noFileChanges}
               </p>
+              {diffResult.truncated ? (
+                <p className="chat-rewind-panel__warning" role="note" data-testid="rewind-diff-truncated">
+                  {t.diffTruncatedWarning}
+                </p>
+              ) : null}
               {diffResult.diff ? (
                 <button
                   type="button"
@@ -333,7 +379,7 @@ export function ChatMessageActions({
             </div>
           ) : null}
 
-          {event.checkpointId ? (
+          {event.checkpointId && diffResult && diffResult.filesChanged > 0 ? (
             <label className="chat-rewind-panel__toggle">
               <input
                 type="checkbox"

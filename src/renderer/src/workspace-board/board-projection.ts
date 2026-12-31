@@ -6,7 +6,7 @@ import type {
   SessionRecord,
   SidebarProjectsState,
 } from "../../../shared/contracts";
-import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "../../../shared/structured-chat";
 import {
   resolveWorkspaceStatusId,
   withDefaultWorkspaceStatuses,
@@ -339,7 +339,7 @@ function buildWorktreeCard(params: {
   const label = worktreeLabel(entry, worktree.details);
   const details = worktree.details ?? (entry.main ? projects.worktreeDetails?.[repoKey] : undefined);
   const connected = worktree.sessions.some((session) => connectedSessionIds.has(session.id))
-    || worktree.chats.some((chat) => chat.status === "working" || chat.status === "starting" || chat.status === "waiting");
+    || worktree.chats.some((chat) => isChatWorking(chat) || chat.status === "starting" || chat.status === "waiting");
   return {
     key: worktree.key,
     itemKind: "workspace",
@@ -430,7 +430,7 @@ function buildDirectoryCard(params: {
     : "~";
   const label = details?.title?.trim() || fallbackName;
   const connected = directory.sessions.some((session) => connectedSessionIds.has(session.id))
-    || directory.chats.some((chat) => chat.status === "working" || chat.status === "starting" || chat.status === "waiting");
+    || directory.chats.some((chat) => isChatWorking(chat) || chat.status === "starting" || chat.status === "waiting");
   const isPinned = flags.pinned.has(projectKey(directory.hostId, normalizeDirectory(repoPath)));
   const syntheticWorktree: SidebarWorktreeView | undefined = mainEntry ? {
     key,
@@ -622,7 +622,7 @@ function buildChatTaskCard(params: {
     lastActivityAt: Math.max(parseTimestamp(chat.updatedAt), parseTimestamp(chat.createdAt)),
     agentState: worktreeAgentState({ sessions: [], chats: [chat], manualUnread: false }, new Set()),
     primaryAgent: chat.agent,
-    connected: chat.status === "working" || chat.status === "starting" || chat.status === "waiting",
+    connected: isChatWorking(chat) || chat.status === "starting" || chat.status === "waiting",
     ...(parent.sourceWorktree ? { sourceWorktree: parent.sourceWorktree } : {}),
     ...(parent.sourceDirectory ? { sourceDirectory: parent.sourceDirectory } : {}),
     ...(parent.sourceFolder ? { sourceFolder: parent.sourceFolder } : {}),

@@ -3,6 +3,13 @@
   font-size: .93em;
 }
 
+.chat-process__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+}
+
 .chat-process__summary {
   display: inline-flex;
   align-items: center;

@@ -75,3 +75,46 @@ describe("AcpTranscriptStore", () => {
     expect((await store.readPage("chat-a", 1)).events.length).toBe(16);
   });
 });
+
+it("makes progress over a single oversized last artifact, and repairs a torn oversized tail", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "acp-big-"));
+  dirs.push(dir);
+  const store = new AcpTranscriptStore(dir);
+  const huge = { id: "tool", kind: "tool" as const, text: "大".repeat(130_000) };
+  const earlier = { id: "user", kind: "user" as const, text: "question" };
+  await store.append("test", 1, [earlier, huge]);
+  const file = store.segmentFile("test", 1);
+  const { size } = await stat(file);
+  const page = await store.readPage("test", 1);
+  expect(page.startOffset).toBeGreaterThan(0);
+  expect(page.startOffset).toBeLessThan(size);
+  expect(page.events).toEqual([huge]);
+  expect((await store.readPage("test", 1, { beforeOffset: page.startOffset })).events).toEqual([earlier]);
+  await appendFile(file, "x".repeat(300_000));
+  await store.repairTail(file);
+  expect((await stat(file)).size).toBe(size);
+  await store.append("test", 1, [{ ...huge, text: "done" }]);
+  expect((await store.readPage("test", 1, { maxBytes: 1_000_000 })).events).toEqual([earlier, { ...huge, text: "done" }]);
+});
+
+it("atomically bounds and isolates active JSON, rejects stale writers and keeps the journal separate", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "acp-active-"));
+  dirs.push(dir);
+  const store = new AcpTranscriptStore(dir);
+  const active = { generation: 3, turnSeq: 4, events: Array.from({ length: 500 }, (_, i) => ({
+    kind: "assistant" as const, text: "x".repeat(15000), id: String(i),
+  })) };
+  await store.writeActiveTurnSnapshot("c", 1, active);
+  const info = await stat(store.activeFile("c", 1));
+  expect(info.mode & 0o777).toBe(0o600);
+  expect(info.size).toBeLessThanOrEqual(2 * 1024 * 1024);
+  expect((await store.readPage("c", 1)).events).toEqual([]);
+  await store.writeActiveTurnSnapshot("c", 1, { ...active, turnSeq: 1 }, () => false);
+  const saved = await store.readActiveTurnSnapshot("c", 1);
+  expect(saved?.turnSeq).toBe(4);
+  expect(saved?.events.length).toBeLessThanOrEqual(256);
+  expect(saved?.events.at(-1)?.id).toBe("499");
+  expect(await store.readActiveTurnSnapshot("c", 2)).toBeUndefined();
+  await store.clearActiveTurnSnapshot("c", 1);
+  expect(await store.readActiveTurnSnapshot("c", 1)).toBeUndefined();
+});

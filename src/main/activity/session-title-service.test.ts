@@ -756,3 +756,29 @@ describe("SessionTitleService", () => {
     service.dispose();
   });
 });
+
+it("gates live ACP native titles by conversation, manual name, settled title and explicit null", async () => {
+  const service = new SessionTitleService({
+    getSnapshot: () => makeSnapshot([]), readRecord: async () => undefined, readNativeChatTitle: () => "stale database",
+  });
+  const chat: StructuredChatSummary = {
+    id: "x", hostId: "mac", cwd: "/repo", title: "repo-antigravity", agent: "antigravity",
+    status: "idle", agentSessionId: "one", createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  await service.observeNativeChatTitle(chat, "old", () => false);
+  await service.observeNativeChatTitle({ ...chat, title: "explicit" }, "ignore");
+  expect(service.peekTitle("chat:x")).toBeUndefined();
+  await service.observeNativeChatTitle(chat, "initial");
+  await service.observeNativeChatTitle(chat, "replacement");
+  await service.observeNativeChatTitle({ ...chat, agentSessionId: "other" }, null);
+  expect(service.peekTitle("chat:x")).toBe("initial");
+  await service.observeNativeChatTitle(chat, null);
+  service.observeStructuredChat(chat);
+  await service.getSnapshot();
+  expect(service.peekTitle("chat:x")).toBeUndefined();
+  await service.setCustomTitle("chat:x", "Mine");
+  await service.observeNativeChatTitle(chat, "late");
+  await service.observeNativeChatTitle(chat, null);
+  expect(service.peekTitle("chat:x")).toBe("Mine");
+  service.dispose();
+});

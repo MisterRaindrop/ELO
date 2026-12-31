@@ -696,3 +696,17 @@ describe("preload bridge", () => {
     expect(port.postMessage).not.toHaveBeenCalled();
   });
 });
+
+it("allows only the explicit structured chat inspection invokes, never arbitrary path channels", async () => {
+  const entry = "file:///moshi/renderer/index.html";
+  await loadPreload(entry, entry);
+  const api = bridge.exposeInMainWorld.mock.calls[0][1];
+  for (const channel of ["structured-chat:running-items", "structured-chat:inspect-running-item"]) {
+    const payload = { chatId: "a", inspectId: "b" };
+    api.invoke(channel, payload);
+    expect(bridge.ipcRenderer.invoke).toHaveBeenLastCalledWith(channel, payload);
+    expect(() => api.send(channel)).toThrow();
+    expect(() => api.on(channel, vi.fn())).toThrow();
+  }
+  expect(() => api.invoke("structured-chat:read-log")).toThrow("Unsupported IPC channel");
+});

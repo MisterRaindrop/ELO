@@ -1051,10 +1051,11 @@ app.whenReady().then(async () => {
     onAgentStarted: () => usageStats.sessionStarted(),
     onTurnActivity: (record, activity) => {
       if (activity.edits.length > 0) {
-        lineAttribution.recordAiPatch(record.hostId, record.cwd, activity.edits, {
+        // The service delivers only new edit operations, even for the final cumulative receipt.
+        void lineAttribution.recordAiPatch(record.hostId, record.cwd, activity.edits, {
           agent: record.agent,
           sessionId: record.id,
-        });
+        }).catch(() => console.warn("本轮聊天的行归因未能保存"));
       }
     },
     // 设置 → Bot → 推进与预算 → 中断后继续.
@@ -2515,6 +2516,9 @@ app.whenReady().then(async () => {
     },
   });
   void workspaceChats.list().then((chats) => sessionTitles.observeStructuredChats(chats)).catch(() => undefined);
+  const offNativeChatTitles = workspaceChats.observeNativeTitles((chat, title, current) => {
+    void sessionTitles.observeNativeChatTitle(chat, title, current).catch(() => undefined);
+  });
   const offStructuredChatTitles = workspaceChats.subscribe((patch) => {
     if (patch.removed) {
       sessionTitles.removeStructuredChat(patch.chatId);
@@ -2628,6 +2632,7 @@ app.whenReady().then(async () => {
     workspaceNotifications.clear();
     for (const channel of Object.values(workspaceFocusChannels)) ipcMain.removeHandler(channel);
     unsubscribeAgentNotifications();
+    offNativeChatTitles();
     offStructuredChatTitles();
     sessionTitles.dispose();
     agentNotifications.stop();

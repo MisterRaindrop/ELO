@@ -141,6 +141,10 @@ describe("the window's structured chats", () => {
   it("shows a chat's state as a session's, and continues it in a terminal with its own id", () => {
     expect(chatRowState("waiting", "zh-CN")).toEqual({ state: "waiting", label: "等你回答" });
     expect(chatRowState("stopped", "en")).toEqual({ state: "disconnected", label: "Stopped" });
+    expect(chatRowState("idle", "zh-CN", { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 }))
+      .toEqual({ state: "working", label: "后台运行中" });
+    expect(chatRowState("idle", "en", { revision: 2, backgroundTaskCount: 0, subagentCount: 0, totalCount: 1 }))
+      .toEqual({ state: "connected", label: "Idle" });
     expect(terminalResumeCommand(summary("a", { agentSessionId: "0f0e0d0c-1111-4222-8333-444455556666" }))).toBe("claude --resume 0f0e0d0c-1111-4222-8333-444455556666 --fork-session");
     expect(terminalResumeCommand(summary("a", { agentSessionId: "0f0e0d0c-1111-4222-8333-444455556666", permission: "read-only" }))).toBe("claude --resume 0f0e0d0c-1111-4222-8333-444455556666 --fork-session --permission-mode plan");
     expect(terminalResumeCommand(summary("a", { agentSessionId: "0f0e0d0c-1111-4222-8333-444455556666", permission: "full" }))).toBe("claude --resume 0f0e0d0c-1111-4222-8333-444455556666 --fork-session --dangerously-skip-permissions");
@@ -149,5 +153,24 @@ describe("the window's structured chats", () => {
     expect(terminalResumeCommand(summary("a", { agent: "codex", agentSessionId: "019a0000-0000-7000-8000-000000000001", permission: "full" }))).toBe("codex fork 019a0000-0000-7000-8000-000000000001 --sandbox danger-full-access --ask-for-approval never");
     expect(terminalResumeCommand(summary("a"))).toBeUndefined();
     expect(terminalResumeCommand(summary("a", { agentSessionId: "x; rm -rf /" }))).toBeUndefined();
+  });
+
+  it("propagates and clears runningSummary from pushed head patches", async () => {
+    const ipc = bridge([[summary("a", { agent: "antigravity", status: "idle" })]]);
+    const { result } = renderHook(() => useStructuredChats(ipc.value));
+    await waitFor(() => expect(result.current.chats).toHaveLength(1));
+
+    const activeSummary = { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 };
+    ipc.push({ chatId: "a", version: 2, head: { agent: "antigravity", status: "idle", hasEarlier: false, runningSummary: activeSummary } });
+    expect(result.current.chats[0].runningSummary).toEqual(activeSummary);
+
+    // Identical runningSummary does not replace object reference unnecessarily.
+    const sameRef = result.current.chats[0];
+    ipc.push({ chatId: "a", version: 3, head: { agent: "antigravity", status: "idle", hasEarlier: false, runningSummary: { ...activeSummary } } });
+    expect(result.current.chats[0]).toBe(sameRef);
+
+    // Clearing runningSummary removes the field from the summary.
+    ipc.push({ chatId: "a", version: 4, head: { agent: "antigravity", status: "idle", hasEarlier: false } });
+    expect(result.current.chats[0].runningSummary).toBeUndefined();
   });
 });

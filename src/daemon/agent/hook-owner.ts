@@ -42,9 +42,13 @@ export function runsAgent(command: string, agent: string): boolean {
   })
 }
 
+function sharedCodexServer(command: string): boolean {
+  return runsAgent(command, 'codex') && /\sapp-server(?:\s|$)/u.test(command) && !/\s--stdio(?:\s|$)/u.test(command)
+}
+
 /**
  * The hook script's walk: from the hook's parent up to the terminal's root process, at most 30
- * steps; a process whose command line contains " app-server" (Codex's shared daemon) ends it.
+ * steps. Shared Codex servers end the walk, dedicated stdio children belong to the terminal.
  * `top`: the last process before the root, the program the terminal's shell runs. `agent`: the
  * Agent process the hook came from, its nearest ancestor that runs the Agent (an Agent started by
  * another one's tools is its own process), else `top`.
@@ -62,7 +66,7 @@ export function walkToRoot(
   let nested = false
   for (let n = 0; p !== undefined && p !== rootPid && p > 1 && n < 30; n += 1) {
     const row = rows.get(p)
-    if (row && runsAgent(row.command, 'codex') && /\sapp-server(?:\s|$)/u.test(row.command)) {
+    if (row && sharedCodexServer(row.command)) {
       return { inside: false, served: true }
     }
     const activeAgent = row && ['claude', 'codex', 'antigravity'].find((name) => runsAgent(row.command, name))
@@ -79,7 +83,7 @@ export function walkToRoot(
     return { inside, served: false }
   }
   const root = rootPid === undefined ? undefined : rows.get(rootPid)
-  if (root && runsAgent(root.command, 'codex') && /\sapp-server(?:\s|$)/u.test(root.command)) return { inside: false, served: true }
+  if (root && sharedCodexServer(root.command)) return { inside: false, served: true }
   const rootAgent = root && ['claude', 'codex', 'antigravity'].find((name) => runsAgent(root.command, name))
   if (rootAgent && (rootAgent !== agentName || (nearest !== undefined && !/^(?:.*\/)?(?:node|nodejs|bun|deno|npm|npx)\s/u.test(root!.command)))) nested = true
   const top = below ?? (rootAgent ? rootPid : undefined)

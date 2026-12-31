@@ -157,7 +157,11 @@ function errorMessage(error: unknown): string {
 
 function sameSnapshot(a: ChatSnapshot, b: ChatSnapshot): boolean {
   return a.status === b.status && a.reason === b.reason && a.cannotSend === b.cannotSend && a.agent === b.agent && a.model === b.model
-    && a.hasEarlier === b.hasEarlier && a.events === b.events && JSON.stringify(a.prompt) === JSON.stringify(b.prompt);
+    && a.hasEarlier === b.hasEarlier && a.events === b.events && JSON.stringify(a.prompt) === JSON.stringify(b.prompt)
+    && a.runningSummary?.revision === b.runningSummary?.revision
+    && a.runningSummary?.backgroundTaskCount === b.runningSummary?.backgroundTaskCount
+    && a.runningSummary?.subagentCount === b.runningSummary?.subagentCount
+    && a.runningSummary?.totalCount === b.runningSummary?.totalCount;
 }
 
 export function createTerminalChatFeed(source: TerminalChatSource, options: TerminalChatFeedOptions): ChatFeed {

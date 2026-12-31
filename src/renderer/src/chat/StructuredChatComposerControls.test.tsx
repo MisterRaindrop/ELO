@@ -173,8 +173,8 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
       />,
     );
 
-    // Plan dock and branch pill are visible.
-    expect(screen.getByText("计划进度 1/2")).toBeTruthy();
+    // Inline step plan chip and branch pill are visible.
+    expect(screen.getByTestId("inline-step-plan-chip").textContent).toContain("1/2 步");
     expect(screen.getByText("⎇ feat/terminal-chat")).toBeTruthy();
 
     // Same-agent live model switch calls feed.setOptions.

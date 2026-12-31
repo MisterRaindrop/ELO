@@ -387,11 +387,69 @@
   scale: 1;
 }
 
+.ci-description-wrap {
+  display: block;
+}
+
 .ci-description {
   display: block;
   color: var(--ci-faint);
   font-size: 12.5px;
   line-height: 18px;
+}
+
+.ci-description--clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ci-description__toggle {
+  display: inline-block;
+  margin-top: 2px;
+  color: var(--ci-blue);
+  font-size: 11.5px;
+  font-weight: 520;
+}
+
+.ci-description__toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ci-text-input-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.ci-text-input-wrap > textarea.ci-field {
+  flex: 1 1 auto;
+}
+
+.ci-other .chat-composer__dictate,
+.ci-text-input-wrap .chat-composer__dictate {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin: 4px 6px 4px 0;
+  border-radius: 50%;
+  color: var(--ci-soft);
+}
+
+.ci-other .chat-composer__dictate:hover:not(:disabled),
+.ci-text-input-wrap .chat-composer__dictate:hover:not(:disabled) {
+  color: var(--ci-text);
+  background: var(--ci-fill);
+}
+
+.ci-other .chat-composer__dictate--recording,
+.ci-text-input-wrap .chat-composer__dictate--recording {
+  color: #ffffff;
+  background: var(--ci-red);
 }
 
 .ci-option pre {

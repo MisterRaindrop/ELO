@@ -1328,6 +1328,144 @@ describe("ChatView", () => {
     expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toBeNull();
   });
 
+  it("integrates StepPlanChip toggle, hidden update_steps with ChatFindBar compatibility, and RunningItems popover-to-drawer flow", async () => {
+    const listRunningItems = vi.fn(async () => ({
+      chatId: "chat-agy",
+      revision: 1,
+      items: [
+        {
+          id: "bg-1",
+          kind: "background_task" as const,
+          title: "npm run release:oneclick",
+          status: "running" as const,
+          detail: "Building dmg...",
+          startedAt: Date.now() - 5_000,
+          inspectId: "insp-bg-1",
+        },
+      ],
+    }));
+    const inspectRunningItem = vi.fn(async () => ({
+      chatId: "chat-agy",
+      inspectId: "insp-bg-1",
+      kind: "background_task" as const,
+      title: "npm run release:oneclick",
+      status: "running" as const,
+      logTail: "Packaging app...\nDone 40%",
+    }));
+    const { feed } = fakeFeed({
+      agent: "antigravity",
+      status: "working",
+      activeTurn: { id: "turn-1", userEventId: "u1", startedAt: Date.now() - 8_000 },
+      plan: [
+        { id: "s1", title: "Compile renderer", status: "completed" },
+        { id: "s2", title: "Package installer", status: "in_progress" },
+      ],
+      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+      events: [
+        { id: "u1", kind: "user", text: "Build release" },
+        { id: "p1", kind: "tool", name: "Run update_steps", text: '{"steps":[{"title":"SECRET_PLAN_ONLY"}]}', callID: "cp1", metaTool: "plan", toolStatus: "completed" },
+        { id: "pr1", kind: "result", text: "ok", callID: "cp1" },
+        { id: "t1", kind: "tool", name: "execute", text: '{"CommandLine":"npm run release:oneclick"}', callID: "c1", toolStatus: "running" },
+        { id: "a1", kind: "assistant", text: "Release script is running now." },
+      ],
+    });
+    const extendedFeed: ChatFeed = { ...feed, listRunningItems, inspectRunningItem };
+
+    render(<ChatView feed={extendedFeed} language="zh-CN" />);
+
+    // StepPlanChip toggles ChatPlanDock cleanly.
+    const chip = screen.getByTestId("step-plan-chip");
+    expect(chip).toHaveTextContent("1/2 步");
+    expect(screen.getByTestId("step-plan")).toBeVisible();
+    fireEvent.click(chip);
+    expect(screen.queryByTestId("step-plan")).toBeNull();
+    fireEvent.click(chip);
+    expect(screen.getByTestId("step-plan")).toBeVisible();
+
+    // Open Find bar (Cmd+F) and confirm hidden update_steps payload does not produce broken ghost matches.
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const searchBox = screen.getByRole("searchbox");
+    fireEvent.change(searchBox, { target: { value: "SECRET_PLAN_ONLY" } });
+    expect(screen.getByText("无匹配")).toBeVisible();
+    fireEvent.keyDown(searchBox, { key: "Escape" });
+
+    // Open RunningItemsPopover on demand -> click item -> open read-only ChatRunningItemDrawer.
+    fireEvent.click(screen.getByTestId("running-items-trigger"));
+    expect(await screen.findByTestId("running-items-card")).toBeVisible();
+    expect(listRunningItems).toHaveBeenCalledOnce();
+    fireEvent.click(await screen.findByTestId("running-item-bg-1"));
+    expect(await screen.findByTestId("running-item-drawer")).toBeVisible();
+    expect(await screen.findByTestId("running-item-log")).toHaveTextContent("Packaging app...");
+  });
+
+  it("moves completed step plan from the bottom dock inline beside the settled ProcessRow", () => {
+    const { feed, push } = fakeFeed({
+      agent: "antigravity",
+      status: "working",
+      activeTurn: { id: "turn-1", userEventId: "u1", startedAt: Date.now() - 4_000 },
+      plan: [
+        { id: "s1", title: "Inspect layout", status: "completed" },
+        { id: "s2", title: "Summarize findings", status: "in_progress" },
+      ],
+      events: [
+        { id: "u1", kind: "user", text: "Summarize README" },
+        { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000 },
+        {
+          id: "p1", kind: "tool", name: "update_steps", callID: "cp1", metaTool: "plan", toolStatus: "completed",
+          text: JSON.stringify({
+            steps: [
+              { title: "Inspect layout", status: "done" },
+              { title: "Summarize findings", status: "in_progress" },
+            ],
+          }),
+        },
+        { id: "pr1", kind: "result", text: "OK", callID: "cp1" },
+      ],
+    });
+
+    render(<ChatView feed={feed} language="zh-CN" />);
+    // While working, the plan stays in the bottom dock and does not duplicate inline.
+    expect(screen.getByTestId("step-plan-chip")).toHaveTextContent("1/2 步");
+    expect(screen.queryByTestId("inline-step-plan-chip")).toBeNull();
+
+    // Once the turn finishes, the bottom dock vacates and the completed plan attaches inline beside the settled ProcessRow.
+    push({
+      status: "idle",
+      activeTurn: undefined,
+      lastTurn: { status: "done", endedAt: new Date().toISOString() },
+      plan: [
+        { id: "s1", title: "Inspect layout", status: "completed" },
+        { id: "s2", title: "Summarize findings", status: "completed" },
+      ],
+      events: [
+        { id: "u1", kind: "user", text: "Summarize README" },
+        { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000, endedAt: Date.now() - 1_000 },
+        {
+          id: "p2", kind: "tool", name: "update_steps", callID: "cp2", metaTool: "plan", toolStatus: "completed",
+          text: JSON.stringify({
+            steps: [
+              { title: "Inspect layout", status: "done" },
+              { title: "Summarize findings", status: "done" },
+            ],
+          }),
+        },
+        { id: "pr2", kind: "result", text: "OK", callID: "cp2" },
+        { id: "a1", kind: "assistant", text: "Summary ready." },
+      ],
+    });
+
+    expect(screen.queryByTestId("step-plan-chip")).toBeNull();
+    expect(screen.queryByTestId("step-plan")).toBeNull();
+    const inlineChip = screen.getByTestId("inline-step-plan-chip");
+    expect(inlineChip).toHaveTextContent("2/2 步");
+    expect(screen.queryByTestId("inline-step-plan")).toBeNull();
+
+    fireEvent.click(inlineChip);
+    expect(screen.getByTestId("inline-step-plan")).toHaveTextContent("Summarize findings");
+    fireEvent.click(inlineChip);
+    expect(screen.queryByTestId("inline-step-plan")).toBeNull();
+  });
+
   it("supports drag-and-drop files/folders, ignores internal drags, and renders sent bubble attachment cards", async () => {
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === "attachment:inspect") {

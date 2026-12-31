@@ -8,7 +8,7 @@
 // The rest wait in a per-repository hidden list.
 import type { SessionRecord, SidebarProjectDirectory, SidebarProjectsState } from "../../../shared/contracts";
 import { hostConnectionKey } from "../../../shared/session-keeper";
-import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "../../../shared/structured-chat";
 import { subagentAggregateState } from "../../../shared/subagent-roster";
 import type {
   WorkspaceBoardDisplaySettings,
@@ -1221,7 +1221,7 @@ export function worktreeAgentState(view: { sessions: readonly SessionRecord[]; c
   }
   for (const chat of view.chats) {
     if (chat.status === "waiting") states.add("waiting");
-    else if (chat.status === "working" || chat.status === "starting") states.add("working");
+    else if (isChatWorking(chat) || chat.status === "starting") states.add("working");
   }
   return (["waiting", "working", "unread", "failed"] as const).find((state) => states.has(state));
 }

@@ -1,7 +1,11 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ChatQuestionAnswer, ChatQuestionInteraction } from "../../../shared/chat-interaction";
 import { CloseIcon, WarnIcon } from "../shell/icons";
+import { ChatDictationButton } from "./ChatDictationButton";
 import type { InteractionCardProps } from "./ChatInteractionDock";
+
+const AUTO_ADVANCE_DELAY_MS = 200;
+const LONG_DESCRIPTION_CHARS = 90;
 
 /** The line glyphs these cards need and the shared set lacks, on the same 24-unit grid. */
 const glyphs = {
@@ -26,20 +30,42 @@ export function Glyph({ name, size = 16 }: { name: keyof typeof glyphs; size?: n
 const plain = (text: string) => text.toLowerCase().replace(/[\s….]+/gu, "");
 /** Agents often send a header that only repeats the question, sometimes cut short with an ellipsis. */
 const repeats = (question: string, text: string) => plain(question).includes(plain(text));
+const isLongDescription = (text: string): boolean => text.length > LONG_DESCRIPTION_CHARS || text.includes("\n");
 
 export function ChatQuestionWizard({
-  interaction, zh, busy, head, error, submit,
+  interaction, zh, language, dictationAdapter, busy, head, error, submit,
 }: InteractionCardProps<ChatQuestionInteraction>): React.JSX.Element {
+  const effectiveLanguage = language ?? (zh ? "zh-CN" : "en");
   const { questions, canSkip, canDecline } = interaction;
   const [page, setPage] = useState(0);
   const [drafts, setDrafts] = useState<ChatQuestionAnswer[]>(() =>
     questions.map(q => ({ questionId: q.id, optionIds: [] })));
   const [revealed, setRevealed] = useState(false);
   const [warning, setWarning] = useState("");
+  const [expandedDescIds, setExpandedDescIds] = useState<ReadonlySet<string>>(() => new Set());
   const group = useId();
   const field = useRef<HTMLTextAreaElement>(null);
+  const textOnlyField = useRef<HTMLTextAreaElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const previousPage = useRef(page);
+  const autoAdvanceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const cancelAutoAdvance = useCallback(() => {
+    if (autoAdvanceTimer.current !== undefined) {
+      clearTimeout(autoAdvanceTimer.current);
+      autoAdvanceTimer.current = undefined;
+    }
+  }, []);
+
+  useEffect(() => {
+    cancelAutoAdvance();
+    return cancelAutoAdvance;
+  }, [cancelAutoAdvance, interaction.id, interaction.revision, page]);
+
+  useEffect(() => {
+    if (busy) cancelAutoAdvance();
+  }, [busy, cancelAutoAdvance]);
+
   const question = questions[page];
   const draft = drafts[page];
   const last = page === questions.length - 1;
@@ -58,6 +84,7 @@ export function ChatQuestionWizard({
   useLayoutEffect(() => {
     if (previousPage.current === page) return;
     previousPage.current = page;
+    setExpandedDescIds(new Set());
     if (body.current) body.current.scrollTop = 0;
     const input = body.current?.parentElement?.querySelector<HTMLElement>("textarea, input[type=password]");
     (input ?? body.current)?.focus({ preventScroll: true });
@@ -69,10 +96,27 @@ export function ChatQuestionWizard({
   }
 
   function write(otherText: string) {
+    cancelAutoAdvance();
     update({ questionId: question.id, optionIds: multiple ? draft.optionIds : [], otherText });
   }
 
+  function appendSpokenText(spoken: string, targetRef: React.RefObject<HTMLTextAreaElement | null>) {
+    if (question.isSecret) return;
+    const current = draft.otherText ?? "";
+    const joined = current.trim() ? `${current.trimEnd()} ${spoken}` : spoken;
+    write(joined);
+    targetRef.current?.focus({ preventScroll: true });
+  }
+
+  function move(index: number) {
+    cancelAutoAdvance();
+    setRevealed(false);
+    setWarning("");
+    setPage(index);
+  }
+
   function pick(index: number, shortcut = false) {
+    cancelAutoAdvance();
     const option = question.options[index];
     if (!option && (!question.allowOther || index !== question.options.length)) return;
     if (!option && other && (!multiple || shortcut)) {
@@ -87,18 +131,22 @@ export function ChatQuestionWizard({
     if (!multiple) {
       update(option ? { questionId: question.id, optionIds: [option.id] }
         : { questionId: question.id, optionIds: [], otherText: "" });
+      // Auto-advance non-last single-choice questions after 200ms (never auto-submit the last question).
+      if (option && !last && !busy) {
+        const originPage = page;
+        autoAdvanceTimer.current = setTimeout(() => {
+          autoAdvanceTimer.current = undefined;
+          setRevealed(false);
+          setWarning("");
+          setPage((current) => (current === originPage && current < questions.length - 1 ? current + 1 : current));
+        }, AUTO_ADVANCE_DELAY_MS);
+      }
     } else if (!option) {
       update({ ...draft, otherText: other ? undefined : "", skipped: false });
     } else {
       const optionIds = checked ? draft.optionIds.filter(id => id !== option.id) : [...draft.optionIds, option.id];
       update({ ...draft, optionIds, skipped: false });
     }
-  }
-
-  function move(index: number) {
-    setRevealed(false);
-    setWarning("");
-    setPage(index);
   }
 
   function validate(index: number, answer: ChatQuestionAnswer): string {
@@ -126,6 +174,7 @@ export function ChatQuestionWizard({
   }
 
   function advance(skip = false) {
+    cancelAutoAdvance();
     if (busy) return;
     const answers = [...drafts];
     if (skip || (!question.required && !count && !question.minSelections)) {
@@ -171,6 +220,15 @@ export function ChatQuestionWizard({
     }
   }
 
+  function toggleDescription(optionId: string) {
+    setExpandedDescIds((current) => {
+      const next = new Set(current);
+      if (next.has(optionId)) next.delete(optionId);
+      else next.add(optionId);
+      return next;
+    });
+  }
+
   /** The numbered chip stands in for the native control, which stays in the page for the keyboard and screen readers. */
   function choice(index: number, checked: boolean) {
     return <>
@@ -190,6 +248,8 @@ export function ChatQuestionWizard({
   const decline = zh ? "拒绝" : "Decline";
   const reveal = revealed ? (zh ? "隐藏" : "Hide") : (zh ? "显示" : "Show");
   const allowOther = question.allowOther && !textOnly;
+  // Never enable dictation on secret questions.
+  const canDictate = !question.isSecret && Boolean(dictationAdapter);
   // A bare Enter starts a new line while the answer is being written.
   const enter = !question.isSecret && (textOnly || other) ? "⌘↵" : "↵";
 
@@ -204,22 +264,52 @@ export function ChatQuestionWizard({
         <span aria-live="polite">{page + 1}/{questions.length}</span>
         {step(zh ? "下一题" : "Next", "forward", page + 1)}
       </div>, canDecline && <button type="button" className="ci-icon" disabled={busy} aria-label={decline} title={decline}
-        onClick={() => submit([], undefined, { kind: "question", action: "decline", answers: [] })}><CloseIcon size={16} /></button>)}
+        onClick={() => {
+          cancelAutoAdvance();
+          submit([], undefined, { kind: "question", action: "decline", answers: [] });
+        }}><CloseIcon size={16} /></button>)}
       {(warning || error) && <div className="ci-alert" role="alert"><WarnIcon size={16} />{warning || error}</div>}
       <div className="ci-body" ref={body} key={question.id} tabIndex={-1}>
         {notes.map(text => <p className="ci-detail" key={text}>{text}</p>)}
         {!textOnly && <div className="ci-options" role={multiple ? "group" : "radiogroup"} aria-label={question.question}
           aria-owns={allowOther ? `${group}${question.options.length}` : undefined}>
-          {question.options.map((option, index) => (
-            <label className="ci-option" key={option.id}>
-              {choice(index, draft.optionIds.includes(option.id))}
-              <span>{option.label}
-                {option.recommended && <small className="ci-tag">{zh ? "推荐" : "Recommended"}</small>}
-                {option.description && <small className="ci-description">{option.description}</small>}
-                {option.preview && <pre>{option.preview}</pre>}
-              </span>
-            </label>
-          ))}
+          {question.options.map((option, index) => {
+            const longDesc = option.description ? isLongDescription(option.description) : false;
+            const descExpanded = expandedDescIds.has(option.id);
+            return (
+              <label className="ci-option" key={option.id}>
+                {choice(index, draft.optionIds.includes(option.id))}
+                <span>{option.label}
+                  {option.recommended && <small className="ci-tag">{zh ? "推荐" : "Recommended"}</small>}
+                  {option.description && (
+                    <span className="ci-description-wrap">
+                      <small
+                        className={`ci-description${longDesc && !descExpanded ? " ci-description--clamped" : ""}`}
+                        title={option.description}
+                      >
+                        {option.description}
+                      </small>
+                      {longDesc && (
+                        <button
+                          type="button"
+                          className="ci-description__toggle"
+                          aria-expanded={descExpanded}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            toggleDescription(option.id);
+                          }}
+                        >
+                          {descExpanded ? (zh ? "收起" : "Less") : (zh ? "展开" : "More")}
+                        </button>
+                      )}
+                    </span>
+                  )}
+                  {option.preview && <pre>{option.preview}</pre>}
+                </span>
+              </label>
+            );
+          })}
         </div>}
         {question.isSecret ? <div className="ci-field">
           <Glyph name="lock" />
@@ -228,8 +318,21 @@ export function ChatQuestionWizard({
             aria-label={question.question} onChange={e => write(e.target.value)} />
           <button type="button" className="ci-icon" disabled={busy} aria-label={reveal} title={reveal}
             onClick={() => setRevealed(!revealed)}><Glyph name={revealed ? "hide" : "show"} /></button>
-        </div> : textOnly && <textarea className="ci-field" disabled={busy} rows={2} aria-label={question.question}
-          placeholder={placeholder} maxLength={question.maxLength} value={draft.otherText ?? ""} onChange={e => write(e.target.value)} />}
+        </div> : textOnly && (
+          <div className="ci-text-input-wrap">
+            <textarea ref={textOnlyField} className="ci-field" disabled={busy} rows={2} aria-label={question.question}
+              placeholder={placeholder} maxLength={question.maxLength} value={draft.otherText ?? ""} onChange={e => write(e.target.value)} />
+            {canDictate && (
+              <ChatDictationButton
+                language={effectiveLanguage}
+                disabled={busy}
+                adapter={dictationAdapter}
+                onTranscript={(spoken) => appendSpokenText(spoken, textOnlyField)}
+                onError={setWarning}
+              />
+            )}
+          </div>
+        )}
       </div>
       <div className="ci-foot">
         {allowOther && <div className="ci-option ci-other" key={question.id}>
@@ -237,8 +340,21 @@ export function ChatQuestionWizard({
             {choice(question.options.length, other)}
             <span className={other ? "ci-sr-only" : undefined}>{own}</span>
           </label>
-          {other && <textarea ref={field} autoFocus={!busy} disabled={busy} rows={1} aria-label={own}
-            placeholder={placeholder} maxLength={question.maxLength} value={draft.otherText} onChange={e => write(e.target.value)} />}
+          {other && (
+            <>
+              <textarea ref={field} autoFocus={!busy} disabled={busy} rows={1} aria-label={own}
+                placeholder={placeholder} maxLength={question.maxLength} value={draft.otherText} onChange={e => write(e.target.value)} />
+              {canDictate && (
+                <ChatDictationButton
+                  language={effectiveLanguage}
+                  disabled={busy}
+                  adapter={dictationAdapter}
+                  onTranscript={(spoken) => appendSpokenText(spoken, field)}
+                  onError={setWarning}
+                />
+              )}
+            </>
+          )}
         </div>}
         <div className="ci-actions">
           {canSkip && <button type="button" disabled={busy} onClick={() => advance(true)}>{zh ? "跳过" : "Skip"}</button>}

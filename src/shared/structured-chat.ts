@@ -90,6 +90,8 @@ export interface ChatEvent {
   toolStatus?: ChatToolStatus;
   /** Native provider message / turn UUID for exact fork or rewind anchors when available. */
   providerMessageId?: string;
+  /** Marks meta/orchestration tool calls (e.g. Antigravity update_steps) for presentation-layer folding without dropping raw events. */
+  metaTool?: "plan";
   /** User-facing or reviewable artifacts produced by this event (e.g. Agy ArtifactMetadata, HTML widgets, plans). */
   artifacts?: readonly ChatArtifact[];
   /** User-attached files/folders/media delivered with this user message. */
@@ -137,6 +139,65 @@ export interface ChatPlanStep {
   id?: string;
   title: string;
   status: "pending" | "in_progress" | "completed" | "failed" | "skipped";
+}
+
+export type ChatRunningItemKind = "background_task" | "subagent";
+
+export type ChatRunningItemStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/** Ultra-lightweight summary placed in ChatSnapshot.head (never carries raw logs or command text). */
+export interface ChatRunningSummary {
+  /** Monotonic revision incremented when the chat's inspectable running items change. */
+  revision: number;
+  /** Active background command tasks currently running. */
+  backgroundTaskCount: number;
+  /** Active subagents currently running. */
+  subagentCount: number;
+  /** Total items currently inspectable in the popover (active + recent in current turn). */
+  totalCount: number;
+}
+
+/** Redacted summary of a single background task or subagent returned on demand via IPC. */
+export interface ChatRunningItem {
+  id: string;
+  kind: ChatRunningItemKind;
+  title: string;
+  status: ChatRunningItemStatus;
+  detail?: string;
+  startedAt?: number;
+  updatedAt?: number;
+  endedAt?: number;
+  inspectId: string;
+  stepCount?: number;
+}
+
+export interface StructuredChatRunningItemsResult {
+  chatId: string;
+  revision: number;
+  items: readonly ChatRunningItem[];
+}
+
+export interface ChatRunningItemStep {
+  at?: string;
+  label: string;
+  status?: string;
+  detail?: string;
+}
+
+export interface StructuredChatRunningItemDetail {
+  chatId: string;
+  inspectId: string;
+  kind: ChatRunningItemKind;
+  title: string;
+  status: ChatRunningItemStatus;
+  startedAt?: number;
+  updatedAt?: number;
+  endedAt?: number;
+  /** Redacted tail output for background_task (bounded to <= 64 KiB and 200 lines). */
+  logTail?: string;
+  /** Redacted chronological steps for subagent (bounded, excludes raw thinking/prompts). */
+  steps?: readonly ChatRunningItemStep[];
+  truncated?: boolean;
 }
 
 export interface ChatSlashCommand {
@@ -210,6 +271,8 @@ export interface ChatSnapshot {
   optionState?: ChatOptionState;
   /** Latest structured plan steps reported by the agent for the active turn. */
   plan?: readonly ChatPlanStep[];
+  /** Lightweight counts/revision for inspectable running background tasks & subagents (desktop only). */
+  runningSummary?: ChatRunningSummary;
   /** Slash commands advertised dynamically by the active agent (e.g. ACP available_commands_update). */
   availableCommands?: readonly ChatSlashCommand[];
   /** Latest context window usage reported by the agent. */
@@ -327,6 +390,17 @@ export interface StructuredChatSummary extends StructuredChatRecord {
   reason?: string;
   lastTurn?: StructuredChatTurnResult;
   recovery?: ChatRecovery;
+  runningSummary?: ChatRunningSummary;
+}
+
+/** Whether a structured chat has live background tasks or subagents still running. */
+export function hasActiveRunningItems(summary?: ChatRunningSummary): boolean {
+  return Boolean(summary && (summary.backgroundTaskCount > 0 || summary.subagentCount > 0));
+}
+
+/** Whether a structured chat is actively executing in its main turn or in background tasks/subagents. */
+export function isChatWorking(chat: Pick<StructuredChatSummary, "status" | "runningSummary">): boolean {
+  return chat.status === "working" || (chat.status === "idle" && hasActiveRunningItems(chat.runningSummary));
 }
 
 /**

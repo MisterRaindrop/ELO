@@ -31,6 +31,12 @@ const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
 /** Spread background probes across terminals even when a host is polled in batches. */
 const PROCESS_INFO_TTL_MS = 15_000;
 const PROCESS_INFO_JITTER_MS = 3_000;
+const BACKGROUND_REFRESH_MS = 1_500;
+
+function idleAntigravity(terminal: TerminalInfo): boolean {
+  return terminal.options?.["@moshi_agent"] === "antigravity" && terminal.options["@moshi_state"] === "idle";
+}
+
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 
@@ -419,12 +425,32 @@ export class DaemonBackend implements SessionBackend {
             this.updateCachedPane(hostId, terminal, info);
             this.options.onChanged?.(hostId);
           }
-          entry.expiresAt = (entry.revision ?? 0) === revision
-            ? this.now() + PROCESS_INFO_TTL_MS + Math.floor(Math.random() * PROCESS_INFO_JITTER_MS)
-            : Number.NEGATIVE_INFINITY;
+          if ((entry.revision ?? 0) !== revision || this.processFacts.get(key) !== entry) return info;
+          // Ordinary shell tasks have no Stop hook of their own. Recheck only an active
+          // background roster until it drains, using the same coalesced, cancellable probe.
+          if (terminal && terminal.pid === info.pid && idleAntigravity(terminal) && info.nestedAgents?.length) {
+            entry.expiresAt = this.now() + BACKGROUND_REFRESH_MS;
+            entry.refresh = setTimeout(() => {
+              entry.refresh = undefined;
+              if (this.processFacts.get(key) !== entry) return;
+              entry.expiresAt = Number.NEGATIVE_INFINITY;
+              void this.facts(hostId, client, id);
+            }, BACKGROUND_REFRESH_MS).unref();
+          } else {
+            entry.expiresAt = this.now() + PROCESS_INFO_TTL_MS + Math.floor(Math.random() * PROCESS_INFO_JITTER_MS);
+          }
           return info;
         },
-        () => entry.info,
+        () => {
+          const terminal = this.terminalsByHost.get(hostId)?.get(id);
+          if (terminal && idleAntigravity(terminal) && entry.info?.nestedAgents?.length
+            && this.processFacts.get(key) === entry && (entry.revision ?? 0) === revision) {
+            entry.info = { ...entry.info, nestedAgents: undefined };
+            this.updateCachedPane(hostId, terminal, entry.info);
+            this.options.onChanged?.(hostId);
+          }
+          return entry.info;
+        },
       ).finally(() => {
         entry.pending = undefined;
         if (this.processFacts.get(key) === entry && (entry.revision ?? 0) !== revision) void this.facts(hostId, client, id);
@@ -703,7 +729,10 @@ export function paneState(terminal: TerminalInfo, info: ProcessInfo | undefined)
   const ts = Number(options["@moshi_ts"]);
   const permissionSeq = Number(options["@moshi_permseq"]);
   const detail = (options["@moshi_detail"] ?? "").replace(/\s+/gu, " ").trim();
-  const subagents = mergeSessionSubagents(terminal.subagents, terminal.programStatus, info?.nestedAgents, terminal.observedAtMs);
+  const nested = info?.pid === terminal.pid ? info?.nestedAgents : undefined;
+  const subagents = mergeSessionSubagents(terminal.subagents, terminal.programStatus,
+    idleAntigravity(terminal) ? nested : nested?.filter(item => item.agent !== "antigravity" || !/^task-\d+$/u.test(item.command ?? "")),
+    terminal.observedAtMs);
   return {
     paneId: terminal.id,
     ...(terminal.observedAtMs !== undefined ? { observedAtMs: terminal.observedAtMs } : {}),

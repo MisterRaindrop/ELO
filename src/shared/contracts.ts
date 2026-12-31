@@ -1036,6 +1036,10 @@ export const ipcChannels = {
   structuredChatQueueSteer: "structured-chat:queue-steer",
   structuredChatQueueSendAll: "structured-chat:queue-send-all",
   structuredChatQueueResume: "structured-chat:queue-resume",
+  /** On-demand redacted list of running background tasks / subagents for a local structured chat (main window only). */
+  structuredChatRunningItems: "structured-chat:running-items",
+  /** On-demand redacted tail log / step inspection for one registered running item (main window only). */
+  structuredChatInspectRunningItem: "structured-chat:inspect-running-item",
   /** Main → window: a StructuredChatPatch. */
   structuredChatChanged: "structured-chat:changed",
   /** Desktop composer attachments (pick, inspect, clipboard, local/remote staging, progress). */
@@ -1073,4 +1077,6 @@ export const structuredChatInvokeChannels = [
   ipcChannels.structuredChatQueueSteer,
   ipcChannels.structuredChatQueueSendAll,
   ipcChannels.structuredChatQueueResume,
+  ipcChannels.structuredChatRunningItems,
+  ipcChannels.structuredChatInspectRunningItem,
 ] as const;

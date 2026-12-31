@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { Language } from "../../../shared/contracts";
-import type { ChatSnapshot, ChatStatus, QueuedChatMessage, StructuredChatPatch, StructuredChatSummary } from "../../../shared/structured-chat";
+import { hasActiveRunningItems, type ChatRunningSummary, type ChatSnapshot, type ChatStatus, type QueuedChatMessage, type StructuredChatPatch, type StructuredChatSummary } from "../../../shared/structured-chat";
 import { closeStructuredChat, listStructuredChats, readStructuredChatQueue, StructuredChatFeed, subscribeStructuredChat, type StructuredChatBridge } from "./structured-chat-feed";
 import { forgetChatDraft, structuredDraftKey } from "./chat-draft";
 
@@ -41,8 +41,15 @@ function mergeRecordPatch(
   return merged;
 }
 
+function sameRunningSummary(a?: ChatRunningSummary, b?: ChatRunningSummary): boolean {
+  return a?.revision === b?.revision
+    && a?.totalCount === b?.totalCount
+    && a?.backgroundTaskCount === b?.backgroundTaskCount
+    && a?.subagentCount === b?.subagentCount;
+}
+
 function applySummaryPatch(chat: StructuredChatSummary, patch: SummaryUpdate): StructuredChatSummary {
-  const { status, reason, prompt, lastTurn, recovery, permission, effort } = patch.head;
+  const { status, reason, prompt, lastTurn, recovery, permission, effort, runningSummary } = patch.head;
   const nextPermission = patch.record?.permission ?? permission ?? chat.permission;
   const headEffort = effort && effort !== "auto" ? effort : undefined;
   const nextEffort = patch.record?.clearEffort ? undefined : (patch.record?.effort ?? headEffort ?? chat.effort);
@@ -52,7 +59,8 @@ function applySummaryPatch(chat: StructuredChatSummary, patch: SummaryUpdate): S
     && chat.prompt?.title === prompt?.title && chat.prompt?.kind === prompt?.kind
     && chat.lastTurn?.status === lastTurn?.status && chat.lastTurn?.endedAt === lastTurn?.endedAt
     && chat.recovery?.kind === recovery?.kind && chat.recovery?.text === recovery?.text
-    && chat.recovery?.action === recovery?.action && chat.recovery?.continueAt === recovery?.continueAt) return chat;
+    && chat.recovery?.action === recovery?.action && chat.recovery?.continueAt === recovery?.continueAt
+    && sameRunningSummary(chat.runningSummary, runningSummary)) return chat;
   const { clearAgentSessionId, clearEffort, ...recordFields } = patch.record ?? {};
   const next: StructuredChatSummary = {
     ...chat,
@@ -64,9 +72,11 @@ function applySummaryPatch(chat: StructuredChatSummary, patch: SummaryUpdate): S
     lastTurn,
     recovery,
     prompt: prompt && { id: prompt.id, kind: prompt.kind, title: prompt.title },
+    ...(runningSummary ? { runningSummary } : {}),
   };
   if (clearAgentSessionId) delete next.agentSessionId;
   if (clearEffort || !nextEffort) delete next.effort;
+  if (!runningSummary) delete next.runningSummary;
   return next;
 }
 
@@ -223,13 +233,15 @@ export class StructuredChatFeeds {
 }
 
 /** A structured chat's state as the sidebar shows a session's: the dot's class and its label. */
-export function chatRowState(status: ChatStatus, language: Language): { state: string; label: string } {
+export function chatRowState(status: ChatStatus, language: Language, runningSummary?: ChatRunningSummary): { state: string; label: string } {
   const zh = language === "zh-CN";
   switch (status) {
     case "working": return { state: "working", label: zh ? "工作中" : "Working" };
     case "waiting": return { state: "waiting", label: zh ? "等你回答" : "Waiting" };
     case "starting": return { state: "connecting", label: zh ? "启动中" : "Starting" };
-    case "idle": return { state: "connected", label: zh ? "空闲" : "Idle" };
+    case "idle": return hasActiveRunningItems(runningSummary)
+      ? { state: "working", label: zh ? "后台运行中" : "Running in background" }
+      : { state: "connected", label: zh ? "空闲" : "Idle" };
     case "unavailable": return { state: "unavailable", label: zh ? "不可用" : "Unavailable" };
     default: return { state: "disconnected", label: zh ? "已停止" : "Stopped" };
   }

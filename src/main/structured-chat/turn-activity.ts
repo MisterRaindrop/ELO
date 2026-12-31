@@ -74,11 +74,14 @@ export function acpFileEdits(
   rawOutput: unknown,
   locations?: unknown,
 ): TurnFileEdit[] {
+  if (typeof rawInput === "string" && rawInput.length <= 512_000) {
+    try { rawInput = JSON.parse(rawInput); } catch { /* Not a structured edit. */ }
+  }
   const input = fields(rawInput);
   const output = fields(rawOutput);
   const candidatePath =
     input.file_path ?? input.filePath ?? input.path ?? input.target_file ?? input.targetFile
-    ?? output.file_path ?? output.filePath ?? output.path
+    ?? input.Path ?? input.TargetFile ?? output.file_path ?? output.filePath ?? output.path ?? output.Path
     ?? (Array.isArray(locations) ? fields(locations[0]).path : undefined);
   const path = projectPath(cwd, candidatePath);
   if (!path) return [];
@@ -95,35 +98,37 @@ export function acpFileEdits(
     return [];
   }
 
-  const content =
-    typeof input.content === "string" ? input.content
-      : typeof input.new_content === "string" ? input.new_content
-        : typeof input.text === "string" ? input.text
-          : undefined;
-  if (content !== undefined) {
+  const content = input.content ?? input.Content ?? input.new_content ?? input.text;
+  if (typeof content === "string" && !Array.isArray(input.Edits) && input.Replacement == null && input.ReplacementContent == null) {
     return [edit(path, contentsHunk(content, true))];
   }
 
-  const newText =
-    typeof input.new_string === "string" ? input.new_string
-      : typeof input.newText === "string" ? input.newText
-        : typeof input.replacement === "string" ? input.replacement
-          : undefined;
-  if (newText !== undefined) {
-    const startLineRaw = input.start_line ?? input.startLine ?? input.line ?? (Array.isArray(locations) ? fields(locations[0]).line : undefined);
-    const startLine = typeof startLineRaw === "number" && Number.isSafeInteger(startLineRaw) && startLineRaw >= 1 ? startLineRaw : 1;
-    const oldText =
-      typeof input.old_string === "string" ? input.old_string
-        : typeof input.oldText === "string" ? input.oldText
-          : "";
-    const oldLines = oldText ? oldText.replace(/\r\n/gu, "\n").split("\n") : [];
-    const newLines = newText ? newText.replace(/\r\n/gu, "\n").split("\n") : [];
-    const header = `@@ -${oldLines.length ? startLine : Math.max(0, startLine - 1)},${oldLines.length} +${startLine},${newLines.length} @@`;
-    const body = [...oldLines.map((l) => `-${l}`), ...newLines.map((l) => `+${l}`)].join("\n");
-    return [edit(path, `${header}\n${body}`)];
+  const hunks: string[] = [];
+  const changes = Array.isArray(input.Edits) ? input.Edits : [input];
+  let delta = 0, size = 0;
+  for (const change of changes.slice(0, MAX_ENTRIES)) {
+    const item = fields(change);
+    const replacement = item.new_string ?? item.newText ?? item.replacement ?? item.Replacement ?? item.ReplacementContent;
+    const target = item.old_string ?? item.oldText ?? item.Target ?? item.TargetContent ?? "";
+    if (typeof target !== "string" || typeof replacement !== "string" || target === replacement) continue;
+    const line = item.start_line ?? item.startLine ?? item.StartLine ?? item.line ?? (Array.isArray(locations) ? fields(locations[0]).line : undefined);
+    const start = typeof line === "number" && Number.isSafeInteger(line) && line >= 1 ? line : 1;
+    const lines = (s: string) => s ? s.replace(/\r\n/gu, "\n").replace(/\n$/u, "").split("\n") : [];
+    const before = lines(target), after = lines(replacement);
+    const newStart = Math.max(1, start + delta);
+    const hunk = [
+      `@@ -${before.length ? start : start - 1},${before.length} +${after.length ? newStart : newStart - 1},${after.length} @@`,
+      ...before.map(l => "-" + l), ...after.map(l => "+" + l),
+    ].join("\n");
+    hunks.push(hunk);
+    delta += after.length - before.length;
+    size += hunk.length;
+    if (size > MAX_PATCH) break;
   }
-
-  return [];
+  if (!hunks.length) return [];
+  const result = edit(path, hunks.join("\n"));
+  if (changes.length > MAX_ENTRIES) result.truncated = true;
+  return [result];
 }
 
 function https(value: unknown): string | undefined {

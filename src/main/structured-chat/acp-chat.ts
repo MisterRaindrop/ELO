@@ -25,6 +25,7 @@ import type {
   ChatSlashCommand,
   StructuredChatAgent,
 } from "../../shared/structured-chat";
+import { sanitizeNativeAgentTitle } from "../activity/activity-preview";
 import { AcpError } from "../agents/acp-client";
 import { autoModeShortcut } from "../executions/auto-mode";
 import { readOnlyCommandVerdict } from "../executions/read-only";
@@ -332,6 +333,43 @@ function parsePlanSteps(update: Record<string, unknown>): ChatPlanStep[] | undef
     });
   }
   return steps;
+}
+
+const AGY_PLAN_TOOL = /^(?:run\s+)?update_steps$/iu;
+const PLAN_INPUT_BYTES = 64 * 1024;
+
+function boundedPlanObject(input: unknown): JsonObject | undefined {
+  if (typeof input === "string") {
+    if (Buffer.byteLength(input) > PLAN_INPUT_BYTES) return;
+    try { input = JSON.parse(input); } catch { return; }
+  }
+  if (!isRecord(input)) return;
+  // Reject deep or huge object input before serialization, even if the steps field is tiny.
+  let remaining = PLAN_INPUT_BYTES;
+  function fits(value: unknown, depth: number): boolean {
+    if (depth > 8 || --remaining < 0) return false;
+    if (typeof value === "string") return (remaining -= Buffer.byteLength(value)) >= 0;
+    if (Array.isArray(value)) return value.length <= 64 && value.every(entry => fits(entry, depth + 1));
+    if (isRecord(value)) {
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        remaining -= Buffer.byteLength(key);
+        if (!fits(value[key], depth + 1)) return false;
+      }
+    }
+    return true;
+  }
+  return fits(input, 0) && Buffer.byteLength(JSON.stringify(input)) <= PLAN_INPUT_BYTES ? input : undefined;
+}
+
+/** An empty list is a valid reset. Malformed or partial calls must stay visible. */
+export function parseAntigravitySteps(input: unknown): ChatPlanStep[] | undefined {
+  const record = boundedPlanObject(input);
+  if (!record) return;
+  const entries = record.entries ?? record.steps;
+  if (!Array.isArray(entries) || entries.length > 64) return;
+  const steps = parsePlanSteps(record);
+  return steps?.length === entries.length ? steps : undefined;
 }
 
 function parseAvailableCommands(update: Record<string, unknown>): ChatSlashCommand[] | undefined {
@@ -768,7 +806,12 @@ export class AcpChat implements ChatConnection {
   private thoughtStart?: number;
   private activeThinkingId?: string;
   private activeThinkingText = "";
-  private readonly toolMeta = new Map<string, { rawKind: string; title: string; rawInput: unknown; locations: unknown; rawOutput: unknown; content: unknown }>();
+  private pendingTitle?: { sessionId: unknown; title: string | null };
+  // Map order is first observation, independent of the bounded tool metadata cache.
+  private readonly planCalls = new Map<string, number>();
+  private readonly plansByOrder = new Map<number, ChatPlanStep[]>();
+  private currentPlan?: ChatPlanStep[];
+  private readonly toolMeta = new Map<string, { toolName: string; rawKind: string; title: string; rawInput: unknown; locations: unknown; rawOutput: unknown; content: unknown }>();
   private readonly pendingCancels = new Set<() => void>();
   private readonly pendingPermissions = new Map<string, PendingAcpPermission>();
   private readonly autoReviewer = new StructuredChatAutoReviewer();
@@ -1000,6 +1043,7 @@ export class AcpChat implements ChatConnection {
         this.resetStreamingChunks();
         if (replayed && !this.finished && !this.closing) {
           this.sink.timeline.prepend(replayed, [], undefined);
+          if (this.agent === "antigravity" && this.currentPlan) this.sink.plan?.(this.currentPlan);
           this.sink.changed();
         }
       }
@@ -1010,6 +1054,8 @@ export class AcpChat implements ChatConnection {
     }
 
     if (!loaded) {
+      this.resetPlan();
+      this.pendingTitle = undefined;
       const res = await this.rpcCall<Record<string, unknown>>("session/new", {
         cwd: this.launch.cwd,
         mcpServers: [],
@@ -1021,6 +1067,10 @@ export class AcpChat implements ChatConnection {
     this.captureSessionMeta(sessionMeta);
     this.nativeSession = loaded || typeof sessionMeta?.sessionId === "string" && !!sessionMeta.sessionId.trim();
     this.sink.session(this.sessionId);
+    if (this.pendingTitle && (!this.pendingTitle.sessionId || this.pendingTitle.sessionId === this.sessionId)) {
+      this.sink.sessionTitle?.(this.pendingTitle.title);
+    }
+    this.pendingTitle = undefined;
     this.sink.started?.();
 
     // A loaded session may already contain an override. Only fresh defaults are trustworthy.
@@ -1384,6 +1434,10 @@ export class AcpChat implements ChatConnection {
 
     this.turnInFlight = true;
     this.turnSeq = seq;
+    if (this.agent === "antigravity") {
+      this.resetPlan();
+      this.sink.plan?.(undefined);
+    }
     this.turnAcceptedReported = false;
     this.turnAnchorId = randomUUID();
     this.turnActivityCollector = new TurnActivityCollector();
@@ -1507,12 +1561,43 @@ export class AcpChat implements ChatConnection {
     this.sink.changed();
   }
 
+  private resetPlan(): void {
+    this.planCalls.clear();
+    this.plansByOrder.clear();
+    this.currentPlan = undefined;
+  }
+
+  private syncPlan(callID: string, existing: boolean, steps: ChatPlanStep[] | undefined, failed: boolean): void {
+    // A delayed update for an older turn may enrich its tool card, never this turn's plan.
+    if (existing && !this.planCalls.has(callID)) return;
+    const order = this.planCalls.get(callID) ?? this.planCalls.size;
+    this.planCalls.set(callID, order);
+    if (failed) {
+      if (!this.plansByOrder.delete(order)) return;
+    } else if (steps) {
+      // Keep a bounded rollback history for failures, independent of non-plan tool churn.
+      this.plansByOrder.set(order, steps);
+      if (this.plansByOrder.size > 64) this.plansByOrder.delete(Math.min(...this.plansByOrder.keys()));
+    } else return;
+    const latest = this.plansByOrder.get(Math.max(...this.plansByOrder.keys()));
+    if (this.currentPlan === latest || JSON.stringify(this.currentPlan) === JSON.stringify(latest)) return;
+    this.currentPlan = latest;
+    if (!this.replaying) this.sink.plan?.(latest?.length ? latest : undefined);
+  }
+
   private handleNotification(method: string, params: Record<string, unknown> | undefined): void {
     if (this.finished || this.closing || method !== "session/update" || !params) return;
-    if (this.replaying && this.suppressReplay) return;
     if (this.sessionId && params.sessionId && params.sessionId !== this.sessionId) return;
     const update = (params.update && typeof params.update === "object" ? params.update : {}) as Record<string, unknown>;
     const kind = update.sessionUpdate;
+    if (kind === "session_info_update") {
+      const title = update.title === null ? null : sanitizeNativeAgentTitle(update.title);
+      if (title === undefined) return;
+      if (!this.nativeSession || this.replaying) this.pendingTitle = { sessionId: params.sessionId, title };
+      else this.sink.sessionTitle?.(title);
+      return;
+    }
+    if (this.replaying && this.suppressReplay) return;
     const nativeId = update.messageId ?? update.message_id ?? record(update._meta).messageId
       ?? record(update.content).messageId ?? params.messageId ?? record(params._meta).messageId;
     const providerMessageId = typeof nativeId === "string" && nativeId ? nativeId : undefined;
@@ -1570,6 +1655,7 @@ export class AcpChat implements ChatConnection {
       const previous = this.replayBuffer?.at(-1);
       const priorId = previous?.id === this.activeUserId ? previous?.providerMessageId : undefined;
       if (!this.activeUserId || (providerMessageId && priorId && providerMessageId !== priorId)) {
+        this.resetPlan();
         this.activeUserId = `acp-user:${randomUUID()}`;
         this.activeUserText = "";
       }
@@ -1649,19 +1735,29 @@ export class AcpChat implements ChatConnection {
       const id = `acp-tool:${callID}`;
       const previous = this.replaying ? this.replayBuffer?.find((row) => row.id === id) : this.sink.timeline.get(id);
       const ended = previous?.toolStatus === "completed" || previous?.toolStatus === "failed";
-      if (ended && update.rawInput == null && update.locations == null && update.content == null && !isRecord(update.rawOutput)) return;
+      if (ended && update.rawInput == null && update.locations == null && update.content == null && !isRecord(update.rawOutput)
+        && update.title == null && update.name == null && update.toolName == null
+        && !(this.agent === "antigravity" && update.status === "failed" && previous.metaTool === "plan")) return;
       if (!previous) this.resetStreamingChunks();
       const prior = previous ? this.toolMeta.get(callID) : undefined;
       const rawKind = typeof update.kind === "string" ? update.kind.trim().toLowerCase() : prior?.rawKind ?? "";
-      const title = typeof update.title === "string" ? update.title.trim() : prior?.title ?? "";
-      const rawInput = mergeToolValue(prior?.rawInput, update.rawInput);
+      const title = typeof update.title === "string" ? update.title.trim() : prior?.title ?? previous?.name ?? "";
+      const toolName = stringValue(update.name ?? update.toolName)?.trim() ?? prior?.toolName ?? "";
+      const planTool = this.agent === "antigravity" && (AGY_PLAN_TOOL.test(toolName) || AGY_PLAN_TOOL.test(title));
+      const before = prior?.rawInput ?? (planTool ? previous?.text : undefined);
+      const rawInput = planTool && isRecord(update.rawInput) && typeof before === "string"
+        ? mergeToolValue(boundedPlanObject(before), update.rawInput)
+        : mergeToolValue(before, update.rawInput);
       const rawOutput = mergeToolValue(prior?.rawOutput, update.rawOutput);
       const toolContent = mergeToolValue(prior?.content, update.content);
       const locations = mergeToolValue(prior?.locations, update.locations);
-      const name = ACP_TOOL_KINDS.has(rawKind) ? rawKind : (title || rawKind || "Tool");
+      const name = planTool ? (AGY_PLAN_TOOL.test(title) ? title : "update_steps")
+        : ACP_TOOL_KINDS.has(rawKind) ? rawKind : (title || toolName || rawKind || "Tool");
       const toolKind = ["write", "delete", "move"].includes(rawKind) ? "edit"
         : ACP_TOOL_KINDS.has(rawKind) ? rawKind : "other";
-      const input = rawInput != null && rawInput !== "" ? toolInputText(rawInput)
+      const oversizedPlan = planTool && isRecord(rawInput) && !boundedPlanObject(rawInput);
+      const input = oversizedPlan ? "[update_steps input exceeds limits]"
+        : rawInput != null && rawInput !== "" ? toolInputText(rawInput)
         : locations != null ? toolInputText(locations)
           : ACP_TOOL_KINDS.has(rawKind) ? title : "";
       const status = update.status;
@@ -1669,16 +1765,25 @@ export class AcpChat implements ChatConnection {
       const now = this.replaying ? undefined : Date.now();
       // Agy may attach metadata after completion. Bound retained inputs for late updates.
       this.toolMeta.delete(callID);
-      this.toolMeta.set(callID, { rawKind, title, rawInput, locations, rawOutput, content: toolContent });
+      this.toolMeta.set(callID, { toolName, rawKind, title, rawInput, locations, rawOutput, content: toolContent });
       if (this.toolMeta.size > 64) this.toolMeta.delete(this.toolMeta.keys().next().value!);
       const artifact = artifactFromTool(callID, rawInput, rawOutput, toolContent, locations);
       const artifacts = artifact ? [artifact] : previous?.artifacts;
+      const failed = previous?.toolStatus === "failed" || status === "failed" && (!ended || planTool);
+      const steps = planTool && !failed && !oversizedPlan ? parseAntigravitySteps(rawInput) : undefined;
+      if (this.agent === "antigravity") this.syncPlan(callID, !!previous, steps, failed);
+      const meta = steps && !artifacts?.length ? { metaTool: "plan" as const } : {};
+      if (ended && previous.metaTool !== meta.metaTool) {
+        const resultId = `acp-result:${callID}`;
+        const result = this.replaying ? this.replayBuffer?.find(row => row.id === resultId) : this.sink.timeline.get(resultId);
+        if (result) this.recordTimelineEvent({ ...result, failed, metaTool: meta.metaTool });
+      }
       this.recordTimelineEvent({
-        id, kind: "tool", name, callID, toolKind,
+        id, kind: "tool", name, callID, toolKind, ...meta,
         ...(artifacts ? { artifacts } : {}),
         text: input || previous?.text || "",
         startedAt: previous?.startedAt ?? now,
-        toolStatus: ended ? previous.toolStatus : terminal ? status : "running",
+        toolStatus: failed ? "failed" : ended ? previous.toolStatus : terminal ? status : "running",
         ...(ended ? { endedAt: previous.endedAt } : terminal ? { endedAt: now } : {}),
         at: previous?.at ?? new Date().toISOString(),
       });
@@ -1690,7 +1795,7 @@ export class AcpChat implements ChatConnection {
             ? result.map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : JSON.stringify(part))).join("\n")
             : result !== undefined ? JSON.stringify(result, null, 2) : (status === "failed" ? "Failed" : "Done");
         this.recordTimelineEvent({
-          id: `acp-result:${callID}`,
+          id: `acp-result:${callID}`, ...meta,
           kind: "result",
           name,
           callID,
@@ -1698,23 +1803,16 @@ export class AcpChat implements ChatConnection {
           text: text.slice(0, 16_000),
           at: new Date().toISOString(),
         });
-        if (status === "completed" && !this.replaying) {
-          const edits = acpFileEdits(
-            this.launch.cwd,
-            name,
-            rawInput,
-            result,
-            locations,
-          );
-          if (edits.length > 0) {
-            this.turnActivityCollector ??= new TurnActivityCollector();
-            this.turnAnchorId ??= randomUUID();
-            this.turnActivityCollector.files(callID, edits);
-            const snapshot = this.turnActivityCollector.snapshot();
-            if (snapshot) {
-              this.sink.turnActivity?.(`acp-turn:${this.turnAnchorId}`, snapshot);
-            }
-          }
+      }
+      if ((ended ? previous.toolStatus : status) === "completed" && !this.replaying && !planTool
+        && (!ended || (this.agent === "antigravity" && this.turnInFlight && !!prior && this.planCalls.has(callID)))) {
+        const edits = acpFileEdits(this.launch.cwd, name, rawInput, rawOutput ?? toolContent, locations);
+        if (edits.length > 0) {
+          this.turnActivityCollector ??= new TurnActivityCollector();
+          this.turnAnchorId ??= randomUUID();
+          this.turnActivityCollector.files(callID, edits);
+          const snapshot = this.turnActivityCollector.snapshot();
+          if (snapshot) this.sink.turnActivity?.(`acp-turn:${this.turnAnchorId}`, snapshot);
         }
       }
     }

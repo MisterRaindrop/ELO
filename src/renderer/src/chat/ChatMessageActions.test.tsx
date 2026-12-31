@@ -232,6 +232,89 @@ describe("ChatMessageActions", () => {
     }
   });
 
+  it("shows diff truncation warning, defaults workspace restore unchecked when truncated, hides checkbox when 0 files changed, and surfaces safety backup ID on partial rewind failure", async () => {
+    const event: ChatEvent = { id: "u-trunc", kind: "user", text: "Big refactor", checkpointId: "cp-123" };
+    const fetchCheckpointDiff = vi.fn()
+      .mockResolvedValueOnce({
+        checkpoint: sampleCheckpoint,
+        filesChanged: 0,
+        insertions: 0,
+        deletions: 0,
+        diff: "",
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        checkpoint: sampleCheckpoint,
+        filesChanged: 12,
+        insertions: 500,
+        deletions: 200,
+        diff: "diff --git a/a.ts b/a.ts\n+many",
+        truncated: true,
+      });
+    const restoreCheckpoint = vi.fn(async () => ({
+      restored: sampleCheckpoint,
+      safetyBackup: { ...sampleCheckpoint, id: "cp-safe-999", label: "Auto backup" },
+    }));
+    const onEditFromHere = vi.fn().mockRejectedValueOnce(new Error("Session disconnected"));
+
+    const { rerender } = render(
+      <ChatMessageActions
+        event={event}
+        language="zh-CN"
+        canRewindConversation
+        onEditFromHere={onEditFromHere}
+        fetchCheckpointDiff={fetchCheckpointDiff}
+        restoreCheckpoint={restoreCheckpoint}
+      />,
+    );
+
+    // 0 files changed: workspace restore checkbox is omitted (only conversation rewind checkbox shown).
+    fireEvent.click(screen.getByRole("button", { name: "撤销到此处" }));
+    await screen.findByText(/无需还原文件/);
+    expect(screen.queryByText("同时还原工作区文件")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    // Truncated diff: shows warning and defaults workspace restore checkbox to UNCHECKED.
+    rerender(
+      <ChatMessageActions
+        event={event}
+        language="zh-CN"
+        canRewindConversation
+        onEditFromHere={onEditFromHere}
+        fetchCheckpointDiff={fetchCheckpointDiff}
+        restoreCheckpoint={restoreCheckpoint}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "撤销到此处" }));
+    expect(await screen.findByTestId("rewind-diff-truncated")).toHaveTextContent("变更预览已截断");
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes[0]).not.toBeChecked(); // conservative default when truncated!
+
+    // Opt in to file restore, then trigger partial failure (file restore OK, conversation rewind fails).
+    fireEvent.click(checkboxes[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "还原并编辑" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("工作区文件已还原成功，但对话回退失败");
+    expect(alert).toHaveTextContent("cp-safe-999");
+    // Unchecks restoreFiles automatically so retry won't restore workspace twice.
+    expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
+  });
+
+  it("inserts an assistant reply into the parent chat draft without auto-sending", () => {
+    const onInsertToParentDraft = vi.fn();
+    const event: ChatEvent = { id: "a-side", kind: "assistant", text: "Side chat conclusion" };
+    render(
+      <ChatMessageActions
+        event={event}
+        language="zh-CN"
+        onInsertToParentDraft={onInsertToParentDraft}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "填入原会话草稿" }));
+    expect(onInsertToParentDraft).toHaveBeenCalledWith(event);
+    expect(screen.getByRole("status")).toHaveTextContent("已填入原会话草稿（未自动发送）");
+  });
+
   it("renders upgraded I18/I19/I20 icons and swaps only the copy SVG glyph without disturbing toolbar layout (C09)", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });

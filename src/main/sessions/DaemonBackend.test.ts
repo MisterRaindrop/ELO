@@ -715,6 +715,47 @@ it("restarts only the selected host's daemon client", async () => {
 });
 
 describe("daemon live snapshot delivery", () => {
+  it.each(["finished", "unavailable", "forgotten"])("refreshes only a live idle Antigravity roster until %s", async outcome => {
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    const live = new DaemonBackend(daemon, { onChanged: changed });
+    try {
+      daemon.terminals = [terminal({ options: { "@moshi_agent": "antigravity", "@moshi_state": "idle" } })];
+      daemon.processInfo = { ...daemon.processInfo, foreground: "agy", nestedAgents: [
+        { pid: 5100, agent: "antigravity", command: "task-9" },
+      ] };
+      const [pane] = await live.panes(local);
+      expect(pane).toMatchObject({ state: "idle", subagents: [
+        { pid: 5100, agent: "antigravity", state: "working", detail: "task-9", source: "process-tree" },
+      ] });
+      const readCount = () => vi.mocked(daemon.request).mock.calls.filter(([type]) => type === "processInfo").length;
+      expect(readCount()).toBe(1);
+      if (outcome === "forgotten") live.forgetPanes(local.id);
+      if (outcome === "unavailable") vi.mocked(daemon.request).mockRejectedValueOnce(new Error("unreachable"));
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(readCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      if (outcome !== "forgotten") {
+        expect(live.cachedPanes(local.id)?.[0]).not.toHaveProperty("subagents");
+        expect(changed).toHaveBeenCalledExactlyOnceWith(local.id);
+      }
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(readCount()).toBe(outcome === "forgotten" ? 1 : 2);
+    } finally {
+      live.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not project a cached task into a new process or a different hook state", () => {
+    const info = { ...daemon.processInfo, nestedAgents: [{ pid: 5100, agent: "antigravity", command: "task-9" }] };
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle" };
+    expect(paneState(terminal({ pid: 999, options }), info)).not.toHaveProperty("subagents");
+    expect(paneState(terminal({ options: { ...options, "@moshi_agent": "codex" } }), info)).not.toHaveProperty("subagents");
+    expect(paneState(terminal({ options: { ...options, "@moshi_state": "ended" } }), info)).not.toHaveProperty("subagents");
+  });
+
   it("discards a process probe started before a child push and publishes only its fresh replacement", async () => {
     const observations: string[][] = [];
     const live = new DaemonBackend(daemon, { now: () => clock, onChanged: () => {

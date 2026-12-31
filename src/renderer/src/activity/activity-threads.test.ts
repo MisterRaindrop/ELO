@@ -169,7 +169,16 @@ describe("activity threads", () => {
     expect(thread({ status: "waiting", prompt: { id: "allow", kind: "permission", title: "Allow command?" } }))
       .toMatchObject({ key: "chat:codex", shelf: "inbox", status: "waiting", approval: true, event: "prompt:allow" });
     const lastTurn = { status: "done" as const, endedAt: "2026-11-24T11:02:00Z" };
-    const finished = thread({ status: "idle", lastTurn });
+    expect(thread({
+      status: "idle",
+      lastTurn,
+      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+    })).toMatchObject({ key: "chat:codex", shelf: "working", status: "working", unread: false, settleable: false });
+    const finished = thread({
+      status: "idle",
+      lastTurn,
+      runningSummary: { revision: 2, backgroundTaskCount: 0, subagentCount: 0, totalCount: 1 },
+    });
     expect(finished).toMatchObject({ key: "chat:codex", shelf: "inbox", status: "done", unread: true, settleable: true, at: Date.parse(lastTurn.endedAt) });
     expect(thread({ status: "stopped", lastTurn }, marks({
       reads: { "chat:codex": finished.event! }, cleared: { "chat:codex": finished.event! },

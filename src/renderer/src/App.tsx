@@ -1,4 +1,4 @@
-import { chatDraft, forgetChatDraft, hasChatDraft, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
+import { chatDraft, forgetChatDraft, hasChatDraft, registerSideChatParent, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
 import { useChatActions, useMountedChats } from "./app/use-chat-tabs";
 import { lazyPage, PageBoundary } from "./app/PageBoundary";
 import { useReducedMotion } from "./motion";
@@ -2558,6 +2558,9 @@ const AppWorkspace = memo(function AppWorkspace({
         ...(options.upToEventId ? { upToEventId: options.upToEventId } : {}),
       });
       structuredChats.add(result.chat);
+      if (source.kind === "chat") {
+        registerSideChatParent(structuredDraftKey(result.chat.id), structuredDraftKey(source.id));
+      }
       openStructuredChat(result.chat);
       if (result.sendError) {
         showToast(zh ? "侧聊已建好，但首条消息没能发出" : "Side chat created, but the first message could not be sent", result.sendError);

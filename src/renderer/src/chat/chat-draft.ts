@@ -256,3 +256,34 @@ export function forgetChatDraft(id: string): void {
   sessions.delete(id);
   try { window.localStorage.removeItem(storageKey(id)); } catch { /* No persistent storage. */ }
 }
+
+/** Appends a snippet into a conversation's composer draft without auto-sending or requiring it to be active. */
+export function appendChatDraftText(id: string, snippet: string): void {
+  const addition = snippet.trim();
+  if (!id || !addition) return;
+  const stored = sessions.get(id);
+  if (stored) {
+    const current = stored.getSnapshot().text;
+    const next = current.trim() ? `${current.trimEnd()}\n\n${addition}` : addition;
+    stored.setText(next);
+    return;
+  }
+  try {
+    const current = window.localStorage.getItem(storageKey(id)) ?? "";
+    const next = current.trim() ? `${current.trimEnd()}\n\n${addition}` : addition;
+    window.localStorage.setItem(storageKey(id), next);
+  } catch { /* No persistent storage. */ }
+}
+
+const sideChatParents = new Map<string, string>();
+
+/** Records which parent conversation draft a forked side chat originated from. */
+export function registerSideChatParent(sideDraftKey: string, parentDraftKey: string): void {
+  if (!sideDraftKey || !parentDraftKey || sideDraftKey === parentDraftKey) return;
+  sideChatParents.set(sideDraftKey, parentDraftKey);
+}
+
+/** Returns the parent conversation's draft key when this chat was forked as a side chat. */
+export function getSideChatParentDraftKey(sideDraftKey: string | undefined): string | undefined {
+  return sideDraftKey ? sideChatParents.get(sideDraftKey) : undefined;
+}

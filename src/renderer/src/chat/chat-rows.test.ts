@@ -6,8 +6,10 @@ import {
   buildProcessSegments,
   chatRows,
   computeTurnEndRowKeys,
+  extractActiveTurnTools,
   findActiveStreamingAssistantId,
   formatCollapsedProcessSegment,
+  isHiddenPlanMetaTool,
   isToolRowFailed,
   latestTurnStartIndex,
   projectChatRows,
@@ -15,11 +17,13 @@ import {
   summarizeToolRun,
   summarizeProcessRow,
   classifyProcessPhase,
+  toolCategory,
   toolFileTarget,
   toolInlineDiff,
   toolInputText,
   toolSummary,
   type ProcessItem,
+  type ToolChatRow,
 } from "./chat-rows";
 
 describe("chat rows", () => {
@@ -396,5 +400,141 @@ describe("process step folding", () => {
     expect(formatCollapsedProcessSegment({ position: "between", toolCount: 7, thinkingCount: 2 }, "en")).toBe("7 steps, 2 thoughts collapsed");
     expect(formatCollapsedProcessSegment({ position: "leading", toolCount: 0, thinkingCount: 3 }, "en")).toBe("3 earlier thoughts collapsed");
     expect(formatCollapsedProcessSegment({ position: "between", toolCount: 4, thinkingCount: 0 }, "en")).toBe("4 steps collapsed");
+  });
+});
+
+describe("Antigravity active tools, meta-tool hiding, and semantic summaries", () => {
+  it("extracts active running tools in the current turn even after an intermediate assistant reply", () => {
+    const events: ChatEvent[] = [
+      { id: "u0", kind: "user", text: "old turn" },
+      { id: "t-old", kind: "tool", name: "execute", text: '{"CommandLine":"old cmd"}', callID: "old", toolStatus: "running" },
+      { id: "u1", kind: "user", text: "release app" },
+      { id: "p1", kind: "tool", name: "Run update_steps", text: '{"steps":[]}', callID: "plan1", metaTool: "plan", toolStatus: "running" },
+      { id: "t1", kind: "tool", name: "execute", text: '{"CommandLine":"npm run release:oneclick"}', callID: "c1", toolStatus: "running" },
+      { id: "t2", kind: "tool", name: "read_file", text: '{"Path":"/repo/a.ts"}', callID: "c2", toolStatus: "completed" },
+      { id: "r2", kind: "result", text: "ok", callID: "c2" },
+      { id: "a1", kind: "assistant", text: "Started the release command in the background." },
+    ];
+    const active = extractActiveTurnTools(events, { id: "turn-1", userEventId: "u1", startedAt: 1000 });
+    expect(active).toHaveLength(1);
+    expect(active[0]?.event.id).toBe("t1");
+    expect(active[0]?.running).toBe(true);
+
+    // Fallback without activeTurn uses the last non-empty user message.
+    const fallback = extractActiveTurnTools(events);
+    expect(fallback.map((r) => r.event.id)).toEqual(["t1"]);
+
+    // Once paired with a result, the tool is no longer active.
+    const completed = extractActiveTurnTools([
+      ...events,
+      { id: "r1", kind: "result", text: "done", callID: "c1" },
+    ], { id: "turn-1", userEventId: "u1", startedAt: 1000 });
+    expect(completed).toHaveLength(0);
+  });
+
+  it("hides normal update_steps at presentation layer without mutating raw events, creating orphan results, or masking failures", () => {
+    const planCall: ChatEvent = {
+      id: "plan-1", kind: "tool", name: "Run update_steps", text: '{"steps":[{"title":"Step 1","status":"done"}]}',
+      callID: "pc1", metaTool: "plan", toolStatus: "completed",
+    };
+    const planResult: ChatEvent = { id: "plan-1-res", kind: "result", text: "ok", callID: "pc1" };
+    const failedBash: ChatEvent = { id: "bash-1", kind: "tool", name: "execute", text: '{"CommandLine":"vitest"}', callID: "b1", toolStatus: "failed" };
+    const failedRes: ChatEvent = { id: "bash-1-res", kind: "result", text: "exit 1", callID: "b1", failed: true };
+
+    // Meta-only segment emits no empty-shell ProcessRow and no orphan result row.
+    const metaOnlyEvents: ChatEvent[] = [
+      { id: "u1", kind: "user", text: "go" },
+      planCall,
+      planResult,
+      { id: "a1", kind: "assistant", text: "Plan updated." },
+    ];
+    const metaOnlyRows = chatRows(metaOnlyEvents);
+    expect(metaOnlyRows.map((r) => r.kind)).toEqual(["message", "message"]);
+    expect(metaOnlyEvents).toHaveLength(4); // raw events untouched
+
+    // Normal update_steps after a failed tool must NOT flip lastToolFailed to recovered.
+    const afterFailureRows = chatRows([
+      { id: "u1", kind: "user", text: "test" },
+      failedBash,
+      failedRes,
+      planCall,
+      planResult,
+    ]);
+    const proc = afterFailureRows[1]!;
+    expect(proc.kind).toBe("process");
+    if (proc.kind === "process") {
+      expect(proc.toolCount).toBe(1);
+      expect(proc.failedCount).toBe(1);
+      expect(proc.lastToolFailed).toBe(true);
+      expect(proc.items).toHaveLength(1);
+    }
+
+    // Event-to-row map stays safe and excludes hidden meta-only events.
+    const map = buildEventToRowKeyMap(afterFailureRows);
+    expect(map.get("bash-1")).toBe(rowKey(proc));
+    expect(map.get("plan-1")).toBeUndefined();
+
+    // Failed update_steps, approvalReceipt, or artifacts remain visible!
+    const failedPlan: ToolChatRow = {
+      kind: "tool",
+      event: { ...planCall, id: "plan-fail", toolStatus: "failed" },
+      result: { id: "plan-fail-res", kind: "result", text: "invalid schema", callID: "pc1", failed: true },
+    };
+    expect(isHiddenPlanMetaTool(failedPlan)).toBe(false);
+    expect(isHiddenPlanMetaTool({
+      kind: "tool",
+      event: planCall,
+      approvalReceipt: { toolCallId: "pc1", title: "Plan", answer: "Allow" },
+    })).toBe(false);
+    expect(isHiddenPlanMetaTool({
+      kind: "tool",
+      event: { ...planCall, artifacts: [{ id: "art1", revision: "1", title: "Plan", kind: "markdown", mimeType: "text/markdown" }] },
+    })).toBe(false);
+
+    // Thinking + hidden plan meta-tool still keeps the ProcessRow for thinking and attaches the finalized plan per turn.
+    const withThinking = chatRows([
+      { id: "u1", kind: "user", text: "think" },
+      { id: "th1", kind: "thinking", text: "analyzing" },
+      planCall,
+      planResult,
+      { id: "a1", kind: "assistant", text: "done" },
+    ]);
+    expect(withThinking[1]).toMatchObject({
+      kind: "process",
+      thinkingCount: 1,
+      toolCount: 0,
+      plan: [{ title: "Step 1", status: "completed" }],
+    });
+  });
+
+  it("categorizes and summarizes Antigravity-specific tools and Target/Replacement diffs", () => {
+    expect(toolCategory("update_steps")).toBe("plan");
+    expect(toolCategory("Run update_steps")).toBe("plan");
+    expect(toolCategory("invoke_subagent")).toBe("subagent");
+    expect(toolCategory("Run invoke_subagent")).toBe("subagent");
+    expect(toolCategory("manage_task")).toBe("ran");
+    expect(toolCategory("Run manage_task")).toBe("ran");
+    expect(toolCategory("schedule")).toBe("called");
+    expect(toolCategory("Run schedule")).toBe("called");
+    expect(toolCategory("ask_question")).toBe("asked");
+    expect(toolCategory("Run ask_question")).toBe("asked");
+    expect(toolCategory("send_message")).toBe("subagent");
+    expect(toolCategory("Run send_message")).toBe("subagent");
+
+    expect(toolSummary("Run invoke_subagent", JSON.stringify({ Role: "UI Engineer", Prompt: "Build status bar\nMore details" }), "zh-CN"))
+      .toEqual({ verb: "子 Agent", target: "UI Engineer · Build status bar" });
+    expect(toolSummary("Run manage_task", JSON.stringify({ Action: "status", TaskId: "task-50" }), "en"))
+      .toEqual({ verb: "Ran", target: "status task-50" });
+    expect(toolSummary("Run schedule", JSON.stringify({ CronExpression: "*/5 * * * *", Prompt: "Check build" }), "zh-CN"))
+      .toEqual({ verb: "调用", target: "定时任务 (*/5 * * * *) · Check build" });
+    expect(toolSummary("schedule", JSON.stringify({ DurationSeconds: 30, Prompt: "Wait" }), "en"))
+      .toEqual({ verb: "Called", target: "Timer (30s) · Wait" });
+    expect(toolSummary("Run ask_question", JSON.stringify({ Question: "Which branch?" }), "en"))
+      .toEqual({ verb: "Asked", target: "Which branch?" });
+    expect(toolSummary("Run send_message", JSON.stringify({ Recipient: "worker-1", Message: "Report back" }), "zh-CN"))
+      .toEqual({ verb: "子 Agent", target: "worker-1 · Report back" });
+
+    expect(toolInlineDiff("edit_file", JSON.stringify({ Path: "/repo/a.ts", Target: "old", Replacement: "new" }), "/repo"))
+      .toEqual({ path: "a.ts", oldText: "old", newText: "new" });
   });
 });

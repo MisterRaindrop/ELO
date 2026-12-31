@@ -94,11 +94,30 @@
   margin: 2px -3px 0 -2px;
 }
 
-.chat-artifact > header strong {
+.chat-artifact > header strong,
+.chat-artifact__title-btn {
   flex: 1 1 10em;
   min-width: 0;
   font-size: 14px;
   font-weight: 600;
+}
+
+.chat-artifact__title-btn {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font-family: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline transparent;
+  text-underline-offset: 3px;
+  transition: text-decoration-color 120ms ease;
+}
+
+.chat-artifact__title-btn:hover {
+  text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
 }
 
 .chat-artifact__file {
@@ -198,7 +217,7 @@ button.chat-artifact__file:hover {
 
 /* The button's own text names it in one string and takes no room. Its children draw it, with the
    shortcut smaller and quieter than the action. */
-.chat-artifact > footer > button {
+.chat-artifact > footer > button.chat-artifact__proceed {
   color: #ffffff;
   background: var(--card-blue);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 1px 2px var(--card-shade);
@@ -206,11 +225,11 @@ button.chat-artifact__file:hover {
   transition: background-color 140ms ease, box-shadow 140ms ease, scale 140ms var(--ease-out, ease-out);
 }
 
-.chat-artifact > footer > button > span {
+.chat-artifact > footer > button.chat-artifact__proceed > span {
   font-size: 13px;
 }
 
-.chat-artifact > footer > button > kbd {
+.chat-artifact > footer > button.chat-artifact__proceed > kbd {
   margin-left: 8px;
   color: rgb(255 255 255 / 66%);
   font-family: inherit;
@@ -219,21 +238,256 @@ button.chat-artifact__file:hover {
   letter-spacing: 0.04em;
 }
 
-.chat-artifact > footer > button:enabled {
+.chat-artifact > footer > button.chat-artifact__proceed:enabled {
   cursor: pointer;
 }
 
-.chat-artifact > footer > button:enabled:hover {
+.chat-artifact > footer > button.chat-artifact__proceed:enabled:hover {
   background: color-mix(in srgb, var(--card-blue) 90%, #000000);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 4px 14px -4px color-mix(in srgb, var(--card-blue) 60%, transparent);
 }
 
-.chat-artifact > footer > button:enabled:active {
+.chat-artifact > footer > button.chat-artifact__proceed:enabled:active {
   scale: 0.98;
 }
 
-.chat-artifact > footer > button:disabled {
+.chat-artifact > footer > button.chat-artifact__proceed:disabled {
   opacity: 0.5;
+}
+
+.chat-artifact > footer > button.chat-artifact__review-btn {
+  padding: 6px 13px;
+  border: 1px solid var(--card-line);
+  border-radius: 999px;
+  color: var(--chat-text);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 540;
+  cursor: pointer;
+}
+
+.chat-artifact > footer > button.chat-artifact__review-btn:hover:not(:disabled),
+.chat-artifact > footer > button.chat-artifact__review-btn--open {
+  background: var(--chat-hover);
+}
+
+.chat-artifact > footer > button.chat-artifact__review-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.chat-artifact__feedback-sent {
+  color: var(--card-green);
+  font-size: 12px;
+}
+
+/* Artifact review comment popup */
+.chat-artifact-review {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 12px;
+  border: 1px solid var(--card-line);
+  border-radius: 12px;
+  background: var(--chat-canvas);
+  font-size: 12.5px;
+}
+
+.chat-artifact-review__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-artifact-review__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-artifact-review__rev {
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--chat-faint);
+  background: var(--chat-hover);
+  font-size: 11px;
+}
+
+.chat-artifact-review__close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--chat-faint);
+  background: transparent;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.chat-artifact-review__close:hover {
+  color: var(--chat-text);
+  background: var(--chat-hover);
+}
+
+.chat-artifact-review__note,
+.chat-artifact-review__empty {
+  margin: 0;
+  color: var(--chat-faint);
+  font-size: 11.5px;
+}
+
+.chat-artifact-review__stale {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, #e08a12 50%, transparent);
+  border-radius: 8px;
+  color: color-mix(in srgb, #e08a12 80%, var(--chat-text));
+  background: color-mix(in srgb, #e08a12 12%, transparent);
+  font-size: 12px;
+}
+
+.chat-artifact-review__stale p {
+  margin: 0;
+}
+
+.chat-artifact-review__stale-actions,
+.chat-artifact-review__composer-actions,
+.chat-artifact-review__item-actions,
+.chat-artifact-review__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.chat-artifact-review__composer {
+  display: grid;
+  gap: 6px;
+}
+
+.chat-artifact-review__quote-row {
+  display: flex;
+  gap: 6px;
+}
+
+.chat-artifact-review__input,
+.chat-artifact-review__textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--card-line);
+  border-radius: 7px;
+  color: var(--chat-text);
+  background: var(--card-fill);
+  font: inherit;
+  font-size: 12px;
+}
+
+.chat-artifact-review__textarea {
+  resize: vertical;
+}
+
+.chat-artifact-review__list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-artifact-review__item {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--card-line);
+  border-radius: 8px;
+  background: var(--card-fill);
+}
+
+.chat-artifact-review__quote {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--card-blue);
+  color: var(--chat-faint);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
+
+.chat-artifact-review__item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-artifact-review__item-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-artifact-review__edit {
+  display: grid;
+  gap: 6px;
+}
+
+.chat-artifact-review__preview {
+  display: grid;
+  gap: 4px;
+}
+
+.chat-artifact-review__preview small {
+  color: var(--chat-faint);
+  font-size: 11px;
+}
+
+.chat-artifact-review__preview .chat-code {
+  max-height: 140px;
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 11.5px;
+}
+
+.chat-artifact-review__error {
+  margin: 0;
+  color: var(--card-red);
+  font-size: 12px;
+}
+
+.chat-artifact-review__btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--card-line);
+  border-radius: 7px;
+  color: var(--chat-text);
+  background: transparent;
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-artifact-review__btn:hover:not(:disabled) {
+  background: var(--chat-hover);
+}
+
+.chat-artifact-review__btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.chat-artifact-review__btn--primary,
+.chat-artifact-review__btn--accent {
+  border-color: transparent;
+  color: #ffffff;
+  background: var(--card-blue);
+  font-weight: 560;
+}
+
+.chat-artifact-review__btn--danger {
+  color: var(--card-red);
 }
 
 .chat-artifact > footer > [role="alert"] {
