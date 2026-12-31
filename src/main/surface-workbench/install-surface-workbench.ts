@@ -3,7 +3,7 @@ import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
 import { RemoteFileService } from "../workbench/RemoteFileService";
 import { LocalCommandRunner } from "../remote/local-runner";
 import { LocalHtmlPreviewServer, HTML_PREVIEW_ASSET_LIMIT } from "./LocalHtmlPreviewServer";
-import { dialog, ipcMain, type BrowserWindow, type Session } from "electron";
+import { dialog, ipcMain, shell, type BrowserWindow, type Session } from "electron";
 import { randomUUID } from "node:crypto";
 import { join, posix } from "node:path";
 import type {
@@ -35,6 +35,7 @@ import type { HostRecord } from "../../shared/contracts";
 import type { NetworkProxySettings } from "../../shared/network/network-proxy";
 import { isLocalHost } from "../../shared/session-keeper";
 import {
+  isValidSurfaceId,
   surfaceWorkbenchChannels as ch,
   surfaceWorkbenchEventChannel,
   type CodePopoutDockRequest,
@@ -44,6 +45,14 @@ import {
   type EmbeddedCodeEnsureRequest,
   type InlineAiRunRequest,
   type InlineAiTestRequest,
+  type MarkdownAssetRequest,
+  type MarkdownAssetResult,
+  type MarkdownDocumentRequest,
+  type MarkdownDocumentResult,
+  type MarkdownSaveRequest,
+  type MarkdownSaveResult,
+  type MarkdownWatchRequest,
+  type MarkdownWatchResult,
   type WorkspaceIndexRequest,
   type WorkspaceSymbolsRequest,
   type SwitchHeaderSourceRequest,
@@ -83,6 +92,14 @@ import { EmbeddedCodeServerManager } from "./EmbeddedCodeServerManager";
 import { InlineAiService, type InlineAiSecretStore } from "./InlineAiService";
 import { assertSafeAbsPath, LiteCodeService } from "./LiteCodeService";
 import { LspManagerService } from "./LspManagerService";
+import { MarkdownAssetService } from "./MarkdownAssetService";
+import { MarkdownDocumentService, markdownPath } from "./MarkdownDocumentService";
+import {
+  markdownPopoutChannels as md, type MarkdownAppearance, type MarkdownPopoutOpen,
+  type MarkdownPopoutTransfer, type MarkdownRestoreReceipt,
+} from "../../shared/markdown-popout";
+import { MarkdownPopoutWindowManager, type MarkdownWindowRecord } from "./MarkdownPopoutWindowManager";
+import { MarkdownWatchRegistry } from "./MarkdownWatchRegistry";
 import { SshPortForwardManager } from "./SshPortForwardManager";
 import { SurfaceWebHost } from "./SurfaceWebHost";
 import { INDEX_EXCLUDED, WorkspaceSymbolIndexService } from "./WorkspaceSymbolIndexService";
@@ -210,7 +227,10 @@ export function installSurfaceWorkbench(options: {
   const searchService = new CodeSearchService(options.runner);
   const symbolIndex = new WorkspaceSymbolIndexService(options.runner, join(options.dataDirectory, "code-index-cache"));
   const watchKey = (req: SurfaceWorkspaceWatchRequest) => JSON.stringify([req.hostId, assertSafeAbsPath(req.rootPath, "workspace path")]);
-  const watches = new Map<string, { host: Promise<HostRecord>; controller: AbortController; paths: Set<string>; refreshing: boolean }>();
+  const watches = new Map<string, {
+    host: Promise<HostRecord>; controller: AbortController; paths: Set<string>; refreshing: boolean;
+    subscribers: Map<number, SurfaceWorkspaceWatchRequest>;
+  }>();
   const watchService = new WorkspaceWatchService(options.runner, (event) => {
     emitToAll(event);
     if (event.type !== "workspace-fs-changed" || !event.changedPaths.length) return;
@@ -281,6 +301,225 @@ export function installSurfaceWorkbench(options: {
   ): void => {
     handleHost<P, R>(channel, (host, req) => fn(host, isLocalHost(host, options.localUser), req));
   };
+
+  const documents = new MarkdownDocumentService(options.runner);
+  const assets = new MarkdownAssetService(options.runner);
+  const markdownWatches = new MarkdownWatchRegistry(documents);
+  let markdownLifetime = new AbortController();
+
+  // The general surface guard also accepts Code and voice windows. Only the main
+  // renderer may request a document by name or issue a new window grant.
+  const authorizeMarkdown = (event: Electron.IpcMainInvokeEvent, hostId: string, path: string): string => {
+    if (!(options.trustedMainWindowSender ?? options.trustedSender)(event)) throw new Error("Untrusted Markdown sender");
+    if (typeof hostId !== "string" || !hostId) throw new Error("Invalid Markdown host");
+    return markdownPath(path);
+  };
+  const markdownHost = async (hostId: string) => {
+    const { signal } = markdownLifetime;
+    const host = hostId === FLOATING_LOCAL_HOST_ID ? floatingHost : await requireHost(hostId);
+    signal.throwIfAborted();
+    if (host.id !== hostId) throw new Error("Invalid Markdown host");
+    return { host, local: host === floatingHost || isLocalHost(host, options.localUser), signal };
+  };
+
+  handle<MarkdownDocumentRequest, MarkdownDocumentResult>(ch.markdownDocumentRead, async (req, event) => {
+    const path = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    const { host, local, signal } = await markdownHost(req.hostId);
+    return documents.readDocument(host, local, path, signal);
+  });
+  handle<MarkdownSaveRequest, MarkdownSaveResult>(ch.markdownDocumentSave, async (req, event) => {
+    const filePath = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    const { host, local, signal } = await markdownHost(req.hostId);
+    const result = await documents.saveDocument(host, local, { ...req, filePath }, signal);
+    if (result.ok) options.onFileWritten?.({ hostId: host.id, path: result.path, content: req.content });
+    return result;
+  });
+  handle<MarkdownAssetRequest, MarkdownAssetResult>(ch.markdownAssetRead, async (req, event) => {
+    const documentPath = authorizeMarkdown(event, req?.hostId, req?.documentPath);
+    const { host, local, signal } = await markdownHost(req.hostId);
+    return assets.readAsset(host, local, { ...req, documentPath }, signal);
+  });
+
+  const stopWorkspaceWatch = (req: SurfaceWorkspaceWatchRequest, id: number) => {
+    const key = watchKey(req);
+    const watch = watches.get(key);
+    if (!watch?.subscribers.delete(id)) return;
+    watchService.stop(req.hostId, req.rootPath, id);
+    if (watch.subscribers.size) return;
+    watch.controller.abort();
+    watches.delete(key);
+  };
+  const watchOwners = new Map<Electron.WebContents, {
+    requests: Map<string, MarkdownWatchRequest>;
+    workspaces: Map<string, SurfaceWorkspaceWatchRequest>;
+    release(): void;
+  }>();
+  const watchOwner = (sender: Electron.WebContents) => {
+    const existing = watchOwners.get(sender);
+    if (existing) return existing;
+    if (sender.isDestroyed()) throw new Error("Workbench window detached");
+    const id = sender.id;
+    const requests = new Map<string, MarkdownWatchRequest>();
+    const workspaces = new Map<string, SurfaceWorkspaceWatchRequest>();
+    const release = () => {
+      if (watchOwners.get(sender)?.requests !== requests) return;
+      requests.clear();
+      for (const req of workspaces.values()) stopWorkspaceWatch(req, id);
+      workspaces.clear();
+      watchOwners.delete(sender);
+      markdownWatches.unsubscribeOwner(id);
+      sender.removeListener("destroyed", release);
+      sender.removeListener("render-process-gone", release);
+      sender.removeListener("did-navigate", release);
+    };
+    sender.once("destroyed", release);
+    sender.once("render-process-gone", release);
+    sender.once("did-navigate", release);
+    const owner = { requests, workspaces, release };
+    watchOwners.set(sender, owner);
+    return owner;
+  };
+  const stopMarkdownWatch = (sender: Electron.WebContents, req: MarkdownWatchRequest) => {
+    const owner = watchOwners.get(sender);
+    const current = owner?.requests.get(req.subscriberId);
+    if (!owner || !current || current.hostId !== req.hostId || current.filePath !== req.filePath) return;
+    owner.requests.delete(req.subscriberId);
+    markdownWatches.unsubscribe(current, sender.id);
+    if (!owner.requests.size && !owner.workspaces.size) owner.release();
+  };
+  const startMarkdownWatch = async (sender: Electron.WebContents, req: MarkdownWatchRequest, channel: string) => {
+    const { filePath } = req;
+    if (!isValidSurfaceId(req.subscriberId)) throw new Error("Invalid Markdown subscriber");
+    const owner = watchOwner(sender);
+    const request = { filePath, hostId: req.hostId, subscriberId: req.subscriberId };
+    const previous = owner.requests.get(req.subscriberId);
+    if (previous && (previous.hostId !== request.hostId || previous.filePath !== filePath)) {
+      markdownWatches.unsubscribe(previous, sender.id);
+    }
+    // Reserve the subscription before host lookup so a quick close cannot
+    // install a watcher after the renderer has already unsubscribed.
+    owner.requests.set(req.subscriberId, request);
+    try {
+      const { host, local } = await markdownHost(req.hostId);
+      if (owner.requests.get(req.subscriberId) !== request) throw new Error("Markdown subscription cancelled");
+      return await markdownWatches.subscribe(host, local, request, change => {
+        if (owner.requests.get(req.subscriberId) !== request) return;
+        if (sender.isDestroyed()) return owner.release();
+        try {
+          sender.send(channel, change);
+        } catch {
+          // A window can disappear between the check and send. Keep delivering to siblings.
+          owner.release();
+        }
+      }, sender.id);
+    } catch (error) {
+      if (owner.requests.get(req.subscriberId) === request) stopMarkdownWatch(sender, request);
+      throw error;
+    }
+  };
+  handle<MarkdownWatchRequest, MarkdownWatchResult>(ch.markdownWatchStart, (req, event) => {
+    const filePath = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    return startMarkdownWatch(event.sender, { ...req, filePath }, surfaceWorkbenchEventChannel);
+  });
+  handle<MarkdownWatchRequest, void>(ch.markdownWatchStop, (req, event) => {
+    const filePath = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    stopMarkdownWatch(event.sender, { ...req, filePath });
+  });
+
+  const markdownPopouts = new MarkdownPopoutWindowManager({
+    mainWindow: options.window, rendererEntryUrl: options.rendererEntryUrl, emitToMain,
+    release: sender => watchOwners.get(sender)?.release(),
+  });
+  const requireMarkdownOwner = (event: Electron.IpcMainInvokeEvent) => {
+    if (!(options.trustedMainWindowSender ?? options.trustedSender)(event)) throw new Error("Untrusted Markdown sender");
+  };
+  handle<MarkdownAppearance, void>(ch.markdownPopoutAppearance, (appearance, event) => {
+    requireMarkdownOwner(event);
+    markdownPopouts.updateAppearance(appearance);
+  });
+  handle<MarkdownRestoreReceipt, boolean>(ch.markdownPopoutRestored, (receipt, event) => {
+    requireMarkdownOwner(event);
+    return markdownPopouts.restored(receipt);
+  });
+  handle<MarkdownDocumentRequest & { line?: number }, boolean>(ch.markdownPopoutFocus, (req, event) => {
+    const path = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    return markdownPopouts.focusDocument(req.hostId, path, req.line);
+  });
+  handle<MarkdownPopoutOpen, { open: boolean }>(ch.markdownPopoutOpen, async (req, event) => {
+    const filePath = authorizeMarkdown(event, req?.hostId, req?.filePath);
+    const workspaceRoot = req.workspaceRoot === undefined ? undefined : assertSafeAbsPath(req.workspaceRoot, "workspace root");
+    if (![req.ownerScopeKey, req.ownerTabId].every(value => typeof value === "string" && value.length > 0)) {
+      throw new Error("Missing Markdown owner");
+    }
+    const { host, local, signal } = await markdownHost(req.hostId);
+    const canonical = await documents.resolveCanonicalPath(host, local, filePath, signal);
+    signal.throwIfAborted();
+    requireMarkdownOwner(event);
+    return markdownPopouts.open({ ...req, filePath, workspaceRoot }, host.displayName, canonical);
+  });
+
+  // These handlers intentionally bypass the general workbench guard. A popup
+  // cannot supply even its own window id, host, path, asset root or watcher id.
+  const bound = <T = void>(channel: string, keys: string[] | "url",
+    action: (record: MarkdownWindowRecord, request: T) => unknown) => {
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (event, value: T) => {
+      const record = markdownPopouts.resolveTrustedWindow(event);
+      if (!record) throw new Error("Untrusted Markdown window");
+      const valid = keys === "url" ? typeof value === "string" : keys.length === 0 ? value === undefined :
+        value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
+      if (!valid) throw new Error("Invalid Markdown window request");
+      return action(record, value);
+    });
+    registered.push(channel);
+  };
+  const binding = async (record: MarkdownWindowRecord) => {
+    const { host, local } = await markdownHost(record.owner.hostId);
+    const { signal } = record.lifetime;
+    signal.throwIfAborted();
+    return { host, local, signal };
+  };
+  bound(md.getState, [], record => {
+    if (!record.state) throw new Error("Markdown transfer already completed");
+    return record.state;
+  });
+  bound<{ restored: boolean }>(md.ready, ["restored"], (record, req) => markdownPopouts.ready(record, req.restored === true));
+  bound<{ transfer: MarkdownPopoutTransfer }>(md.returnToSidebar, ["transfer"], (record, req) =>
+    markdownPopouts.returnToSidebar(record, req.transfer));
+  bound<{ requestId: string; close: boolean }>(md.confirmClose, ["requestId", "close"], (record, req) =>
+    markdownPopouts.confirmClose(record, req.requestId, req.close));
+  bound(md.readDocument, [], async record => {
+    const { host, local, signal } = await binding(record);
+    return documents.readDocument(host, local, record.owner.filePath, signal, record.canonicalPath);
+  });
+  bound<Pick<MarkdownSaveRequest, "content" | "expectedDiskVersion" | "forceOverwrite">>(
+    md.saveDocument, ["content", "expectedDiskVersion", "forceOverwrite"], async (record, req) => {
+      const { host, local, signal } = await binding(record);
+      const { content, expectedDiskVersion, forceOverwrite } = req;
+      const result = await documents.saveDocument(host, local, {
+        content, expectedDiskVersion, forceOverwrite, hostId: host.id, filePath: record.owner.filePath,
+      }, signal, record.canonicalPath);
+      if (result.ok) options.onFileWritten?.({ hostId: host.id, path: result.path, content });
+      return result;
+    });
+  bound<Pick<MarkdownAssetRequest, "src" | "allowRemote">>(md.readAsset, ["src", "allowRemote"], async (record, req) => {
+    const { host, local, signal } = await binding(record);
+    return assets.readAsset(host, local, {
+      hostId: host.id, documentPath: record.owner.filePath, workspaceRoot: record.owner.workspaceRoot,
+      src: req.src, allowRemote: req.allowRemote === true,
+    }, signal);
+  });
+  const watchRequest = ({ owner, subscriberId }: MarkdownWindowRecord) =>
+    ({ hostId: owner.hostId, filePath: owner.filePath, subscriberId });
+  bound(md.watchStart, [], record => startMarkdownWatch(record.contents, watchRequest(record), md.event));
+  bound(md.watchStop, [], record => stopMarkdownWatch(record.contents, watchRequest(record)));
+  bound<string>(md.openExternal, "url", (_record, url) => {
+    const link = new URL(url);
+    if (!["https:", "http:", "mailto:"].includes(link.protocol) || link.username || link.password || /[\0\r\n]/u.test(url)) {
+      throw new Error("Unsupported Markdown link");
+    }
+    return shell.openExternal(link.href);
+  });
 
   handle<SurfaceHtmlPreviewRequest, SurfaceHtmlPreviewResult>(ch.htmlPreview, async (request) => {
     const generation = previewGeneration;
@@ -429,29 +668,36 @@ export function installSurfaceWorkbench(options: {
   });
   handleHost(ch.searchReplace, searchService.replaceInFiles.bind(searchService));
 
-  handle<SurfaceWorkspaceWatchRequest, void>(ch.workspaceWatchStart, async (req) => {
+  handle<SurfaceWorkspaceWatchRequest, void>(ch.workspaceWatchStart, async (req, { sender }) => {
     const key = watchKey(req);
+    const id = sender?.id ?? 0;
+    const owner = sender && watchOwner(sender);
+    owner?.workspaces.set(key, req);
     const watch = watches.get(key) ?? {
       host: requireHost(req.hostId), controller: new AbortController(), paths: new Set<string>(), refreshing: false,
+      subscribers: new Map<number, SurfaceWorkspaceWatchRequest>(),
     };
+    watch.subscribers.set(id, req);
     watches.set(key, watch);
     try {
       const host = await watch.host;
-      if (!watch.controller.signal.aborted) watchService.start(host, isLocalHost(host, options.localUser), req);
+      if (!watch.controller.signal.aborted && watch.subscribers.get(id) === req) {
+        watchService.start(host, isLocalHost(host, options.localUser), req, id);
+      }
     } catch (error) {
-      if (watches.get(key) === watch) {
-        watch.controller.abort();
-        watches.delete(key);
-        watchService.stop(req.hostId, req.rootPath);
+      if (watches.get(key) === watch && watch.subscribers.get(id) === req) {
+        stopWorkspaceWatch(req, id);
+        owner?.workspaces.delete(key);
+        if (owner && !owner.workspaces.size && !owner.requests.size) owner.release();
       }
       throw error;
     }
   });
-  handle<SurfaceWorkspaceWatchRequest, void>(ch.workspaceWatchStop, (req) => {
-    const key = watchKey(req);
-    watches.get(key)?.controller.abort();
-    watches.delete(key);
-    watchService.stop(req.hostId, req.rootPath);
+  handle<SurfaceWorkspaceWatchRequest, void>(ch.workspaceWatchStop, (req, { sender }) => {
+    stopWorkspaceWatch(req, sender?.id ?? 0);
+    const owner = watchOwners.get(sender);
+    owner?.workspaces.delete(watchKey(req));
+    if (owner && !owner.workspaces.size && !owner.requests.size) owner.release();
   });
 
   handle<SurfaceFileWriteRequest, unknown>(ch.fileWrite, async (payload) => {
@@ -720,6 +966,11 @@ export function installSurfaceWorkbench(options: {
   });
 
   const detach = (): void => {
+    markdownPopouts.dispose();
+    markdownLifetime.abort();
+    markdownLifetime = new AbortController();
+    for (const owner of watchOwners.values()) owner.release();
+    markdownWatches.dispose();
     previewGeneration += 1;
     htmlPreviews.clear();
     for (const watch of watches.values()) watch.controller.abort();
@@ -778,6 +1029,17 @@ export function installSurfaceWorkbench(options: {
     detach,
     dispose,
     invalidateHost(hostId) {
+      for (const [sender, owner] of watchOwners) {
+        for (const request of owner.requests.values()) {
+          if (request.hostId === hostId) stopMarkdownWatch(sender, request);
+        }
+        for (const [key, request] of owner.workspaces) {
+          if (request.hostId !== hostId) continue;
+          stopWorkspaceWatch(request, sender.id);
+          owner.workspaces.delete(key);
+        }
+        if (!owner.requests.size && !owner.workspaces.size) owner.release();
+      }
       codeServers.invalidateHost(hostId);
       tunnels.invalidateHost(hostId);
     },

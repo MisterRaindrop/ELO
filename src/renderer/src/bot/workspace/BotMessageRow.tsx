@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from "react";
 import type { Language } from "../../../../shared/contracts";
 import { botChannels, type BotMessageRecord, type BotModelSelectionTag } from "../../../../shared/bot-contracts";
 import type { ApprovalRecord, ExecutionRecord } from "../../../../shared/execution-contracts";
+import { ChatFileOpener } from "../../chat/chat-file-links";
 import { activeLanguage } from "../../locale";
 import type { BotClient } from "../bot-client";
 import { MessageActions, RichText } from "../ExecutionViews";
@@ -38,6 +39,7 @@ export function MessageImage({ client, id, language, onOpen }: { client: BotClie
 }
 
 export interface MessageRowActions {
+  openFile(execution: ExecutionRecord | undefined, path: string, line?: number): void;
   retryHandoff(conversationId: string): void;
   answerWorkOffer(messageId: string, accept: boolean): void;
   answerWorktreeClaim(conversationId: string, messageId: string, accept: boolean): void;
@@ -374,7 +376,11 @@ export const MessageRow = memo(function MessageRow({ message, sender, fallbackNa
         {approvalClosed
           ? <div className="bot-message__bubble bot-message__bubble--folded" title={message.text}>{foldedApproval(message.text, en)}</div>
           // What the user typed shows as typed; only the Bots' replies are Markdown.
-          : <div className="bot-message__bubble">{message.sender === "me" ? message.text : <RichText text={message.text} />}</div>}
+          : <div className="bot-message__bubble">{message.sender === "me" ? message.text : (
+              <ChatFileOpener.Provider value={(path, line) => actions.openFile(execution, path, line)}>
+                <RichText text={message.text} />
+              </ChatFileOpener.Provider>
+            )}</div>}
         {message.meta?.kind === "attachments" ? (
           <>
             {message.meta.items.some((item) => item.kind === "image") ? (

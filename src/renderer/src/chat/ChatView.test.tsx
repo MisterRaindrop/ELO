@@ -37,6 +37,69 @@ function fakeFeed(initial: Partial<ChatSnapshot> = {}) {
 }
 
 describe("ChatView", () => {
+  it("opens Work Chat file links against the chat cwd with their line and cancels browser navigation", () => {
+    const { feed } = fakeFeed({ events: [
+      { id: "u", kind: "user", text: "[README.md](/repo/README.md)" },
+      { id: "a", kind: "assistant", text: [
+        "[plan.md](docs/plan.md#L12)", "[spec.md](file:///repo/spec.md#L8)", "[notes.md](notes.md:5)",
+        "[**nested**](./docs/../src/a%20b.ts:7:2)", "[web](https://example.com)", "[unsafe](javascript:alert(1))", "[section](#anchor)",
+      ].join(" ") },
+    ] });
+    const open = vi.fn();
+    const bubble = vi.fn();
+    render(<div onClick={bubble}><ChatView feed={feed} language="en" cwd="/work/project" onOpenFile={open} /></div>);
+    for (const name of ["README.md", "plan.md", "spec.md", "notes.md", "nested", "unsafe", "section"]) {
+      expect(fireEvent.click(screen.getByText(name))).toBe(false);
+    }
+    expect(bubble).not.toHaveBeenCalled();
+    expect(open.mock.calls).toEqual([
+      ["/repo/README.md", undefined], ["/work/project/docs/plan.md", 12], ["/repo/spec.md", 8],
+      ["/work/project/notes.md", 5], ["/work/project/src/a b.ts", 7],
+    ]);
+    const web = screen.getByRole("link", { name: "web" });
+    expect(web).toHaveAttribute("target", "_blank");
+    expect(fireEvent.click(web)).toBe(true);
+    expect(open).toHaveBeenCalledTimes(5);
+  });
+
+  it("routes links in folded reasoning and the artifact review through the same chat", () => {
+    const { feed } = fakeFeed({
+      events: [
+        { id: "u", kind: "user", text: "Check the design" },
+        { id: "k", kind: "thinking", text: "[reasoning](../design.md#L4)" },
+        { id: "a", kind: "assistant", text: "Please review." },
+      ],
+      prompt: { id: "p", title: "Review", kind: "question", options: [], interaction: {
+        id: "review", kind: "review", revision: 1, title: "Review", source: { agent: "codex", transport: "codex" },
+        artifact: { id: "doc", title: "Plan", revision: "1", kind: "markdown", mimeType: "text/markdown",
+          summary: "[summary](./summary.md)", inlineContent: "[draft](file:///tmp/plan.md#L3)" },
+        decisions: [{ id: "ok", label: "Approve", effect: "continue", comment: "none" }],
+      } },
+    });
+    const open = vi.fn();
+    render(<ChatView feed={feed} language="zh-CN" cwd="/repo/docs" onOpenFile={open} />);
+    fireEvent.click(screen.getByRole("button", { name: "已思考" }));
+    fireEvent.click(screen.getByRole("button", { name: /思考过程/u }));
+    expect(fireEvent.click(screen.getByText("reasoning"))).toBe(false);
+    expect(fireEvent.click(screen.getByText("summary"))).toBe(false);
+    fireEvent.click(screen.getByText("预览"));
+    expect(fireEvent.click(screen.getByText("draft"))).toBe(false);
+    expect(open.mock.calls).toEqual([["/repo/design.md", 4], ["/repo/docs/summary.md", undefined], ["/tmp/plan.md", 3]]);
+  });
+
+  it("resolves cached messages in the current workspace and leaves home and drive paths absolute", () => {
+    const { feed } = fakeFeed({ events: [{ id: "a", kind: "assistant",
+      text: "[same](same.md) [home](~/notes.md) [drive](D:/docs/Hello.md#L2)" }] });
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = render(<ChatView feed={feed} language="en" cwd="/first" onOpenFile={first} />);
+    fireEvent.click(screen.getByText("same"));
+    rerender(<ChatView feed={feed} language="en" cwd="/other" onOpenFile={second} />);
+    for (const name of ["same", "home", "drive"]) fireEvent.click(screen.getByText(name));
+    expect(first.mock.calls).toEqual([["/first/same.md", undefined]]);
+    expect(second.mock.calls).toEqual([["/other/same.md", undefined], ["~/notes.md", undefined], ["D:/docs/Hello.md", 2]]);
+  });
+
   it("shows a timestamp only on the last assistant row of each settled turn", () => {
     const at = new Date().toISOString();
     const events: ChatSnapshot["events"] = [

@@ -72,6 +72,7 @@ export interface DisplaySettings extends TerminalPreferences {
   dockBadge: boolean;
   revealSessions: boolean;
   revealBots: boolean;
+  surfaceDockingEnabled: boolean;
   trackpadSwipeNavigation: boolean;
   worktreeDrivenMode: boolean;
   confirmDeleteSession: boolean;
@@ -174,6 +175,7 @@ export const defaultDisplaySettings: DisplaySettings = {
   dockBadge: false,
   revealSessions: true,
   revealBots: true,
+  surfaceDockingEnabled: false,
   trackpadSwipeNavigation: true,
   worktreeDrivenMode: false,
   confirmDeleteSession: true,
@@ -330,6 +332,7 @@ function normalizeDisplaySettings(parsed: Partial<DisplaySettings>): DisplaySett
     ...normalizeTerminalPreferences(parsed),
     revealSessions: parsed.revealSessions !== false,
     revealBots: parsed.revealBots !== false,
+    surfaceDockingEnabled: parsed.surfaceDockingEnabled === true,
     trackpadSwipeNavigation: parsed.trackpadSwipeNavigation !== false,
     worktreeDrivenMode: parsed.worktreeDrivenMode === true,
     confirmDeleteSession: parsed.confirmDeleteSession !== false,

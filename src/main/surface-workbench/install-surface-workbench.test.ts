@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
@@ -11,10 +12,13 @@ import {
 } from "../../shared/surface-workbench";
 import type { RemoteCommandRunner } from "../providers/ccmux/ssh-runner";
 import { RemoteFileService } from "../workbench/RemoteFileService";
-import { testHost as remoteHost } from "../workbench/git-actions/git-actions-test-support";
+import { makeScratch, testHost as remoteHost } from "../workbench/git-actions/git-actions-test-support";
 import { EmbeddedCodeServerManager } from "./EmbeddedCodeServerManager";
 import { InlineAiService } from "./InlineAiService";
 import { HTML_PREVIEW_ASSET_LIMIT, LocalHtmlPreviewServer } from "./LocalHtmlPreviewServer";
+import { markdownPopoutChannels as pop, type MarkdownPopoutOpen } from "../../shared/markdown-popout";
+import { MarkdownPopoutWindowManager, type MarkdownWindowRecord } from "./MarkdownPopoutWindowManager";
+import { MarkdownDocumentService } from "./MarkdownDocumentService";
 import { SurfaceWebHost } from "./SurfaceWebHost";
 import { WorkspaceSymbolIndexService } from "./WorkspaceSymbolIndexService";
 import { installSurfaceWorkbench } from "./install-surface-workbench";
@@ -28,7 +32,8 @@ const ipc = vi.hoisted(() => {
     removeHandler: vi.fn((channel: string) => { handlers.delete(channel); }),
   };
 });
-vi.mock("electron", () => ({ ipcMain: ipc }));
+const external = vi.hoisted(() => vi.fn());
+vi.mock("electron", () => ({ ipcMain: ipc, shell: { openExternal: external } }));
 
 const localHost = { ...remoteHost, id: "local-dev", address: "127.0.0.1" };
 const installations: ReturnType<typeof installSurfaceWorkbench>[] = [];
@@ -69,6 +74,269 @@ function setup(overrides: Partial<Parameters<typeof installSurfaceWorkbench>[0]>
   const invoke = (channel: string, payload?: unknown) => ipc.handlers.get(channel)!({} as Electron.IpcMainInvokeEvent, payload);
   return { main, window, findHost, run, workbench, invoke };
 }
+
+describe("Markdown workbench IPC", () => {
+  const sender = (id: number) => Object.assign(new EventEmitter(), { id, isDestroyed: () => false, send: vi.fn() });
+  const invokeAs = (owner: ReturnType<typeof sender>, channel: string, payload: unknown) =>
+    ipc.handlers.get(channel)!({ sender: owner } as unknown as Electron.IpcMainInvokeEvent, payload);
+
+  it.each([localHost.id, FLOATING_LOCAL_HOST_ID])("reads, atomically writes and loads local assets for %s", async hostId => {
+    const scratch = makeScratch("elo-md-ipc-");
+    try {
+      const onFileWritten = vi.fn();
+      const { invoke, run, findHost } = setup({ onFileWritten });
+      const filePath = join(scratch.root, "doc.md");
+      const request = { hostId, filePath };
+      const content = "# Hello";
+      const result = await invoke(ch.markdownDocumentSave, { ...request, content }) as { diskVersion: string };
+      expect(result).toMatchObject({ ok: true, path: filePath });
+      expect(onFileWritten).toHaveBeenCalledExactlyOnceWith({ hostId, path: filePath, content });
+      await expect(invoke(ch.markdownDocumentRead, request)).resolves.toMatchObject({ kind: "text", content, diskVersion: result.diskVersion });
+      await expect(invoke(ch.markdownDocumentSave, { ...request, content: "", expectedDiskVersion: "old" }))
+        .resolves.toMatchObject({ conflict: true, diskContent: content });
+      expect(onFileWritten).toHaveBeenCalledOnce();
+      fs.writeFileSync(join(scratch.root, "a.svg"), "<svg/>");
+      await expect(invoke(ch.markdownAssetRead, { hostId, documentPath: filePath, src: "a.svg" }))
+        .resolves.toMatchObject({ mime: "image/svg+xml", sizeBytes: 6 });
+      expect(run).not.toHaveBeenCalled();
+      if (hostId === FLOATING_LOCAL_HOST_ID) expect(findHost).not.toHaveBeenCalled();
+      else expect(findHost).toHaveBeenCalledWith(localHost.id);
+    } finally { scratch.cleanup(); }
+  });
+
+  it("rejects other trusted surface windows and unknown hosts before doing any file work", async () => {
+    let main = false;
+    const { invoke, run, findHost } = setup({ trustedMainWindowSender: () => main });
+    const req = { hostId: "missing", filePath: "/a.md", documentPath: "/a.md", src: "x.png", subscriberId: "x" };
+    for (const channel of [ch.markdownDocumentRead, ch.markdownDocumentSave, ch.markdownAssetRead, ch.markdownWatchStart, ch.markdownWatchStop]) {
+      await expect(invoke(channel, req)).rejects.toThrow("Untrusted Markdown sender");
+    }
+    expect(findHost).not.toHaveBeenCalled();
+    main = true;
+    await expect(invoke(ch.markdownDocumentRead, req)).rejects.toThrow("Unknown host");
+    await expect(invoke(ch.markdownDocumentSave, { ...req, hostId: localHost.id, filePath: "../bad.md" })).rejects.toThrow(/Invalid/);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("limits window creation, navigation, appearance and restore receipts to the real main renderer", async () => {
+    let main = false;
+    const { invoke, findHost } = setup({ trustedMainWindowSender: () => main });
+    const payload: MarkdownPopoutOpen = {
+      hostId: localHost.id, filePath: "/repo/readme.md", workspaceRoot: "/repo", ownerTabId: "tab", ownerScopeKey: "session:a",
+      language: "en", colorScheme: "dark", transfer: { dirty: false, draft: "a", diskVersion: "1", mode: "live",
+        cursor: { head: 0, anchor: 0 }, topSourceLine: 1, scrollTop: 0, outlineVisible: false },
+    };
+    for (const channel of [ch.markdownPopoutOpen, ch.markdownPopoutFocus, ch.markdownPopoutRestored, ch.markdownPopoutAppearance]) {
+      await expect(invoke(channel, payload)).rejects.toThrow(/Untrusted Markdown sender/u);
+    }
+    expect(findHost).not.toHaveBeenCalled();
+    main = true;
+    const open = vi.spyOn(MarkdownPopoutWindowManager.prototype, "open").mockResolvedValue({ open: true, windowId: "id", reused: false });
+    const resolve = vi.spyOn(MarkdownDocumentService.prototype, "resolveCanonicalPath").mockResolvedValue("/tmp/a.md");
+    await invoke(ch.markdownPopoutOpen, payload);
+    expect(resolve).toHaveBeenCalledWith(localHost, true, payload.filePath, expect.any(AbortSignal));
+    expect(open).toHaveBeenCalledWith(payload, localHost.displayName, "/tmp/a.md");
+    await expect(invoke(ch.markdownPopoutOpen, { ...payload, workspaceRoot: "/repo/../" })).rejects.toThrow(/Invalid/u);
+  });
+
+  it("rejects spoofed grants and pins reads, writes, assets and external links to the isolated sender", async () => {
+    const scratch = makeScratch("elo-md-bound-");
+    try {
+      const { invoke, workbench } = setup({ trustedSender: () => false });
+      const owner = sender(42);
+      const hostId = FLOATING_LOCAL_HOST_ID;
+      const filePath = join(scratch.root, "note.md");
+      fs.writeFileSync(filePath, "original");
+      fs.writeFileSync(join(scratch.root, "image.svg"), "<svg/>");
+      const grant = {
+        owner: { filePath, hostId, workspaceRoot: scratch.root }, canonicalPath: fs.realpathSync(filePath),
+        contents: owner, subscriberId: "bound-42", lifetime: new AbortController(),
+      } as unknown as MarkdownWindowRecord;
+      vi.spyOn(MarkdownPopoutWindowManager.prototype, "resolveTrustedWindow")
+        .mockImplementation(event => event.sender.id === owner.id ? grant : undefined);
+      const bound = (channel: string, request?: unknown) => invokeAs(owner, channel, request);
+      const fake = { hostId: "other", filePath: "/other.md", subscriberId: "fake", workspaceRoot: "/" };
+      for (const channel of Object.values(pop).filter(c => c !== pop.event)) {
+        await expect(invokeAs(sender(43), channel, fake)).rejects.toThrow("Untrusted Markdown window");
+        await expect(bound(channel, fake)).rejects.toThrow("Invalid Markdown window request");
+      }
+      await expect(invoke(ch.markdownDocumentRead, { filePath, hostId })).rejects.toThrow(/Untrusted IPC sender/u);
+      const doc = await bound(pop.readDocument) as { content: string; diskVersion: string };
+      expect(doc.content).toBe("original");
+      await expect(bound(pop.saveDocument, { expectedDiskVersion: doc.diskVersion, content: "saved" })).resolves.toMatchObject({ ok: true });
+      expect(fs.readFileSync(filePath, "utf8")).toBe("saved");
+      await expect(bound(pop.readAsset, { src: "image.svg" })).resolves.toMatchObject({ mime: "image/svg+xml" });
+      await expect(bound(pop.readAsset, { src: "../a.png" })).rejects.toThrow(/outside/u);
+      for (const url of ["file:///tmp/doc.md", "javascript:alert(1)", "data:image/png,x", "https://dev:pass@a.example/"]) {
+        await expect(bound(pop.openExternal, url)).rejects.toThrow();
+      }
+      expect(external).not.toHaveBeenCalled();
+      for (const url of ["https://example.org/", "http://example.org/", "mailto:hello@example.org"]) {
+        await bound(pop.openExternal, url);
+        expect(external).toHaveBeenLastCalledWith(url);
+      }
+      const other = join(scratch.root, "other.md");
+      fs.writeFileSync(other, "private");
+      fs.unlinkSync(filePath);
+      fs.symlinkSync(other, filePath);
+      await expect(bound(pop.readDocument)).rejects.toThrow("Markdown path changed");
+      await expect(bound(pop.saveDocument, { content: "spoofed", forceOverwrite: true })).rejects.toThrow("Markdown path changed");
+      expect(fs.readFileSync(other, "utf8")).toBe("private");
+      await workbench.dispose();
+      expect(ipc.handlers.has(pop.readDocument)).toBe(false);
+    } finally { scratch.cleanup(); }
+  });
+
+  it("isolates the popup watch channel and cleans it up on detach", async () => {
+    vi.useFakeTimers();
+    const dispose = vi.spyOn(MarkdownPopoutWindowManager.prototype, "dispose");
+    const { workbench, run, main } = setup();
+    const baseline = vi.getTimerCount();
+    const contents = sender(44);
+    const owner = { hostId: remoteHost.id, filePath: "/repo/doc.md" };
+    vi.spyOn(MarkdownPopoutWindowManager.prototype, "resolveTrustedWindow")
+      .mockReturnValue({ owner, contents, subscriberId: "fixed" } as unknown as MarkdownWindowRecord);
+    run.mockResolvedValueOnce(reply('["v1"]'));
+    await invokeAs(contents, pop.watchStart, undefined);
+    run.mockResolvedValueOnce(reply('["v2"]'));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(contents.send).toHaveBeenCalledExactlyOnceWith(pop.event, {
+      type: "markdown-doc-changed", ...owner, subscriberId: "fixed", diskVersion: "v2",
+    });
+    expect(main.webContents.send).not.toHaveBeenCalled();
+    workbench.detach();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(contents.listenerCount("destroyed")).toBe(0);
+    expect(vi.getTimerCount()).toBe(baseline);
+  });
+
+  it("routes notifications to the subscribing webContents and releases subscriptions on navigation or destruction", async () => {
+    vi.useFakeTimers();
+    const { run, main, workbench } = setup();
+    const baseline = vi.getTimerCount(); // LSP has its own GC interval until dispose.
+    const first = sender(1), second = sender(2);
+    const a = { hostId: remoteHost.id, filePath: "/repo/a.md", subscriberId: "same" };
+    const b = { ...a, filePath: "/repo/b.md" };
+    run.mockResolvedValueOnce(reply('["v1","v1"]'));
+    await Promise.all([invokeAs(first, ch.markdownWatchStart, a), invokeAs(second, ch.markdownWatchStart, b)]);
+    expect(run.mock.calls[0][0]).toBe(remoteHost);
+    expect(run.mock.calls[0][2]?.stdin).toBe(JSON.stringify([a.filePath, b.filePath]));
+    run.mockResolvedValueOnce(reply('["v2","v1"]'));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(first.send).toHaveBeenCalledExactlyOnceWith(surfaceWorkbenchEventChannel, {
+      type: "markdown-doc-changed", ...a, diskVersion: "v2",
+    });
+    expect(second.send).not.toHaveBeenCalled();
+    expect(main.webContents.send).not.toHaveBeenCalled();
+    first.emit("did-navigate");
+    expect(first.listenerCount("destroyed")).toBe(0);
+    run.mockResolvedValueOnce(reply('["v3"]'));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(second.send).toHaveBeenCalledExactlyOnceWith(surfaceWorkbenchEventChannel, {
+      type: "markdown-doc-changed", ...b, diskVersion: "v3",
+    });
+    second.emit("destroyed");
+    expect(vi.getTimerCount()).toBe(baseline);
+    await workbench.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(ipc.handlers.has(ch.markdownWatchStart)).toBe(false);
+  });
+
+  it("continues notifying the same file's other subscribers when one renderer exits during send", async () => {
+    vi.useFakeTimers();
+    const { run, workbench } = setup();
+    const first = sender(1), second = sender(2);
+    first.send.mockImplementationOnce(() => { throw new Error("Object has been destroyed"); });
+    const req = { hostId: remoteHost.id, filePath: "/repo/a.md", subscriberId: "doc" };
+    run.mockResolvedValueOnce(reply('["old"]')).mockResolvedValueOnce(reply('["new"]'));
+    await Promise.all([first, second].map(owner => invokeAs(owner, ch.markdownWatchStart, req)));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(first.listenerCount("destroyed")).toBe(0);
+    expect(second.send).toHaveBeenCalledExactlyOnceWith(surfaceWorkbenchEventChannel, {
+      ...req, type: "markdown-doc-changed", diskVersion: "new",
+    });
+    await workbench.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("merges Code window open files and keeps the other window and Markdown subscriptions alive on stop", async () => {
+    vi.useFakeTimers();
+    const { run, workbench } = setup();
+    const first = sender(11), second = sender(12);
+    const workspace = { hostId: remoteHost.id, rootPath: "/repo" };
+    const md = { hostId: remoteHost.id, filePath: "/repo/doc.md", subscriberId: "doc" };
+    run.mockImplementation(async (_host, argv) => {
+      if (argv[0] === "python3") return reply('["v1"]');
+      const files = argv.slice(5);
+      return reply(["git-status", ...files.map(() => "v1")].join("\n"));
+    });
+    await invokeAs(first, ch.workspaceWatchStart, { ...workspace, openFiles: ["a", "shared"] });
+    await invokeAs(second, ch.workspaceWatchStart, { ...workspace, openFiles: ["shared", "b"] });
+    await invokeAs(first, ch.markdownWatchStart, md);
+    const codePolls = () => run.mock.calls.filter(([, argv]) => argv[0] === "sh").map(([, argv]) => argv.slice(5));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(codePolls().at(-1)).toEqual(["/repo/a", "/repo/shared", "/repo/b"]);
+    await invokeAs(first, ch.workspaceWatchStop, workspace);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(codePolls().at(-1)).toEqual(["/repo/shared", "/repo/b"]);
+    second.emit("destroyed");
+    run.mockClear();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0][2]?.stdin).toBe(JSON.stringify([md.filePath]));
+    first.emit("render-process-gone");
+    run.mockClear();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(run).not.toHaveBeenCalled();
+    await workbench.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cleans up pending host lookups, live polls and renderer listeners on unsubscribe, detach and host invalidation", async () => {
+    vi.useFakeTimers();
+    const { workbench, run, findHost } = setup();
+    const baseline = vi.getTimerCount();
+    const owner = sender(1);
+    const req = { hostId: remoteHost.id, filePath: "/repo/a.md", subscriberId: "view" };
+    let finish!: (host: typeof remoteHost) => void;
+    findHost.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const registration = invokeAs(owner, ch.markdownWatchStart, req);
+    await invokeAs(owner, ch.markdownWatchStop, req);
+    finish(remoteHost);
+    await expect(registration).rejects.toThrow(/cancelled/);
+    expect(run).not.toHaveBeenCalled();
+    run.mockResolvedValue(reply('["initial"]'));
+    for (const release of [() => workbench.invalidateHost(remoteHost.id), () => workbench.detach()]) {
+      await invokeAs(owner, ch.markdownWatchStart, req);
+      expect(vi.getTimerCount()).toBe(baseline + 1);
+      release();
+      expect(owner.listenerCount("destroyed")).toBe(0);
+      expect(vi.getTimerCount()).toBe(baseline);
+    }
+    await invokeAs(owner, ch.markdownWatchStart, req);
+    await workbench.dispose();
+    expect(owner.listenerCount("destroyed")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("binds the SSH document to the registered host and cancels a read when detached", async () => {
+    const { invoke, workbench, run } = setup();
+    const req = { hostId: remoteHost.id, filePath: "/repo/file.md" };
+    run.mockResolvedValueOnce(reply(JSON.stringify({
+      canonicalPath: req.filePath, diskVersion: "v1", sizeBytes: 5, modifiedAt: 1, mode: 420, data: "aGVsbG8=",
+    })));
+    await expect(invoke(ch.markdownDocumentRead, req)).resolves.toMatchObject({ kind: "text", content: "hello" });
+    expect(run.mock.calls[0][0]).toBe(remoteHost);
+    const read = vi.spyOn(MarkdownDocumentService.prototype, "readDocument");
+    run.mockImplementationOnce((_host, _args, opts) => new Promise((_resolve, reject) => {
+      opts!.signal!.addEventListener("abort", () => reject(new Error("read aborted")), { once: true });
+    }));
+    const pending = invoke(ch.markdownDocumentRead, req);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    workbench.detach();
+    await expect(pending).rejects.toThrow("read aborted");
+  });
+});
 
 beforeEach(() => vi.clearAllMocks());
 afterEach(async () => {

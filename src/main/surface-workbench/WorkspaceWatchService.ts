@@ -34,6 +34,7 @@ done
 `;
 
 interface Watch {
+  subscribers: Map<number, string[]>;
   openFiles: string[];
   watcher?: fs.FSWatcher;
   flush?: ReturnType<typeof setTimeout>;
@@ -51,17 +52,20 @@ export class WorkspaceWatchService {
     private readonly emit: (event: SurfaceWorkbenchEvent) => void,
   ) {}
 
-  start(host: HostRecord, isLocal: boolean, req: SurfaceWorkspaceWatchRequest): void {
+  start(host: HostRecord, isLocal: boolean, req: SurfaceWorkspaceWatchRequest, subscriberId = 0): void {
     const rootPath = assertSafeAbsPath(req.rootPath, "workspace path");
     const hostId = req.hostId;
     const key = `${hostId}::${rootPath}`;
-    if (this.watches.has(key)) {
-      if (req.openFiles) this.updateOpenFiles(hostId, rootPath, req.openFiles);
+    const existing = this.watches.get(key);
+    if (existing) {
+      if (req.openFiles || !existing.subscribers.has(subscriberId)) {
+        this.updateOpenFiles(hostId, rootPath, req.openFiles ?? [], subscriberId);
+      }
       return;
     }
-    const watch: Watch = { openFiles: [], stamps: new Map() };
+    const watch: Watch = { subscribers: new Map(), openFiles: [], stamps: new Map() };
     this.watches.set(key, watch);
-    this.updateOpenFiles(hostId, rootPath, req.openFiles ?? []);
+    this.updateOpenFiles(hostId, rootPath, req.openFiles ?? [], subscriberId);
     const beginPolling = () => {
       if (this.watches.get(key) !== watch || watch.timer) return;
       const tick = () => this.poll(host, hostId, rootPath, watch);
@@ -124,18 +128,25 @@ export class WorkspaceWatchService {
     }
   }
 
-  updateOpenFiles(hostId: string, rootPath: string, openFiles: string[]): void {
+  updateOpenFiles(hostId: string, rootPath: string, openFiles: string[], subscriberId = 0): void {
     const root = assertSafeAbsPath(rootPath, "workspace path");
     const watch = this.watches.get(`${hostId}::${root}`);
     if (!watch) return;
-    watch.openFiles = classifyWatchPaths(root, openFiles).changedPaths.slice(0, 24);
+    watch.subscribers.set(subscriberId, classifyWatchPaths(root, openFiles).changedPaths.slice(0, 24));
+    this.mergeOpenFiles(watch);
+  }
+
+  private mergeOpenFiles(watch: Watch): void {
+    watch.openFiles = [...new Set([...watch.subscribers.values()].flat())];
     for (const path of watch.stamps.keys()) if (!watch.openFiles.includes(path)) watch.stamps.delete(path);
   }
 
-  stop(hostId: string, rootPath: string): void {
+  stop(hostId: string, rootPath: string, subscriberId = 0): void {
     const key = `${hostId}::${assertSafeAbsPath(rootPath, "workspace path")}`;
     const watch = this.watches.get(key);
-    if (watch) this.close(key, watch);
+    if (!watch || !watch.subscribers.delete(subscriberId)) return;
+    if (watch.subscribers.size) this.mergeOpenFiles(watch);
+    else this.close(key, watch);
   }
 
   private close(key: string, watch: Watch): void {

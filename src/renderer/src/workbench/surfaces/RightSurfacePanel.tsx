@@ -1,7 +1,6 @@
 import { FLOATING_LOCAL_HOST_ID } from "../../../../shared/floating-workspace";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { LazyGfmMarkdown } from "../../components/LazyGfmMarkdown";
 import {
   DEFAULT_BROWSER_PROFILE_ID,
   type BrowserAgentPayload,
@@ -19,7 +18,6 @@ import {
   type RemoteDirectoryEntry,
   type RemoteDirectoryListing,
   type RemoteEntriesUploadResult,
-  type RemoteFileContent,
   type RemoteFileDownloadResult,
 } from "../../../../shared/contracts";
 import {
@@ -36,6 +34,12 @@ import {
 } from "../../../../shared/surface-workbench";
 import type { GitSidebarState } from "../GitSidebar";
 import { RemoteExplorer, type RemoteExplorerState } from "../RemoteExplorer";
+import type { MarkdownDropPoint, MarkdownPopoutOpen, MarkdownRestore } from "../../../../shared/markdown-popout";
+import type { MarkdownTransfer } from "../../markdown/document-controller";
+import type { MarkdownFlush } from "../../markdown/MarkdownDocumentView";
+import { fromWindowTransfer, toWindowTransfer } from "../../markdown/transfer";
+import { showToast } from "../../Toasts";
+import { MarkdownTransferBoundary } from "./MarkdownTransferBoundary";
 import { LazyCodeSurface } from "./LazyCodeSurface";
 import type { MonacoCodeOpenTarget } from "./monaco/types";
 import type { DeviceClient } from "./DevicePanel";
@@ -44,6 +48,8 @@ import { useSurfaceWebviews } from "./use-surface-webviews";
 import { CornersExpandIcon, CornersRestoreIcon, PanelRightFilledIcon } from "../../shell/icons";
 import "./RightSurfacePanel.css";
 
+const LazyMarkdownDocument = lazy(() => import("../../markdown/MarkdownDocumentView")
+  .then(({ MarkdownDocumentView }) => ({ default: MarkdownDocumentView })));
 const LazyDevicePanel = lazy(() => import("./DevicePanel")
   .then(({ DevicePanel }) => ({ default: DevicePanel })));
 export type SurfaceDockMode = "right" | "left" | "top" | "bottom" | "floating";
@@ -169,6 +175,11 @@ interface SurfaceTabItem {
   // Markdown tab state
   filePath?: string;
   fileHostId?: string;
+  workspaceRoot?: string;
+  targetLine?: number;
+  targetHeading?: string;
+  targetNonce?: number;
+  restore?: MarkdownRestore;
 }
 
 export interface RightSurfacePanelProps {
@@ -178,6 +189,10 @@ export interface RightSurfacePanelProps {
   visible?: boolean;
   open: boolean;
   onOpenChange(open: boolean): void;
+  onRevealScope?(scope: string): void;
+  onRouteMarkdownReturn?(scope: string): string;
+  onMarkdownIntentHandled?(scope: string, nonce: number): void;
+  dockingEnabled?: boolean;
   dockMode?: SurfaceDockMode;
   onDockModeChange?(mode: SurfaceDockMode): void;
   onOutwardStateChange?(state: { expanded: boolean; panelWidth: number }): void;
@@ -245,6 +260,9 @@ const copy = {
     dockBottom: "停靠底部",
     dockFloating: "独立小窗口",
     dockStandaloneWindow: "独立系统小窗口",
+    openInWindow: "在独立窗口中打开",
+    returnToSidebar: "返回侧边栏",
+    releaseToOpen: "松手在独立窗口中打开",
     releaseToPopout: "松手拆分为独立系统小窗口",
     codePoppedOutHandle: "Code 已在独立窗口打开 · 停靠回主窗口",
     snapTop: "松手停靠到顶部",
@@ -261,10 +279,6 @@ const copy = {
     regex: "正则匹配",
     closeTab: "关闭标签页",
     tunneledBadge: "SSH 穿透",
-    preview: "渲染预览",
-    split: "双栏对照",
-    source: "源码",
-    toc: "目录",
     noMarkdown: "从终端点击 .md 路径，或在 Files 中双击任意 Markdown 文件即可在此预览。",
     searchPlaceholder: "输入关键词跨文件搜索（rg / git grep）…",
     searchDir: "搜索目录",
@@ -306,6 +320,9 @@ const copy = {
     dockBottom: "Dock Bottom",
     dockFloating: "Floating Window",
     dockStandaloneWindow: "Standalone OS Window",
+    openInWindow: "Open in Separate Window",
+    returnToSidebar: "Return to Sidebar",
+    releaseToOpen: "Release to open in a separate window",
     releaseToPopout: "Drop to pop out into standalone window",
     codePoppedOutHandle: "Code open in standalone window · Dock back",
     snapTop: "Release to dock to Top",
@@ -322,10 +339,6 @@ const copy = {
     regex: "Regex",
     closeTab: "Close tab",
     tunneledBadge: "SSH Tunnel",
-    preview: "Preview",
-    split: "Split",
-    source: "Source",
-    toc: "Outline",
     noMarkdown: "Click a .md link in the terminal or double-click a Markdown file in Files to preview it here.",
     searchPlaceholder: "Search across files (rg / git grep)…",
     searchDir: "Directory",
@@ -341,17 +354,12 @@ function nextTabId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
-function isMarkdownPath(path: string): boolean {
-  return /\.(?:md|markdown|mdx)$/iu.test(path);
+function markdownKey(hostId: string, path: string) {
+  return JSON.stringify([hostId, path.split("/").filter(part => part && part !== ".")]);
 }
 
-function extractHeadings(markdown: string): Array<{ level: number; text: string }> {
-  const headings: Array<{ level: number; text: string }> = [];
-  for (const line of markdown.split("\n")) {
-    const match = /^(#{1,3})\s+(.+?)\s*#*$/u.exec(line.trim());
-    if (match) headings.push({ level: match[1].length, text: match[2] });
-  }
-  return headings;
+export function isMarkdownPath(path: string): boolean {
+  return /\.(?:md|markdown|mdx)$/iu.test(path);
 }
 
 export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Element {
@@ -370,6 +378,24 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
   const [codePopoutOwner, setCodePopoutOwner] = useState<string | null>(null);
   const codePopoutOwnerRef = useRef<string | null>(null);
   const [externalSnapEdge, setExternalSnapEdge] = useState<SurfaceSnapEdge | null>(null);
+  const markdownWindows = useRef(new Set<string>());
+  const [returns, setReturns] = useState<MarkdownRestore[]>([]);
+  const [routed, setRouted] = useState<{ requestId: string; scope: string }>();
+  const pending = returns[0];
+  const finishReturn = useCallback((requestId: string) => {
+    setReturns(current => current.filter(item => item.requestId !== requestId));
+  }, []);
+  // Serialize navigation, including concurrent returns to different sessions.
+  // A scope evicted by the LRU is recreated by App before it gets the draft.
+  useEffect(() => {
+    if (!pending || routed?.requestId === pending.requestId) return;
+    const scope = props.onRouteMarkdownReturn?.(pending.ownerScopeKey) ?? pending.ownerScopeKey;
+    if (!props.onRouteMarkdownReturn) {
+      props.onRevealScope?.(scope);
+      props.onOpenChange(true);
+    }
+    setRouted({ requestId: pending.requestId, scope });
+  }, [pending, routed, props.onRouteMarkdownReturn, props.onRevealScope, props.onOpenChange]);
   const scopeListeners = useRef(new Map<string, (event: SurfaceWorkbenchEvent) => void>());
   const subscribeToSurfaceEvents = useCallback((scope: string, listener: (event: SurfaceWorkbenchEvent) => void) => {
     scopeListeners.current.set(scope, listener);
@@ -384,7 +410,16 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
       setCodePopoutOwner(owner);
     };
     const unsubscribe = window.moshi?.onSurfaceWorkbench?.((event) => {
-      if (event.type === "code-popout-changed") {
+      if (event.type === "markdown-popout-restore") {
+        setReturns(current => [...current, event]);
+      } else if (event.type === "markdown-popout-cancel") {
+        finishReturn(event.requestId);
+        for (const listener of scopeListeners.current.values()) listener(event);
+      } else if (event.type === "markdown-popout-changed") {
+        const id = markdownKey(event.hostId, event.filePath);
+        if (event.open) markdownWindows.current.add(id);
+        else markdownWindows.current.delete(id);
+      } else if (event.type === "code-popout-changed") {
         receivedPopoutChange = true;
         const owner = event.ownerScopeKey ?? codePopoutOwnerRef.current ?? activeKey.current;
         setOwner(event.open ? owner : null);
@@ -421,8 +456,9 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
       cancelled = true;
       unsubscribe?.();
     };
-  }, []);
+  }, [finishReturn]);
 
+  const dirtyDocuments = useRef(new Map<string, Set<string>>());
   const scopes = useRef(new Map<string, RightSurfacePanelProps>());
   // Move active scope to MRU position and enforce a bounded LRU cache so visiting dozens of
   // sessions does not keep dozens of live Monaco editors mounted in hidden DOM subtrees.
@@ -432,6 +468,7 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
     for (const cachedKey of scopes.current.keys()) {
       if (cachedKey !== "unselected" && cachedKey !== key && !props.retainedScopeKeys.includes(cachedKey)) {
         scopes.current.delete(cachedKey);
+        dirtyDocuments.current.delete(cachedKey);
       }
     }
   }
@@ -439,7 +476,7 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
   if (scopes.current.size > maxRetainedScopes) {
     for (const cachedKey of [...scopes.current.keys()]) {
       if (scopes.current.size <= maxRetainedScopes) break;
-      if (cachedKey === key || cachedKey === codePopoutOwner) continue;
+      if ((pending && cachedKey === routed?.scope) || cachedKey === key || cachedKey === codePopoutOwner || dirtyDocuments.current.get(cachedKey)?.size) continue;
       scopes.current.delete(cachedKey);
     }
   }
@@ -450,12 +487,18 @@ export function RightSurfacePanel(props: RightSurfacePanelProps): React.JSX.Elem
     return <div key={scope} hidden={!active} data-surface-panel-open={isOpenAndVisible ? "true" : undefined} style={{ display: active ? "contents" : "none" }}>
       <ScopedRightSurfacePanel
         {...cached}
+        dockingEnabled={props.dockingEnabled}
+        onRevealScope={props.onRevealScope}
         scopeKey={scope}
         visible={visible}
+        dirtyDocuments={dirtyDocuments.current}
+        markdownWindows={markdownWindows.current}
+        markdownReturn={routed?.scope === scope && routed.requestId === pending?.requestId ? pending : undefined}
+        finishReturn={finishReturn}
         ownsWebviews={active}
         codePoppedOut={scope === codePopoutOwner}
         codePopoutOwnerRef={codePopoutOwnerRef}
-        externalSnapEdge={visible ? externalSnapEdge : null}
+        externalSnapEdge={visible && props.dockingEnabled ? externalSnapEdge : null}
         subscribeToSurfaceEvents={subscribeToSurfaceEvents}
       />
     </div>;
@@ -467,11 +510,15 @@ function ScopedRightSurfacePanel({
   open,
   visible = true,
   ownsWebviews,
+  dirtyDocuments, markdownWindows, markdownReturn, finishReturn,
   codePoppedOut,
   codePopoutOwnerRef,
   externalSnapEdge,
   subscribeToSurfaceEvents,
   onOpenChange,
+  onRevealScope,
+  onMarkdownIntentHandled,
+  dockingEnabled = false,
   dockMode: dockModeProp,
   onDockModeChange,
   onOutwardStateChange,
@@ -505,6 +552,10 @@ function ScopedRightSurfacePanel({
 }: RightSurfacePanelProps & {
   scopeKey: string;
   ownsWebviews: boolean;
+  dirtyDocuments: Map<string, Set<string>>;
+  markdownWindows: Set<string>;
+  markdownReturn?: MarkdownRestore;
+  finishReturn(requestId: string): void;
   codePoppedOut: boolean;
   codePopoutOwnerRef: React.RefObject<string | null>;
   externalSnapEdge: SurfaceSnapEdge | null;
@@ -530,7 +581,7 @@ function ScopedRightSurfacePanel({
   const dockDragCleanupRef = useRef<(() => void) | null>(null);
 
   const [localDockMode, setLocalDockMode] = useState<SurfaceDockMode>(readSurfaceDockMode);
-  const dockMode: SurfaceDockMode = dockModeProp ?? localDockMode;
+  const dockMode: SurfaceDockMode = dockingEnabled ? dockModeProp ?? localDockMode : "right";
   const [lastDockedMode, setLastDockedMode] = useState<SurfaceDockEdge>(
     () => (dockMode === "floating" ? "right" : dockMode),
   );
@@ -550,9 +601,13 @@ function ScopedRightSurfacePanel({
 
   const [resizing, setResizing] = useState(false);
   const [draggingDock, setDraggingDock] = useState(false);
+  const [dragFilename, setDragFilename] = useState<string>();
+  const openMarkdownRef = useRef<(id: string, drop?: MarkdownDropPoint, snapshot?: MarkdownTransfer) => void>(() => undefined);
   const [dragPopoutReady, setDragPopoutReady] = useState(false);
+  const popoutHintRef = useRef<HTMLDivElement>(null);
+  const hintTransform = useRef("");
   const [snapEdge, setSnapEdge] = useState<SurfaceDockEdge | null>(null);
-  const [dockMenuPos, setDockMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [dockMenuPos, setDockMenuPos] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [maximized, setMaximized] = useState(false);
 
   const suppressTabClickRef = useRef(false);
@@ -564,7 +619,7 @@ function ScopedRightSurfacePanel({
   const popoutOpeningRef = useRef(false);
   const openCodePopoutRef = useRef<(coords?: { screenX: number; screenY: number }, restoreDock?: boolean) => void>(() => undefined);
   const openOrFocusSurfaceRef = useRef<
-    (kind: WorkbenchSurfaceKind, opts?: { hostId?: string; url?: string; filePath?: string; line?: number; folderPath?: string; openSidebarView?: "git" }) => void
+    (kind: WorkbenchSurfaceKind, opts?: { hostId?: string; url?: string; filePath?: string; line?: number; heading?: string; folderPath?: string; openSidebarView?: "git" }) => void
   >(() => undefined);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -572,6 +627,7 @@ function ScopedRightSurfacePanel({
   lastDockedModeRef.current = lastDockedMode;
 
   const commitDockMode = useCallback((next: SurfaceDockMode): void => {
+    if (!dockingEnabled) return;
     if (next !== "floating") {
       setLastDockedMode(next);
     } else {
@@ -584,19 +640,19 @@ function ScopedRightSurfacePanel({
       setLocalDockMode(next);
       saveSurfaceDockMode(next);
     }
-  }, [onDockModeChange]);
+  }, [dockingEnabled, onDockModeChange]);
 
   const commitDockModeRef = useRef(commitDockMode);
   commitDockModeRef.current = commitDockMode;
 
   useEffect(() => {
-    if (dockMode !== "floating") {
+    if (dockingEnabled && dockMode !== "floating") {
       setLastDockedMode(dockMode);
     }
-  }, [dockMode]);
+  }, [dockingEnabled, dockMode]);
 
   useEffect(() => {
-    if (!visible || !open) return;
+    if (!dockingEnabled || !visible || !open) return;
     const onResize = (): void => {
       setFloatRect((prev) => clampFloatRect(prev));
       setHeight((prev) => Math.max(220, Math.min(Math.max(280, window.innerHeight - 160), prev)));
@@ -604,7 +660,7 @@ function ScopedRightSurfacePanel({
     onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [open, visible]);
+  }, [dockingEnabled, open, visible]);
 
   useEffect(() => {
     if (!dockMenuPos) return;
@@ -625,11 +681,17 @@ function ScopedRightSurfacePanel({
   }, [dockMenuPos]);
 
   useLayoutEffect(() => {
+    setDockMenuPos(null);
     if (visible && open) return () => dockDragCleanupRef.current?.();
-  }, [visible, open, codePoppedOut]);
+  }, [visible, open, codePoppedOut, dockingEnabled]);
+
+  useLayoutEffect(() => {
+    if (dragPopoutReady && popoutHintRef.current) popoutHintRef.current.style.transform = hintTransform.current;
+  }, [dragPopoutReady]);
 
   const handleTabbarPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0 || !visibleRef.current) return;
+    suppressTabClickRef.current = false;
     const target = event.target as HTMLElement | null;
     if (
       target?.closest(
@@ -651,6 +713,12 @@ function ScopedRightSurfacePanel({
     const captureEl = grabbedTabEl ?? event.currentTarget;
     const grabbedTabKind = grabbedTabEl?.dataset.tabKind as WorkbenchSurfaceKind | undefined;
     const isCodeTab = grabbedTabKind ? grabbedTabKind === "code" : activeTabKindRef.current === "code";
+    const mdId = grabbedTabKind === "markdown" && grabbedTabEl?.dataset.markdownFile ? grabbedTabEl.dataset.tabId : undefined;
+    if (grabbedTabKind === "markdown" && !mdId) return;
+    if (!mdId && !dockingEnabled && (!isCodeTab || codePoppedOut)) return;
+    const direct = !dockingEnabled || !!mdId;
+    const tabRect = grabbedTabEl?.getBoundingClientRect();
+    const tabbarRect = event.currentTarget.getBoundingClientRect();
     const originRect = panel.getBoundingClientRect();
     const currentFloat = clampFloatRect(floatRectRef.current);
     const floatWidth = originMode === "floating" ? originRect.width : currentFloat.width;
@@ -661,12 +729,16 @@ function ScopedRightSurfacePanel({
     const grabOffsetY = Math.min(28, Math.max(8, event.clientY - originRect.top));
 
     let active = false;
-    let detached = originMode === "floating";
+    let detached = !mdId && originMode === "floating";
     const prevUserSelect = document.body.style.userSelect;
 
     const classifyDrop = ({ clientX, clientY }: PointerEvent, distance: number) => {
-      if (isCodeTab && (clientX < 0 || clientX > window.innerWidth || clientY < 0 || clientY > window.innerHeight)) {
+      if ((isCodeTab || mdId) && (clientX < 0 || clientX > window.innerWidth || clientY < 0 || clientY > window.innerHeight)) {
         return { edge: null, popout: true };
+      }
+      if (direct) {
+        const outsideBar = clientY < tabbarRect.top || clientY > tabbarRect.bottom;
+        return { edge: null, popout: outsideBar && Math.abs(clientY - startY) > 40 };
       }
       const workbench = panel.closest<HTMLElement>(".workspace__workbench, .workspace");
       const edge = workbench ? detectSnapEdge(clientX, clientY, workbench.getBoundingClientRect()) : null;
@@ -677,6 +749,7 @@ function ScopedRightSurfacePanel({
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onCaptureEnd);
+      window.removeEventListener("keydown", onDragKeyDown, true);
       window.removeEventListener("blur", cleanup);
       window.removeEventListener("lostpointercapture", onCaptureEnd, true);
       dockDragCleanupRef.current = null;
@@ -692,6 +765,7 @@ function ScopedRightSurfacePanel({
         if (detached) setFloatRect((prev) => clampFloatRect(prev));
       }
       setDraggingDock(false);
+      setDragFilename(undefined);
       setDragPopoutReady(false);
       setSnapEdge(null);
     };
@@ -705,11 +779,12 @@ function ScopedRightSurfacePanel({
         active = true;
         document.body.style.userSelect = "none";
         setDockMenuPos(null);
-        setMaximized(false);
+        if (!direct) setMaximized(false);
+        setDragFilename(grabbedTabEl?.dataset.markdownFile);
         setDraggingDock(true);
       }
 
-      if (!isCodeTab && !detached) {
+      if (!isCodeTab && !mdId && !detached) {
         if (dist <= 24) return;
         detached = true;
         commitDockMode("floating");
@@ -726,6 +801,13 @@ function ScopedRightSurfacePanel({
         setFloatRect(movedRect);
       }
       const { edge, popout } = classifyDrop(moveEvent, dist);
+      if (direct && popout) {
+        // Follow the pointer without rendering the workbench on every move.
+        const x = moveEvent.clientX + 14;
+        const y = moveEvent.clientY + 14;
+        hintTransform.current = `translate3d(clamp(8px, ${x}px, 100vw - 100% - 8px), clamp(8px, ${y}px, 100vh - 100% - 8px), 0)`;
+        if (popoutHintRef.current) popoutHintRef.current.style.transform = hintTransform.current;
+      }
       setSnapEdge(edge);
       setDragPopoutReady(popout);
     };
@@ -741,9 +823,13 @@ function ScopedRightSurfacePanel({
           suppressTabClickRef.current = false;
         }, 0);
       }
-      if (dist <= 6 || (!isCodeTab && !detached)) return;
+      if (dist <= 6 || (!isCodeTab && !mdId && !detached)) return;
       const { edge, popout } = classifyDrop(upEvent, dist);
-      if (popout) {
+      if (popout && mdId && tabRect) {
+        openMarkdownRef.current(mdId, {
+          screenX: upEvent.screenX, screenY: upEvent.screenY, grabOffsetX: startX - tabRect.left, grabOffsetY: startY - tabRect.top,
+        });
+      } else if (popout) {
         openCodePopoutRef.current({ screenX: upEvent.screenX, screenY: upEvent.screenY }, originMode === "floating");
       } else if (edge) {
         commitDockMode(edge);
@@ -754,10 +840,19 @@ function ScopedRightSurfacePanel({
       if (captureEvent.pointerId === pointerId) cleanup();
     };
 
+    const onDragKeyDown = (keyEvent: KeyboardEvent): void => {
+      if (keyEvent.key !== "Escape") return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      suppressTabClickRef.current = true;
+      cleanup();
+    };
+
     dockDragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onCaptureEnd);
+    window.addEventListener("keydown", onDragKeyDown, true);
     window.addEventListener("blur", cleanup);
     window.addEventListener("lostpointercapture", onCaptureEnd, true);
     try {
@@ -765,7 +860,7 @@ function ScopedRightSurfacePanel({
     } catch {
       // Fall back to window listeners.
     }
-  }, [commitDockMode, dockMode]);
+  }, [codePoppedOut, commitDockMode, dockingEnabled, dockMode]);
 
   useLayoutEffect(() => () => {
     const drag = resizeDragRef.current;
@@ -889,10 +984,6 @@ function ScopedRightSurfacePanel({
     };
   }, [releaseTunnel]);
 
-  // Markdown state
-  const [mdMode, setMdMode] = useState<"preview" | "split" | "source">("preview");
-  const [mdDocs, setMdDocs] = useState<Record<string, { loading: boolean; error?: string; content?: string }>>({});
-
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
   const [searchDir, setSearchDir] = useState(workspacePath ?? "");
@@ -915,6 +1006,94 @@ function ScopedRightSurfacePanel({
   );
   activeTabKindRef.current = activeTab?.kind;
 
+  const markdownFlushes = useRef(new Map<string, MarkdownFlush>());
+  const moving = useRef(new Set<string>());
+  const [movingIds, setMovingIds] = useState<string[]>([]);
+  const [released, setReleased] = useState<string[]>([]);
+  const restoring = useRef(new Set<string>());
+  const failMove = () => showToast(language === "en"
+    ? "Could not move the document. Your edits are still here. Try again."
+    : "文档未移交，修改已保留，请重试。");
+  openMarkdownRef.current = (id, drop, snapshot) => {
+    const tab = tabs.find(item => item.id === id);
+    if (!tab?.filePath || !tab.fileHostId || tab.restore || moving.current.has(id)) return;
+    const flush = markdownFlushes.current.get(id);
+    if (!flush || flush.busy()) return failMove();
+    const payload: MarkdownPopoutOpen = {
+      ownerScopeKey: scopeKey, ownerTabId: id, hostId: tab.fileHostId, filePath: tab.filePath,
+      workspaceRoot: tab.workspaceRoot, colorScheme, language, drop, transfer: toWindowTransfer(snapshot ?? flush()),
+    };
+    moving.current.add(id);
+    setMovingIds([...moving.current]);
+    void window.moshi.invoke<{ open: boolean; reused?: boolean }>(ch.markdownPopoutOpen, payload).then(result => {
+      if (!result?.open) return failMove();
+      // Another scope may already have a different unsaved draft of this file.
+      if (result.reused && payload.transfer.dirty) return failMove();
+      if (mounted.current) setReleased(previous => [...previous, id]);
+    }).catch(failMove).finally(() => {
+      moving.current.delete(id);
+      if (mounted.current) setMovingIds([...moving.current]);
+    });
+  };
+
+  // Commit against the latest tab order, even if other tabs changed during IPC.
+  useLayoutEffect(() => {
+    if (!released.length) return;
+    const ids = dirtyDocuments.get(scopeKey);
+    for (const id of released) ids?.delete(id);
+    if (!ids?.size) dirtyDocuments.delete(scopeKey);
+    const remaining = tabs.filter(item => !released.includes(item.id));
+    setReleased([]);
+    if (remaining.length === tabs.length) return;
+    if (!remaining.length) {
+      const id = nextTabId("launcher");
+      setTabs([{ id, kind: "launcher", title: t.openSurface }]);
+      setActiveTabId(id);
+      if (!dockingEnabled) onOpenChange(false);
+      return;
+    }
+    if (released.includes(activeTabId)) {
+      const index = tabs.findIndex(item => item.id === activeTabId);
+      const previous = tabs.slice(0, index).reverse().find(item => !released.includes(item.id));
+      setActiveTabId(previous?.id ?? remaining[0].id);
+    }
+    setTabs(remaining);
+  }, [released, tabs, activeTabId, dirtyDocuments, scopeKey, t.openSurface, dockingEnabled, onOpenChange]);
+
+  const receipt = useCallback((restore: MarkdownRestore, restored: boolean) => {
+    const { windowId, requestId } = restore;
+    if (restoring.current.has(requestId)) return;
+    restoring.current.add(requestId);
+    void window.moshi.invoke<boolean>(ch.markdownPopoutRestored, { windowId, requestId, restored })
+      .then(ok => {
+        if (!ok || !restored) {
+          setReleased(prev => [...prev, restore.ownerTabId]);
+        } else {
+          setTabs(prev => prev.map(tab => tab.restore?.requestId === requestId ? { ...tab, restore: undefined } : tab));
+        }
+      }).catch(() => setReleased(prev => [...prev, restore.ownerTabId]))
+      .finally(() => { restoring.current.delete(requestId); finishReturn(requestId); });
+  }, [finishReturn]);
+
+  useLayoutEffect(() => {
+    if (!markdownReturn || !ownsWebviews || !open || restoring.current.has(markdownReturn.requestId)) return;
+    const { filePath, hostId: fileHostId, ownerTabId: id, workspaceRoot: root } = markdownReturn;
+    if (tabs.some(tab => tab.restore?.requestId === markdownReturn.requestId)) return;
+    const same = tabs.find(tab => tab.kind === "markdown" && tab.fileHostId === fileHostId && tab.filePath === filePath);
+    if (tabs.some(tab => tab.id === id) || (same && dirtyDocuments.get(scopeKey)?.has(same.id))) {
+      void window.moshi.invoke(ch.markdownPopoutRestored, {
+        windowId: markdownReturn.windowId, requestId: markdownReturn.requestId, restored: false,
+      }).catch(() => undefined);
+      finishReturn(markdownReturn.requestId);
+      return;
+    }
+    setTabs([...tabs.filter(item => item.kind !== "launcher" && item !== same), {
+      id, kind: "markdown", filePath, fileHostId, workspaceRoot: root,
+      title: filePath.split("/").pop() || "Markdown", restore: markdownReturn,
+    }]);
+    setActiveTabId(id);
+  }, [markdownReturn, ownsWebviews, open, tabs, dirtyDocuments, scopeKey, finishReturn]);
+
   const handleRegisterFlushCodeDirty = useCallback((flush: () => Promise<CodeSurfaceTransfer>): void => {
     flushCodeDirtyRef.current = flush;
   }, []);
@@ -922,10 +1101,10 @@ function ScopedRightSurfacePanel({
   const openCodePopout = useCallback((coords?: { screenX: number; screenY: number }, restoreDock = false): void => {
     if (!visibleRef.current || popoutOpeningRef.current) return;
     setDockMenuPos(null);
-    setMaximized(false);
     const payload: CodePopoutPayload = {
       ownerScopeKey: scopeKey,
-      dockEdge: dockMode === "floating" ? lastDockedModeRef.current : dockMode,
+      snapDockingEnabled: dockingEnabled,
+      ...(dockingEnabled ? { dockEdge: dockMode === "floating" ? lastDockedModeRef.current : dockMode } : {}),
       ...(gitLabLogSource ? { gitLabLogSource } : {}),
       hostId,
       hostName,
@@ -939,6 +1118,12 @@ function ScopedRightSurfacePanel({
       height: 680,
       ...coords,
     };
+    // The main process focuses the existing window without replacing its workspace.
+    if (codePopoutOwnerRef.current !== null) {
+      void window.moshi?.invoke(ch.codePopoutOpen, payload).catch(() => undefined);
+      return;
+    }
+    setMaximized(false);
     void (async () => {
       popoutOpeningRef.current = true;
       setOpeningPopout(true);
@@ -959,18 +1144,21 @@ function ScopedRightSurfacePanel({
         setOpeningPopout(false);
       }
     })();
-  }, [codePopoutOwnerRef, colorScheme, dockMode, gitLabLogSource, hostId, hostName, language, codeOpenTarget?.line, codeOpenTarget?.path, scopeKey, targetSessionName, width, workspacePath]);
+  }, [codePopoutOwnerRef, colorScheme, dockingEnabled, dockMode, gitLabLogSource, hostId, hostName, language, codeOpenTarget?.line, codeOpenTarget?.path, scopeKey, targetSessionName, width, workspacePath]);
   openCodePopoutRef.current = openCodePopout;
 
   const dockCodePopout = useCallback((): void => {
     void window.moshi
-      ?.invoke(ch.codePopoutDock, { dockEdge: lastDockedModeRef.current })
+      ?.invoke(ch.codePopoutDock, dockingEnabled ? { dockEdge: lastDockedModeRef.current } : {})
       .catch(() => undefined);
-  }, []);
+  }, [dockingEnabled]);
 
   useEffect(() => {
     return subscribeToSurfaceEvents(scopeKey, (event) => {
-      if (event.type === "web-state") {
+      if (event.type === "markdown-popout-cancel") {
+        const cancelled = tabs.find(tab => tab.restore?.requestId === event.requestId);
+        if (cancelled) setReleased(prev => [...prev, cancelled.id]);
+      } else if (event.type === "web-state") {
         if (!browserNavigations.current.has(event.id)) return;
         setWebStates((prev) => ({
           ...prev,
@@ -1016,13 +1204,14 @@ function ScopedRightSurfacePanel({
         setDockTransfer(current => current?.id === event.id ? undefined : current);
       } else if (event.type === "code-popout-changed" && !event.open) {
         setDockTransfer(undefined);
-        if (event.dockEdge) {
-          commitDockModeRef.current(event.dockEdge);
+        if (event.reason === "return" || (event.reason === undefined && event.dockEdge)) {
+          onRevealScope?.(scopeKey);
+          if (event.dockEdge) commitDockModeRef.current(event.dockEdge);
           openOrFocusSurfaceRef.current("code", {
             filePath: event.activeFilePath,
             line: event.activeLine,
           });
-        } else if (event.activeFilePath) {
+        } else if (event.reason === undefined && event.activeFilePath) {
           setCodeOpenTarget({
             nonce: Date.now() + Math.random(),
             path: event.activeFilePath,
@@ -1032,7 +1221,7 @@ function ScopedRightSurfacePanel({
         }
       }
     });
-  }, [hostId, scopeKey, subscribeToSurfaceEvents]);
+  }, [hostId, onRevealScope, scopeKey, subscribeToSurfaceEvents, tabs]);
 
   useEffect(() => {
     void window.moshi
@@ -1061,31 +1250,6 @@ function ScopedRightSurfacePanel({
       setBrowserError(null);
     }
   }, [activeTab?.id, activeTab?.displayUrl, activeBrowserLiveUrl]);
-
-  const loadMarkdownFile = useCallback(async (filePath: string, fileHostId = hostId): Promise<void> => {
-    if (!fileHostId || !filePath) return;
-    const key = JSON.stringify([fileHostId, filePath]);
-    setMdDocs((prev) => ({ ...prev, [key]: { loading: true, content: prev[key]?.content } }));
-    try {
-      const res = await window.moshi.invoke<RemoteFileContent>(fileHostId === FLOATING_LOCAL_HOST_ID ? ch.localFileRead : ipcChannels.remoteFileRead, {
-        hostId: fileHostId,
-        path: filePath,
-      });
-      if (res.kind !== "text") {
-        setMdDocs((prev) => ({
-          ...prev,
-          [key]: { loading: false, error: language === "zh-CN" ? "该文件不是可预览文本。" : "File is not previewable text." },
-        }));
-        return;
-      }
-      setMdDocs((prev) => ({ ...prev, [key]: { loading: false, content: res.content ?? "" } }));
-    } catch (error) {
-      setMdDocs((prev) => ({
-        ...prev,
-        [key]: { loading: false, error: error instanceof Error ? error.message : String(error) },
-      }));
-    }
-  }, [hostId, language]);
 
   const navigateBrowserTab = useCallback(async (tabId: string, rawUrl: string, context?: { filePath?: string; hostId?: string }): Promise<void> => {
     const trimmed = rawUrl.trim();
@@ -1153,8 +1317,26 @@ function ScopedRightSurfacePanel({
 
   const openOrFocusSurface = useCallback((
     kind: WorkbenchSurfaceKind,
-    opts?: { hostId?: string; url?: string; filePath?: string; line?: number; folderPath?: string; openSidebarView?: "git" },
+    opts?: { hostId?: string; url?: string; filePath?: string; line?: number; heading?: string; folderPath?: string; openSidebarView?: "git" },
   ): void => {
+    if (kind === "markdown" && opts?.filePath) {
+      const targetHostId = opts.hostId ?? hostId ?? FLOATING_LOCAL_HOST_ID;
+      const key = markdownKey(targetHostId, opts.filePath);
+      if (markdownWindows.has(key)) {
+        void window.moshi.invoke<boolean>(ch.markdownPopoutFocus, {
+          hostId: targetHostId, filePath: opts.filePath, line: opts.line,
+        }).then(focused => {
+          if (focused || !mounted.current) return;
+          markdownWindows.delete(key);
+          openOrFocusSurfaceRef.current(kind, opts);
+        }).catch(() => undefined);
+        return;
+      }
+    }
+    if (kind === "code" && codePopoutOwnerRef.current === scopeKey) {
+      openCodePopoutRef.current();
+      return;
+    }
     onOpenChange(true);
     if (kind === "launcher") {
       const existing = tabs.find((tab) => tab.kind === "launcher");
@@ -1215,20 +1397,23 @@ function ScopedRightSurfacePanel({
 
     if (kind === "markdown") {
       const filePath = opts?.filePath;
-      const fileHostId = opts?.hostId ?? hostId;
+      const fileHostId = opts?.hostId ?? hostId ?? FLOATING_LOCAL_HOST_ID;
       if (filePath) {
         const existing = tabs.find((tab) => tab.kind === "markdown" && tab.filePath === filePath && tab.fileHostId === fileHostId);
         if (existing) {
           setActiveTabId(existing.id);
-          void loadMarkdownFile(filePath, fileHostId);
+          if (opts?.line || opts?.heading) setTabs(prev => prev.map(tab => tab.id === existing.id
+            ? { ...tab, targetLine: opts.line, targetHeading: opts.heading, targetNonce: (tab.targetNonce ?? 0) + 1 } : tab));
           return;
         }
       }
       const id = nextTabId("md");
       const title = filePath ? (filePath.split("/").pop() || "Markdown") : "Markdown";
-      setTabs((prev) => [...prev.filter((tab) => tab.kind !== "launcher"), { id, kind: "markdown", title, filePath, fileHostId }]);
+      setTabs((prev) => [...prev.filter((tab) => tab.kind !== "launcher"), {
+        id, kind: "markdown", title, filePath, fileHostId, targetLine: opts?.line, targetHeading: opts?.heading,
+        workspaceRoot: fileHostId === hostId ? workspacePath : undefined,
+      }]);
       setActiveTabId(id);
-      if (filePath) void loadMarkdownFile(filePath, fileHostId);
       return;
     }
 
@@ -1244,7 +1429,7 @@ function ScopedRightSurfacePanel({
     const title = kind === "files" ? t.files : kind === "devices" ? t.devices : t.search;
     setTabs((prev) => [...prev.filter((tab) => tab.kind !== "launcher"), { id, kind, title }]);
     setActiveTabId(id);
-  }, [loadMarkdownFile, navigateBrowserTab, onOpenChange, t.code, t.devices, t.files, t.openSurface, t.search, tabs, hostId, explorerState, onBrowseDirectory, workspacePath]);
+  }, [markdownWindows, codePopoutOwnerRef, scopeKey, navigateBrowserTab, onOpenChange, t.code, t.devices, t.files, t.openSurface, t.search, tabs, hostId, explorerState, onBrowseDirectory, workspacePath]);
   openOrFocusSurfaceRef.current = openOrFocusSurface;
 
   // Handle terminal links and other external open intents.
@@ -1261,9 +1446,18 @@ function ScopedRightSurfacePanel({
       folderPath: intent.folderPath,
       openSidebarView: intent.openSidebarView,
     });
-  }, [intent, openOrFocusSurface]);
+    // Recreating a scope after LRU eviction must not replay an old detach/focus intent.
+    if (intent.kind === "markdown") onMarkdownIntentHandled?.(scopeKey, intent.nonce);
+  }, [intent, openOrFocusSurface, onMarkdownIntentHandled, scopeKey]);
 
   const closeTab = useCallback((tab: SurfaceTabItem): void => {
+    if (moving.current.has(tab.id) || tab.restore) return;
+    const dirty = dirtyDocuments.get(scopeKey);
+    if (dirty?.has(tab.id)) {
+      if (!window.confirm(language === "zh-CN" ? "放弃未保存的修改并关闭文档？" : "Discard unsaved changes and close this document?")) return;
+      dirty.delete(tab.id);
+      if (!dirty.size) dirtyDocuments.delete(scopeKey);
+    }
     if (tab.kind === "browser") {
       browserNavigations.current.delete(tab.id);
       releasePreview(browserPreviews.current.get(tab.id));
@@ -1295,7 +1489,7 @@ function ScopedRightSurfacePanel({
       }
       return remaining;
     });
-  }, [activeTabId, t.openSurface, releaseTunnel]);
+  }, [activeTabId, t.openSurface, releaseTunnel, dirtyDocuments, scopeKey, language]);
 
   const runSearch = useCallback(async (): Promise<void> => {
     const effectiveRoot = searchDir.trim() || workspacePath;
@@ -1337,7 +1531,22 @@ function ScopedRightSurfacePanel({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab?.kind, open, visible, openOrFocusSurface]);
 
-  const isCodeCollapsedForPopout = codePoppedOut && activeTab?.kind === "code";
+  // Wait for the confirmed owner. A failed handoff must leave the editor and tab intact.
+  useLayoutEffect(() => {
+    if (dockingEnabled || !codePoppedOut || activeTab?.kind !== "code") return;
+    const index = tabs.indexOf(activeTab);
+    const neighbor = tabs[index - 1] ?? tabs[index + 1];
+    if (neighbor) {
+      setActiveTabId(neighbor.id);
+    } else {
+      const id = nextTabId("launcher");
+      setTabs([{ id, kind: "launcher", title: t.openSurface }]);
+      setActiveTabId(id);
+      onOpenChange(false);
+    }
+  }, [activeTab, codePoppedOut, dockingEnabled, onOpenChange, t.openSurface, tabs]);
+
+  const isCodeCollapsedForPopout = dockingEnabled && codePoppedOut && activeTab?.kind === "code";
 
   // Sync native Electron WebContentsView bounds with active DOM slot
   const activeTabIsHtmlPreview = Boolean(activeTab && browserPreviews.current.has(activeTab.id));
@@ -1395,9 +1604,13 @@ function ScopedRightSurfacePanel({
 
   const activePoppedOut = Boolean(activeTab && poppedOutIds[activeTab.id]);
   const isFloating = dockMode === "floating";
-  const popoutLabel = activeTab?.kind === "code"
-    ? (codePoppedOut ? t.dock : t.dockStandaloneWindow)
-    : (isFloating || activePoppedOut ? t.dock : t.popout);
+  const menuTab = dockMenuPos && tabs.find(tab => tab.id === dockMenuPos.tabId);
+  const menuPoppedOut = menuTab?.kind === "code" ? codePoppedOut : Boolean(menuTab && poppedOutIds[menuTab.id]);
+  const markdownMenu = menuTab?.kind === "markdown" && !!menuTab.filePath && !!menuTab.fileHostId;
+  const menuReturns = menuPoppedOut || (!markdownMenu && menuTab?.kind !== "code" && isFloating);
+  const popoutLabel = dockingEnabled && !markdownMenu
+    ? (menuReturns ? t.dock : menuTab?.kind === "code" ? t.dockStandaloneWindow : t.popout)
+    : (menuReturns ? t.returnToSidebar : t.openInWindow);
   const isHorizontalDock = dockMode === "top" || dockMode === "bottom";
   const collapsedEdge: SurfaceDockEdge = isFloating ? "right" : dockMode;
   const effectiveSnapEdge: SurfaceDockEdge | null =
@@ -1446,7 +1659,7 @@ function ScopedRightSurfacePanel({
 
   return (
     <>
-      {visible && visibleSnapEdge ? createPortal(
+      {visible && dockingEnabled && visibleSnapEdge ? createPortal(
         <div
           className={`right-surface-dropzone right-surface-dropzone--${visibleSnapEdge}`}
           aria-hidden="true"
@@ -1455,7 +1668,7 @@ function ScopedRightSurfacePanel({
         </div>, document.body
       ) : null}
 
-      {isCollapsed && (isCodeCollapsedForPopout || codePoppedOut) ? (
+      {dockingEnabled && isCollapsed && codePoppedOut ? (
           <button
             type="button"
             className={`right-surface-edge-handle right-surface-edge-handle--${collapsedEdge} right-surface-edge-handle--popped`}
@@ -1469,11 +1682,15 @@ function ScopedRightSurfacePanel({
           </button>
       ) : null}
 
-      {!isCollapsed && draggingDock && dragPopoutReady ? (
+      {visible && !isCollapsed && draggingDock && dragPopoutReady && (dockingEnabled && !dragFilename ? (
         <div className="right-surface-popout-hint" aria-hidden="true">
           <span className="right-surface-dropzone__pill">{t.releaseToPopout}</span>
         </div>
-      ) : null}
+      ) : createPortal(
+        <div ref={popoutHintRef} className="right-surface-detach-hint" aria-hidden="true">
+          <PopoutIcon /> {dragFilename && <strong>{dragFilename}</strong>} {t.releaseToOpen}
+        </div>, document.body
+      ))}
 
       {!isCollapsed && !maximized && !isFloating ? (
         <div
@@ -1499,7 +1716,7 @@ function ScopedRightSurfacePanel({
       <aside
         ref={panelRef}
         className={`right-surface-panel right-surface-panel--dock-${dockMode}${
-          draggingDock ? " right-surface-panel--dragging" : ""
+          dockingEnabled && !dragFilename && draggingDock ? " right-surface-panel--dragging" : ""
         }${maximized ? " right-surface-panel--maximized" : ""}`}
         style={isCollapsed ? { display: "none" } : panelStyle}
         hidden={isCollapsed}
@@ -1508,13 +1725,20 @@ function ScopedRightSurfacePanel({
       >
         {!isCollapsed ? (
         <div
-          className="right-surface-tabbar"
+          className={`right-surface-tabbar${dockingEnabled ? "" : " right-surface-tabbar--fixed"}`}
           onPointerDown={handleTabbarPointerDown}
           onContextMenu={(event) => {
             event.preventDefault();
-            const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - 200) : event.clientX;
-            const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - 240) : event.clientY;
+            const tabId = (event.target as Element).closest<HTMLElement>(".right-surface-tab")?.dataset.tabId;
+            const tab = tabId ? tabs.find(item => item.id === tabId) : activeTab;
+            if (!tab || (!dockingEnabled && tab.kind !== "code" && !(tab.kind === "markdown" && tab.filePath && tab.fileHostId))) {
+              setDockMenuPos(null);
+              return;
+            }
+            const maxX = Math.max(8, window.innerWidth - 200);
+            const maxY = Math.max(8, window.innerHeight - (dockingEnabled ? 240 : 48));
             setDockMenuPos({
+              tabId: tab.id,
               x: Math.min(Math.max(8, event.clientX), maxX),
               y: Math.min(Math.max(8, event.clientY), maxY),
             });
@@ -1537,7 +1761,9 @@ function ScopedRightSurfacePanel({
             {tabs.map((tab) => (
               <div
                 key={tab.id}
+                data-tab-id={tab.id}
                 data-tab-kind={tab.kind}
+                data-markdown-file={tab.kind === "markdown" && tab.filePath && tab.fileHostId ? tab.title : undefined}
                 className={`right-surface-tab${tab.id === activeTab?.id ? " right-surface-tab--active" : ""}`}
                 role="tab"
                 title={tab.kind === "launcher" ? t.launcher : tab.displayUrl ?? tab.filePath ?? tab.title}
@@ -1547,7 +1773,11 @@ function ScopedRightSurfacePanel({
                     suppressTabClickRef.current = false;
                     return;
                   }
-                  setActiveTabId(tab.id);
+                  if (tab.kind === "code" && codePoppedOut) openCodePopout();
+                  else if (tab.kind === "markdown" && tab.filePath && tab.fileHostId && !tab.restore &&
+                    markdownWindows.has(markdownKey(tab.fileHostId, tab.filePath))) {
+                    openOrFocusSurface("markdown", { hostId: tab.fileHostId, filePath: tab.filePath });
+                  } else setActiveTabId(tab.id);
                 }}
               >
                 <SurfaceIcon kind={tab.kind} />
@@ -1603,15 +1833,15 @@ function ScopedRightSurfacePanel({
       </div>
         ) : null}
 
-      {!isCollapsed && dockMenuPos ? createPortal(
+      {visible && !isCollapsed && dockMenuPos && menuTab ? createPortal(
         <div
           ref={dockMenuRef}
           className="right-surface-dock-menu right-surface-dock-menu--context"
           role="menu"
-          aria-label={t.dockPosition}
+          aria-label={dockingEnabled ? t.dockPosition : markdownMenu ? menuTab.title : t.code}
           style={{ left: `${dockMenuPos.x}px`, top: `${dockMenuPos.y}px` }}
         >
-          {dockOptions.slice(0, 4).map((opt) => (
+          {dockingEnabled && dockOptions.slice(0, 4).map((opt) => (
             <button
               key={opt.mode}
               type="button"
@@ -1625,43 +1855,33 @@ function ScopedRightSurfacePanel({
             >
               <DockLayoutIcon mode={opt.mode} />
               <span className="right-surface-dock-menu__label">{opt.label}</span>
-              {dockMode === opt.mode ? <span className="right-surface-dock-menu__check">✓</span> : null}
+              {dockMode === opt.mode ? <span className="right-surface-dock-menu__check" aria-hidden="true">✓</span> : null}
             </button>
           ))}
-          <div className="right-surface-dock-menu__divider" role="separator" />
-          {(() => {
-            const isCodeActive = activeTab?.kind === "code";
-            const itemActive = isCodeActive ? codePoppedOut : isFloating || activePoppedOut;
-            return (
-              <button
-                type="button"
-                role="menuitem"
-                className={`right-surface-dock-menu__item${itemActive ? " right-surface-dock-menu__item--active" : ""}`}
-                title={popoutLabel}
-                onClick={() => {
-                  setDockMenuPos(null);
-                  if (isCodeActive) {
-                    if (codePoppedOut) dockCodePopout();
-                    else openCodePopout();
-                    return;
-                  }
-                  if (activePoppedOut && activeTab) {
-                    void window.moshi.invoke(ch.webDock, { id: activeTab.id });
-                    return;
-                  }
-                  if (isFloating) {
-                    commitDockMode(lastDockedMode);
-                  } else {
-                    commitDockMode("floating");
-                  }
-                }}
-              >
-                {!isCodeActive && isFloating ? <DockBackIcon /> : <PopoutIcon />}
-                <span className="right-surface-dock-menu__label">{popoutLabel}</span>
-                {itemActive ? <span className="right-surface-dock-menu__check">✓</span> : null}
-              </button>
-            );
-          })()}
+          {dockingEnabled && <div className="right-surface-dock-menu__divider" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className={`right-surface-dock-menu__item${dockingEnabled && menuReturns ? " right-surface-dock-menu__item--active" : ""}`}
+            title={popoutLabel}
+            onClick={() => {
+              setDockMenuPos(null);
+              if (markdownMenu) {
+                openMarkdownRef.current(menuTab.id);
+              } else if (menuTab.kind === "code") {
+                if (codePoppedOut) dockCodePopout();
+                else openCodePopout();
+              } else if (menuPoppedOut) {
+                void window.moshi.invoke(ch.webDock, { id: menuTab.id });
+              } else {
+                commitDockMode(isFloating ? lastDockedMode : "floating");
+              }
+            }}
+          >
+            {menuReturns ? <DockBackIcon /> : <PopoutIcon />}
+            <span className="right-surface-dock-menu__label">{popoutLabel}</span>
+            {dockingEnabled && menuReturns ? <span className="right-surface-dock-menu__check" aria-hidden="true">✓</span> : null}
+          </button>
         </div>,
         document.body,
       ) : null}
@@ -1703,6 +1923,39 @@ function ScopedRightSurfacePanel({
           </div>
         ) : null}
 
+        {tabs.map(tab => {
+          if (tab.kind !== "markdown" || !tab.filePath || !tab.fileHostId) return null;
+          const active = visible && !isCollapsed && activeTab?.id === tab.id;
+          const restore = tab.restore;
+          return <MarkdownTransferBoundary key={tab.id} onFailure={() => { if (restore) receipt(restore, false); }}
+            fallback={active ? <div className="right-surface-placeholder" role="alert">
+              {language === "en" ? "Could not load the document." : "文档加载失败。"}
+            </div> : null}>
+            <Suspense fallback={active ? <div className="right-surface-placeholder" aria-busy="true"><div className="right-surface-spinner" /></div> : null}>
+            <LazyMarkdownDocument hostId={tab.fileHostId} filePath={tab.filePath} workspaceRoot={tab.workspaceRoot}
+              language={language} colorScheme={colorScheme} active={active} targetLine={tab.targetLine} targetNonce={tab.targetNonce}
+              targetHeading={tab.targetHeading} onOpenExternal={onOpenInExternalBrowser}
+              onOpenDocument={target => openOrFocusSurface("markdown", { ...target, hostId: tab.fileHostId })}
+              transferring={movingIds.includes(tab.id) || !!restore}
+              initialTransfer={restore ? fromWindowTransfer(restore.transfer) : undefined}
+              onRequestPopout={snapshot => openMarkdownRef.current(tab.id, undefined, snapshot)}
+              onRegisterFlushState={flush => {
+                if (!flush) { markdownFlushes.current.delete(tab.id); return; }
+                markdownFlushes.current.set(tab.id, flush);
+                if (restore) queueMicrotask(() => {
+                  if (markdownFlushes.current.get(tab.id) === flush) receipt(restore, true);
+                });
+              }}
+              onDirtyChange={dirty => {
+                const ids = dirtyDocuments.get(scopeKey) ?? new Set<string>();
+                if (dirty) ids.add(tab.id);
+                else ids.delete(tab.id);
+                if (ids.size) dirtyDocuments.set(scopeKey, ids);
+                else dirtyDocuments.delete(scopeKey);
+              }} />
+            </Suspense>
+          </MarkdownTransferBoundary>;
+        })}
         {isCollapsed ? null : activeTab?.kind === "launcher" ? (
           <div className="right-surface-launcher">
             <div className="right-surface-launcher__box">
@@ -1813,15 +2066,8 @@ function ScopedRightSurfacePanel({
               onStartFileDrag={onStartRemoteFileDrag}
             />
           </div>
-        ) : activeTab?.kind === "markdown" ? (
-          <MarkdownSurfaceBody
-            filePath={activeTab.filePath}
-            doc={activeTab.filePath ? mdDocs[JSON.stringify([activeTab.fileHostId, activeTab.filePath])] : undefined}
-            mode={mdMode}
-            onModeChange={setMdMode}
-            onRefresh={() => activeTab.filePath && void loadMarkdownFile(activeTab.filePath, activeTab.fileHostId)}
-            t={t}
-          />
+        ) : activeTab?.kind === "markdown" && !activeTab.filePath ? (
+          <div className="right-surface-placeholder"><p>{t.noMarkdown}</p></div>
         ) : activeTab?.kind === "devices" ? (
           <Suspense
             fallback={
@@ -1951,7 +2197,7 @@ function ScopedRightSurfacePanel({
                         className="right-surface-search__hit"
                         onClick={() => {
                           if (isMarkdownPath(group.path)) {
-                            openOrFocusSurface("markdown", { filePath: group.path });
+                            openOrFocusSurface("markdown", { filePath: group.path, line: hit.line });
                           } else {
                             openOrFocusSurface("code", { filePath: group.path, line: hit.line });
                           }
@@ -1996,94 +2242,6 @@ function ScopedRightSurfacePanel({
         ) : null}
       </aside>
       ) : null}
-    </>
-  );
-}
-
-function MarkdownSurfaceBody({
-  filePath,
-  doc,
-  mode,
-  onModeChange,
-  onRefresh,
-  t,
-}: {
-  filePath?: string;
-  doc?: { loading: boolean; error?: string; content?: string };
-  mode: "preview" | "split" | "source";
-  onModeChange(mode: "preview" | "split" | "source"): void;
-  onRefresh(): void;
-  t: (typeof copy)["zh-CN"] | (typeof copy)["en"];
-}): React.JSX.Element {
-  const content = doc?.content ?? "";
-  const headings = useMemo(() => extractHeadings(content), [content]);
-
-  if (!filePath) {
-    return (
-      <div className="right-surface-placeholder">
-        <p>{t.noMarkdown}</p>
-      </div>
-    );
-  }
-
-  return (
-    <>
-      <div className="right-surface-subbar">
-        <div className="right-surface-seg">
-          <button type="button" title={t.preview} aria-pressed={mode === "preview"} className={mode === "preview" ? "active" : ""} onClick={() => onModeChange("preview")}>
-            {t.preview}
-          </button>
-          <button type="button" title={t.split} aria-pressed={mode === "split"} className={mode === "split" ? "active" : ""} onClick={() => onModeChange("split")}>
-            {t.split}
-          </button>
-          <button type="button" title={t.source} aria-pressed={mode === "source"} className={mode === "source" ? "active" : ""} onClick={() => onModeChange("source")}>
-            {t.source}
-          </button>
-        </div>
-        <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: "var(--mac-mono)", fontSize: 11.5, color: "var(--mac-tertiary)" }}>
-          {filePath}
-        </span>
-        <button type="button" className="right-surface-btn" title={t.reload} aria-label={t.reload} onClick={onRefresh}>↻</button>
-      </div>
-
-      {doc?.loading && !content ? (
-        <div className="right-surface-placeholder"><div className="right-surface-spinner" /></div>
-      ) : doc?.error ? (
-        <div className="right-surface-placeholder"><p>{doc.error}</p></div>
-      ) : (
-        <div className="right-surface-md">
-          {headings.length > 0 && mode !== "source" ? (
-            <nav className="right-surface-md__toc" aria-label={t.toc}>
-              <div className="right-surface-md__toc-title">{t.toc}</div>
-              {headings.map((h, i) => (
-                <div
-                  key={`${h.text}-${i}`}
-                  className="right-surface-md__toc-item"
-                  style={{ paddingLeft: `${6 + (h.level - 1) * 10}px` }}
-                  title={h.text}
-                >
-                  {h.text}
-                </div>
-              ))}
-            </nav>
-          ) : null}
-
-          {mode === "source" ? (
-            <pre className="right-surface-md__source" style={{ flex: 1, borderRight: 0 }}>{content}</pre>
-          ) : mode === "split" ? (
-            <div className="right-surface-md__split">
-              <pre className="right-surface-md__source">{content}</pre>
-              <article className="right-surface-md__body workbench-markdown">
-                <LazyGfmMarkdown>{content}</LazyGfmMarkdown>
-              </article>
-            </div>
-          ) : (
-            <article className="right-surface-md__body workbench-markdown">
-              <LazyGfmMarkdown>{content}</LazyGfmMarkdown>
-            </article>
-          )}
-        </div>
-      )}
     </>
   );
 }

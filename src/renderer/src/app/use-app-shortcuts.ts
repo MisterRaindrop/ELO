@@ -42,12 +42,12 @@ export type PaneShortcutCommand =
   | { kind: "toggle-expand" }
   | { kind: "toggle-chat" };
 
-function isMonacoEditorElement(value: EventTarget | null): boolean {
-  return value instanceof Element && Boolean(value.closest(".monaco-editor, .monaco-editor .inputarea, textarea.inputarea"));
+function isEditorElement(value: EventTarget | null): boolean {
+  return value instanceof Element && Boolean(value.closest(".monaco-editor, textarea.inputarea, .md-document, .cm-editor"));
 }
 
 export function editorOwnsShortcut(event: Pick<KeyboardEvent, "target">): boolean {
-  return isMonacoEditorElement(event.target) || isMonacoEditorElement(document.activeElement);
+  return isEditorElement(event.target) || isEditorElement(document.activeElement);
 }
 
 function hasBlockingModal(): boolean {

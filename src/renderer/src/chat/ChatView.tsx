@@ -33,6 +33,7 @@ import { ComposerIdleScene } from "../composer-idle-scene";
 import { useFocusScope } from "../focus-scope";
 import { AgentGlyph, MicroChevronIcon, MicroSteerIcon } from "../shell/icons";
 import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot, QueuedChatMessage } from "./chat-feed";
+import { ChatFileOpener, resolveChatFilePath } from "./chat-file-links";
 import { ChatArtifactCard } from "./ChatArtifactCard";
 import { ChatContextRing } from "./ChatContextRing";
 import { ChatDictationButton, type DictationAdapter } from "./ChatDictationButton";
@@ -191,7 +192,7 @@ export interface ChatViewProps {
   isRemoteHost?: boolean;
   /** Optional handler to pull context from the embedded right-side browser surface. */
   onAttachBrowserContext?(): void | Promise<void>;
-  /** Called when the user clicks a file target in a tool row to open/preview it. */
+  /** Opens a file from a message, tool row or artifact review. */
   onOpenFile?(filePath: string, line?: number): void;
   /** Workspace file search handler for `@` file mentions. */
   onSearchFiles?(query: string): Promise<{ files: StructuredChatFileMatch[] }>;
@@ -405,9 +406,12 @@ export function ChatView({
   threadId, environmentId, repo, guestLinkTransport, guestShareBaseUrl, pendingGuestMessages,
   onApproveGuestMessage, onDismissGuestMessage, initialPromptLink, mcpAppHandlers, snapShotClient, snapShotInvoke,
   accountQuota, onOpenQuota, showHeader = true, openShareRequest, onShareOpened, cwd, hostId, hostName, isRemoteHost,
-  onAttachBrowserContext, onOpenFile, onSearchFiles,
+  onAttachBrowserContext, onOpenFile: openFile, onSearchFiles,
   dictationAdapter, onPermissionChange, permissionChangePending,
 }: ChatViewProps): React.JSX.Element {
+  const onOpenFile = useMemo<ChatViewProps["onOpenFile"]>(() => openFile
+    ? (path, ...location) => openFile(resolveChatFilePath(path, cwd), ...location)
+    : undefined, [cwd, openFile]);
   const acceptGlobalSnapshots = takeFocus !== false;
   const t = copy[language];
   const [snapshot, setSnapshot] = useState<ChatSnapshot | undefined>(() => (visible ? feed.getSnapshot?.() : undefined));
@@ -1331,7 +1335,7 @@ export function ChatView({
     const files = Array.from(event.dataTransfer.files ?? []);
     if (files.length > 0) dropFilesRef.current?.(files);
   };
-  return (
+  const view = (
     <section
       className={`chat-view${hasHeader ? " chat-view--with-header" : ""}`}
       style={appearanceStyle(appearance)}
@@ -1664,6 +1668,7 @@ export function ChatView({
       />
     </section>
   );
+  return <ChatFileOpener.Provider value={onOpenFile}>{view}</ChatFileOpener.Provider>;
 }
 
 function formatElapsed(seconds: number): string {

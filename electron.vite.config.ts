@@ -72,6 +72,7 @@ export default defineConfig({
         // The guest preload of plugin panels is its own sandboxed file; it imports nothing shared.
         input: {
           index: resolve("src/preload/index.ts"),
+          "markdown-popout": resolve("src/preload/markdown-popout.ts"),
           "plugin-frame-guest": resolve("src/preload/plugin-frame-guest.ts"),
         },
         output: {
@@ -112,6 +113,7 @@ export default defineConfig({
               { name: "cytoscape", test: /[\\/]node_modules[\\/]cytoscape[\\/]/ },
               { name: "katex", test: /[\\/]node_modules[\\/]katex[\\/]/ },
               { name: "vendor-zod", test: /[\\/]node_modules[\\/]zod[\\/]/ },
+              { name: "codemirror-markdown", test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|lowlight|highlight\.js)[\\/]/ },
               { name: "markdown", test: isMarkdownModule },
             ],
           },

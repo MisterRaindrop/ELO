@@ -42,3 +42,21 @@ describe("renderer bootstrap recovery", () => {
     expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
   });
 });
+
+describe("surface popout routes", () => {
+  it("uses the decoded kind and requires a nonempty Markdown window id", async () => {
+    const { surfaceRoute } = await import("./main");
+    const route = (value: unknown) => surfaceRoute("#surface-popout=" + encodeURIComponent(JSON.stringify(value)));
+    expect(route({ kind: "markdown", windowId: "w-1" })).toBe("markdown");
+    expect(route({ kind: "code" })).toBe("code");
+    expect(route({ ownerScopeKey: "session:a" })).toBe("code");
+    expect(surfaceRoute("#surface-popout=code")).toBe("code");
+    expect(surfaceRoute("#surface-popout=")).toBe("code");
+    for (const invalid of [{ kind: "markdown" }, { kind: "markdown", windowId: "" },
+      { kind: "markdown", windowId: "   " }, { kind: "markdown", windowId: 42 }, { kind: "unknown" }, [], null]) expect(route(invalid)).toBe("invalid");
+    expect(surfaceRoute("#surface-popout=%7Binvalid")).toBe("invalid");
+    expect(surfaceRoute("#surface-popout=%ZZ")).toBe("invalid");
+    expect(surfaceRoute("#voice-companion")).toBeUndefined();
+    expect(surfaceRoute("")).toBeUndefined();
+  });
+});

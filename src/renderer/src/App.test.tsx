@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "./testing/codemirror-dom";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,6 +44,7 @@ import { worktreeChannels, type WorktreeOverview } from "../../shared/worktrees"
 import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../shared/worktree-cleanup";
 import { TerminalLayoutStore } from "../../main/sessions/TerminalLayoutStore";
 import type { MonacoCodeSurfaceProps } from "./workbench/surfaces/MonacoCodeSurface";
+import { SURFACE_DOCK_MODE_STORAGE_KEY } from "./workbench/surfaces/RightSurfacePanel";
 
 vi.mock("./skins/SkinLayer", () => ({
   SkinLayer: ({ terminalEffects }: { terminalEffects: boolean }) => <div data-testid="skin-layer" data-terminal-effects={terminalEffects} />,
@@ -354,7 +356,7 @@ describe("App terminal workspaces", () => {
       if (channel === ipcChannels.terminalOpen) return { connectionId: "terminal-links" };
       if (channel === "bot:snapshot") return { bots: [], conversations: [] };
       if (channel === surfaceChannels.htmlPreview) return { url, title: `preview.${extension}`, filePath: `/repo/preview.${extension}` };
-      if (channel === ipcChannels.remoteFileRead) return { kind: "text", content: "# Markdown sidebar preview" };
+      if (channel === surfaceChannels.markdownDocumentRead) return { kind: "text", diskVersion: "v1", content: "# Markdown sidebar preview" };
       if (channel === surfaceChannels.tunnelResolve) return { originalUrl: "https://example.com/preview", targetUrl: "https://example.com/preview", tunneled: false, hostId: "host-1" };
       if (channel === surfaceChannels.codePopoutState) return { open: false };
       return undefined;
@@ -375,7 +377,7 @@ describe("App terminal workspaces", () => {
     } else if (extension === "url") {
       await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.tunnelResolve, expect.objectContaining({ url: "https://example.com/preview" })));
     } else {
-      await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.remoteFileRead, { hostId: "host-1", path: `/repo/preview.${extension}` }));
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownDocumentRead, { hostId: "host-1", filePath: `/repo/preview.${extension}` }), { timeout: 5000 });
       expect(await screen.findByRole("heading", { name: "Markdown sidebar preview" })).toBeTruthy();
     }
   });
@@ -701,6 +703,7 @@ describe("App terminal workspaces", () => {
   });
 
   it("keeps workbench tools inside the terminal page, on the right, without a separate Documents button or a 任务/终端 switch", async () => {
+    window.localStorage.setItem(SURFACE_DOCK_MODE_STORAGE_KEY, "floating");
     const invoke = vi.fn(async (channel: string) => {
       if (channel === ipcChannels.snapshotGet) return snapshot;
       if (channel === ipcChannels.terminalOpen) return { connectionId: "connection-session-a", transport: "mosh" };
@@ -722,7 +725,8 @@ describe("App terminal workspaces", () => {
     fireEvent.click(await screen.findByRole("button", { name: "右侧 Surface 工作台" }));
     const panel = screen.getByRole("complementary", { name: "Surface Workbench Panel" });
     expect(panel.classList.contains("right-surface-panel--dock-right")).toBe(true);
-    expect(panel.closest(".workspace")).toBeTruthy();
+    expect(panel.closest(".workspace--dock-right")).toBeTruthy();
+    expect(window.localStorage.getItem(SURFACE_DOCK_MODE_STORAGE_KEY)).toBe("floating");
     expect(panel.closest(".workspace__content--terminal")).toBeNull();
     expect(invoke).toHaveBeenCalledWith(surfaceChannels.windowAdjust, { expanded: true, panelWidth: 560 });
     fireEvent.click(within(panel).getByRole("button", { name: /^Files/ }));
@@ -3883,6 +3887,46 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     return invoke;
   }
 
+  it("opens Work Chat Markdown in the sidebar on the chat host, at the linked line and with the chat asset root", async () => {
+    const server = snapshot.hosts[0];
+    const remote = { ...server, host: { ...server.host, id: "host-2", displayName: "docs", address: "docs.test" }, sessions: [] };
+    const chat: StructuredChatSummary = {
+      id: "work-docs", title: "Review docs", hostId: remote.host.id, cwd: "/srv/docs", agent: "codex", status: "idle", createdAt: remote.host.createdAt,
+    };
+    const filePath = "/srv/docs/guide/plan.md";
+    const invoke = stubBridge(channel => {
+      if (channel === ipcChannels.structuredChatList) return [chat];
+      if (channel === ipcChannels.structuredChatSnapshot) return {
+        chatId: chat.id, version: 1, snapshot: { agent: chat.agent, status: "idle", hasEarlier: false, events: [
+          { id: "a", kind: "assistant", text: "[Read plan](./guide/plan.md#L5) [Source](src/main.ts:42)" },
+        ] },
+      };
+      if (channel === surfaceChannels.markdownDocumentRead) return {
+        kind: "text", diskVersion: "v1", content: "# Plan\n\n![Logo](../logo.png)\n\nLinked section",
+      };
+      if (channel === surfaceChannels.markdownWatchStart) return { diskVersion: "v1" };
+      if (channel === surfaceChannels.markdownAssetRead) return { base64: "AA==", mime: "image/png" };
+    }, { ...snapshot, hosts: [server, remote] });
+    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: () => "blob:logo", revokeObjectURL: vi.fn() }));
+    Object.assign(window.moshi, { onStructuredChat: () => () => undefined });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    fireEvent.click(await sidebar().findByRole("button", { name: chat.title }));
+    const link = await screen.findByRole("link", { name: "Read plan" });
+    expect(fireEvent.click(link)).toBe(false);
+    const panel = await screen.findByRole("complementary", { name: "Surface Workbench Panel" });
+    await within(panel).findByRole("textbox", { name: "Markdown 编辑器" }, { timeout: 5000 });
+    expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownDocumentRead, { hostId: chat.hostId, filePath });
+    await waitFor(() => expect(panel.querySelector('.md-target[data-line="5"]')?.textContent).toBe("Linked section"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownAssetRead, expect.objectContaining({
+      hostId: chat.hostId, documentPath: filePath, workspaceRoot: chat.cwd, src: "../logo.png",
+    })));
+    expect(invoke).not.toHaveBeenCalledWith(ipcChannels.remoteVsCodeOpen, expect.anything());
+    expect(panel.querySelector("[data-surface-web-url]")).toBeNull();
+    expect(fireEvent.click(screen.getByRole("link", { name: "Source" }))).toBe(false);
+    expect(invoke).toHaveBeenCalledWith(ipcChannels.remoteVsCodeOpen, { hostId: chat.hostId, remotePath: "/srv/docs/src/main.ts" });
+  });
+
   it("checks a logical split cwd once, keeps manual Git refreshes there and follows a new pane", async () => {
     const inspections: string[] = [];
     stubBridge((channel, payload) => {
@@ -6186,7 +6230,10 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
       if (channel === surfaceChannels.htmlPreview) return { url: "http://127.0.0.1:54321/preview.html", title: "preview.html", filePath: "/repo/preview.html" };
       if (channel === surfaceChannels.tunnelResolve) return { originalUrl: "https://example.com/preview", targetUrl: "https://example.com/preview", tunneled: false, hostId: "host-1" };
       if (channel === surfaceChannels.codePopoutState) return { open: false };
-      if (channel === ipcChannels.remoteFileRead) return { kind: "text", content: "# Session A preview" };
+      if (channel === surfaceChannels.markdownDocumentRead) return { kind: "text", diskVersion: "a", content: "# Session A preview" };
+      if (channel === surfaceChannels.markdownWatchStart) return { diskVersion: "a" };
+      if (channel === surfaceChannels.markdownPopoutOpen) return { open: true, windowId: "doc-1" };
+      if (channel === surfaceChannels.markdownPopoutRestored || channel === surfaceChannels.markdownPopoutFocus) return true;
       if (channel === ipcChannels.remoteGitInspect) return { directory: (payload as { directory: string }).directory, detached: false, changes: [], commits: [] };
       if (channel === ipcChannels.tmuxList) return [];
       if (channel === ipcChannels.sessionStageImage) return "/tmp/draft-image.png";
@@ -6201,10 +6248,113 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
   }
   const newSession = () => fireEvent.click(sidebar().getByRole("button", { name: "新建任务" }));
 
+  it("restores the stored workbench edge only when legacy docking is enabled", async () => {
+    bridge();
+    window.localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ surfaceDockingEnabled: true }));
+    window.localStorage.setItem(SURFACE_DOCK_MODE_STORAGE_KEY, "left");
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    fireEvent.click(await screen.findByRole("button", { name: "右侧 Surface 工作台" }));
+    const panel = screen.getByRole("complementary", { name: "Surface Workbench Panel" });
+    expect(panel.classList.contains("right-surface-panel--dock-left")).toBe(true);
+    expect(panel.closest(".workspace--dock-left")).toBeTruthy();
+    fireEvent.contextMenu(within(panel).getByRole("tab"));
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(4);
+  });
+
+  it.each(["closed", "return"] as const)("restores the titlebar after a Code popout and handles %s from another session", async (reason) => {
+    const invoke = bridge();
+    const listeners = new Set<(event: SurfaceWorkbenchEvent) => void>();
+    Object.assign(window.moshi, {
+      onSurfaceWorkbench: (listener: (event: SurfaceWorkbenchEvent) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const emit = (event: SurfaceWorkbenchEvent) => act(() => { for (const listener of listeners) listener(event); });
+    const ownerScopeKey = "session:session-a";
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    fireEvent.click(await screen.findByRole("button", { name: "右侧 Surface 工作台" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Code / }));
+    await screen.findByTestId("code-editor");
+    emit({ type: "code-popout-changed", open: true, ownerScopeKey });
+    expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    expect(screen.getByRole("button", { name: "右侧 Surface 工作台", pressed: false })).toBeTruthy();
+    expect(document.querySelector(".right-surface-edge-handle--popped")).toBeNull();
+    expect(invoke).toHaveBeenCalledWith(surfaceChannels.windowAdjust, { expanded: false, panelWidth: 560 });
+    fireEvent.click(sidebarSession("beta"));
+    const betaRoute = window.history.state;
+    emit({ type: "code-popout-changed", open: false, ownerScopeKey, reason, activeFilePath: "/srv/alpha/app.ts", activeLine: 13 });
+    if (reason === "closed") {
+      expect(window.history.state).toEqual(betaRoute);
+      expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    } else {
+      const panel = await screen.findByRole("complementary", { name: "Surface Workbench Panel" });
+      expect(within(panel).getByRole("tab", { name: /^Code/, selected: true })).toBeTruthy();
+      expect((await within(panel).findByTestId("code-editor")).textContent).toBe("/srv/alpha/app.ts");
+      expect(window.history.state).not.toEqual(betaRoute);
+      fireEvent.click(sidebarSession("beta"));
+      expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    }
+  });
+
+  it.each([false, true])("routes a detached Markdown draft back to its owner or a live fallback (missing=%s)", async missing => {
+    const invoke = bridge();
+    const listeners = new Set<(event: SurfaceWorkbenchEvent) => void>();
+    Object.assign(window.moshi, {
+      onSurfaceWorkbench: (listener: (event: SurfaceWorkbenchEvent) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const emit = (event: SurfaceWorkbenchEvent) => act(() => { for (const listener of listeners) listener(event); });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const link = (await screen.findAllByRole("button", { name: "test-file-md" }, { timeout: 5000 }))[0];
+    fireEvent.click(link);
+    const editor = await screen.findByRole("textbox", { name: "Markdown 编辑器" });
+    fireEvent.keyDown(editor, { metaKey: true, altKey: true, key: "ø", code: "KeyO" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownPopoutOpen,
+      expect.objectContaining({ ownerScopeKey: "session:session-a", filePath: "/repo/preview.md" })));
+    const payload = invoke.mock.calls.find(([channel]) => channel === surfaceChannels.markdownPopoutOpen)![1] as
+      import("../../shared/markdown-popout").MarkdownPopoutOpen;
+    const owner = { ownerTabId: payload.ownerTabId, filePath: payload.filePath, hostId: payload.hostId,
+      ownerScopeKey: missing ? "session:deleted" : payload.ownerScopeKey, windowId: "doc-1" };
+    emit({ type: "markdown-popout-changed", open: true, ...owner });
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull());
+    fireEvent.click(link);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownPopoutFocus,
+      expect.objectContaining({ filePath: "/repo/preview.md" })));
+    expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    fireEvent.click(sidebarSession("beta"));
+    const beta = window.history.state;
+    emit({ type: "markdown-popout-restore", ...owner, requestId: "restore",
+      transfer: { ...payload.transfer, dirty: true, draft: "unsaved from popout", mode: "source" } });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownPopoutRestored, {
+      windowId: "doc-1", requestId: "restore", restored: true,
+    }));
+    emit({ type: "markdown-popout-changed", open: false, reason: "return", ...owner });
+    const panel = screen.getByRole("complementary", { name: "Surface Workbench Panel" });
+    expect(within(panel).getByRole("textbox", { name: "Markdown 编辑器" }).textContent).toContain("unsaved from popout");
+    expect(within(panel).getByRole("tab", { selected: true }).dataset.tabId).toBe(payload.ownerTabId);
+    expect(invoke.mock.calls.filter(([channel]) => channel === surfaceChannels.markdownDocumentRead)).toHaveLength(1);
+    if (missing) {
+      expect(window.history.state).toEqual(beta);
+      expect(await screen.findByText(/原会话已关闭/u)).toBeTruthy();
+    } else {
+      expect(window.history.state).not.toEqual(beta);
+      fireEvent.click(sidebarSession("beta"));
+      expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    }
+  });
+
   async function renderBotFileActions(): Promise<void> {
     const target = { hostId: coreHostId, cwd: "/worktrees/login" };
     vi.spyOn(botWorkspace, "BotWorkspace").mockImplementation(({ onOpenFile, onOpenDiff }) => <>
       <button onClick={() => onOpenFile?.({ ...target, filePath: "src/login.ts" })}>Bot file</button>
+      <button onClick={() => onOpenFile?.({ ...target, filePath: "./docs/../plan.MDX", line: 2 })}>Bot Markdown</button>
+      <button onClick={() => onOpenDiff?.({ ...target, filePath: "plan.md" })}>Bot Markdown diff</button>
       <button onClick={() => onOpenDiff?.(target)}>Bot diff</button>
     </>);
     render(<App />);
@@ -6243,6 +6393,30 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     if (action === "file") await waitFor(() => expect(editor.textContent).toBe("/worktrees/login/src/login.ts"));
     else expect(invoke).toHaveBeenCalledWith(ipcChannels.remoteGitInspect, { hostId: local.host.id, directory: "/worktrees/login" });
     expect(invoke.mock.calls.some(([, payload]) => (payload as { hostId?: string })?.hostId === FLOATING_LOCAL_HOST_ID)).toBe(false);
+  });
+
+  it.each([false, true])("routes a Bot Markdown file to the document view unless a diff was requested (diff %s)", async diff => {
+    const invoke = bridge();
+    const original = invoke.getMockImplementation()!;
+    const server = snapshot.hosts[0];
+    const local = { ...server, host: { ...server.host, id: "registered-mac", address: "localhost" }, sessions: [] };
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === ipcChannels.snapshotGet) return { ...snapshot, hosts: [server, local] };
+      if (channel === surfaceChannels.markdownDocumentRead) return { kind: "text", diskVersion: "a", content: "# Plan\nDetails" };
+      return original(channel, payload);
+    });
+    Object.assign(window.moshi, { localUser: local.host.username });
+    await renderBotFileActions();
+    fireEvent.click(screen.getByRole("button", { name: diff ? "Bot Markdown diff" : "Bot Markdown" }));
+    if (diff) {
+      await screen.findByTestId("code-editor");
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.remoteGitInspect, { hostId: local.host.id, directory: "/worktrees/login" });
+      expect(invoke).not.toHaveBeenCalledWith(surfaceChannels.markdownDocumentRead, expect.anything());
+    } else {
+      await screen.findByRole("textbox", { name: "Markdown 编辑器" }, { timeout: 5000 });
+      expect(invoke).toHaveBeenCalledWith(surfaceChannels.markdownDocumentRead, { hostId: local.host.id, filePath: "/worktrees/login/plan.MDX" });
+      await waitFor(() => expect(document.querySelector('.md-target[data-line="2"]')).toBeTruthy());
+    }
   });
 
   it("keeps a newer composer open when an earlier session launch completes", async () => {

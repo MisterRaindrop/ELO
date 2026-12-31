@@ -3,62 +3,12 @@ import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import { activeLanguage } from "../locale";
 import { overlayRoot } from "../overlay-root";
-
-interface RenderedDiagram { url: string; width: number }
-
-let mermaidReady: Promise<typeof import("mermaid")["default"]> | undefined;
-let renderQueue = Promise.resolve();
-let nextId = 0;
-const renderedDiagrams = new Map<string, RenderedDiagram>();
-const pendingDiagrams = new Map<string, Promise<RenderedDiagram>>();
-const MAX_CACHED_DIAGRAMS = 24;
-
-function library(): Promise<typeof import("mermaid")["default"]> {
-  mermaidReady ??= import("mermaid").then(({ default: mermaid }) => {
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: "strict",
-      suppressErrorRendering: true,
-      theme: "dark",
-      htmlLabels: false,
-      flowchart: { htmlLabels: false, useMaxWidth: false },
-    });
-    return mermaid;
-  });
-  return mermaidReady;
-}
-
-function renderDiagram(source: string): Promise<RenderedDiagram> {
-  const cached = renderedDiagrams.get(source);
-  if (cached) return Promise.resolve(cached);
-  const pending = pendingDiagrams.get(source);
-  if (pending) return pending;
-  const run = renderQueue.then(async () => {
-    const mermaid = await library();
-    const { svg } = await mermaid.render(`moshi-mermaid-${++nextId}`, source);
-    const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
-    if (parsed.querySelector("parsererror")) throw new Error("Mermaid returned an invalid SVG");
-    const root = parsed.documentElement;
-    const width = Number(root.getAttribute("viewBox")?.split(/[\s,]+/u)[2]);
-    return {
-      url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
-      width: Number.isFinite(width) && width > 0 ? Math.min(width, 6_000) : 1_000,
-    };
-  });
-  pendingDiagrams.set(source, run);
-  void run.then((rendered) => {
-    pendingDiagrams.delete(source);
-    renderedDiagrams.set(source, rendered);
-    if (renderedDiagrams.size > MAX_CACHED_DIAGRAMS) renderedDiagrams.delete(renderedDiagrams.keys().next().value!);
-  }, () => { pendingDiagrams.delete(source); });
-  renderQueue = run.then(() => undefined, () => undefined);
-  return run;
-}
+import { cachedDiagram, DIAGRAM_LIMIT, renderDiagram, type RenderedDiagram } from "../markdown/mermaid-renderer";
 
 export function MermaidDiagram({ source, language }: { source: string; language?: Language }): React.JSX.Element {
   const lang = activeLanguage(language);
   const t = (zh: string, en: string): string => lang === "en" ? en : zh;
-  const [diagram, setDiagram] = useState<RenderedDiagram | undefined>(() => renderedDiagrams.get(source));
+  const [diagram, setDiagram] = useState<RenderedDiagram | undefined>(() => cachedDiagram(source));
   const [errorKind, setErrorKind] = useState<"" | "empty" | "syntax" | "image">("");
   const [rendering, setRendering] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -68,13 +18,13 @@ export function MermaidDiagram({ source, language }: { source: string; language?
   useEffect(() => {
     let active = true;
     setErrorKind("");
-    if (!source.trim() || source.length > 50_000) {
+    if (!source.trim() || source.length > DIAGRAM_LIMIT) {
       setDiagram(undefined);
       setRendering(false);
       setErrorKind("empty");
       return;
     }
-    const cached = renderedDiagrams.get(source);
+    const cached = cachedDiagram(source);
     if (cached) { setDiagram(cached); setRendering(false); return; }
     setRendering(true);
     // A streaming Markdown fence may change several times before its diagram is complete.

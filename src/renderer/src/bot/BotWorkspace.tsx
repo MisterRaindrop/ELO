@@ -199,7 +199,7 @@ interface BotWorkspaceProps {
   /** Opens a terminal session (a Bot's worker); false when the sidebar does not have it. */
   onOpenSession?(hostId: string, sessionId: string): boolean;
   onOpenDiff?(target: { cwd?: string; filePath?: string; hostId?: string; branch?: string }): void;
-  onOpenFile?(target: { filePath: string; cwd?: string; hostId?: string }): void;
+  onOpenFile?(target: { filePath: string; cwd?: string; hostId?: string; line?: number }): void;
 }
 
 export function BotWorkspace({
@@ -1990,6 +1990,14 @@ export function BotWorkspace({
   // nothing it shows changes: typing or a status tick then leaves a long history alone.
   const rowHandlers = useRef<MessageRowActions>(undefined!);
   rowHandlers.current = {
+    openFile: (execution, filePath, line) => {
+      const workspace = activeConversation?.workspace;
+      const location = execution && executionLocation(execution);
+      const hostId = location?.hostId ?? workspace?.hostId;
+      const cwd = location?.cwd || (workspace?.hostId === hostId
+        ? workspace?.worktree?.cwd || workspace?.worktree?.path || workspace?.path : undefined);
+      if (hostId && (cwd || filePath.startsWith("/"))) onOpenFile?.({ hostId, cwd, filePath, line });
+    },
     retryHandoff: (conversationId) => void run(() => client.invoke<number>(botChannels.handoffRetry, { conversationId })),
     answerWorkOffer: (messageId, accept) => void run(() => client.invoke(botChannels.workOfferAnswer, { messageId, accept })),
     answerWorktreeClaim: (conversationId, messageId, accept) => void run(() => client.invoke(botChannels.worktreeClaim, { conversationId, messageId, accept })),
@@ -2025,6 +2033,7 @@ export function BotWorkspace({
     openImage: (src) => setOpenImage({ images: [{ src, alt: en ? "Pasted image" : "贴进来的图片" }], index: 0 }),
   };
   const rowActions = useMemo<MessageRowActions>(() => ({
+    openFile: (...args) => rowHandlers.current.openFile(...args),
     retryHandoff: (...args) => rowHandlers.current.retryHandoff(...args),
     answerWorkOffer: (...args) => rowHandlers.current.answerWorkOffer(...args),
     answerWorktreeClaim: (...args) => rowHandlers.current.answerWorktreeClaim(...args),

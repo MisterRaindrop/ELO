@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { surfaceWorkbenchChannels as ch } from "../../shared/surface-workbench";
 import { loadDisplaySettings, resolveColorScheme } from "./display-settings";
 import "./styles.css";
 import "./shell/redesign-tokens.css";
@@ -48,6 +49,12 @@ export function WorkspaceLoadRecovery(): React.JSX.Element {
   );
 }
 
+const StandaloneMarkdownPopoutApp = React.lazy(() => import("./workbench/surfaces/StandaloneMarkdownPopoutApp")
+  .then(({ StandaloneMarkdownPopoutApp }) => ({ default: StandaloneMarkdownPopoutApp }))
+  .catch(error => {
+    void window.moshiMarkdownPopout?.ready({ restored: false }).catch(() => undefined);
+    throw error;
+  }));
 const StandaloneCodePopoutApp = React.lazy(() => import("./workbench/surfaces/StandaloneCodePopoutApp")
   .then(({ StandaloneCodePopoutApp }) => ({ default: StandaloneCodePopoutApp })));
 const VoiceCompanionWindow = React.lazy(() => import("./voice/VoiceCompanionWindow")
@@ -63,8 +70,19 @@ const initialColorScheme = resolveColorScheme(
 document.documentElement.dataset.theme = initialColorScheme;
 document.documentElement.style.colorScheme = initialColorScheme;
 
-const isCodePopout =
-  typeof window !== "undefined" && window.location.hash.startsWith("#surface-popout=");
+export function surfaceRoute(hash: string): "markdown" | "code" | "invalid" | undefined {
+  const prefix = "#surface-popout=";
+  if (!hash.startsWith(prefix)) return undefined;
+  const raw = hash.slice(prefix.length);
+  if (!raw || raw === "code") return "code";
+  try {
+    const route = JSON.parse(decodeURIComponent(raw));
+    if (route?.kind === "markdown" && typeof route.windowId === "string" && route.windowId.trim()) return "markdown";
+    if (route && typeof route === "object" && !Array.isArray(route) && (route.kind === "code" || !("kind" in route))) return "code";
+  } catch { /* Reject malformed routes before loading a workspace. */ }
+  return "invalid";
+}
+const popout = surfaceRoute(window.location.hash);
 const isVoiceCompanion =
   typeof window !== "undefined" && window.location.hash.startsWith("#voice-companion");
 
@@ -75,8 +93,7 @@ function mount(view: React.ReactNode): void {
 // Skins live in the main window's plugin state. Share only the resolved palette,
 // including the plugin-disabled case, never wallpaper data or the skin library.
 function publishCompanionAppearance(): void {
-  if (!window.BroadcastChannel) return;
-  const channel = new BroadcastChannel("elo.voice-companion.appearance");
+  const channel = window.BroadcastChannel ? new BroadcastChannel("elo.voice-companion.appearance") : undefined;
   const root = document.getElementById("root")!;
   let workspace: HTMLElement | null = null;
   let lastAppearance = "";
@@ -90,7 +107,10 @@ function publishCompanionAppearance(): void {
     const signature = JSON.stringify(data);
     if (!force && signature === lastAppearance) return;
     lastAppearance = signature;
-    channel.postMessage(data);
+    channel?.postMessage(data);
+    // Markdown uses per-window storage partitions, so BroadcastChannel cannot
+    // reach it. The main process also filters the palette before delivery.
+    void window.moshi?.invoke?.(ch.markdownPopoutAppearance, data).catch(() => undefined);
   };
   const appearance = new MutationObserver(() => publish());
   const attach = (): void => {
@@ -106,15 +126,19 @@ function publishCompanionAppearance(): void {
   const layout = new MutationObserver(attach);
   layout.observe(root, { childList: true });
   attach();
-  channel.onmessage = ({ data }) => { if (data === "sync") publish(true); };
+  if (channel) channel.onmessage = ({ data }) => { if (data === "sync") publish(true); };
   window.addEventListener("pagehide", () => {
     layout.disconnect();
     appearance.disconnect();
-    channel.close();
+    channel?.close();
   }, { once: true });
 }
 
-if (isCodePopout) {
+if (popout === "markdown") {
+  mount(<React.Suspense fallback={null}><StandaloneMarkdownPopoutApp /></React.Suspense>);
+} else if (popout === "invalid" || window.moshiMarkdownPopout) {
+  mount(<WorkspaceLoadRecovery />);
+} else if (popout === "code") {
   mount(
     <React.Suspense fallback={<div className="standalone-code-popout" aria-busy="true" />}>
       <StandaloneCodePopoutApp />

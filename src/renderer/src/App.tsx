@@ -262,7 +262,9 @@ import {
 } from "./workbench/workbench-state";
 import { WorkbenchShell } from "./workbench/WorkbenchShell";
 import type { GitSidebarState, RemoteExplorerState, WorkbenchDocumentState } from "./workbench";
+import { resolveChatFilePath } from "./chat/chat-file-links";
 import {
+  isMarkdownPath,
   readSurfaceDockMode,
   saveSurfaceDockMode,
   type SurfaceDockMode,
@@ -608,6 +610,7 @@ const AppWorkspace = memo(function AppWorkspace({
   const [editingHost, setEditingHost] = useState<HostRecord>();
   const [displaySettingsOpen, setDisplaySettingsOpen] = useState(initialSettingsDialogOpen);
   const [displaySettings, setDisplaySettings] = useState(loadDisplaySettings);
+  const effectiveSurfaceDockMode = displaySettings.surfaceDockingEnabled ? surfaceDockMode : "right";
   const botsEnabled = displaySettings.botsEnabled !== false;
   const botsEnabledRef = useRef(botsEnabled);
   botsEnabledRef.current = botsEnabled;
@@ -725,12 +728,23 @@ const AppWorkspace = memo(function AppWorkspace({
       return { ...current, [scope]: { ...previous, open: typeof value === "function" ? value(previous.open) : value } };
     });
   }, [showHomeComposer, surfaceScopeKey]);
+  const clearMarkdownIntent = useCallback((scope: string, nonce: number) => {
+    setSurfacePanels(current => {
+      const panel = current[scope];
+      return panel?.intent?.nonce === nonce ? { ...current, [scope]: { ...panel, intent: null } } : current;
+    });
+  }, []);
   const triggerSurfaceIntent = useCallback((next: Omit<SurfaceOpenIntent, "nonce">, options?: { allowFallbackScope?: boolean; scopeKey?: string }): void => {
     const targetScopeKey = options?.scopeKey ?? surfaceScopeKey ?? (options?.allowFallbackScope ? fallbackSurfaceScopeKey : undefined);
     if (!targetScopeKey) return;
     if (!surfaceScopeKey && newSessionContext) setNewSessionContext(undefined);
     setBotStepInTarget(undefined);
-    setSurfacePanels((current) => ({ ...current, [targetScopeKey]: { open: true, intent: { ...next, nonce: Date.now() + Math.random() } } }));
+    // Markdown first checks for a detached owner. Let the panel expand only
+    // when it actually needs a tab (home still needs an explicit workspace).
+    setSurfacePanels(current => ({ ...current, [targetScopeKey]: {
+      open: next.kind === "markdown" && surfaceScopeKey === targetScopeKey ? !!current[targetScopeKey]?.open : true,
+      intent: { ...next, nonce: Date.now() + Math.random() },
+    } }));
   }, [fallbackSurfaceScopeKey, newSessionContext, surfaceScopeKey]);
 
   const activeChatIdRef = useRef(activeChatId);
@@ -1267,7 +1281,9 @@ const AppWorkspace = memo(function AppWorkspace({
   const openedSessionNames = useMemo(() => new Map(openedSessions.map((opened) => [
     opened.id, sessionNamesById.get(opened.id) ?? sessionDisplayName(sessionsById.get(opened.id) ?? opened, sessions),
   ])), [openedSessions, sessionNamesById, sessions, sessionsById]);
-  const surfaceTargetHostId = botSurfaceTarget?.hostId ?? activeWorkbenchHostId;
+  // A structured chat can be on a different host from the underlying terminal.
+  const surfaceWorkspace = botSurfaceTarget ?? activeChat;
+  const surfaceTargetHostId = surfaceWorkspace?.hostId ?? activeWorkbenchHostId;
   const surfaceTargetHost = surfaceTargetHostId ? hostsById.get(surfaceTargetHostId) : undefined;
   const activeWorkbench = activeWorkbenchHostId ? workbenches[activeWorkbenchHostId] : undefined;
   const activeWorkbenchHost = activeWorkbenchHostId
@@ -2114,7 +2130,7 @@ const AppWorkspace = memo(function AppWorkspace({
       reconnectingCloud.current.delete(session.id);
     }
   }, [dismissLaunchWarning, invoke, language, selectSession]);
-  const openBotWorkbenchTarget = useCallback((target: { cwd?: string; filePath?: string; hostId?: string; branch?: string }, diff: boolean): void => {
+  const openBotWorkbenchTarget = useCallback((target: { cwd?: string; filePath?: string; hostId?: string; branch?: string; line?: number }, diff: boolean): void => {
     const local = !target.hostId || target.hostId === coreHostId || target.hostId === FLOATING_LOCAL_HOST_ID;
     const hostId = snapshot.hosts.find(({ host }) => local ? isLocalHost(host, window.moshi?.localUser) : host.id === target.hostId)?.host.id;
     if (!hostId) {
@@ -2140,13 +2156,13 @@ const AppWorkspace = memo(function AppWorkspace({
       .find(([id, layout]) => id !== session.id && leafIds(layout.root).includes(session.id))?.[0] : undefined;
     const scopeKey = session ? `session:${tabId ?? session.id}` : "workspace";
     const directory = cwd ?? session?.cwd ?? (target.filePath?.startsWith("/") ? target.filePath.slice(0, target.filePath.lastIndexOf("/")) || "/" : undefined);
-    const filePath = target.filePath && !target.filePath.startsWith("/") && directory
-      ? `${directory.replace(/\/+$/u, "")}/${target.filePath}` : target.filePath;
+    const filePath = target.filePath && resolveChatFilePath(target.filePath, directory);
+    const markdown = !diff && filePath && isMarkdownPath(filePath);
     setBotStepInTarget({ scopeKey, hostId, cwd: directory });
     // Write to the destination scope immediately; React has not committed session selection yet.
     setSurfacePanels((current) => ({ ...current, [scopeKey]: { open: true, intent: {
-      nonce: Date.now() + Math.random(), kind: "code", hostId,
-      ...(filePath ? { filePath } : {}), ...(diff ? { openSidebarView: "git" as const } : {}),
+      nonce: Date.now() + Math.random(), kind: markdown ? "markdown" : "code", hostId,
+      ...(filePath ? { filePath, line: target.line } : {}), ...(diff ? { openSidebarView: "git" as const } : {}),
     } } }));
     if (diff && directory) void inspectRemoteGit(hostId, directory);
   }, [inspectRemoteGit, language, navigateWorkspace, readSession, selectSession, snapshot.hosts]);
@@ -3532,7 +3548,7 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const handleSurfaceRefreshGit = useCallback((): void => {
     if (!surfaceTargetHostId) return;
-    const directory = botSurfaceTarget?.cwd ?? paneGitDirectory ?? gitStates[surfaceTargetHostId]?.requestedDirectory
+    const directory = surfaceWorkspace?.cwd ?? paneGitDirectory ?? gitStates[surfaceTargetHostId]?.requestedDirectory
       ?? (activeWorkbenchSession ? (terminalNotes[activeWorkbenchSession.id]?.cwd ?? activeWorkbenchSession.cwd) : undefined)
       ?? activeWorkbench?.toolSidebar.gitDirectory
       ?? activeWorkbench?.toolSidebar.explorerPath
@@ -3545,7 +3561,7 @@ const AppWorkspace = memo(function AppWorkspace({
     activeWorkbench?.toolSidebar.gitDirectory,
     surfaceTargetHostId,
     activeWorkbenchSession,
-    botSurfaceTarget?.cwd,
+    surfaceWorkspace?.cwd,
     sharedWorktreeState.overviews,
     paneGitDirectory,
     gitStates,
@@ -3983,11 +3999,36 @@ const AppWorkspace = memo(function AppWorkspace({
     else invokeCompanion("open", { mode: "orb" });
   }, [companionState.mode, companionState.open, invokeCompanion]);
 
+  // A Code window can return while another terminal or chat is in front.
+  const revealSurfaceScope = useCallback((scope: string): void => {
+    if (scope === panelScopeKey && !workspaceHidden && !boardShown) return;
+    if (scope.startsWith("session:")) {
+      navigateWorkspace({ mode: "terminal", sessionId: scope.slice("session:".length) });
+    } else if (scope.startsWith("chat:")) {
+      navigateWorkspace({ mode: "terminal", chatId: scope.slice("chat:".length) });
+    } else if (scope === "workspace") {
+      activeChatIdRef.current = undefined;
+      setActiveChatId(undefined);
+      setSelectedSessionId(undefined);
+      navigateWorkspace({ mode: "terminal" });
+    }
+  }, [boardShown, navigateWorkspace, panelScopeKey, workspaceHidden]);
   const retainedSurfaceScopes = useMemo(() => [
     "workspace",
     ...sessions.filter((session) => !closedTabs.has(session.id)).map((session) => `session:${session.id}`),
     ...chatTabs.map((id) => `chat:${id}`),
   ], [sessions, closedTabs, chatTabs]);
+  const routeMarkdownReturn = useCallback((owner: string): string => {
+    const available = retainedSurfaceScopes.includes(owner);
+    const target = available ? owner : retainedSurfaceScopes.includes(fallbackSurfaceScopeKey) ? fallbackSurfaceScopeKey : "workspace";
+    if (!available) showToast(language === "en"
+      ? "The original session is closed. The document is returning to this workspace."
+      : "原会话已关闭，文档将返回当前工作区。");
+    setNewSessionContext(undefined);
+    revealSurfaceScope(target);
+    setSurfacePanels(current => ({ ...current, [target]: { open: true, intent: null } }));
+    return target;
+  }, [fallbackSurfaceScopeKey, language, retainedSurfaceScopes, revealSurfaceScope]);
   const retainedSurfaceScopeIds = useMemo(() => retainedSurfaceScopes.join("\0"), [retainedSurfaceScopes]);
   useEffect(() => {
     const retained = new Set(retainedSurfaceScopeIds.split("\0"));
@@ -4314,7 +4355,11 @@ const AppWorkspace = memo(function AppWorkspace({
     },
   });
   const chatActions = useChatActions({
-    openFile: (hostId, remotePath) => {
+    openFile: (hostId, remotePath, line) => {
+      if (isMarkdownPath(remotePath)) {
+        triggerSurfaceIntent({ kind: "markdown", hostId, filePath: remotePath, line });
+        return;
+      }
       void invoke(ipcChannels.remoteVsCodeOpen, { hostId, remotePath }).catch(() => undefined);
     },
     fork: (id, options) => forkSideChatFromSource({ kind: "chat", id }, options),
@@ -4839,7 +4884,7 @@ const AppWorkspace = memo(function AppWorkspace({
         </div>
       ) : null}
 
-      <section className={`workspace workspace--dock-${surfaceDockMode}`} hidden={workspaceHidden}>
+      <section className={`workspace workspace--dock-${effectiveSurfaceDockMode}`} hidden={workspaceHidden}>
         <div className="workspace__main">
         <WorkspaceTitlebar
           language={language}
@@ -5118,19 +5163,23 @@ const AppWorkspace = memo(function AppWorkspace({
           visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup && !reconnectSession}
           open={surfacePanelOpen}
           onOpenChange={setSurfacePanelOpen}
-          dockMode={surfaceDockMode}
+          onRevealScope={revealSurfaceScope}
+          onRouteMarkdownReturn={routeMarkdownReturn}
+          onMarkdownIntentHandled={clearMarkdownIntent}
+          dockingEnabled={displaySettings.surfaceDockingEnabled}
+          dockMode={effectiveSurfaceDockMode}
           onDockModeChange={handleSurfaceDockModeChange}
           onOutwardStateChange={handleSurfaceOutwardStateChange}
           hostId={surfaceTargetHostId}
           hostName={surfaceTargetHost?.displayName}
           targetSessionName={targetSessionName}
-          gitLabLogSource={!botSurfaceTarget && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
+          gitLabLogSource={!surfaceWorkspace && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
             hostId: activeWorkbenchSession.hostId, sessionId: activeWorkbenchSession.id,
             sessionName: targetSessionName || activeWorkbenchSession.id, directory: popoutSessionDirectory,
           } : undefined}
           isLocalHost={surfaceTargetHostId === FLOATING_LOCAL_HOST_ID || Boolean(surfaceTargetHost && isLocalHost(surfaceTargetHost, window.moshi?.localUser))}
           workspacePath={
-            botSurfaceTarget?.cwd ?? popoutSessionDirectory
+            surfaceWorkspace?.cwd ?? popoutSessionDirectory
             ?? explorerStates[surfaceTargetHostId ?? ""]?.listing?.path
             ?? activeWorkbench?.toolSidebar.explorerPath
           }
@@ -5149,7 +5198,7 @@ const AppWorkspace = memo(function AppWorkspace({
           onRefreshExplorer={() => {
             if (!surfaceTargetHostId) return;
             const path = explorerStates[surfaceTargetHostId]?.listing?.path
-              ?? activeWorkbench?.toolSidebar.explorerPath;
+              ?? surfaceWorkspace?.cwd ?? activeWorkbench?.toolSidebar.explorerPath;
             void browseRemoteDirectory(surfaceTargetHostId, path);
           }}
           onOpenFileInWorkbench={(entry) => {

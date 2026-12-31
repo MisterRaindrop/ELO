@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { markdownPopoutChannels } from "../../shared/markdown-popout";
 import { BrowserWindow, ipcMain, screen } from "electron";
 import type { RemoteCommandRunner } from "../providers/ccmux/ssh-runner";
 import { git, LocalHostRunner, makeScratch } from "../workbench/git-actions/git-actions-test-support";
@@ -142,6 +143,7 @@ describe("standalone Code window lifecycle", () => {
     expect(popup.show).not.toHaveBeenCalled();
     expect(emitToMain).not.toHaveBeenCalled();
     expect(manager.getState()).toMatchObject({ open: false, payload: { ownerScopeKey: "session:a" } });
+    await Promise.resolve();
     finishLoad();
     expect(await opening).toEqual({ open: true });
     expect(popup.show).toHaveBeenCalledOnce();
@@ -234,7 +236,7 @@ describe("standalone Code window lifecycle", () => {
 
   it("routes native docking through the source and retains IPC trust until the main editor is ready", async () => {
     const { emitToMain, emitToAll, main } = setup();
-    await manager.open(payload);
+    await manager.open({ ...payload, snapDockingEnabled: true });
     emitToMain.mockClear();
     const popup = windows[0];
     const event = { sender: popup.webContents, senderFrame: popup.webContents.mainFrame } as unknown as Electron.IpcMainInvokeEvent;
@@ -255,7 +257,7 @@ describe("standalone Code window lifecycle", () => {
     expect(await result).toBe(true);
     expect(manager.isTrustedEvent(event)).toBe(false);
     expect(manager.getState()).toEqual({ open: false });
-    expect(emitToMain).toHaveBeenLastCalledWith({ type: "code-popout-changed", open: false, ownerScopeKey: "session:a", ...dock });
+    expect(emitToMain).toHaveBeenLastCalledWith({ type: "code-popout-changed", open: false, reason: "return", ownerScopeKey: "session:a", ...dock });
     expect(main.focus).toHaveBeenCalledOnce();
   });
 
@@ -265,12 +267,55 @@ describe("standalone Code window lifecycle", () => {
     expect(emitToMain).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "code-popout-changed", open: false, dockEdge: "bottom" }));
   });
 
+  it.each([undefined, false])("never tracks movement with snapDockingEnabled=%s, and reports a plain close", async (snapDockingEnabled) => {
+    vi.useFakeTimers();
+    try {
+      const { main, emitToMain, emitToAll } = setup();
+      vi.mocked(screen.getCursorScreenPoint).mockClear().mockReturnValue({ x: main.getBounds().x, y: 300 });
+      await manager.open({ ...payload, snapDockingEnabled });
+      const popup = windows[0];
+      popup.emit("move");
+      await vi.advanceTimersByTimeAsync(100);
+      popup.emit("move");
+      expect(spawn).not.toHaveBeenCalled();
+      expect(screen.getCursorScreenPoint).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(emitToAll).not.toHaveBeenCalled();
+      expect(windows).toHaveLength(1);
+      await manager.open({ ...payload, ownerScopeKey: "session:b" });
+      expect(popup.focus).toHaveBeenCalledOnce();
+      popup.destroy();
+      expect(emitToMain).toHaveBeenLastCalledWith({
+        type: "code-popout-changed", open: false, reason: "closed", ownerScopeKey: "session:a",
+      });
+      expect(main.focus).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("returns without an edge only after the sidebar acknowledges the live transfer", async () => {
+    const { main, emitToMain, emitToAll } = setup();
+    await manager.open({ ...payload, dockEdge: undefined, snapDockingEnabled: false });
+    const popup = windows[0];
+    popup.close.mockImplementation(() => popup.destroy());
+    await manager.dock({});
+    expect(emitToAll).toHaveBeenCalledWith({ type: "code-popout-dock-request", dockEdge: undefined });
+    const result = manager.dock({ transfer });
+    expect(emitToMain).toHaveBeenLastCalledWith({ type: "code-popout-restore", ownerScopeKey: "session:a", transfer });
+    expect(popup.close).not.toHaveBeenCalled();
+    manager.transferReady({ id: transfer.id, restored: true }, false);
+    expect(await result).toBe(true);
+    expect(emitToMain).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "code-popout-changed", open: false, reason: "return", ownerScopeKey: "session:a", dockEdge: undefined,
+    }));
+    expect(main.focus).toHaveBeenCalledOnce();
+  });
+
   it("has no idle observer, poll or preview before a move and after a pause", async () => {
     vi.useFakeTimers();
     try {
       const { main, observer } = setup();
       vi.mocked(screen.getCursorScreenPoint).mockReturnValue({ x: main.getBounds().x, y: 300 });
-      await manager.open(payload);
+      await manager.open({ ...payload, snapDockingEnabled: true });
       expect(windows).toHaveLength(1);
       expect(spawn).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
@@ -292,7 +337,7 @@ describe("standalone Code window lifecycle", () => {
   it.skipIf(process.platform !== "darwin").each(["error", "exit"])("clears the snap preview when the mouse observer emits %s", async (event) => {
     const { main, emitToAll, observer } = setup();
     vi.mocked(screen.getCursorScreenPoint).mockReturnValue({ x: main.getBounds().x + 1, y: 300 });
-    await manager.open(payload);
+    await manager.open({ ...payload, snapDockingEnabled: true });
     windows[0].emit("move");
     expect(emitToAll).toHaveBeenLastCalledWith({ type: "code-popout-snap-preview", edge: "left" });
     observer.emit(event, new Error("Observer stopped"));
@@ -424,10 +469,12 @@ describe("installed surface workbench IPC", () => {
 
   it("registers, guards and removes every declared channel", async () => {
     const { workbench, handlers, invoke } = installTestWorkbench({ trustedSender: () => false });
-    const expected = Object.values(ch).sort();
+    const { event: _event, ...dedicated } = markdownPopoutChannels;
+    const expected = [...Object.values(ch), ...Object.values(dedicated)].sort();
     try {
       expect([...handlers.keys()].sort()).toEqual(expected);
-      for (const channel of expected) await expect(invoke(channel), channel).rejects.toThrow("Untrusted IPC sender");
+      for (const channel of Object.values(ch)) await expect(invoke(channel), channel).rejects.toThrow("Untrusted IPC sender");
+      for (const channel of Object.values(dedicated)) await expect(invoke(channel), channel).rejects.toThrow("Untrusted Markdown window");
     } finally {
       vi.mocked(ipcMain.removeHandler).mockClear();
       await workbench.dispose();

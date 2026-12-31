@@ -92,6 +92,12 @@ it("redirects descriptive links and maps legacy bot sections into unified Bots s
   expect(screen.getByRole("heading", { level: 1, name: "外观" })).toBeInTheDocument();
 });
 
+it.each(["磁吸", "多方向停靠", "workbench docking", "window snap"])("finds legacy docking under Sidebar for %s", (query) => {
+  for (const language of ["zh-CN", "en"] as const) {
+    expect(catalog.searchSettings(query, new Set(catalog.settingsPageIds), language).map(hit => hit.page)).toContain("sidebar");
+  }
+});
+
 it("finds terminal appearance, behavior, and Bot rules on their exact subpages in either language", () => {
   const offered = new Set(catalog.settingsPageIds);
   expect(catalog.searchSettings("terminal font", offered, "zh-CN").map((h) => h.page)).toEqual(["appearance"]);
