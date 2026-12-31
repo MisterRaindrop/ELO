@@ -41,7 +41,10 @@ impl Command {
     pub fn host_agent(self) -> bool {
         matches!(
             self.name,
-            "mobile:session-chat"
+            "mobile:inbox"
+                | "mobile:session-start"
+                | "mobile:session-resume"
+                | "mobile:session-chat"
                 | "mobile:session-chat-send"
                 | "mobile:session-chat-prompt"
                 | "mobile:session-chat-answer"

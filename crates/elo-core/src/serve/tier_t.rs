@@ -1,5 +1,7 @@
 //! Host-native mobile mode. No profile, desktop services, IPC or TCP listeners.
 mod daemon;
+mod launch;
+mod projection;
 mod pty;
 mod terminal;
 
@@ -7,7 +9,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::future::Future;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,12 +22,12 @@ use super::{
 use elo_mobile::auth::AuthService;
 use elo_mobile::firewall::Command;
 use elo_mobile::handlers::{
-    Download, Endpoint, MobileHandlers, RequestContext, TerminalSubscription, UploadBody,
-    approvals::MobileApprovals,
+    Download, Endpoint, MobileHandlers, OpenedEntry, RequestContext, TerminalSubscription,
+    UploadBody, approvals::MobileApprovals,
 };
 use elo_mobile::persistence::DeviceStore;
 use elo_mobile::protocol::MOBILE_PROTOCOL;
-use elo_mobile::relay::{bind_uplink_uds, serve_uplink_uds};
+use elo_mobile::relay::{bind_uplink_uds, serve_uplink_uds, uplink_uds::effective_uid};
 use elo_mobile::{MobileServer, ServerConfig};
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde_json::{Value, json};
@@ -33,6 +36,43 @@ use tokio::time::timeout;
 
 use crate::{BoxFuture, CORE_VERSION, io_error};
 use terminal::{Action, Terminal};
+
+pub(super) fn owned_bytes(path: &Path, limit: u64, private: bool) -> io::Result<Vec<u8>> {
+    let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let entry = OpenedEntry::walk(
+        path.parent().ok_or_else(denied)?,
+        Path::new(path.file_name().ok_or_else(denied)?),
+        false,
+    )
+    .map_err(|_| denied())?;
+    let meta = entry.metadata;
+    if !meta.is_file()
+        || meta.uid() != effective_uid()
+        || meta.len() > limit
+        || (private && meta.mode() & 0o077 != 0)
+    {
+        return Err(denied());
+    }
+    let mut bytes = Vec::new();
+    entry.file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(denied());
+    }
+    Ok(bytes)
+}
+
+fn os_value(command: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(command)
+        .args(args)
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !value.is_empty()).then_some(value)
+}
+
+fn hostname() -> Option<String> {
+    os_value("hostname", &[]).filter(|s| !s.eq_ignore_ascii_case("localhost"))
+}
 
 fn node_id(explicit: Option<String>) -> String {
     explicit
@@ -45,14 +85,8 @@ fn node_id(explicit: Option<String>) -> String {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| {
-            let hostname = std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "localhost".into());
-            hostname
+            hostname()
+                .unwrap_or_else(|| format!("uplink-{}", effective_uid()))
                 .chars()
                 .take(128)
                 .map(|c| {
@@ -69,11 +103,12 @@ fn node_id(explicit: Option<String>) -> String {
 pub(super) async fn serve(
     path: PathBuf,
     host: Option<String>,
+    display_name: Option<String>,
     always_on: bool,
     roots: Vec<PathBuf>,
     shutdown: impl Future<Output = ()>,
 ) -> CoreResult<()> {
-    let server = UplinkHost::local(node_id(host), always_on, roots)?.server;
+    let server = UplinkHost::local_named(node_id(host), display_name, always_on, roots)?.server;
     let listener = bind_uplink_uds(&path).map_err(io_error)?;
     let (stop, rx) = watch::channel(false);
     let serving = serve_uplink_uds(listener, server, rx);
@@ -104,16 +139,36 @@ pub struct UplinkHost {
 
 impl UplinkHost {
     pub fn local(host_id: String, always_on: bool, roots: Vec<PathBuf>) -> CoreResult<Self> {
+        Self::local_named(host_id, None, always_on, roots)
+    }
+
+    fn local_named(
+        host_id: String,
+        display_name: Option<String>,
+        always_on: bool,
+        roots: Vec<PathBuf>,
+    ) -> CoreResult<Self> {
         let home = match env::home_dir().filter(|p| p.is_dir()) {
             Some(path) => path,
             None => env::current_dir().map_err(io_error)?,
         };
         let wake = PushWake::from_home(&home).ok();
-        Self::new(host_id, always_on, home, roots, wake)
+        Self::named(host_id, display_name, always_on, home, roots, wake)
     }
 
     pub fn new(
         host_id: String,
+        always_on: bool,
+        home: PathBuf,
+        roots: Vec<PathBuf>,
+        wake: Option<PushWake>,
+    ) -> CoreResult<Self> {
+        Self::named(host_id, None, always_on, home, roots, wake)
+    }
+
+    fn named(
+        host_id: String,
+        display_name: Option<String>,
         always_on: bool,
         home: PathBuf,
         roots: Vec<PathBuf>,
@@ -124,15 +179,42 @@ impl UplinkHost {
         }
         let store = DeviceStore::in_memory().map_err(|e| CoreError::internal(e.to_string()))?;
         let notify = wake.clone();
+        let pending = Arc::new(tokio::sync::Notify::new());
+        let changed = pending.clone();
         let approvals = Arc::new(MobileApprovals::default().with_pending_hook(move || {
+            changed.notify_one();
             if let Some(client) = &notify {
                 client.push_wake(WakeEvent::ApprovalNeeded);
             }
         }));
         let home = home.canonicalize().map_err(io_error)?;
+        let address = hostname();
+        let display_name = display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| address.clone())
+            .unwrap_or_else(|| host_id.clone());
+        let address = address.unwrap_or_else(|| format!("uplink-{host_id}"));
+        let username = os_value("id", &["-un"]).unwrap_or_else(|| effective_uid().to_string());
+        let scoped = !roots.is_empty();
+        let files = Files::new(roots, &home)?;
+        let handlers = Arc::new(HostHandlers {
+            home: home.clone(),
+            host_id: host_id.clone(),
+            display_name: display_name.clone(),
+            address,
+            username,
+            always_on,
+            terminals: Mutex::default(),
+            discovery: tokio::sync::Mutex::default(),
+            agents: Agents::new(home, approvals.clone(), scoped.then(|| files.clone())),
+            files,
+        });
         let server = MobileServer::new(
             ServerConfig {
-                name: host_id.clone(),
+                name: display_name,
                 version: CORE_VERSION.into(),
                 headless: true,
                 host_id: Some(host_id.clone()),
@@ -142,15 +224,9 @@ impl UplinkHost {
                 ..Default::default()
             },
             Arc::new(AuthService::new(Arc::new(store))),
-            Arc::new(HostHandlers {
-                host_id,
-                always_on,
-                terminals: Mutex::default(),
-                discovery: tokio::sync::Mutex::default(),
-                files: Files::new(roots, &home)?,
-                agents: Agents::new(home, approvals.clone()),
-            }),
+            handlers.clone(),
         );
+        handlers.watch(server.events().clone(), pending);
         Ok(Self {
             server,
             approvals,
@@ -177,6 +253,10 @@ struct Discovery {
 }
 
 struct HostHandlers {
+    home: PathBuf,
+    display_name: String,
+    address: String,
+    username: String,
     discovery: tokio::sync::Mutex<Option<Arc<Discovery>>>,
     host_id: String,
     always_on: bool,
@@ -213,7 +293,8 @@ fn session(id: &str, name: &str, kind: &str, dir: &str) -> Value {
 async fn tmux_sessions() -> Vec<Value> {
     let mut cmd = tokio::process::Command::new("tmux");
     cmd.kill_on_drop(true)
-        .args(["list-sessions", "-F", "#{session_name}\t#{session_path}"]);
+        .args(["list-sessions", "-F",
+            "#{session_name}\t#{session_path}\t#{@moshi_agent}\t#{@moshi_agent_session_id}\t#{@moshi_state}"]);
     let Ok(Ok(result)) = timeout(Duration::from_secs(2), cmd.output()).await else {
         return Vec::new();
     };
@@ -223,8 +304,15 @@ async fn tmux_sessions() -> Vec<Value> {
     String::from_utf8_lossy(&result.stdout)
         .lines()
         .filter_map(|line| {
-            let (name, dir) = line.split_once('\t')?;
-            Some(session(&format!("tmux:{name}"), name, "tmux", dir))
+            let mut fields = line.split('\t');
+            let name = fields.next().filter(|s| !s.is_empty())?;
+            let mut row = session(&format!("tmux:{name}"), name, "tmux", fields.next()?);
+            for key in ["agentType", "agentSessionID", "state"] {
+                if let Some(value) = fields.next().filter(|v| !v.is_empty()) {
+                    row[key] = json!(value);
+                }
+            }
+            Some(row)
         })
         .collect()
 }
@@ -239,7 +327,7 @@ impl HostHandlers {
         {
             return Arc::clone(found);
         }
-        let (tmux, daemons) = tokio::join!(tmux_sessions(), daemon::discover());
+        let (tmux, daemons) = tokio::join!(tmux_sessions(), daemon::discover(&self.home));
         let found = Arc::new(Discovery {
             completed: Instant::now(),
             tmux,
@@ -250,10 +338,10 @@ impl HostHandlers {
     }
 
     async fn sessions(&self) -> Vec<Value> {
-        let (found, agents) = tokio::join!(self.discover(), self.agents.sessions());
+        let found = self.discover().await;
         let mut sessions = found.tmux.clone();
         sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
-        sessions.extend(agents);
+        self.agents.project(&mut sessions).await;
         let terminals = self.terminals.lock().unwrap();
         for term in terminals.values() {
             if term.transport == "shell" && term.live() {
@@ -275,7 +363,9 @@ impl HostHandlers {
                     && !s.chars().any(|c| c.is_control() && c != '\n')
             })
             .ok_or_else(|| CoreError::invalid_argument("invalid prompt"))?;
-        let target = self.agents.target(&input).await?;
+        let id = super::tier_a::session_id(&input)?;
+        let bound = self.binding(id).await;
+        let target = self.agents.target(&input, bound.as_deref()).await?;
         let attached = self
             .terminals
             .lock()
@@ -285,6 +375,14 @@ impl HostHandlers {
             .cloned();
         if let Some(term) = attached {
             term.send(Action::Write(format!("{text}\r"))).await?;
+        } else if target.starts_with("daemon:") {
+            let found = self.discover().await;
+            let daemon = found
+                .daemons
+                .iter()
+                .find(|d| d.session["id"] == target)
+                .ok_or_else(missing)?;
+            daemon.prompt(text).await.map_err(io_error)?;
         } else {
             let address = if target.starts_with('%') {
                 target
@@ -310,7 +408,7 @@ impl HostHandlers {
                 return Err(missing());
             }
         }
-        Ok(json!({"sent":true,"sessionId":input["sessionId"]}))
+        Ok(json!({"sent":true,"sessionId":id}))
     }
 
     fn owned(&self, owner: &str, id: &str) -> CoreResult<Terminal> {
@@ -448,10 +546,11 @@ impl MobileHandlers for HostHandlers {
         Self: 'f,
     {
         Box::pin(async move {
+            let (sessions, (stages, tasks)) = tokio::join!(self.sessions(), self.tasks());
             Ok(json!({
-                "hosts":[{"id":self.host_id, "name":self.host_id, "isLocal":true, "online":true,
-                    "address":"localhost", "username":"", "port":22}],
-                "sessions": self.sessions().await,
+                "hosts":[{"id":self.host_id,"uplinkHostID":self.host_id,"name":self.display_name,
+                    "isLocal":false,"online":true,"address":self.address,"username":self.username,"port":22}],
+                "sessions": sessions, "stages":stages, "tasks":tasks,
             }))
         })
     }
@@ -483,10 +582,24 @@ impl MobileHandlers for HostHandlers {
         Box::pin(async move {
             match command.name() {
                 "mobile:sessions" => Ok(json!(self.sessions().await)),
-                "mobile:session-chat" => self.agents.chat(input).await,
+                "mobile:inbox" => Ok(self.inbox().await),
+                "mobile:session-start" => self.start(&input).await,
+                "mobile:session-resume" => self.resume(&input).await,
+                "mobile:session-chat" => {
+                    let bound = self.binding(super::tier_a::session_id(&input)?).await;
+                    self.agents.chat(input, bound.as_deref()).await
+                }
                 "mobile:session-chat-send" => self.prompt(ctx.device_id, input).await,
-                "mobile:session-approval" => self.agents.approval(&input, false).await,
-                "mobile:session-approval-decide" => self.agents.approval(&input, true).await,
+                "mobile:session-approval" | "mobile:session-approval-decide" => {
+                    let bound = self.binding(super::tier_a::session_id(&input)?).await;
+                    self.agents
+                        .approval(
+                            &input,
+                            command.name() == "mobile:session-approval-decide",
+                            bound.as_deref(),
+                        )
+                        .await
+                }
                 name if command.host_files() => self.files.command(name, input).await,
                 "mobile:health" | "mobile:server-info" => Ok(json!({
                     "hostId":self.host_id,"alwaysOn":self.always_on,"version":CORE_VERSION,

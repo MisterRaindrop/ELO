@@ -30,7 +30,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve the mobile and web gateway alongside local IPC.
-    Serve(elo_core::serve::ServeArgs),
+    Serve(Box<elo_core::serve::ServeArgs>),
+    /// Notify the running host and attempt one bounded mobile push wake.
+    #[cfg(unix)]
+    NotifyHook {
+        #[arg(long, value_enum)]
+        event: elo_core::serve::push_wake::WakeEvent,
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 #[cfg(unix)]
@@ -80,11 +88,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         .with_writer(io::stderr)
         .init();
 
+    #[cfg(unix)]
+    if let Some(Command::NotifyHook { event, session }) = cli.command {
+        return Ok(elo_core::serve::push_wake::notify_hook(event, session).await?);
+    }
+
     let mut signals = ShutdownSignals::install()?;
     if let Some(Command::Serve(mut args)) = cli.command {
         args.profile_dir = args.profile_dir.or(cli.profile_dir);
         args.runtime_dir = args.runtime_dir.or(cli.runtime_dir);
-        return Ok(elo_core::serve::run(args, async move { signals.wait().await }).await?);
+        return Ok(elo_core::serve::run(*args, async move { signals.wait().await }).await?);
     }
     let core = assemble(EloCoreConfig {
         profile_dir: cli.profile_dir,
@@ -119,13 +132,21 @@ fn main() -> ExitCode {
     }
 
     let headless = cli.command.is_some();
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let hook = headless && !matches!(cli.command, Some(Command::Serve(_)));
+    let mut builder = if hook {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let result = builder
         .enable_all()
         .build()
         .map_err(Box::<dyn Error>::from)
         .and_then(|runtime| {
             let result = runtime.block_on(run(cli));
-            if headless {
+            if hook {
+                runtime.shutdown_background();
+            } else if headless {
                 // A blocking usage scan can outlive its HTTP request.
                 runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             }

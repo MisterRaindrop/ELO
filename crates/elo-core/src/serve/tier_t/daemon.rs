@@ -1,5 +1,6 @@
 //! Control stays on v1 NDJSON. Streams negotiate binary v2 independently.
 //! Only locally discovered paths may be dialed. Neither paths nor tokens go to iOS.
+use std::collections::HashSet;
 use std::env;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -7,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use elo_mobile::auth::token_hash;
-use elo_mobile::relay::verify_peer_uid;
+use elo_mobile::handlers::OpenedEntry;
+use elo_mobile::relay::{uplink_uds::effective_uid, verify_peer_uid};
+use elo_mobile::server::gateway_timestamp;
 use elo_mobile::terminal_stream::MAX_PAYLOAD;
 use elo_terminal_delivery::AuthorityScreen;
 use serde_json::{Value, json};
@@ -18,19 +21,139 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::terminal::{Action, Control, Delta, Output, Request, apply_input};
-use super::{random_id, session};
+use super::{owned_bytes, random_id, session};
+
+const MAX_DAEMONS: usize = 32;
+
+#[derive(Clone, Default)]
+struct Endpoint {
+    socket: PathBuf,
+    token: PathBuf,
+}
 
 pub(super) struct Target {
     pub session: Value,
-    socket: PathBuf,
+    endpoint: Endpoint,
     id: String,
 }
 
-fn sockets() -> Vec<PathBuf> {
-    let mut pending = Vec::new();
-    if let Some(home) = env::home_dir() {
-        pending.push((home.join(".moshi"), 0));
+impl Endpoint {
+    fn route(&self, id: &str) -> String {
+        let key = u64::from_be_bytes(
+            token_hash(&self.socket.to_string_lossy())[..8]
+                .try_into()
+                .unwrap(),
+        );
+        format!("daemon:{key:016x}:{id}")
     }
+
+    fn credentials(&self) -> io::Result<String> {
+        let meta = self.socket.symlink_metadata()?;
+        if !meta.file_type().is_socket() || meta.uid() != effective_uid() {
+            return Err(invalid());
+        }
+        let canonical = system_path(&self.socket);
+        let parent = canonical.parent().ok_or_else(invalid)?;
+        OpenedEntry::walk(parent, Path::new(""), true).map_err(|_| invalid())?;
+        let bytes = owned_bytes(&self.token, 4096, true)?;
+        let token = String::from_utf8(bytes).map_err(|_| invalid())?;
+        if token.trim().is_empty() {
+            return Err(invalid());
+        }
+        Ok(token)
+    }
+}
+
+fn live_pid(pid: &Value) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Some(pid) = pid
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|p| *p > 0)
+    else {
+        return false;
+    };
+    // SAFETY: a positive PID and signal zero only test process existence.
+    unsafe { kill(pid, 0) == 0 }
+}
+
+// Darwin's system aliases are the only symlinks allowed in descriptor walks.
+fn system_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/tmp") || path.starts_with("/var") {
+        return Path::new("/private").join(path.strip_prefix("/").unwrap());
+    }
+    path.to_owned()
+}
+
+fn ready(path: &Path) -> Option<Endpoint> {
+    let bytes = owned_bytes(path, 64 * 1024, false).ok()?;
+    let line = std::str::from_utf8(&bytes)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MOSHI_DAEMON_READY "))?;
+    let record: Value = serde_json::from_str(line).ok()?;
+    if record.get("pid").is_some_and(|pid| !live_pid(pid)) {
+        return None;
+    }
+    let socket = PathBuf::from(record["socketPath"].as_str()?);
+    let token = system_path(Path::new(record["tokenPath"].as_str()?));
+    if !socket.is_absolute()
+        || !token.is_absolute()
+        || (token.parent() != path.parent()
+            && token != system_path(&socket.with_extension("token")))
+    {
+        return None;
+    }
+    Some(Endpoint { socket, token })
+}
+
+fn announcements(home: &Path) -> Vec<Endpoint> {
+    let run = home.join(".moshi/daemon/run");
+    let Ok(root) = OpenedEntry::walk(&run, Path::new(""), true) else {
+        return vec![];
+    };
+    let Ok(dirs) = root.children() else {
+        return vec![];
+    };
+    let mut files = Vec::new();
+    let mut budget = 8192;
+    'scan: for profile in dirs.flatten().take(512) {
+        let Ok(dir) = root.child(&profile.file_name(), Some(true)) else {
+            continue;
+        };
+        let Ok(entries) = dir.children() else {
+            continue;
+        };
+        for file in entries.flatten() {
+            if budget == 0 {
+                break 'scan;
+            }
+            budget -= 1;
+            if file.path().extension().is_some_and(|ext| ext == "ready")
+                && let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && meta.uid() == effective_uid()
+            {
+                files.push((
+                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    file.path(),
+                ));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files
+        .into_iter()
+        .take(MAX_DAEMONS * 2)
+        .filter_map(|(_, path)| ready(&path))
+        .collect()
+}
+
+fn sockets(home: &Path) -> Vec<PathBuf> {
+    let mut pending = vec![(home.join(".moshi"), 0)];
     if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
         pending.push((PathBuf::from(dir).join("moshi"), 1));
     }
@@ -52,7 +175,7 @@ fn sockets() -> Vec<PathBuf> {
                     || name == "daemon.sock")
             {
                 paths.push(entry.path());
-                if paths.len() == 32 {
+                if paths.len() == MAX_DAEMONS {
                     return paths;
                 }
             } else if kind.is_dir()
@@ -72,47 +195,223 @@ fn sockets() -> Vec<PathBuf> {
     paths
 }
 
-pub(super) async fn discover() -> Vec<Target> {
+async fn endpoints(home: &Path) -> Vec<Endpoint> {
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let legacy = sockets(&home).into_iter().map(|socket| Endpoint {
+            token: system_path(&socket.with_extension("token")),
+            socket,
+        });
+        let mut seen = HashSet::new();
+        announcements(&home)
+            .into_iter()
+            .chain(legacy)
+            .filter(|ep| seen.insert((ep.socket.clone(), ep.token.clone())))
+            .take(MAX_DAEMONS)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(super) async fn discover(home: &Path) -> Vec<Target> {
     let mut queries = JoinSet::new();
-    for socket in tokio::task::spawn_blocking(sockets)
+    for (rank, endpoint) in endpoints(home).await.into_iter().enumerate() {
+        queries.spawn(async move {
+            let mut control = Channel::connect(&endpoint, &random_id()?, "control").await?;
+            let list = control.request("list", Value::Null).await?;
+            Ok::<_, io::Error>((rank, endpoint, list))
+        });
+    }
+    let mut replies = Vec::new();
+    let _ = timeout(Duration::from_secs(2), async {
+        while let Some(result) = queries.join_next().await {
+            if let Ok(Ok(reply)) = result {
+                replies.push(reply);
+            }
+        }
+    })
+    .await;
+    let state = home.join(".moshi/state");
+    tokio::task::spawn_blocking(move || collect_targets(&state, replies))
         .await
         .unwrap_or_default()
-    {
-        queries.spawn(timeout(Duration::from_secs(2), list(socket)));
-    }
+}
+
+fn collect_targets(state: &Path, mut replies: Vec<(usize, Endpoint, Value)>) -> Vec<Target> {
+    // Concurrent replies can arrive out of order during daemon upgrades.
+    replies.sort_by_key(|(rank, _, _)| *rank);
+    let mut seen = HashSet::new();
     let mut targets = Vec::new();
-    while let Some(result) = queries.join_next().await {
-        if let Ok(Ok(Ok(items))) = result {
-            targets.extend(items);
+    for (_, endpoint, list) in replies {
+        for info in list.as_array().into_iter().flatten() {
+            if let Some(target) = target(state, &endpoint, info)
+                && seen.insert(target.id.clone())
+            {
+                targets.push(target);
+            }
         }
     }
     targets.sort_by(|a, b| a.session["id"].as_str().cmp(&b.session["id"].as_str()));
     targets
 }
 
-async fn list(socket: PathBuf) -> io::Result<Vec<Target>> {
-    let mut control = Channel::connect(&socket, &random_id()?, "control").await?;
-    let list = control.request("list", Value::Null).await?;
-    let key = u64::from_be_bytes(
-        token_hash(&socket.to_string_lossy())[..8]
-            .try_into()
-            .unwrap(),
-    );
-    Ok(list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|info| {
-            let id = info["id"].as_str()?;
-            let name = info["name"].as_str().unwrap_or(id);
-            let dir = info["oscCwd"].as_str().unwrap_or("~");
-            Some(Target {
-                session: session(&format!("daemon:{key:016x}:{id}"), name, "shell", dir),
-                socket: socket.clone(),
-                id: id.to_owned(),
-            })
-        })
-        .collect())
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0'))
+}
+
+fn target(state_dir: &Path, endpoint: &Endpoint, info: &Value) -> Option<Target> {
+    let id = field(info, "id").filter(|s| s.len() <= 128 && !s.chars().any(char::is_control))?;
+    let name = field(info, "name").unwrap_or(id);
+    let dir = field(info, "oscCwd")
+        .or_else(|| field(info, "cwd"))
+        .unwrap_or("~");
+    // MoshiCore uses the tmux kind for persistent, chat-capable terminals.
+    // The daemon: ID, not the display kind, determines attachment routing.
+    let mut row = session(&endpoint.route(id), name, "tmux", dir);
+    let program = &info["programStatus"];
+    let binding = &info["daemon"]["agentSession"];
+    let options = &info["options"];
+    let state = field(options, "@moshi_state").or_else(|| field(info, "status"));
+    let kind = field(program, "kind");
+    let app = field(info, "agentType")
+        .or_else(|| field(binding, "agent"))
+        .or_else(|| field(options, "@moshi_agent"))
+        .or_else(|| field(program, "app"))
+        .or_else(|| field(program, "agentType"))
+        .or_else(|| kind.filter(|k| matches!(*k, "claude-code" | "claude" | "codex")));
+    if let Some(agent) = app {
+        row["agentType"] = json!(if agent == "claude-code" {
+            "claude"
+        } else {
+            agent
+        });
+    }
+    if let Some(native) = field(info, "agentSessionID")
+        .or_else(|| field(info, "agentSessionId"))
+        .or_else(|| field(binding, "sessionId"))
+        .or_else(|| field(binding, "sessionID"))
+        .or_else(|| field(program, "agentSessionID"))
+        .or_else(|| field(program, "agentSessionId"))
+    {
+        row["agentSessionID"] = json!(native);
+    } else if !id.contains('/')
+        && let Some(pid) = info["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
+        && let Some((agent, native)) = crate::serve::tier_a::hook_identity(
+            &state_dir.join(format!("moshi-{id}.transcript.json")),
+            pid,
+        )
+    {
+        row["agentType"] = json!(agent);
+        row["agentSessionID"] = json!(native);
+    }
+    if let Some(title) = field(info, "title") {
+        row["title"] = json!(title);
+    }
+    if let Some(status) = field(info, "status") {
+        row["status"] = json!(status);
+    }
+    if let Some(ms) = info["lastActivityAtMs"]
+        .as_i64()
+        .filter(|ms| (1..=253_402_300_799_999).contains(ms))
+    {
+        row["lastActivityAtMs"] = json!(ms);
+        row["lastActivityAt"] = json!(gateway_timestamp(ms));
+    }
+    for (key, value) in [
+        ("Kind", kind),
+        ("State", field(program, "state")),
+        (
+            "Label",
+            field(program, "label").or_else(|| field(program, "message")),
+        ),
+    ] {
+        if let Some(value) = value {
+            row[format!("programStatus{key}")] = json!(value);
+            row["programStatus"][key.to_lowercase()] = json!(value);
+        }
+    }
+    if let Some(state) = state {
+        row["state"] = json!(state);
+    }
+    if program["active"] != false {
+        if program["state"] == "waiting_permission"
+            || (kind == Some("permission")
+                && matches!(program["state"].as_str(), Some("blocked" | "waiting")))
+        {
+            row["state"] = json!("waiting_permission");
+        } else if state.is_none()
+            && let Some(state) = field(program, "state")
+        {
+            row["state"] = json!(state);
+        }
+    }
+    Some(Target {
+        session: row,
+        endpoint: endpoint.clone(),
+        id: id.to_owned(),
+    })
+}
+
+fn create_payload(name: &str, cwd: &Path, argv: &[String]) -> io::Result<Value> {
+    let mut payload = json!({"name":name, "cwd":cwd,"cols":100,"rows":30});
+    if let Some((program, args)) = argv.split_first() {
+        // Daemon v1 only accepts a login-shell command string. Keep that
+        // program entirely static: untrusted argv values travel via env,
+        // quoted once at expansion and removed from the child's environment.
+        if !matches!(program.as_str(), "codex" | "claude") {
+            return Err(invalid());
+        }
+        let mut command = String::from("exec /usr/bin/env");
+        let mut vars = json!({});
+        for (index, arg) in args.iter().enumerate() {
+            let key = format!("ELO_LAUNCH_{index}");
+            command.push_str(&format!(" -u {key}"));
+            vars[key] = json!(arg);
+        }
+        command.push_str(&format!(" {program}"));
+        for index in 0..args.len() {
+            command.push_str(&format!(" \"$ELO_LAUNCH_{index}\""));
+        }
+        payload["command"] = json!(command);
+        payload["env"] = vars;
+    }
+    Ok(payload)
+}
+
+pub(super) async fn create(
+    home: &Path,
+    name: &str,
+    cwd: &Path,
+    argv: &[String],
+) -> io::Result<Option<String>> {
+    let payload = create_payload(name, cwd, argv)?;
+    let candidates = endpoints(home).await;
+    let client = random_id()?;
+    let selected = timeout(Duration::from_secs(3), async {
+        for endpoint in candidates {
+            if let Ok(Ok(channel)) = timeout(
+                Duration::from_millis(500),
+                Channel::connect(&endpoint, &client, "control"),
+            )
+            .await
+            {
+                return Some((endpoint, channel));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or_default();
+    let Some((endpoint, mut channel)) = selected else {
+        return Ok(None);
+    };
+    // Once create was sent, a lost response must never launch a second PTY.
+    let created = timeout(REQUEST_TIMEOUT, channel.request("create", payload)).await??;
+    let id = field(&created, "id").ok_or_else(invalid)?;
+    Ok(Some(endpoint.route(id)))
 }
 
 const BINARY: &str = "stream.binary.v2";
@@ -146,28 +445,11 @@ impl Channel {
         }
     }
 
-    async fn connect(path: &Path, client: &str, role: &str) -> io::Result<Self> {
-        let socket = UnixStream::connect(path).await?;
+    async fn connect(endpoint: &Endpoint, client: &str, role: &str) -> io::Result<Self> {
+        let ep = endpoint.clone();
+        let token = tokio::task::spawn_blocking(move || ep.credentials()).await??;
+        let socket = UnixStream::connect(&endpoint.socket).await?;
         verify_peer_uid(&socket)?;
-        let token_path = path.with_extension("token");
-        let meta = tokio::fs::symlink_metadata(&token_path).await?;
-        if !meta.is_file()
-            || meta.uid() != socket.peer_cred()?.uid()
-            || meta.mode() & 0o077 != 0
-            || meta.len() > 4096
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let file = tokio::fs::File::open(token_path).await?;
-        let opened = file.metadata().await?;
-        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut token = String::new();
-        file.take(4097).read_to_string(&mut token).await?;
-        if token.len() > 4096 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         Self::hello(socket, token.trim(), client, role).await
     }
 
@@ -267,6 +549,21 @@ impl Channel {
         Ok(reply)
     }
 
+    async fn write_prompt(&mut self, id: &str, text: &str) -> io::Result<()> {
+        let result = self
+            .request(
+                "write",
+                json!({
+                    "id":id, "data":format!("{text}\r"), "waitForWrite":true
+                }),
+            )
+            .await?;
+        if result["written"] != true {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+
     async fn request(&mut self, method: &str, payload: Value) -> io::Result<Value> {
         // Exactly one outstanding request per control socket.
         let mut reply = self
@@ -304,11 +601,19 @@ impl Snapshot {
 }
 
 impl Target {
+    pub async fn prompt(&self, text: &str) -> io::Result<()> {
+        timeout(REQUEST_TIMEOUT, async {
+            let mut channel = Channel::connect(&self.endpoint, &random_id()?, "control").await?;
+            channel.write_prompt(&self.id, text).await
+        })
+        .await?
+    }
+
     pub async fn attach(&self, size: (u16, u16)) -> io::Result<Attachment> {
         timeout(Duration::from_secs(3), async {
             let client = random_id()?;
-            let control = Channel::connect(&self.socket, &client, "control").await?;
-            let events = Channel::connect(&self.socket, &client, "stream").await?;
+            let control = Channel::connect(&self.endpoint, &client, "control").await?;
+            let events = Channel::connect(&self.endpoint, &client, "stream").await?;
             self.attach_channels(size, control, events).await
         })
         .await?
@@ -654,6 +959,167 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn ready_discovery_orders_fresh_records_and_rejects_unsafe_files() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::UNIX_EPOCH;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let dir = home.join(".moshi/daemon/run/profile");
+        fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("moshi-v1-test.token");
+        fs::write(&token, "T").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let socket = format!("/tmp/moshi-d-{}/hash/s-1.sock", effective_uid());
+        let write = |name: &str, pid: u32, socket: &str, token: &Path| {
+            let path = dir.join(format!("moshi-v1-{name}.ready"));
+            let record = json!({"pid":pid,"socketPath":socket,"tokenPath":token,"capabilities":["stream.binary.v2"]});
+            fs::write(&path, format!("log line\nMOSHI_DAEMON_READY {record}\n")).unwrap();
+            path
+        };
+        let pid = std::process::id();
+        let old = write("old", pid, "/tmp/old.sock", &token);
+        fs::File::open(old)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(10))
+            .unwrap();
+        let fresh = write("fresh", pid, &socket, &token);
+        write("dead", i32::MAX as u32, &socket, &token);
+        write("invalid", 0, &socket, &token);
+        write(
+            "other",
+            pid,
+            &socket,
+            &home.join(".config/elo-uplink/host_secret"),
+        );
+        symlink(&fresh, dir.join("link.ready")).unwrap();
+        fs::write(dir.join("broken.ready"), "MOSHI_DAEMON_READY {").unwrap();
+        let all = announcements(&home);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].socket, Path::new(&socket));
+        assert_eq!(all[0].token, token);
+        assert_eq!(all[1].socket, Path::new("/tmp/old.sock"));
+        assert_eq!(owned_bytes(&token, 4096, true).unwrap(), b"T");
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(owned_bytes(&token, 4096, true).is_err());
+        fs::remove_file(&token).unwrap();
+        symlink(&fresh, &token).unwrap();
+        assert!(owned_bytes(&token, 4096, true).is_err());
+        let fake = dir.join("regular.sock");
+        fs::write(&fake, "not a socket").unwrap();
+        assert!(
+            Endpoint {
+                socket: fake,
+                token
+            }
+            .credentials()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn daemon_hook_requires_a_matching_pane_pid() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        std::fs::write(state.join("moshi-d1.transcript.json"),
+            json!({"panePid":42,"agent":"claude","payload":{"session_id":"abc","transcript_path":"/ignored"}}).to_string()).unwrap();
+        let row = |pid| {
+            target(&state, &Endpoint::default(), &json!({"id":"d1","pid":pid}))
+                .unwrap()
+                .session
+        };
+        assert_eq!(row(42)["agentSessionID"], "abc");
+        assert_eq!(row(42)["agentType"], "claude");
+        assert!(row(41)["agentSessionID"].is_null());
+    }
+
+    #[tokio::test]
+    async fn list_prefers_newest_daemon_and_prompt_uses_control_channel() {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let mut peer = Channel::new(peer);
+        let handle = tokio::spawn(async move {
+            let list = peer.read().await.unwrap();
+            assert_eq!(list["type"], "list");
+            let row = json!({"id":"d1","name":"live","cwd":"/a","oscCwd":"/b","status":"running",
+                "daemon":{"agentSession":{"agent":"codex","sessionId":"thread"}},
+                "programStatus":{"kind":"thinking","state":"working","message":"Reading files"},
+                "options":{"secret":"never-forward"}});
+            reply(
+                &mut peer,
+                json!({"ok":true,"id":list["id"],"payload":[row]}),
+            )
+            .await;
+            let write = peer.read().await.unwrap();
+            assert_eq!(write["type"], "write");
+            assert_eq!(
+                write["payload"],
+                json!({"id":"d1","data":"a;\nb\r","waitForWrite":true})
+            );
+            reply(
+                &mut peer,
+                json!({"ok":true,"id":write["id"],"payload":{"written":true}}),
+            )
+            .await;
+        });
+        let mut channel = Channel::new(client);
+        let list = channel.request("list", Value::Null).await.unwrap();
+        let newest = Endpoint {
+            socket: "/tmp/new.sock".into(),
+            ..Default::default()
+        };
+        let route = newest.route("d1");
+        let targets = collect_targets(
+            Path::new("/"),
+            vec![
+                (1, Endpoint::default(), json!([{"id":"d1","name":"old"}])),
+                (0, newest, list),
+            ],
+        );
+        assert_eq!(targets.len(), 1);
+        let row = &targets[0].session;
+        assert_eq!(row["id"], route);
+        assert_eq!(row["remoteSessionID"], route);
+        assert_eq!(row["directory"], "/b");
+        assert_eq!(row["agentSessionID"], "thread");
+        assert_eq!(row["agentType"], "codex");
+        assert_eq!(row["programStatusLabel"], "Reading files");
+        assert_eq!(row["programStatusKind"], "thinking");
+        assert_eq!(row["programStatusState"], "working");
+        assert!(!row.to_string().contains("never-forward"));
+        channel.write_prompt(&targets[0].id, "a;\nb").await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn daemon_launch_passes_literal_arguments_through_the_real_shell_contract() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("claude");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = "'$HOME; $(touch unexpected)\n--another-option";
+        let args = ["claude", "--resume", "one", "--", text].map(String::from);
+        let payload = create_payload("n", home.path(), &args).unwrap();
+        assert!(!payload["command"].as_str().unwrap().contains(text));
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(payload["command"].as_str().unwrap())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .current_dir(home.path());
+        for (key, value) in payload["env"].as_object().unwrap() {
+            cmd.env(key, value.as_str().unwrap());
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            result.stdout,
+            format!("--resume\0one\0--\0{text}\0").as_bytes()
+        );
+        assert!(!home.path().join("unexpected").exists());
+    }
+
     async fn binary(stream: &mut UnixStream, kind: u8, seq: u64, payload: &[u8]) {
         stream.write_u32((15 + payload.len()) as u32).await.unwrap();
         stream.write_u8(kind).await.unwrap();
@@ -689,7 +1155,7 @@ mod tests {
         let mut stream = Channel::new(stream);
         let target = Target {
             session: Value::Null,
-            socket: PathBuf::new(),
+            endpoint: Endpoint::default(),
             id: "term".into(),
         };
         let (attached, ()) = tokio::join!(
@@ -1017,7 +1483,7 @@ mod tests {
                 .unwrap();
             let target = Target {
                 session: Value::Null,
-                socket: PathBuf::new(),
+                endpoint: Endpoint::default(),
                 id: "term".into(),
             };
             let attach = target

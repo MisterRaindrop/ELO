@@ -594,6 +594,7 @@ async fn redline_secret_request_zero_leakage_0600_wipe_and_guest_view_stripping(
             uplink_uds: None,
             roots: vec![],
             host_id: None,
+            display_name: None,
             always_on: None,
             profile_dir: None,
             runtime_dir: Some(runtime.clone()),

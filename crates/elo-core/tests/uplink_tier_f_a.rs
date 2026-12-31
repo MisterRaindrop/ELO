@@ -59,7 +59,9 @@ async fn workspace_scopes_and_capabilities() {
     let host = host(home.path(), None);
     let logs = home.path().join(".claude/projects/a");
     fs::create_dir_all(&logs).unwrap();
-    fs::write(logs.join("example.jsonl"), "{}\n").unwrap();
+    fs::write(logs.join("example.jsonl"),format!("{}\n{}\n",
+        json!({"type":"user","cwd":home.path().join("workspace"),"message":{"content":"explain the parser"}}),
+        json!({"type":"assistant","message":{"content":"answer"}}))).unwrap();
     for scope in ["terminal-only", "read-only", "full-control"] {
         let mut peer = connect(&host, scope).await;
         let snap = peer.request("/v1/snapshot", None, 200).await;
@@ -384,18 +386,19 @@ async fn claude_and_codex_jsonl_and_incremental_cursor() {
     fs::create_dir_all(&claude).unwrap();
     fs::create_dir_all(&codex).unwrap();
     let file = claude.join("chat.jsonl");
+    let cwd = home.path().join("workspace");
     let records = r#"bad line
-{"type":"user","sessionId":"c1","cwd":"/tmp","timestamp":"2026-12-17T01:00:00Z","message":{"content":"hello"}}
+{"type":"user","sessionId":"c1","cwd":"/tmp","timestamp":"2026-12-17T01:00:00Z","message":{"content":"explain this test case"}}
 {"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"answer"},{"type":"tool_use","name":"Bash","id":"tool1","input":{"command":"pwd"}}]}}
-"#;
-    fs::write(&file, records).unwrap();
+"#.replace("/tmp",cwd.to_str().unwrap());
+    fs::write(&file, &records).unwrap();
     fs::write(codex.join("rollout.jsonl"),r#"{"type":"session_meta","payload":{"id":"x1","cwd":"/tmp"}}
 {"type":"event_msg","payload":{"type":"user_message","message":"duplicate"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex reply"}]}}
 {"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"done"}}
-"#).unwrap();
+"#.replace("/tmp",cwd.to_str().unwrap())).unwrap();
     symlink(&file, codex.join("escape.jsonl")).unwrap();
     let host = host(home.path(), None);
     let mut peer = connect(&host, "read-only").await;
@@ -760,7 +763,11 @@ esac
     fs::write(&hook, metadata.to_string()).unwrap();
     fs::write(
         logs.join("abc.jsonl"),
-        r#"{"type":"user","message":{"content":"first"}}"#,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","cwd":home.join("workspace"), "message":{"content":"first"}}),
+            json!({"type":"assistant","message":{"content":"ready"}})
+        ),
     )
     .unwrap();
     let host = host(&home, None);
@@ -773,6 +780,11 @@ esac
     )
     .await;
     assert_eq!(page["agentSessionID"], "abc");
+    let merged = call(&mut peer, "mobile:sessions", json!({}), 200).await;
+    assert_eq!(merged.as_array().unwrap().len(), 1);
+    assert_eq!(merged[0]["id"], "tmux:work");
+    assert_eq!(merged[0]["agentSessionID"], "abc");
+    assert_eq!(merged[0]["title"], "first");
     let send = json!({"sessionId":"claude:abc","identity":page["identity"],"sequence":page["sequence"],"text":"hi;"});
     assert_eq!(
         call(&mut peer, "mobile:session-chat-send", send.clone(), 200).await["sent"],
@@ -916,12 +928,580 @@ fn repeated_workspace_roots_are_uplink_only() {
         "serve",
         "--uplink-uds",
         "/tmp/mobile.sock",
+        "--display-name",
+        "Build node",
         "--root",
         "/one",
         "--root",
         "/two",
     ])
     .args;
+    assert_eq!(args.display_name.as_deref(), Some("Build node"));
     assert_eq!(args.roots, vec![Path::new("/one"), Path::new("/two")]);
     assert!(Cli::try_parse_from(["serve", "--root", "/one"]).is_err());
+}
+
+fn transcript(home: &Path, agent: &str, id: &str, cwd: &Path, user: &str) -> std::path::PathBuf {
+    let (dir, records) = if agent == "claude" {
+        (
+            ".claude/projects/app",
+            vec![
+                json!({"type":"user","sessionId":id,"cwd":cwd,"message":{"content":user}}),
+                json!({"type":"assistant","message":{"content":"Here is the answer."}}),
+            ],
+        )
+    } else {
+        (
+            ".codex/sessions/2026/12/17",
+            vec![
+                json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+                json!({"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":user}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","message":"Here is the answer."}}),
+            ],
+        )
+    };
+    let dir = home.join(dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.jsonl"));
+    fs::write(
+        &path,
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn inbox_filters_probes_orphans_and_paths_and_counts_real_attention() {
+    use std::time::UNIX_EPOCH;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("workspace");
+    let host = host(&home, None);
+    transcript(
+        &home,
+        "claude",
+        "one",
+        &root,
+        "<system-reminder>setup</system-reminder> Review\n the changes",
+    );
+    transcript(&home, "codex", "two", &root, "Investigate the build");
+    let old = transcript(&home, "claude", "three", &root, "An old question");
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(10))
+        .unwrap();
+    for (i, question) in [
+        "hello",
+        "ping",
+        "test",
+        "ok",
+        "Reply with exactly: pong",
+        "  ",
+    ]
+    .iter()
+    .enumerate()
+    {
+        transcript(&home, "codex", &format!("probe{i}"), &root, question);
+    }
+    let orphan = transcript(&home, "claude", "partial", &root, "Unanswered");
+    fs::write(
+        orphan,
+        json!({"type":"user","cwd":root,"message":{"content":"Unanswered"}}).to_string(),
+    )
+    .unwrap();
+    transcript(&home, "claude", "outside", &home, "An unrelated session");
+    let mut reader = connect(&host, "read-only").await;
+    let mut writer = connect(&host, "full-control").await;
+    let request = queue(&host).await;
+    let snap = reader.request("/v1/snapshot", None, 200).await;
+    let node = &snap["workspace"]["hosts"][0];
+    assert_eq!(node["isLocal"], false);
+    assert_eq!(node["uplinkHostID"], "host_test");
+    assert_ne!(node["address"], "localhost");
+    assert!(!node["username"].as_str().unwrap().is_empty());
+    assert!(
+        snap["workspace"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["hostID"] == "host_test")
+    );
+    let inbox = call(&mut reader, "mobile:inbox", json!({}), 200).await;
+    assert_eq!(inbox["aiSummaryEnabled"], false);
+    assert!(elo_mobile::server::valid_gateway_timestamp(
+        inbox["updatedAt"].as_str().unwrap()
+    ));
+    let items = inbox["items"].as_array().unwrap();
+    let mut keys = std::collections::HashSet::new();
+    for item in items {
+        assert_eq!(item["hostId"], "host_test");
+        assert_eq!(item["hostName"], node["name"]);
+        assert_eq!(item["source"], "session");
+        assert!(item["priority"].is_i64());
+        assert!(!item["threadKey"].as_str().unwrap().is_empty());
+        assert!(keys.insert(&item["threadKey"]));
+        assert!(!item["eventId"].as_str().unwrap().is_empty());
+        assert!(item["timestamp"].as_i64().unwrap().unsigned_abs() <= 8_640_000_000_000_000);
+    }
+    assert_eq!(
+        inbox["badgeCount"],
+        items
+            .iter()
+            .filter(|i| i["archived"] == false
+                && (i["state"] == "waiting" || i["unread"] == true || i["bell"] == true))
+            .count()
+    );
+    assert_eq!(inbox["badgeCount"], 2);
+    let history = items
+        .iter()
+        .filter(|item| {
+            item["sessionId"].as_str().unwrap().starts_with("claude:")
+                || item["sessionId"].as_str().unwrap().starts_with("codex:")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(history.len(), 3, "{history:#?}");
+    assert_eq!(history[0]["title"], "Review the changes");
+    assert_eq!(history[0]["state"], "waiting");
+    assert_eq!(history[0]["waitingKind"], "permission");
+    assert_eq!(history[0]["bell"], true);
+    assert_eq!(history[0]["canApprove"], true);
+    assert_eq!(history[0]["actions"], json!(["open", "approve", "deny"]));
+    assert_eq!(history[1]["title"], "Investigate the build");
+    assert_eq!(history[1]["state"], "completed");
+    assert_eq!(history[1]["bucket"], "inbox");
+    assert_eq!(history[1]["unread"], true);
+    assert_eq!(history[2]["bucket"], "settled");
+    assert_eq!(history[2]["archived"], true);
+    let mut feed = host.server.events().subscribe(None).unwrap();
+    call(
+        &mut writer,
+        "mobile:approval-resolve",
+        json!({"id":history[0]["approvalId"],"allowed":true}),
+        200,
+    )
+    .await;
+    assert!(request.await.unwrap());
+    let event = timeout(Duration::from_millis(500), feed.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.event.kind, elo_mobile::protocol::PushKind::Workspace);
+}
+
+async fn event_frame(peer: &mut Peer, id: u32, buf: &mut Vec<u8>) -> Value {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if buf.len() >= 2 {
+                assert_eq!(buf[0], 0x81);
+                let len = buf[1] as usize;
+                assert!(len < 126);
+                if buf.len() >= len + 2 {
+                    let value = serde_json::from_slice(&buf[2..len + 2]).unwrap();
+                    buf.drain(..len + 2);
+                    return value;
+                }
+            }
+            buf.extend(peer.read(id).await.unwrap());
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn host_events_report_task_projection_and_atomic_hook_on_the_uplink_websocket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let host = host(&home, None);
+    let mut terminal = connect(&host, "terminal-only").await;
+    terminal.request("/v1/events", None, 403).await;
+    let mut reader = connect(&host, "read-only").await;
+    let snap = reader.request("/v1/snapshot", None, 200).await;
+    assert!(
+        snap["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mobile:events"))
+    );
+    assert_eq!(snap["workspace"]["tasks"], json!([]));
+    let mut events = connect(&host, "read-only").await;
+    let (id, mut wire) = events.websocket_path("/v1/events").await;
+    assert_eq!(
+        event_frame(&mut events, id, &mut wire).await["type"],
+        "hello"
+    );
+    let state = home.join(".moshi/state");
+    fs::create_dir_all(&state).unwrap();
+    let file = state.join("host-tasks.json");
+    let stage = json!({"id":"todo","title":"Next"});
+    let task = json!({"id":"1","title":"Test","stageID":"todo","sessionID":"s1","sessionIds":["s1","tmux:work"],
+        "assistant":"codex","updatedAt":"2026-12-31T00:00:00.000Z","note":"hello","needsAttention":true,
+        "completed":false,"priority":"high","repo":"app","directory":"/app","branch":"main"});
+    let mut doc = json!({"v":1,"hostId":"host_test","stages":[stage],"tasks":[task]});
+    doc["tasks"][0]["privateExtra"] = json!("omit");
+    fs::write(&file, doc.to_string()).unwrap();
+    let event = event_frame(&mut events, id, &mut wire).await;
+    assert_eq!(event["type"], "workspace");
+    let workspace = &reader.request("/v1/snapshot", None, 200).await["workspace"];
+    assert_eq!(workspace["tasks"], json!([task]));
+    assert_eq!(workspace["stages"], json!([stage]));
+    let private = terminal.request("/v1/snapshot", None, 200).await;
+    assert_eq!(private["workspace"]["tasks"], json!([]));
+    assert_eq!(private["workspace"]["stages"], json!([]));
+    assert!(
+        !private["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mobile:events"))
+    );
+
+    let stamp = home.join(".moshi/run/hook-notify.json");
+    for kind in ["approval_needed", "agent_completed", "agent_error"] {
+        let result = tokio::process::Command::new(env!("CARGO_BIN_EXE_elo-core"))
+            .env_clear()
+            .env("HOME", &home)
+            .args(["notify-hook", "--event", kind, "--session", "s1"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let body: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+        assert_eq!(body["event"], kind);
+        assert_eq!(body["session"], "s1");
+        assert!(body["timestamp"].is_i64());
+        assert_eq!(
+            stamp.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let update = event_frame(&mut events, id, &mut wire).await;
+        assert_eq!(update["type"], "workspace");
+        assert!(update["id"].as_u64() > event["id"].as_u64());
+    }
+    assert_eq!(fs::read_dir(stamp.parent().unwrap()).unwrap().count(), 1);
+    for invalid in [
+        "{".to_owned(),
+        "[]".into(),
+        "null".into(),
+        doc.to_string().replace("host_test", "foreign"),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        assert_eq!(
+            reader.request("/v1/snapshot", None, 200).await["workspace"]["tasks"],
+            json!([])
+        );
+    }
+    fs::write(&file, doc.to_string()).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        reader.request("/v1/snapshot", None, 200).await["workspace"]["tasks"],
+        json!([])
+    );
+    fs::remove_file(&file).unwrap();
+    fs::write(home.join("outside"), doc.to_string()).unwrap();
+    symlink(home.join("outside"), &file).unwrap();
+    assert_eq!(
+        reader.request("/v1/snapshot", None, 200).await["workspace"]["tasks"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn starts_worktrees_and_resumes_indexed_agents_with_literal_tmux_argv() {
+    use std::io::Write;
+    use std::process::Stdio;
+    if std::env::var_os("ELO_LAUNCH_FIXTURE").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let tmux = home.join("tmux");
+        fs::write(
+            &tmux,
+            r#"#!/bin/sh
+case "$1" in
+  new-session) printf '%s\0' "$@" > "$HOME/argv"; printf '%s\t%s\n' "$4" "$6" > "$HOME/live" ;;
+  list-sessions) cat "$HOME/live" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("ELO_LAUNCH_FIXTURE", "1")
+            .args([
+                "--exact",
+                "starts_worktrees_and_resumes_indexed_agents_with_literal_tmux_argv",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let home = std::env::home_dir().unwrap();
+    let node = host(&home, None);
+    let root = home.join("workspace");
+    let other = home.join("other");
+    let private = home.join(".config/elo-uplink");
+    fs::create_dir_all(&private).unwrap();
+    symlink(&private, root.join("escape")).unwrap();
+    let mut peer = connect(&node, "full-control").await;
+    let mut ro = connect(&node, "read-only").await;
+    for cmd in ["mobile:session-start", "mobile:session-resume"] {
+        call(&mut ro, cmd, json!({}), 403).await;
+    }
+    for path in [&private, &root.join("escape"), &home] {
+        call(
+            &mut peer,
+            "mobile:session-start",
+            json!({"directory":path}),
+            403,
+        )
+        .await;
+    }
+    for bad in [
+        json!({"name":"-bad"}),
+        json!({"agent":"codex;bad"}),
+        json!({"agent":"claude","model":"--help"}),
+        json!({"agent":"codex","permission":"custom"}),
+        json!({"checkout":"worktree","worktreeBranch":"-f"}),
+        json!({"checkout":"worktree","worktreeBranch":"x/y\nfoo"}),
+        json!({"checkout":"worktree","worktreeTask":"../escaped"}),
+        json!({"checkout":"worktree","worktreeBase":"--help"}),
+    ] {
+        call(&mut peer, "mobile:session-start", bad, 400).await;
+    }
+    assert!(!home.join("argv").exists());
+    // Use fast-import to seed an isolated repository without an index.
+    git(&root, &["init", "-b", "main"]);
+    let mut import = Command::new("git")
+        .current_dir(&root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import.stdin.take().unwrap().write_all(b"commit refs/heads/main\ncommitter Test <test@example.com> 1234567890 +0000\ndata 4\ninit\nM 100644 inline file.txt\ndata 5\nhello\n\ndone\n").unwrap();
+    assert!(import.wait().unwrap().success());
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let nested = UplinkHost::new(
+        "host_test".into(),
+        true,
+        home.clone(),
+        vec![sub.clone()],
+        None,
+    )
+    .unwrap();
+    let mut restricted = connect(&nested, "full-control").await;
+    call(
+        &mut restricted,
+        "mobile:session-start",
+        json!({"directory":sub,"checkout":"worktree"}),
+        403,
+    )
+    .await;
+    let parent = root.join(".elo-worktrees");
+    symlink(&other, &parent).unwrap();
+    let start = json!({"directory":sub,"agent":"codex","name":"work","checkout":"worktree",
+        "worktreeBranch":"feature/new-task","worktreeBase":"main","model":"gpt-test","effort":"high","permission":"auto",
+        "prompt":"do this 'literally'\n$(touch unsafe)"});
+    call(&mut peer, "mobile:session-start", start.clone(), 403).await;
+    assert!(!other.join("feature-new-task").exists());
+    fs::remove_file(&parent).unwrap();
+    let mut feed = node.server.events().subscribe(None).unwrap();
+    let result = call(&mut peer, "mobile:session-start", start.clone(), 200).await;
+    timeout(Duration::from_millis(500), feed.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let worktree = parent.join("feature-new-task");
+    assert_eq!(
+        result["worktree"],
+        json!({"path":worktree,"repo":root,"base":"main","branch":"feature/new-task"})
+    );
+    assert_eq!(result["directory"], json!(worktree));
+    assert_eq!(result["sessionId"], "tmux:work");
+    assert_eq!(result["hostId"], "host_test");
+    assert_eq!(result["launch"], "sent");
+    assert_eq!(result["launchError"], Value::Null);
+    assert_eq!(
+        fs::read_to_string(worktree.join("file.txt")).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        git(&worktree, &["branch", "--show-current"]),
+        "feature/new-task"
+    );
+    let argv = || {
+        fs::read_to_string(home.join("argv"))
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        argv(),
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "work",
+            "-c",
+            worktree.to_str().unwrap(),
+            "--",
+            "/usr/bin/env",
+            "codex",
+            "--model",
+            "gpt-test",
+            "-c",
+            "model_reasoning_effort=high",
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "--",
+            start["prompt"].as_str().unwrap()
+        ]
+    );
+    let live = call(&mut peer, "mobile:inbox", json!({}), 200).await;
+    assert_eq!(live["items"][0]["bucket"], "working");
+    assert_eq!(live["items"][0]["state"], "running");
+    assert_eq!(live["badgeCount"], 0);
+    let shell = call(
+        &mut peer,
+        "mobile:session-start",
+        json!({"name":"shell","agent":"shell"}),
+        200,
+    )
+    .await;
+    assert_eq!(shell["directory"], json!(root));
+    assert_eq!(shell["launch"], "none");
+    assert_eq!(
+        argv(),
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "shell",
+            "-c",
+            root.to_str().unwrap()
+        ]
+    );
+
+    transcript(&home, "claude", "abc", &root, "Explain my code");
+    transcript(&home, "codex", "xyz", &other, "Check the build");
+    transcript(&home, "codex", "foreign", &home, "Outside the root");
+    let fresh = host(&home, None);
+    let mut peer = connect(&fresh, "full-control").await;
+    call(
+        &mut peer,
+        "mobile:session-resume",
+        json!({"sessionId":"codex:foreign"}),
+        404,
+    )
+    .await;
+    call(
+        &mut peer,
+        "mobile:session-resume",
+        json!({"sessionId":"codex:missing"}),
+        404,
+    )
+    .await;
+    let mut events = fresh.server.events().subscribe(None).unwrap();
+    let resumed = call(
+        &mut peer,
+        "mobile:session-resume",
+        json!({"sessionID":"claude:abc","message":"--help $USER"}),
+        200,
+    )
+    .await;
+    timeout(Duration::from_millis(500), events.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["directory"], json!(root));
+    assert_eq!(resumed["launch"], "sent");
+    assert_eq!(
+        &argv()[8..],
+        ["claude", "--resume", "abc", "--", "--help $USER"]
+    );
+    let resumed = call(
+        &mut peer,
+        "mobile:session-resume",
+        json!({"sessionId":"codex:xyz"}),
+        200,
+    )
+    .await;
+    assert_eq!(resumed["directory"], json!(other));
+    assert_eq!(resumed["launch"], "started");
+    assert_eq!(&argv()[8..], ["codex", "resume", "xyz"]);
+    let unscoped = UplinkHost::new("host_test".into(), true, home.clone(), vec![], None).unwrap();
+    let mut peer = connect(&unscoped, "full-control").await;
+    call(
+        &mut peer,
+        "mobile:session-start",
+        json!({"directory":private}),
+        403,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn watcher_refreshes_transcript_summaries_without_a_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let host = host(&home, None);
+    let mut feed = host.server.events().subscribe(None).unwrap();
+    let mut reader = connect(&host, "read-only").await;
+    // Prime the shared cache so the watcher's first sample has a known baseline.
+    let initial = reader.request("/v1/snapshot", None, 200).await;
+    assert!(!initial.to_string().contains("watch-demo"));
+    transcript(
+        &home,
+        "codex",
+        "watch-demo",
+        &home.join("workspace"),
+        "Diagnose the failed build",
+    );
+    let changed = timeout(Duration::from_secs(7), feed.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changed.event.kind,
+        elo_mobile::protocol::PushKind::Workspace
+    );
+    let updated = reader.request("/v1/snapshot", None, 200).await;
+    assert!(
+        updated["workspace"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "codex:watch-demo" && s["title"] == "Diagnose the failed build")
+    );
 }
