@@ -70,7 +70,7 @@ export const mobileCommands = new Set([
   dailyChatChannels.recover, dailyChatChannels.answer, dailyChatChannels.rename, dailyChatChannels.pin,
   dailyChatChannels.markRead, dailyChatChannels.delete, dailyChatChannels.promoteExecute,
   "mobile:autopilot-summary", "mobile:autopilot-decision", "mobile:autopilot-approval", "mobile:autopilot-run-action",
-  "mobile:session-chat", "mobile:session-chat-send", "mobile:session-chat-prompt", "mobile:session-chat-answer", "mobile:session-approval", "mobile:session-approval-decide", "mobile:session-upload-directory",
+  "mobile:session-chat", "mobile:session-chat-send", "mobile:session-chat-interrupt", "mobile:session-chat-prompt", "mobile:session-chat-answer", "mobile:session-approval", "mobile:session-approval-decide", "mobile:session-upload-directory",
   "mobile:agent-history", "mobile:session-start", "mobile:session-resume", "mobile:session-fork",
   ...mobileThreadReads, "mobile:session-handoff", "mobile:issue-thread-launch",
   ...mobileArtifactAndEnvironmentReads, "mobile:notes-save", "mobile:notes-delete", "mobile:cli-update",

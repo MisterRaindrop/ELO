@@ -68,7 +68,7 @@ import {
 import { customAgentsAndDiagnosticsInvokeChannels } from "../shared/custom-agents";
 import type { StructuredChatPatch } from "../shared/structured-chat";
 import { attachmentChannels, attachmentInvokeChannels, type AttachmentProgressEvent } from "../shared/attachments";
-import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatAnswerRequest, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
+import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, frameDailyChatAnswer, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
 import {
   ipcChannels,
   structuredChatInvokeChannels,
@@ -543,17 +543,7 @@ const bridge = {
       }
       return ipcRenderer.invoke("elo-core:invoke", { method, params: args ?? {} });
     }
-    // The Daily v1 IPC parser projects answers onto optionIds and text. Frame V2
-    // only on this channel so free-form answers are never interpreted as JSON.
-    if (channel === dailyChatChannels.answer) {
-      const request = payload as DailyChatAnswerRequest;
-      if (request?.answer?.structured) {
-        payload = {
-          ...request,
-          answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify(request.answer) },
-        };
-      }
-    }
+    if (channel === dailyChatChannels.answer) payload = frameDailyChatAnswer(payload);
     const method = coreInvokeRoutes.get(channel);
     return method
       ? ipcRenderer.invoke("elo-core:invoke", { method, params: payload ?? {} })

@@ -96,8 +96,19 @@ describe("mobile:session-chat bidirectional JSONL pages", () => {
     expect((await read({ cursor: live.cursor })).events).toEqual([]);
   }, 20_000);
 
+  it("preserves thinking and record time in tail and forward-only reads", async () => {
+    const timestamp = "2026-09-10T12:34:56.123Z";
+    const record = JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "thinking", thinking: "Plan" }] } });
+    const { read } = await fixture(record + "\n");
+    const [event] = (await read({ tail: true })).events;
+    expect(event).toMatchObject({ kind: "thinking", text: "Plan", offset: 0, at: timestamp });
+    const [legacy] = (await read({})).events;
+    expect(legacy).toMatchObject({ id: event.id, kind: "thinking", text: "Plan", at: timestamp });
+    expect(legacy).not.toHaveProperty("offset");
+  });
+
   it("looks behind a filtered tail without revealing private content or replaying the head", async () => {
-    const hidden = JSON.stringify({ type: "assistant", message: { content: [{ type: "thinking", thinking: "x".repeat(160000) }] } });
+    const hidden = JSON.stringify({ type: "assistant", message: { content: [{ type: "redacted_thinking", data: "x".repeat(160000) }] } });
     const { read, run } = await fixture(line("earlier".repeat(2000)).repeat(50) + line("visible") + hidden + "\n");
     const page = await read({ tail: true });
     expect(page.events.at(-1)?.text).toBe("visible");

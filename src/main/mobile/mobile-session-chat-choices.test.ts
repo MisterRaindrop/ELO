@@ -132,6 +132,22 @@ describe("answering Claude's questions from the phone", () => {
     const { chat } = claude([order]);
     expect(await chat.approval({ hostId: "h", sessionId: "s" })).toMatchObject({ canAnswer: false, tool: "AskUserQuestion", questions: [order] });
   });
+  it("submits structured answers in question order and validates text against displayed labels", async () => {
+    const { chat, keys } = claude([order, tasks]);
+    const prompt = await chat.mobilePrompt(target);
+    expect(prompt).toMatchObject({ questions: [order, tasks], interaction: {
+      kind: "question", questions: [{ id: "q-0", selection: "single" }, { id: "q-1", selection: "multiple" }],
+    } });
+    const input = { ...target, promptId: "permission:7" };
+    await expect(chat.mobileAnswer({ ...input, structured: { kind: "question", answers: [] } })).rejects.toThrow();
+    await chat.mobileAnswer({ ...input, structured: { kind: "question", answers: [
+      { questionId: "q-1", optionIds: ["option-0", "option-2"] }, { questionId: "q-0", optionIds: ["option-1"] },
+    ] } });
+    expect(keys).toEqual(["2", "1", "3", "Right", "1"]);
+    const single = claude([order]);
+    await single.chat.mobileAnswer({ ...input, text: "先补测试" });
+    expect(single.keys).toEqual(["2"]);
+  });
   it("answers one single-choice question with its number", async () => {
     const { chat, keys } = claude([order]);
     expect(await chat.decide({ ...target, answers: [["先补测试"]] })).toEqual({ sent: true });

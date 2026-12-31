@@ -51,6 +51,7 @@ struct ClaudeTUIBanner: View {
 /// One transcript block as the Agent's TUI prints it.
 struct ClaudeTUIBlock: View {
     let block: ChatBlock
+    let disclosures: ChatDisclosureStore
     let working: Bool
     var hostID: String? = nil
     var onOpenAttachment: ((ParsedUserAttachment) -> Void)? = nil
@@ -100,45 +101,57 @@ struct ClaudeTUIBlock: View {
             } else {
                 Text(entry.text).font(TUIColors.small).foregroundStyle(c.secondary).textSelection(.enabled)
             }
-        case .tools(let entries):
+        case .process(let process):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(entries) { ClaudeTUIToolLine(entry: $0, running: working && $0.result == nil) }
-            }
-        case .plan(_, let plan):
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 0) { Text("⏺\u{FE0E} ").foregroundStyle(c.green); Text("Update Todos").fontWeight(.bold) }
-                ForEach(Array(plan.items.enumerated()), id: \.offset) { index, item in
-                    let box = item.status == .done ? "☒" : "☐"
-                    Text((index == 0 ? "  ⎿  " : "     ") + box + " " + item.text)
-                        .strikethrough(item.status == .done)
-                        .foregroundStyle(item.status == .done ? c.secondary : c.text)
-                        .fontWeight(item.status == .active ? .bold : .regular)
+                ForEach(process.items, id: \.event.id) { item in
+                    switch item {
+                    case .tool(let row):
+                        ClaudeTUIToolLine(row: row, running: working && row.result == nil, disclosures: disclosures)
+                        if let plan = AgentPlan(name: row.event.name ?? "", input: row.event.text) {
+                            ForEach(Array(plan.items.enumerated()), id: \.offset) { _, item in
+                                Text((item.status == .done ? "☒ " : "☐ ") + item.text)
+                                    .strikethrough(item.status == .done).font(TUIColors.font)
+                                    .foregroundStyle(item.status == .done ? c.secondary : c.text)
+                                    .fontWeight(item.status == .active ? .bold : .regular)
+                            }
+                        }
+                    case .thinking(let event):
+                        ChatThinkingLineView(event: event, disclosures: disclosures)
+                    }
                 }
-            }.font(TUIColors.font).foregroundStyle(c.text)
-                .accessibilityElement(children: .combine).accessibilityLabel("待办，完成 \(plan.doneCount) / \(plan.items.count)")
+            }
+        case .artifact(_, _, let artifact):
+            Text(artifact.title).font(TUIColors.small).foregroundStyle(c.secondary)
         }
     }
 }
 
 /// `⏺ Name(arg)` with `⎿ result` under it; tapping shows the full output or diff.
 struct ClaudeTUIToolLine: View {
-    let entry: AgentTranscriptEntry
+    let row: ChatToolRow
+    var entry: ChatRowEvent { row.event }
+    var failed: Bool { ChatRowsEngine.isToolRowFailed(row) }
     let running: Bool
+    let disclosures: ChatDisclosureStore
     @Environment(\.moshiPalette) private var palette
-    @State private var expanded = false
+    @Environment(\.chatRowWillResize) private var willResize
+    private var expanded: Bool { disclosures[entry.id] }
     var body: some View {
         let c = TUIColors(palette)
-        let summary = AgentToolSummary(name: entry.name, input: entry.text)
+        let summary = AgentToolSummary(name: entry.name ?? "", input: entry.text)
         let argument = summary.detail.isEmpty ? "" : "(\(summary.detail))"
         VStack(alignment: .leading, spacing: 1) {
-            Button { withAnimation(.snappy) { expanded.toggle() } } label: {
+            Button {
+                willResize()
+                disclosures.set(entry.id, open: !expanded)
+            } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text("⏺\u{FE0E} ").foregroundStyle(entry.failed ? c.delete : running ? c.orange : c.green)
-                        Text(entry.name.isEmpty ? "Tool" : entry.name).fontWeight(.bold)
+                        Text("⏺\u{FE0E} ").foregroundStyle(failed ? c.delete : running ? c.orange : c.green)
+                        Text(entry.name.flatMap { $0.isEmpty ? nil : $0 } ?? "Tool").fontWeight(.bold)
                         Text(argument).lineLimit(expanded ? nil : 2)
                     }.foregroundStyle(c.text)
-                    (Text("  ⎿  " + resultLine(summary)).foregroundStyle(entry.failed ? c.delete : c.secondary)
+                    (Text("  ⎿  " + resultLine(summary)).foregroundStyle(failed ? c.delete : c.secondary)
                      + Text(expanded ? "" : "  (点按展开)").foregroundStyle(c.rule)).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityElement(children: .combine).accessibilityIdentifier("tui.tool.\(entry.id)")
@@ -153,8 +166,8 @@ struct ClaudeTUIToolLine: View {
                             case .context: Text("  " + line.text).foregroundStyle(c.secondary)
                             }
                         }
-                    } else if let result = entry.result, !result.isEmpty {
-                        Text(result).foregroundStyle(entry.failed ? c.delete : c.secondary).textSelection(.enabled)
+                    } else if let result = row.result?.text, !result.isEmpty {
+                        Text(result).foregroundStyle(failed ? c.delete : c.secondary).textSelection(.enabled)
                     } else {
                         Text(entry.text).foregroundStyle(c.secondary).textSelection(.enabled)
                     }
@@ -165,7 +178,7 @@ struct ClaudeTUIToolLine: View {
     private func resultLine(_ summary: AgentToolSummary) -> String {
         if running { return "运行中…" }
         if summary.kind == .edit && summary.added + summary.removed > 0 { return "+\(summary.added) −\(summary.removed)" }
-        guard let result = entry.result, !result.isEmpty else { return "完成" }
+        guard let result = row.result?.text, !result.isEmpty else { return "完成" }
         let lines = result.split(whereSeparator: \.isNewline)
         let first = lines.first.map(String.init) ?? ""
         return lines.count > 1 ? "\(first) … +\(lines.count - 1) 行" : first
@@ -240,6 +253,7 @@ struct ClaudeTUIApprovalBox: View {
                                     .foregroundStyle(picked ? c.orange : c.text)
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).padding(.vertical, 3)
+                                .accessibilityIdentifier("tui.question.\(qIndex).\(optIndex)")
                         } else {
                             Text("  \(optIndex + 1). \(label)").foregroundStyle(c.text).padding(.vertical, 2)
                         }
@@ -257,6 +271,7 @@ struct ClaudeTUIApprovalBox: View {
                     } label: {
                         Text("  [确认提交]").foregroundStyle(ready ? c.orange : c.secondary)
                     }.buttonStyle(.plain).disabled(!ready).padding(.top, 4)
+                        .accessibilityIdentifier("tui.question.submit")
                 } else if !choices.isAnswerable, let returnToTerminal {
                     Button(action: returnToTerminal) { Text("  这个提示需要在终端里选择  [去终端]").foregroundStyle(c.orange) }
                         .buttonStyle(.plain).padding(.top, 6).accessibilityIdentifier("sessionChat.waiting.terminal")
@@ -274,6 +289,7 @@ struct ClaudeTUIApprovalBox: View {
                                 Text("  \(offset + 2). " + label).foregroundStyle(c.text)
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).padding(.vertical, 3)
+                                .accessibilityIdentifier("tui.approval.option.\(optID)")
                         }
                     }
                     option(choices.extraOptions.count + 2, "No, and tell Claude what to do differently (esc)", allow: false, c)

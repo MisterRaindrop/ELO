@@ -206,6 +206,7 @@ it.each([
   ["mobile:pr-watch-upsert", false],
   ["mobile:pr-watch-remove", false],
   ["mobile:pr-distill", false],
+  ["mobile:session-chat-interrupt", false],
 ] as const)("allows %s with read-only access set to %s", (command, readOnly) => {
   expect(mobileCommands.has(command)).toBe(true);
   expect(mobileReadCommands.has(command)).toBe(readOnly);

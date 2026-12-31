@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import { mobileInteraction } from "./mobile-chat-interaction";
 import { readAgentTranscript } from "./agent-transcript-reader";
 import { MobileSessionChat, mobileHostServices, normalizeAgentRecord } from "./mobile-session-chat";
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
@@ -48,11 +49,12 @@ async function antigravityLog(base: string, sid: string, content: string, name =
 }
 
 describe("native Agent transcript view", () => {
-  it("normalizes user/assistant/tool/result and ignores sidechains and private reasoning", () => {
+  it("normalizes user/assistant/tool/result and separates thinking from answers while ignoring sidechains", () => {
     expect(normalizeAgentRecord("claude", { type: "assistant", message: { model: "model", content: [
       { type: "thinking", thinking: "not display text" }, { type: "text", text: "answer" },
       { type: "tool_use", id: "call", name: "Read", input: { file: "test" } },
     ] } }, "a")).toEqual([
+      { id: "a:0", kind: "thinking", text: "not display text" },
       { id: "a:1", kind: "assistant", text: "answer", model: "model" },
       { id: "a:2", kind: "tool", text: '{"file":"test"}', name: "Read", callID: "call" },
     ]);
@@ -70,16 +72,56 @@ describe("native Agent transcript view", () => {
       .toEqual([{ id: "long", kind: "user", text: "x".repeat(24_000) }]);
     expect(normalizeAgentRecord("antigravity", { type: "PLANNER_RESPONSE", content: " I can help. ", thinking: "private", model,
       tool_calls: [{ id: "read", name: "read_file", args: { Path: "/work/app" } }, null, { arguments: "raw args" }] }, "p")).toEqual([
+      { id: "p:thinking", kind: "thinking", text: "private" },
       { id: "p:text", kind: "assistant", text: " I can help. ", model },
       { id: "p:tool:0", kind: "tool", text: '{"Path":"/work/app"}', callID: "read", name: "read_file" },
       { id: "p:tool:2", kind: "tool", text: "raw args", callID: "p:tool:2", name: "工具" },
     ]);
     expect(normalizeAgentRecord("antigravity", { type: "PLANNER_RESPONSE", content: " \n", thinking: "private", model }, "m"))
-      .toEqual([{ id: "m:meta", kind: "metadata", text: "", model }]);
+      .toEqual([{ id: "m:thinking", kind: "thinking", text: "private" }, { id: "m:meta", kind: "metadata", text: "", model }]);
     expect(normalizeAgentRecord("antigravity", { type: "GENERIC", tool_call_id: "read", content: "result" }, "r"))
       .toEqual([{ id: "r", kind: "result", callID: "read", text: "result" }]);
     expect(normalizeAgentRecord("antigravity", { type: "GENERIC", content: "orphan" }, "r")).toEqual([]);
   });
+  it("keeps readable summaries and excludes encrypted, redacted, empty and non-summary data", () => {
+    const reasoning = (summary: unknown[]) => normalizeAgentRecord("codex", { type: "response_item", payload: {
+      type: "reasoning", encrypted_content: "opaque", content: [{ type: "text", text: "private" }], summary,
+    } }, "r");
+    expect(reasoning([])).toEqual([]);
+    expect(reasoning([{ type: "summary_text", text: "One" }, { type: "text", text: "  " },
+      { type: "encrypted", text: "opaque" }, { type: "text", text: "Two" }]))
+      .toEqual([{ id: "r", kind: "thinking", text: "One\nTwo" }]);
+    expect(normalizeAgentRecord("claude", { type: "assistant", message: { content: [
+      { type: "redacted_thinking", data: "secret" }, { type: "thinking", thinking: "   " },
+      { type: "thinking", redacted: true, thinking: "redacted" }, { type: "thinking", thinking: "[REDACTED]" },
+    ] } }, "a")).toEqual([]);
+    expect(normalizeAgentRecord("agy", { type: "PLANNER_RESPONSE", thought: "Plan", thinking: "duplicate" }, "t"))
+      .toEqual([{ id: "t:thinking", kind: "thinking", text: "Plan" }]);
+  });
+
+  it("projects only typed event metadata and never treats tool input as an approval", () => {
+    const artifact = { id: "card", revision: "2", title: "Report", kind: "text", mimeType: "text/plain", userFacing: true };
+    const [tool] = normalizeAgentRecord("codex", { type: "response_item", timestamp: "2026-01-01T00:00:00Z", payload: {
+      type: "function_call", name: "exec", turn_id: "t", startedAt: 1, endedAt: 2, toolKind: "execute", toolStatus: "completed",
+      artifacts: [{ ...artifact, extra: "hidden" }, { id: "bad" }], arguments: { approvalReceipt: { title: "a", answer: "ok" } },
+    } }, "call");
+    expect(tool).toMatchObject({ turnId: "t", at: "2026-01-01T00:00:00Z", startedAt: 1, endedAt: 2, toolKind: "execute", toolStatus: "completed" });
+    expect(tool.artifacts).toEqual([artifact]);
+    expect(tool.approvalReceipt).toBeUndefined();
+    const receipt = normalizeAgentRecord("claude", { type: "notice", text: "never show", approvalReceipt: {
+      title: "Password", toolCallId: "call", answer: "never show", isSecret: true,
+    } }, "receipt")[0];
+    expect(receipt.approvalReceipt).toEqual({ title: "Password", toolCallId: "call", answer: "", isSecret: true });
+    expect(receipt.text).toBe("");
+    const second = { ...artifact, id: "second-card", toolCallId: "second" };
+    const calls = normalizeAgentRecord("agy", { type: "PLANNER_RESPONSE", artifacts: [artifact, second],
+      approvalReceipt: { title: "Run", toolCallId: "second", answer: "Yes" },
+      tool_calls: [{ id: "first" }, { id: "second" }],
+    }, "t");
+    expect(calls.map((call) => call.artifacts)).toEqual([[artifact], [second]]);
+    expect(calls.map((call) => call.approvalReceipt?.answer)).toEqual([undefined, "Yes"]);
+  });
+
   it("normalizes the agy alias and only presents completed or failed tool results", () => {
     expect(normalizeAgentRecord("agy", { type: "USER_INPUT", content: "<ADDITIONAL_METADATA>internal</ADDITIONAL_METADATA> hello" }, "u"))
       .toEqual([{ id: "u", kind: "user", text: "hello" }]);
@@ -674,7 +716,8 @@ describe("Agent records without Moshi Hooks", () => {
   const service = (pane: Record<string, unknown>) => {
     const run = vi.fn(async () => ({ stdout: JSON.stringify(page), stderr: "", exitCode: 0 }));
     const sendText = vi.fn(async () => "sent");
-    const terminal = { panes: async () => [{ paneId: "%1", sessionName: "s", active: true, windowActive: true, seq: 0, ...pane }], sendText , ...tmuxRules } as unknown as AgentTerminal;
+    const terminal = { panes: async () => [{ paneId: "%1", sessionName: "s", active: true, windowActive: true, seq: 0, ...pane }],
+      capture: async () => "", sendText, ...tmuxRules } as unknown as AgentTerminal;
     return { chat: new MobileSessionChat(snapshot, terminal, { run } as never), run, sendText };
   };
 
@@ -722,13 +765,32 @@ describe("Agent records without Moshi Hooks", () => {
 
   it("serves a hooked agy pane as Antigravity and keeps records from the selected conversation", async () => {
     const { chat, run } = service({ panePid: 42, currentCommand: "agy", agent: "agy", state: "idle" });
-    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", byProcess: false, records: [
+    const at = "2026-10-01T10:00:00Z";
+    const headRecords = [{ offset: 0, value: { type: "PLANNER_RESPONSE", created_at: at, thought: "Plan" } }];
+    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", byProcess: false, headRecords, records: [
       { offset: 0, value: { type: "USER_INPUT", conversation_id: page.agentSessionID, content: "current" } },
       { offset: 1, value: { type: "USER_INPUT", conversationId: "unrelated", content: "other" } },
     ] }), stderr: "", exitCode: 0 });
     const input = { hostId: "h", sessionId: "s" };
-    expect(await chat.read(input)).toMatchObject({ available: true, agent: "antigravity", events: [{ kind: "user", text: "current" }] });
+    expect(await chat.read(input)).toMatchObject({ available: true, agent: "antigravity", events: [{ kind: "user", text: "current" }],
+      headEvents: [{ at, text: "Plan", kind: "thinking" }] });
     expect(await chat.chatRead(input)).toMatchObject({ pane: true, agent: "antigravity", record: { available: true, agent: "antigravity" } });
+  });
+
+  it("keeps pending text and choice questions visible without allowing unverified key input", async () => {
+    const { chat, run, sendText } = service({ panePid: 42, currentCommand: "agy", agent: "agy",
+      state: "working", event: "PreToolUse", detail: "ask_question" });
+    const questions = [{ question: "Where?" }, { question: "Which?", options: ["A", "B"] }];
+    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", records: [
+      { offset: 1, value: { type: "PLANNER_RESPONSE", tool_calls: [{ name: "ask_question", args: { questions } }] } },
+    ] }), stderr: "", exitCode: 0 });
+    const input = { hostId: "h", sessionId: "s" };
+    const prompt = await chat.mobilePrompt(input);
+    expect(prompt).toMatchObject({ open: true, canAnswer: false, interaction: { kind: "question", questions: [
+      { question: "Where?", selection: "text", options: [] }, { question: "Which?", selection: "single" },
+    ] } });
+    await expect(chat.mobileAnswer({ ...input, promptId: prompt.open && prompt.id, text: "here" })).rejects.toThrow("终端");
+    expect(sendText).not.toHaveBeenCalled();
   });
 
   it("still needs the hooks to send, and reads nothing from a pane back at a shell", async () => {
@@ -765,6 +827,41 @@ describe("phone answers to Agent permission prompts", () => {
     expect((await service({ screen: "Do you want to proceed?\n❯ Yes\n  No" }).chat.approval(target)).canAnswer).toBe(false);
     expect(await service({ state: "working" }).chat.approval(target)).toEqual({ open: false });
   });
+  it("projects command, edit, patch, MCP and unverified terminal prompts without reading files", () => {
+    const interaction = (tool: string, input: object | string, canAnswer = true) => mobileInteraction({
+      id: "permission:7", open: true, kind: "permission", canAnswer, tool,
+      input: typeof input === "string" ? input : JSON.stringify(input),
+    });
+    expect(interaction("run_command", { CommandLine: "make test", Cwd: "/repo", reason: "verify" })).toMatchObject({
+      category: "command", command: { display: "make test", cwd: "/repo", reason: "verify" },
+    });
+    expect(interaction("replace_file_content", { TargetFile: "a", TargetContent: "1", ReplacementContent: "2" }))
+      .toMatchObject({ category: "fileChange", diffs: [{ path: "a", oldText: "1", newText: "2" }] });
+    expect(interaction("apply_patch", "*** Begin Patch\n*** Add File: a\n+x\n*** Delete File: b\n*** End Patch"))
+      .toMatchObject({ category: "fileChange", diffs: [{ path: "a", kind: "create" }, { path: "b", kind: "delete" }] });
+    expect(interaction("mcp__db__list", {})).toMatchObject({ category: "mcpTool", mcpServer: "db", mcpTool: "list" });
+    expect(interaction("unknown", {}, false)).toMatchObject({ kind: "handoff", target: "terminal" });
+  });
+
+  it("keeps V1 options and verifies the exact V2 extra grant before pressing a key", async () => {
+    const { chat, sendApprovalKey } = service();
+    const prompt = await chat.mobilePrompt(target);
+    expect(prompt).toMatchObject({ kind: "permission", canAnswer: true, options: expect.any(Array), interaction: {
+      kind: "permission", source: { agent: "claude", transport: "terminal" }, category: "command",
+      command: { display: "rm -rf build" }, decisions: [
+        { id: "approve", effect: "allow", scope: "once" }, { effect: "allow", scope: "persistent" }, { id: "deny", effect: "deny" },
+      ],
+    } });
+    if (!prompt.open || prompt.interaction?.kind !== "permission") throw new Error("missing permission");
+    const payload = { ...target, promptId: prompt.id, structured: { kind: "permission", decisionId: prompt.interaction.decisions[1].id } };
+    const changed = service({ screen: claudePrompt.replace("don't ask again", "always allow everything") });
+    await expect(changed.chat.mobileAnswer(payload)).rejects.toThrow();
+    expect(changed.sendApprovalKey).not.toHaveBeenCalled();
+    await expect(chat.mobileAnswer({ ...payload, structured: { kind: "review", decisionId: "approve" } })).rejects.toThrow();
+    await chat.mobileAnswer(payload);
+    expect(sendApprovalKey).toHaveBeenCalledExactlyOnceWith({ id: "h" }, "%1", "2", "7");
+  });
+
   it("closes a request whose prompt left the screen with no hook, but only when the screen plainly shows why", async () => {
     const question = "先做哪个？\n❯ 1. 先修登录\n  2. 先补测试\nEnter to select · ↑/↓ to navigate · Esc to cancel";
     const asking = service({ screen: question });

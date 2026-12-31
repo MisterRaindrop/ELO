@@ -2,7 +2,7 @@ import XCTest
 
 /// The Claude TUI style, switched from the terminal's ⋯ menu: keycaps on the
 /// terminal, `⏺ / ⎿` lines in the chat, and numbered permission choices.
-/// Uses the chat approval fixture's three prompts.
+/// Uses the chat approval fixture's five prompts.
 @MainActor final class ClaudeTUIUITests: XCTestCase {
     func testClaudeStyleChatAnswersPromptsWithNumberedChoices() throws {
         let value = try fixture("ChatApprovalFixture")
@@ -33,6 +33,13 @@ import XCTest
         // The next prompt starts on 1. Yes, so one tap answers.
         waitUntil { app.buttons["approval.allow"].value as? String == "已选中，再点一次确认" }
         app.buttons["approval.allow"].tap()
+        XCTAssertTrue(app.buttons["tui.approval.option.2"].appears())
+        app.buttons["tui.approval.option.2"].tap()
+        XCTAssertTrue(app.buttons["tui.question.0.0"].appears())
+        app.buttons["tui.question.0.0"].tap()
+        app.buttons["tui.question.0.2"].tap()
+        app.buttons["tui.question.1.1"].tap()
+        app.buttons["tui.question.submit"].tap()
         waitUntil { detail.exists && detail.label.contains("curl example.invalid") }
         XCTAssertFalse(app.buttons["approval.allow"].exists)
         XCTAssertTrue(app.buttons["sessionChat.waiting.terminal"].exists)

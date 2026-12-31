@@ -28,10 +28,12 @@ struct SessionChatView: View {
     var returnToTerminal: () -> Void
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
     @Environment(\.scenePhase) private var scenePhase
     @State private var ownAgent = AgentSessionModel()
     @State private var ownScratch = SessionScratch()
     private var scratch: SessionScratch { embeddedScratch ?? ownScratch }
+    @State private var stopGuard = ComposerStopGuard()
     @State private var scrollHUD = ChatScrollHUDState()
     @State private var scrollCommand: ChatFeedScrollCommand?
     @State private var showAttachments = false
@@ -63,6 +65,31 @@ struct SessionChatView: View {
     private var claude: Bool { store.claudeStyle }
     private var transcript: AgentTranscript { model.transcript }
     private var isConnectedTranscript: Bool { !model.transcriptUnavailable && !model.transcriptIdentity.isEmpty }
+    private var isWorking: Bool { isConnectedTranscript && (model.effectiveWorking || model.effectiveWaiting) }
+    private var isSending: Bool { model.sending || simulator?.isSubmitting == true }
+
+    private var effectiveInterrupt: (() -> Void)? {
+        guard isConnectedTranscript, !model.showingCachedPreview,
+              let scope = conversationScope, scope.isAgent,
+              interrupt != nil || store.capabilities.contains("mobile:session-chat-interrupt") else { return nil }
+        let connection = store.connectionGeneration
+        let turn = model.activeTurn?.id
+        return {
+            guard isWorking, !stopGuard.stopGuarded, connection == store.connectionGeneration,
+                  scope == conversationScope, turn == model.activeTurn?.id else { return }
+            if let interrupt {
+                interrupt()
+                model.didRequestInterrupt()
+                return
+            }
+            Task {
+                guard connection == store.connectionGeneration, scope == conversationScope,
+                      turn == model.activeTurn?.id else { return }
+                await model.interrupt(store: store, sessionID: sessionID)
+            }
+        }
+    }
+
     private var isQueueing: Bool {
         isConnectedTranscript && (["working", "waiting", "waiting_permission"].contains(model.transcriptState) || !queued.isEmpty)
     }
@@ -96,12 +123,25 @@ struct SessionChatView: View {
         nonmutating set { (attachmentBinding ?? $ownPendingAttachments).wrappedValue = newValue }
     }
 
+    private var canProceed: Bool {
+        isConnectedTranscript && model.transcriptState == "idle" && !model.effectiveWaiting
+            && !model.showingHistoryWindow && !model.showingCachedPreview && queued.isEmpty && deliveringID == nil
+    }
+
     private var messageScrollView: some View {
-        SessionChatFeed(
-            sessionID: sessionID, model: model, scrollHUD: scrollHUD, scrollCommand: scrollCommand,
+        let scope = conversationScope
+        let connection = store.connectionGeneration
+        return SessionChatFeed(
+            sessionID: sessionID, model: model, disclosures: model.disclosures,
+            cwd: store.session(sessionID)?.directory, scrollHUD: scrollHUD, scrollCommand: scrollCommand,
             visible: visible, simulator: simulator, agentDisplayName: agentDisplayName, modelName: modelName,
-            interrupt: interrupt, returnToTerminal: returnToTerminal, dismissKeyboard: { focused = false },
-            openFile: openFile, openAttachment: openAttachment,
+            interrupt: talkBar ? nil : effectiveInterrupt, returnToTerminal: returnToTerminal, dismissKeyboard: { focused = false },
+            openFile: openFile, openToolFile: { target in
+                guard let session = store.session(sessionID) else { return }
+                focused = false
+                openedFile = .init(hostID: session.hostID, path: target.absolutePath,
+                                   workingDirectory: session.directory, highlightLine: target.line)
+            }, openAttachment: openAttachment,
             openCitation: { citation in
                 guard let session = store.session(sessionID) else { return }
                 focused = false
@@ -109,6 +149,18 @@ struct SessionChatView: View {
                                    workingDirectory: session.directory, highlightLine: citation.startLine)
             },
             attachInlineDiffReview: attachInlineDiffReview, applyQuickDiffPrompt: applyQuickDiffPrompt,
+            canProceed: canProceed,
+            onProceed: { artifact in
+                guard let scope, scope == conversationScope, connection == store.connectionGeneration, canProceed,
+                      model.artifactIndices.contains(where: { index in
+                          if case .artifact(_, _, let latest) = model.cachedBlocks[index] { return latest == artifact }
+                          return false
+                      }) else { throw CancellationError() }
+                let text = ChatArtifactCardView.proceedMessage(artifact, zh: lang.isChinese)
+                guard await model.send(text, store: store, sessionID: sessionID, transcriptIdentity: scope.transcriptIdentity)
+                else { throw MacError.invalidResponse }
+            },
+            onCheckpoints: SessionCheckpointClient.isSupported(store) ? { showCheckpoints = true } : nil,
             cite: { entry, label in
                 citationState.add(role: entry.kind, roleLabel: label, text: entry.text)
                 focusDraft()
@@ -117,41 +169,58 @@ struct SessionChatView: View {
         .id(stashSessionKey)
     }
 
+    @State private var chatHeight: CGFloat = 740
+
+    /// Keep the composer reachable with the keyboard up, in landscape, or
+    /// when several large accessibility-size panels share the bottom inset.
+    @ViewBuilder private var agentDocks: some View {
+        let interaction = claude ? nil : model.displayInteraction(agent: model.transcriptAgent)
+        let choice = model.sending ? nil : latestChoicePrompt
+        let showPlanAndDiff = !claude && !model.showingCachedPreview && !model.showingHistoryWindow
+            && !model.transcriptUnavailable && (!model.planSteps.isEmpty || model.turnDiff != nil)
+        if interaction != nil || choice != nil || showPlanAndDiff || !queued.isEmpty || (claude && model.effectiveWaiting) {
+            ChatCappedScroll(limit: max(120, min(560, chatHeight - 152)), showsCardShadows: true) {
+                VStack(spacing: 8) {
+                    let compact = interaction != nil || choice != nil
+                    if showPlanAndDiff {
+                        if let diff = model.turnDiff {
+                            ChatTurnDiffPanelView(turnDiff: diff, compact: compact).equatable()
+                        }
+                        if !model.planSteps.isEmpty {
+                            ChatPlanDockView(plan: model.planSteps, compact: compact)
+                        }
+                    }
+                    if !queued.isEmpty { queuedList }
+                    if claude, let approval = model.displayPrompt {
+                        ClaudeTUIApprovalBox(
+                            approval: approval, deciding: model.deciding, error: model.approvalError,
+                            decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } },
+                            selectOption: { id, label in Task { await model.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
+                            answerChoice: { ids in Task { await model.answerChoice(ids, store: store, sessionID: sessionID) } },
+                            answerQuestions: { answers in Task { await model.answerQuestions(answers, store: store, sessionID: sessionID) } },
+                            returnToTerminal: returnToTerminal
+                        )
+                    } else if claude && model.effectiveWaiting {
+                        ClaudeTUIApprovalBox(approval: [:], deciding: false, error: nil, decide: { _ in }, returnToTerminal: returnToTerminal)
+                    } else if let interaction {
+                        SessionInteractionDock(interaction: interaction, model: model, sessionID: sessionID,
+                                               onOpenTerminal: returnToTerminal, onOpenFile: openFile)
+                    }
+                    if let choice, let id = model.settledAssistantID {
+                        ApprovalChoicePromptCard(id: id, prompt: choice) { answer in
+                            draft = answer
+                            submit(queueing: isQueueing)
+                        }
+                    }
+                }
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+        }
+    }
+
     private var bottomInsetContent: some View {
         VStack(spacing: 8) {
-            if let approval = model.displayPrompt {
-                if claude {
-                    ClaudeTUIApprovalBox(
-                        approval: approval, deciding: model.deciding, error: model.approvalError,
-                        decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } },
-                        selectOption: { id, label in Task { await model.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
-                        answerChoice: { ids in Task { await model.answerChoice(ids, store: store, sessionID: sessionID) } },
-                        answerQuestions: { answers in Task { await model.answerQuestions(answers, store: store, sessionID: sessionID) } },
-                        returnToTerminal: returnToTerminal
-                    )
-                } else {
-                    AgentApprovalCard(
-                        approval: approval, deciding: model.deciding, error: model.approvalError,
-                        decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } },
-                        selectOption: { id, label in Task { await model.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
-                        answerChoice: { ids in Task { await model.answerChoice(ids, store: store, sessionID: sessionID) } },
-                        answerQuestions: { answers in Task { await model.answerQuestions(answers, store: store, sessionID: sessionID) } },
-                        returnToTerminal: returnToTerminal
-                    )
-                }
-            } else if model.effectiveWaiting {
-                if claude {
-                    ClaudeTUIApprovalBox(approval: [:], deciding: false, error: nil, decide: { _ in }, returnToTerminal: returnToTerminal)
-                } else {
-                    AgentWaitingBanner(returnToTerminal: returnToTerminal)
-                }
-            }
-            if let prompt = latestChoicePrompt, !model.sending {
-                ApprovalChoicePromptCard(prompt: prompt) { answer in
-                    draft = answer
-                    submit(queueing: isQueueing)
-                }
-            }
+            agentDocks
             if !guestLinksStore.pendingMessagesForThread.isEmpty {
                 GuestMessageApprovalBar(
                     messages: guestLinksStore.pendingMessagesForThread,
@@ -170,7 +239,6 @@ struct SessionChatView: View {
                 GuestApprovalRecovery(journal: guestJournal, scope: scope, current: { recoveryScope })
             }
             if let error = model.queueError { ErrorText(text: error) }
-            if !queued.isEmpty { queuedList }
             if let fileQuery = activeAtFileQuery, let session = store.session(sessionID) {
                 ComposerFilePickerPopover(
                     hostID: session.hostID,
@@ -251,12 +319,40 @@ struct SessionChatView: View {
         .padding(.bottom, 8)
         .padding(.leading, simulator?.stashedSide == .left ? 24 : 0)
         .padding(.trailing, simulator?.stashedSide == .right ? 24 : 0)
-        .background(claude ? palette.terminalBackground : palette.background)
+        .background(claude ? palette.terminalBackground : palette.chatCanvas)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { composerHeightChanged?($0) }
     }
 
+    @ViewBuilder private var feedWithDock: some View {
+        if claude {
+            messageScrollView
+                .overlay(alignment: .bottomTrailing) {
+                    ClaudeSessionChatJumpOverlay(
+                        scrollHUD: scrollHUD, model: model,
+                        onScrollToTarget: { scrollToTarget(id: $0) },
+                        onScrollToBottom: { scrollToBottom(animated: true) }
+                    )
+                }
+                .safeAreaInset(edge: .bottom) { bottomInsetContent }
+        } else {
+            VStack(spacing: 0) {
+                messageScrollView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .chatScrollFade()
+                    .overlay {
+                        SessionChatJumpOverlay(
+                            scrollHUD: scrollHUD, model: model,
+                            onScrollToTarget: { scrollToTarget(id: $0) },
+                            onScrollToBottom: { scrollToBottom(animated: true) }
+                        )
+                    }
+                bottomInsetContent
+            }
+        }
+    }
+
     private var chatBodyWithScrollEvents: some View {
-        messageScrollView
+        feedWithDock
             .onChange(of: model.transcriptEntriesRevision) { _, _ in
                 if visible, !model.showingHistoryWindow, VoiceSummarySpeaker.shared.autoSpeakEnabled,
                    let latest = transcript.entries.last(where: { $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
@@ -298,17 +394,7 @@ struct SessionChatView: View {
                     continuousVoice.stop()
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
-                SessionChatJumpOverlay(
-                    scrollHUD: scrollHUD,
-                    model: model,
-                    onScrollToTarget: { scrollToTarget(id: $0) },
-                    onScrollToBottom: { scrollToBottom(animated: true) }
-                )
-            }
-            .safeAreaInset(edge: .bottom) {
-                bottomInsetContent
-            }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { chatHeight = $0 }
     }
 
     private var chatWithLifecycle: some View {
@@ -322,6 +408,7 @@ struct SessionChatView: View {
                 }
             }
             .onChange(of: stashSessionKey) { _, _ in
+                stopGuard = ComposerStopGuard()
                 citationState = CitationComposerState()
             }
             .onChange(of: palette.dark) { _, _ in prewarmRecentRows() }
@@ -371,7 +458,7 @@ struct SessionChatView: View {
 
     private var chatWithToolbar: some View {
         chatWithLifecycle
-            .foregroundStyle(claude ? palette.terminalText : palette.ink).background(claude ? palette.terminalBackground : palette.background)
+            .foregroundStyle(claude ? palette.terminalText : palette.ink).background(claude ? palette.terminalBackground : palette.chatCanvas)
             .navigationTitle(embedded ? "" : store.session(sessionID)?.name ?? "会话聊天").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // Embedded, the terminal screen owns the header and the polling.
@@ -584,7 +671,8 @@ struct SessionChatView: View {
             .compactMap { $0 }.filter { !$0.isEmpty }
         return VoiceContext(
             names: names,
-            recentText: transcript.entries.suffix(8).map(\.text).joined(separator: "\n"),
+            recentText: transcript.entries.reversed().lazy.filter { $0.kind != "thinking" }
+                .prefix(8).reversed().map(\.text).joined(separator: "\n"),
             agentLine: transcript.entries.last { $0.kind == "assistant" }?.text
         )
     }
@@ -725,7 +813,13 @@ struct SessionChatView: View {
                             finished: voiceFinished
                         )
 
-                        if !draft.isEmpty, canSend, !(model.sending || simulator?.isSubmitting == true) {
+                        if isWorking, let effectiveInterrupt {
+                            ComposerStopButton(guardState: stopGuard, accessibilityID: "sessionChat.interrupt",
+                                               onStop: effectiveInterrupt)
+                                .disabled(model.interrupting)
+                        }
+
+                        if canSend, !isSending {
                             Button {
                                 submit(queueing: queueing)
                             } label: {
@@ -756,8 +850,14 @@ struct SessionChatView: View {
                         || !citationState.citations.isEmpty || simulator?.queuedAnnotations.isEmpty == false,
                     playsSendHaptic: false,
                     canSend: canSend,
-                    isSendingOrRunning: model.sending || simulator?.isSubmitting == true,
-                    onStop: interrupt,
+                    isSendingOrRunning: isSending,
+                    isSending: isSending,
+                    isWorking: isWorking,
+                    stopAccessibilityID: "sessionChat.interrupt",
+                    inputAccessibilityID: "sessionChat.draft",
+                    sendAccessibilityID: queueing ? "sessionChat.queue" : "sessionChat.send",
+                    stopGuard: stopGuard,
+                    onStop: effectiveInterrupt,
                     voice: MinimalCapsuleVoiceConfig(
                         canEdit: true,
                         releaseTitle: { voiceReleaseTitle },
@@ -855,6 +955,11 @@ struct SessionChatView: View {
                 }
                 if talkBar {
                     voiceComposerInput(background: c.user, foreground: c.text, secondary: c.secondary, previewFont: TUIColors.font)
+                    if isWorking, let effectiveInterrupt {
+                        ComposerStopButton(guardState: stopGuard, accessibilityID: "sessionChat.interrupt",
+                                           onStop: effectiveInterrupt)
+                            .disabled(model.interrupting)
+                    }
                 } else {
                     TextField("", text: composerDraft, prompt: Text("说点什么，/ 看命令").foregroundColor(c.secondary), axis: .vertical)
                         .lineLimit(1...6).focused($focused).padding(.vertical, 6).foregroundStyle(c.text)
@@ -1005,23 +1110,6 @@ struct SessionChatView: View {
         return empty || (queueing ? !model.canQueue(store: store) : model.sending)
     }
 
-    private func sendButton(queueing: Bool, disabled: Bool) -> some View {
-        Button { submit(queueing: queueing) } label: {
-            Group {
-                if simulator?.isSubmitting == true || (disabled && model.sending) {
-                    ProgressView().tint(palette.onAccent)
-                } else {
-                    Image(systemName: queueing ? "clock.arrow.circlepath" : "arrow.up").font(.system(size: 15, weight: .bold))
-                }
-            }.frame(width: 34, height: 34).foregroundStyle(palette.onAccent)
-                .background(disabled ? palette.disabled : palette.accent, in: Circle())
-                .frame(width: 44, height: 44).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(disabled)
-            .accessibilityLabel(queueing ? "本轮结束后发送" : "发送")
-            .accessibilityIdentifier(queueing ? "sessionChat.queue" : "sessionChat.send")
-            .keyboardShortcut(.return, modifiers: .command)
-    }
-
     /// Slash commands the Agent's own TUI understands; typed as text, never run here.
     private var suggestions: [(String, String)] {
         guard draft.hasPrefix("/"), !draft.contains(" "), !draft.contains("\n") else { return [] }
@@ -1059,6 +1147,7 @@ struct SessionChatView: View {
     private func submit(queueing: Bool) {
         let target = scratch
         guard let scope = recoveryScope, target.matches(scope), let receipt = target.beginChatSend() else { return }
+        if !stopGuard.stopGuarded { stopGuard.arm() }
         let originalDraft = draft
         let connection = store.connectionGeneration
         let originalCitations = citationState
@@ -1098,15 +1187,17 @@ struct SessionChatView: View {
 
     private var deliveringID: String? { conversationScope.flatMap { store.deliveringMessage(in: $0) } }
     private var queued: [QueuedAgentMessage] { model.queue(store: store, sessionID: sessionID)?.messages ?? [] }
-    private func updateQueue(_ message: QueuedAgentMessage, _ change: @escaping @MainActor (inout AgentMessageQueue) -> Void) {
+    private func updateQueue(_ change: SessionQueueChange, snapshot: [QueuedAgentMessage]) {
         let generation = store.connectionGeneration
         let scope = conversationScope
         Task {
-            guard generation == store.connectionGeneration, scope == conversationScope, deliveringID != message.id else { return }
-            await model.updateQueue(store: store, sessionID: sessionID) {
-                guard $0.messages.contains(message) else { throw CancellationError() }
-                change(&$0)
+            guard generation == store.connectionGeneration, scope == conversationScope else { return }
+            let saved = await model.updateQueue(store: store, sessionID: sessionID) { queue in
+                guard generation == store.connectionGeneration, scope == conversationScope,
+                      snapshot == queue.messages else { throw CancellationError() }
+                try change.apply(to: &queue, scope: recoveryScope, delivering: deliveringID)
             }
+            if saved { model.wake() }
         }
     }
 
@@ -1120,46 +1211,32 @@ struct SessionChatView: View {
         }
     }
     private var queuedList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("本轮结束后按顺序发送 · \(queued.count)", systemImage: "clock").font(.caption2.weight(.semibold)).foregroundStyle(palette.secondary)
-            ForEach(queued) { message in
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            if message.priority == .steer {
-                                Text("插队")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(palette.need)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(palette.needBackground, in: Capsule())
-                            }
-                            Text(message.text).font(.subheadline).lineLimit(3)
-                        }
-                        if let failure = message.failure { Text(failure).font(.caption2).foregroundStyle(palette.bad).lineLimit(3) }
-                    }
-                    Spacer(minLength: 4)
-                    // The message being sent cannot be taken back: it may already have reached the Agent.
-                    if message.id == deliveringID { ProgressView().frame(width: 32, height: 32).accessibilityLabel("正在发送") } else {
-                    Menu {
-                        if message.failure != nil, message.movingToDraft != true, let scope = recoveryScope, message.matches(scope) { Button("重试", systemImage: "arrow.clockwise") { updateQueue(message) { $0.retry(message.id) } } }
-                        Button("插队纠偏 (Steer)", systemImage: "arrow.up.to.line") {
-                            updateQueue(message) { $0.markSteer(id: message.id, inFlightID: deliveringID) }
-                            Haptics.select()
-                        }
-                        Button("改回草稿", systemImage: "pencil") {
-                            recoverQueued(message)
-                        }.disabled(recoveryScope == nil)
-                        Button("删除", systemImage: "trash", role: .destructive) { updateQueue(message) { _ = $0.remove(message.id) } }
-                    } label: { Image(systemName: "ellipsis").frame(width: 32, height: 32) }
-                        .accessibilityLabel("排队消息操作").accessibilityIdentifier("sessionChat.queued.menu")
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8).background(palette.fill, in: .rect(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(message.failure == nil ? .clear : palette.bad.opacity(0.5)))
-                .accessibilityElement(children: .contain).accessibilityIdentifier("sessionChat.queued")
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        let messages = queued
+        let scope = recoveryScope
+        let delivering = deliveringID
+        let items = messages.map { message in
+            var item = ChatQueueBarView.Item(id: message.id, text: message.text)
+            item.failure = message.failure
+            item.delivering = message.id == delivering
+            item.steer = message.priority == .steer
+            let eligible = scope.map(message.matches) == true && message.movingToDraft != true
+            item.canRetry = eligible && item.failure != nil && !item.delivering
+            item.locked = !eligible || item.failure != nil || item.delivering
+            return item
+        }
+        let canMerge = items.count > 1 && !items.contains(where: \.locked)
+        func change(_ action: SessionQueueChange) { updateQueue(action, snapshot: messages) }
+        return ChatQueueBarView(
+            items: items, paused: items.first?.failure != nil,
+            onResume: items.first?.canRetry == true ? { if let first = items.first { change(.retry(first.id)) } } : nil,
+            onSendAll: canMerge ? { change(.merge) } : nil,
+            onMove: { change(.move($0, by: $1)) },
+            onSteer: { change(.steer($0)); Haptics.select() },
+            onEdit: scope == nil ? nil : { id in
+                if let message = messages.first(where: { $0.id == id }) { recoverQueued(message) }
+            },
+            onRetry: { change(.retry($0)) }, onRemove: { change(.remove($0)) }
+        )
     }
 
     private var latestChoicePrompt: ApprovalChoices.NumberedPrompt? {
@@ -1267,6 +1344,43 @@ struct SessionChatView: View {
             scrollCommand = .item(allBlocks[matchIndex].id, position: .top, animated: true)
         } else {
             scrollCommand = .item(targetID, position: .top, animated: true)
+        }
+    }
+}
+
+/// Apply to the same durable snapshot that was shown in the bar. Merging and
+/// steering retain the normal next-idle-turn delivery and sequence checks.
+enum SessionQueueChange {
+    case move(String, by: Int), steer(String), retry(String), remove(String), merge
+
+    func apply(to queue: inout AgentMessageQueue, scope: ConversationScope?, delivering: String?) throws {
+        func eligible(_ message: QueuedAgentMessage) -> Bool {
+            message.id != delivering && message.movingToDraft != true && scope.map(message.matches) == true
+        }
+        func ready(_ message: QueuedAgentMessage) -> Bool { eligible(message) && message.failure == nil }
+        switch self {
+        case .move(let id, let step):
+            guard step == -1 || step == 1, let index = queue.messages.firstIndex(where: { $0.id == id }),
+                  queue.messages.indices.contains(index + step), ready(queue.messages[index]),
+                  ready(queue.messages[index + step]) else { throw CancellationError() }
+            queue.messages.swapAt(index, index + step)
+        case .steer(let id):
+            guard let index = queue.messages.firstIndex(where: { $0.id == id }), ready(queue.messages[index]),
+                  queue.messages.prefix(index).allSatisfy({ ready($0) || $0.id == delivering || $0.failure != nil })
+            else { throw CancellationError() }
+            queue.markSteer(id: id, inFlightID: delivering)
+        case .retry(let id):
+            guard let message = queue.messages.first(where: { $0.id == id }),
+                  message.failure != nil, eligible(message) else { throw CancellationError() }
+            queue.retry(id)
+        case .remove(let id):
+            guard id != delivering else { throw CancellationError() }
+            queue.remove(id: id)
+        case .merge:
+            guard queue.messages.count > 1, queue.messages.allSatisfy(ready) else { throw CancellationError() }
+            let text = queue.messages.map(\.text).joined(separator: "\n\n")
+            queue.messages[0].text = text
+            queue.messages.removeSubrange(1...)
         }
     }
 }

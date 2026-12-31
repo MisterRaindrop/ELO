@@ -34,3 +34,12 @@ it("loads phone usage on its first command and shares the account switch queue a
   expect(usage.snapshot).toHaveBeenCalledWith({ refresh: true });
   expect(usage.switchAccount).toHaveBeenCalledWith(target);
 });
+
+it("forwards the displayed session and sequence to the guarded interrupt handler", async () => {
+  const chatInterrupt = vi.fn(async () => ({ sent: true }));
+  const sessionChat = { chatInterrupt } as unknown as Parameters<typeof createMobileCommandRegistry>[0]["sessionChat"];
+  const registry = createMobileCommandRegistry({ sessionChat } as Parameters<typeof createMobileCommandRegistry>[0]);
+  const input = { hostId: "host", sessionId: "session", sequence: 42 };
+  await expect(registry.get("mobile:session-chat-interrupt")!(input)).resolves.toEqual({ sent: true });
+  expect(chatInterrupt).toHaveBeenCalledExactlyOnceWith(input);
+});

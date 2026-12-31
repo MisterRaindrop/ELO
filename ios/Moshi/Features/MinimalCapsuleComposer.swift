@@ -83,6 +83,70 @@ struct MinimalCapsuleComposerCallbacks {
     }
 }
 
+/// Shared by keyboard and hold-to-talk modes so switching modes cannot
+/// turn a second tap on Send into an interrupt.
+@MainActor @Observable final class ComposerStopGuard {
+    private var deadline: ContinuousClock.Instant?
+    var stopGuarded: Bool { isGuarded(at: .now) }
+
+    func isGuarded(at time: ContinuousClock.Instant) -> Bool {
+        deadline.map { time < $0 } ?? false
+    }
+
+    func arm(at time: ContinuousClock.Instant = .now) {
+        let until = time.advanced(by: .milliseconds(650))
+        deadline = until
+        Task { [weak self] in
+            try? await Task.sleep(until: until, clock: .continuous)
+            if self?.deadline == until { self?.deadline = nil }
+        }
+    }
+}
+
+struct ComposerStopButton: View {
+    let guardState: ComposerStopGuard
+    var accessibilityID = "composer.stop"
+    let onStop: () -> Void
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
+
+    var body: some View {
+        Button {
+            guard !guardState.stopGuarded else { return }
+            Haptics.tap()
+            onStop()
+        } label: {
+            Image(systemName: "stop.fill")
+                .font(.system(.caption2, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(palette.bad, in: Circle())
+                .opacity(guardState.stopGuarded ? 0.72 : 1)
+                .controlHitTarget()
+        }
+        .buttonStyle(CapsulePressButtonStyle())
+        .disabled(guardState.stopGuarded)
+        .accessibilityLabel(lang.t("Stop", zh: "停止"))
+        .accessibilityIdentifier(accessibilityID)
+    }
+}
+
+/// Request submission and an active turn are independent. Only the first
+/// prevents submitting another draft when the host supports a queue.
+struct ComposerControls: Equatable {
+    let showStop: Bool
+    let showVoice: Bool
+    let showSend: Bool
+    let sendEnabled: Bool
+
+    init(hasDraft: Bool, canSend: Bool, sending: Bool, working: Bool, canStop: Bool, hasVoice: Bool) {
+        showStop = working && canStop
+        showVoice = !working && !sending && !hasDraft && hasVoice
+        sendEnabled = canSend && hasDraft && !sending
+        showSend = !showVoice && (!showStop || sendEnabled)
+    }
+}
+
 // MARK: - Unified Two-Row Capsule Composer
 
 /// Signature two-row minimalist composer shared across Chat Home, Chat Session,
@@ -105,6 +169,14 @@ struct MinimalCapsuleComposer: View {
     var isSendingOrRunning: Bool = false
     var isLoadingModels: Bool = false
     var onRefreshModels: (() -> Void)? = nil
+    var isSending = false
+    var isWorking = false
+    var stopAccessibilityID: String
+    var inputAccessibilityID: String
+    var sendAccessibilityID: String
+    var sharedStopGuard: ComposerStopGuard?
+    @State private var localStopGuard = ComposerStopGuard()
+    private var stopGuard: ComposerStopGuard { sharedStopGuard ?? localStopGuard }
     var onStop: (() -> Void)? = nil
     var voice: MinimalCapsuleVoiceConfig? = nil
     var callbacks: MinimalCapsuleComposerCallbacks = .init()
@@ -136,6 +208,12 @@ struct MinimalCapsuleComposer: View {
         isSendingOrRunning: Bool = false,
         isLoadingModels: Bool = false,
         onRefreshModels: (() -> Void)? = nil,
+        isSending: Bool = false,
+        isWorking: Bool = false,
+        stopAccessibilityID: String = "composer.stop",
+        inputAccessibilityID: String = "composer.input",
+        sendAccessibilityID: String = "composer.send",
+        stopGuard: ComposerStopGuard? = nil,
         onStop: (() -> Void)? = nil,
         voice: MinimalCapsuleVoiceConfig? = nil,
         callbacks: MinimalCapsuleComposerCallbacks = .init(),
@@ -156,6 +234,12 @@ struct MinimalCapsuleComposer: View {
         self.isSendingOrRunning = isSendingOrRunning
         self.isLoadingModels = isLoadingModels
         self.onRefreshModels = onRefreshModels
+        self.isSending = isSending
+        self.isWorking = isWorking
+        self.stopAccessibilityID = stopAccessibilityID
+        self.inputAccessibilityID = inputAccessibilityID
+        self.sendAccessibilityID = sendAccessibilityID
+        self.sharedStopGuard = stopGuard
         self.onStop = onStop
         self.voice = voice
         self.callbacks = callbacks
@@ -185,30 +269,19 @@ struct MinimalCapsuleComposer: View {
         text.contains { !$0.isWhitespace }
     }
 
-    private var isSendEnabled: Bool {
-        canSend && (hasText || hasAttachments) && !isSendingOrRunning
-    }
+    // Older hosts without a Stop action use the combined flag only for submission.
+    private var submitting: Bool { isSending || (isSendingOrRunning && onStop == nil) }
 
-    private var shouldShowVoiceButton: Bool {
-        voice != nil && !isSendingOrRunning && !hasText && !hasAttachments
+    private var controls: ComposerControls {
+        ComposerControls(hasDraft: hasText || hasAttachments, canSend: canSend,
+                         sending: submitting,
+                         working: isWorking || isSendingOrRunning, canStop: onStop != nil, hasVoice: voice != nil)
     }
 
     private var trimmedQuote: String? {
         guard let quotedLine else { return nil }
         let trimmed = quotedLine.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private var capsuleBackground: Color {
-        palette.dark ? palette.settingsCard : palette.card
-    }
-
-    private var capsuleBorderColor: Color {
-        isInputFocused ? palette.decorative : palette.subtleLine
-    }
-
-    private var capsuleShadowColor: Color {
-        Color.black.opacity(palette.dark ? 0.36 : 0.05)
     }
 
     // MARK: Body
@@ -356,11 +429,7 @@ struct MinimalCapsuleComposer: View {
     // MARK: Two-Row Composer Card (Full-Width Text On Top, Controls Below)
 
     private var capsuleBar: some View {
-        // 24pt = 7pt inset + the 17pt radius of the voice/send circle, so the circle sits
-        // concentric in the corner. Its 44pt hit target supplies 5pt of that inset.
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 2) {
             inputField
             if stacked {
                 modelPillButton
@@ -383,15 +452,7 @@ struct MinimalCapsuleComposer: View {
             }
         }
         .padding(.bottom, 2)
-        .background {
-            // On the card alone: around the whole stack, the pill and circle would each cast it too.
-            shape.fill(capsuleBackground)
-                .shadow(color: capsuleShadowColor, radius: 12, x: 0, y: 3)
-        }
-        .overlay(
-            shape.strokeBorder(capsuleBorderColor, lineWidth: 1)
-        )
-        .animation(.easeOut(duration: 0.15), value: isInputFocused)
+        .modifier(ChatComposerGlass(focused: isInputFocused))
     }
 
     // MARK: Left `+` Button & Popover
@@ -566,7 +627,7 @@ struct MinimalCapsuleComposer: View {
         .padding(.top, 13)
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("composer.input")
+        .accessibilityIdentifier(inputAccessibilityID)
     }
 
     // MARK: Model & Effort Pill
@@ -596,7 +657,8 @@ struct MinimalCapsuleComposer: View {
             .padding(.vertical, 4)
             // `fixedSize` keeps the pill at its label's width; `maxWidth` alone would stretch it to
             // the cap. It also stops a slot rounded to whole pixels from clipping the last word.
-            .frame(maxWidth: stacked ? nil : 180)
+            // Leave one extra hit target for Stop when a follow-up can be queued.
+            .frame(maxWidth: stacked ? nil : (controls.showStop && controls.showSend ? 136 : 180))
             .fixedSize(horizontal: !stacked, vertical: false)
             .frame(minHeight: 28)
             .background(showModelPopover ? palette.fill : palette.bgSoft, in: Capsule())
@@ -644,22 +706,11 @@ struct MinimalCapsuleComposer: View {
 
     @ViewBuilder
     private var sendOrStopButton: some View {
-        if isSendingOrRunning, let onStop {
-            Button {
-                Haptics.tap()
-                onStop()
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(.caption2, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 34, height: 34)
-                    .background(palette.bad, in: Circle())
-                    .controlHitTarget()
-            }
-            .buttonStyle(CapsulePressButtonStyle())
-            .accessibilityLabel("停止")
-            .accessibilityIdentifier("composer.stop")
-        } else if let voiceConfig = voice, (isTapRecording || shouldShowVoiceButton) {
+        let state = controls
+        if state.showStop, let onStop {
+            ComposerStopButton(guardState: stopGuard, accessibilityID: stopAccessibilityID, onStop: onStop)
+        }
+        if let voiceConfig = voice, !state.showStop && (isTapRecording || state.showVoice) {
             let voiceBackground = isClaudeSelected ? palette.claudeSendBackground : palette.invertedBg
             let voiceForeground = isClaudeSelected ? Color.white : palette.invertedFg
             CapsuleVoiceCircleButton(
@@ -677,12 +728,12 @@ struct MinimalCapsuleComposer: View {
             .controlHitTarget()
             .disabled(isTapRecording && VoiceInput.shared.phase == .finishing)
             .animation(.easeInOut(duration: 0.18), value: isClaudeSelected)
-        } else {
+        } else if state.showSend {
             let sendBackground = isClaudeSelected ? palette.claudeSendBackground : palette.invertedBg
             let sendForeground = isClaudeSelected ? Color.white : palette.invertedFg
             let buttonOpacity: Double = {
-                if !canSend || isSendingOrRunning { return 0.45 }
-                return isSendEnabled ? 1.0 : 0.90
+                if !canSend || submitting { return 0.45 }
+                return state.sendEnabled ? 1.0 : 0.90
             }()
 
             Button {
@@ -697,21 +748,23 @@ struct MinimalCapsuleComposer: View {
                     .controlHitTarget()
             }
             .buttonStyle(CapsulePressButtonStyle())
-            .disabled(!isSendEnabled)
+            .disabled(!state.sendEnabled)
             .animation(.easeInOut(duration: 0.18), value: isClaudeSelected)
             .animation(.easeOut(duration: 0.14), value: hasText)
-            .accessibilityLabel("发送")
-            .accessibilityIdentifier("composer.send")
+            .accessibilityLabel(isWorking ? "本轮结束后发送" : "发送")
+            .accessibilityIdentifier(sendAccessibilityID)
+            .keyboardShortcut(.return, modifiers: .command)
         }
     }
 
     // MARK: Helpers
 
     private func triggerSendIfAllowed() {
-        guard isSendEnabled else { return }
+        guard controls.sendEnabled else { return }
         if playsSendHaptic { MoshiHaptics.play(.send) }
         showPlusPopover = false
         showModelPopover = false
+        stopGuard.arm()
         onSend()
     }
 

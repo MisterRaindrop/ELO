@@ -43,7 +43,7 @@ public struct AgentToolSummary: Equatable, Sendable {
         let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(input.utf8))
         let object = decoded ?? .null
         let tool = name.lowercased()
-        previewFilePath = Self.previewFilePath(tool: tool, decoded: decoded, input: input)
+        previewFilePath = Self.previewFilePath(tool: tool, input: input, decoded: decoded)
         var lines: [AgentDiffLine] = []
         var lineCount = 0
         var addedCount = 0
@@ -54,18 +54,23 @@ public struct AgentToolSummary: Equatable, Sendable {
             if kind == .removed { removedCount += 1 }
             if lines.count < Self.diffLimit { lines.append(AgentDiffLine(kind: kind, text: text())) }
         }
-        func path(_ value: JSONValue) -> String { value["file_path"].string ?? value["path"].string ?? value["notebook_path"].string ?? "" }
+        let path = Self.filePath(object)
+        func field(_ keys: String...) -> String? {
+            keys.lazy.compactMap { object[$0].string }.first { !$0.isEmpty }
+        }
         func replace(_ old: String, _ new: String) {
             for line in old.split(separator: "\n", omittingEmptySubsequences: false) { append(.removed, String(line)) }
             for line in new.split(separator: "\n", omittingEmptySubsequences: false) { append(.added, String(line)) }
         }
-        let argv = object["command"].array.compactMap(\.string)
+        let command = ["command", "cmd", "CommandLine"].lazy.map { object[$0] }.first { $0 != .null }
+        let argv = command?.array.compactMap(\.string) ?? []
         // Codex may run apply_patch through its shell tool as argv.
         let shellPatch = argv.count == 2 && argv[0] == "apply_patch" ? argv[1] : nil
-        let shell = ["bash", "shell", "local_shell", "exec_command", "container.exec", "终端"].contains(tool)
+        let shell = ["bash", "shell", "local_shell", "exec_command", "container.exec", "终端", "exec",
+                     "commandexecution", "execute", "run_command", "write_stdin", "bashoutput"].contains(tool)
         if shell && shellPatch == nil {
             kind = .command
-            detail = Self.command(object["command"]) ?? object["cmd"].string ?? input
+            detail = command.flatMap(Self.command) ?? field("chars", "session_id", "description") ?? input
         } else if shellPatch != nil || tool == "apply_patch" || input.hasPrefix("*** Begin Patch") || object["input"].string?.hasPrefix("*** Begin Patch") == true {
             kind = .edit
             let patch = shellPatch ?? object["input"].string ?? object["patch"].string ?? input
@@ -84,24 +89,30 @@ public struct AgentToolSummary: Equatable, Sendable {
                 else if !raw.isEmpty { append(.context, String(raw.dropFirst(raw.hasPrefix(" ") ? 1 : 0))) }
             }
             detail = fileCount > 1 ? "\(fileCount) 个文件" : firstFile
-        } else if ["edit", "multiedit", "write", "notebookedit", "str_replace_based_edit_tool"].contains(tool) {
+        } else if Self.editTools.contains(tool) {
             kind = .edit
-            detail = path(object)
-            if let content = object["content"].string ?? object["new_source"].string, object["old_string"] == .null {
+            detail = path ?? ""
+            let edits = object["edits"].array + object["ReplacementChunks"].array
+            if let content = field("content", "new_source", "CodeContent"), object["old_string"] == .null {
                 for line in content.split(separator: "\n", omittingEmptySubsequences: false) { append(.added, String(line)) }
-            } else if !object["edits"].array.isEmpty {
-                for edit in object["edits"].array { replace(edit["old_string"].string ?? "", edit["new_string"].string ?? "") }
-            } else { replace(object["old_string"].string ?? object["old_str"].string ?? "", object["new_string"].string ?? object["new_str"].string ?? "") }
-        } else if ["read", "view", "read_file", "notebookread"].contains(tool) {
-            kind = .read; detail = path(object).isEmpty ? input : path(object)
-        } else if ["grep", "glob", "search", "websearch", "webfetch", "ls"].contains(tool) {
+            } else {
+                for edit in edits.isEmpty ? [object] : edits {
+                    let old = edit["old_string"].string ?? edit["old_str"].string ?? edit["TargetContent"].string
+                    let new = edit["new_string"].string ?? edit["new_str"].string ?? edit["ReplacementContent"].string
+                    if old != nil || new != nil { replace(old ?? "", new ?? "") }
+                }
+            }
+        } else if ["read", "view", "read_file", "notebookread", "view_file"].contains(tool) {
+            kind = .read
+            detail = path ?? input
+        } else if ["grep", "glob", "search", "websearch", "webfetch", "ls", "grep_search", "find_by_name",
+                   "web_search", "search_web", "read_url_content", "fetch"].contains(tool) {
             kind = .search
-            detail = object["pattern"].string ?? object["query"].string ?? object["url"].string ?? (path(object).isEmpty ? input : path(object))
-        } else if object["command"] != .null && object["file_path"] == .null {
-            // An unnamed tool that records a command, checked after the edit tools:
-            // str_replace_based_edit_tool also carries a "command" field.
+            detail = field("pattern", "Pattern", "query", "Query", "url", "Url", "SearchPath", "SearchDirectory") ?? path ?? input
+        } else if let command, path == nil {
+            // Some unnamed tools record only a command.
             kind = .command
-            detail = Self.command(object["command"]) ?? input
+            detail = Self.command(command) ?? input
         } else if tool == "askuserquestion", !object["questions"].array.isEmpty {
             // Claude's multiple-choice question: each question with its numbered options, as the terminal lists them.
             kind = .other
@@ -117,14 +128,20 @@ public struct AgentToolSummary: Equatable, Sendable {
         diff = lines
     }
 
-    private static let previewTools: Set<String> = [
-        "read", "read_file", "edit", "multiedit", "write", "write_file", "replace", "notebookedit",
+    private static let editTools: Set<String> = [
+        "edit", "multiedit", "write", "notebookedit", "str_replace_based_edit_tool", "edit_file",
+        "replace_file_content", "multi_replace_file_content", "write_file", "write_to_file", "filechange", "delete", "move",
     ]
 
-    private static func previewFilePath(tool: String, decoded: JSONValue?, input: String) -> String? {
-        guard previewTools.contains(tool) else { return nil }
-        if let decoded {
-            if let file = decoded["file_path"].string ?? decoded["path"].string ?? decoded["notebook_path"].string {
+    static func filePath(_ value: JSONValue) -> String? {
+        ["file_path", "filePath", "path", "Path", "AbsolutePath", "TargetFile", "notebook_path"]
+            .lazy.compactMap { value[$0].string }.first { !$0.isEmpty }
+    }
+
+    static func previewFilePath(tool: String, input: String, decoded: JSONValue? = nil) -> String? {
+        guard editTools.contains(tool) || ["read", "read_file", "view_file", "replace"].contains(tool) else { return nil }
+        if let decoded = decoded ?? (try? JSONDecoder().decode(JSONValue.self, from: Data(input.utf8))) {
+            if let file = filePath(decoded) {
                 return TerminalFilePathDetector.isSupportedTextFile(file) ? file : nil
             }
             return decoded.string.flatMap { TerminalFilePathDetector.extractPaths(from: $0, limit: 1).first }

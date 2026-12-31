@@ -416,7 +416,7 @@ struct RemoteDocumentView: View {
     }
 }
 
-private struct RemoteHTMLPreview: UIViewRepresentable {
+struct RemoteHTMLPreview: UIViewRepresentable {
     let content: String
     let path: String
     @Environment(\.openURL) private var openURL

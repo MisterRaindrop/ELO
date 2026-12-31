@@ -67,10 +67,11 @@ describe("the chat view's reads", () => {
     expect(first).toMatchObject({ pane: true, agent: "antigravity", state: "working", sequence: 3, record: { available: true, agent: "antigravity", mode: "tail" } });
     if (!first.pane || !first.record.available) throw new Error("missing Antigravity record");
     const events = first.record.events;
-    const generatedID = events[1].id;
+    const generatedID = events[2].id;
     expect(generatedID).toMatch(/:tool:0$/u);
     expect(events).toMatchObject([
       { kind: "user", text: "hello", at: created_at },
+      { kind: "thinking", text: "hidden", at: created_at },
       { kind: "tool", name: "read_file", callID: generatedID },
       { kind: "tool", name: "search", callID: "search" },
       { kind: "tool", name: "verify", callID: "verify" },
@@ -80,7 +81,7 @@ describe("the chat view's reads", () => {
       { kind: "result", text: "second sequential result", callID: "verify" },
     ]);
     expect(await f.chat.tail(target)).toMatchObject({ available: true, events });
-    expect(await f.chat.read(target)).toMatchObject({ available: true, events: events.map(({ offset: _offset, at: _at, ...event }) => event) });
+    expect(await f.chat.read(target)).toMatchObject({ available: true, events: events.map(({ offset: _offset, ...event }) => event) });
 
     const timestamp = "2026-12-05T11:41:52Z";
     await appendFile(f.path, output("orphan on forward page")
@@ -363,7 +364,14 @@ describe("prompts in the chat view", () => {
         { id: "2", label: "日常聊天" },
       ],
     });
+    expect(offered).toMatchObject({ interaction: { kind: "question", submission: "batch", canSkip: false,
+      questions: [{ selection: "single", allowOther: false, required: true, isSecret: false }] } });
     if (!offered.open) throw new Error("unreachable");
+    await expect(agyChoice.chat.mobileAnswer({ ...target, promptId: offered.id, text: "unlisted" })).rejects.toThrow();
+    await agyChoice.chat.mobileAnswer({ ...target, promptId: offered.id, structured: {
+      kind: "question", answers: [{ questionId: offered.id, optionIds: ["2"] }],
+    } });
+    expect(agyChoice.sendChoiceKeys).toHaveBeenCalledOnce();
     await agyChoice.chat.mobileAnswer({ ...target, promptId: offered.id, optionIds: ["2"] });
     expect(agyChoice.sendChoiceKeys).toHaveBeenCalledWith({ id: "h" }, "%1", ["Down", "Enter"], "working", 11);
 
@@ -379,6 +387,7 @@ describe("prompts in the chat view", () => {
       agent: "antigravity",
       canAnswer: false,
       tool: "ask_question",
+      interaction: { kind: "handoff", target: "terminal" },
     });
 
     // Working-state screen-only approval sheet is also surfaced and answerable.

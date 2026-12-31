@@ -37,6 +37,8 @@ interface NativeConnection {
   timeline: ChatTimeline;
   prompts: PromptQueue;
   shownPrompt?: string;
+  promptRevision?: number;
+  promptCount?: number;
 }
 
 interface ActiveTurn {
@@ -176,11 +178,8 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
         if (text) slot.timeline.upsert({ id: `notice:${randomUUID()}`, kind: "notice", text });
         this.changed(slot);
       },
-      plan: (steps) => {
-        // Daily's event delta carries transient plan metadata alongside timeline rows.
-        const delta = { kind: "events" as const, upsert: [], plan: steps };
-        emit(delta);
-      },
+      plan: (plan) => emit({ kind: "events", upsert: [], plan }),
+      turnDiff: (turnDiff) => emit({ kind: "events", upsert: [], turnDiff }),
       model: (value) => emit({ kind: "model", model: value }),
       session: (id) => {
         if (!id || slot.closed) return;
@@ -254,9 +253,12 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
       if (upsert.length || rows.remove.length) turn.emit({ kind: "events", upsert, remove: rows.remove });
     }
     const prompt = slot.prompts.current?.prompt;
-    if (prompt?.id !== slot.shownPrompt) {
+    const count = slot.prompts.size;
+    if (prompt?.id !== slot.shownPrompt || (prompt && (prompt.interaction?.revision !== slot.promptRevision || count !== slot.promptCount))) {
       slot.shownPrompt = prompt?.id;
-      turn.emit({ kind: "prompt", prompt });
+      slot.promptRevision = prompt?.interaction?.revision;
+      slot.promptCount = count;
+      turn.emit({ kind: "prompt", prompt, ...(count > 1 ? { pendingPromptCount: count } : {}) });
     }
   }
 

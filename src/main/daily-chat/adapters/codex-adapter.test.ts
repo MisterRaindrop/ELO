@@ -56,6 +56,22 @@ describe("Codex daily adapter", () => {
     await f.adapter.close();
   });
 
+  it("forwards turn diffs and explicit resets without requiring an event delta", async () => {
+    const f = fixture();
+    const result = f.adapter.sendTurn(turn, f.emit);
+    await vi.waitFor(() => expect(f.connection.send).toHaveBeenCalled());
+    const turnDiff = { turnId: "native", revision: 1, unifiedDiff: "+x", updatedAt: new Date().toISOString() };
+    f.sink().turnDiff?.(turnDiff);
+    f.sink().turnDiff?.(undefined);
+    expect(f.emit.mock.calls.map(([update]) => update)).toStrictEqual([
+      { kind: "events", upsert: [], turnDiff }, { kind: "events", upsert: [], turnDiff: undefined },
+    ]);
+    f.sink().turnEnded?.({ kind: "completed" });
+    await result;
+    f.sink().ended(undefined);
+    await f.adapter.close();
+  });
+
   it("rechecks account identity on a hot connection and never falls back to system", async () => {
     const f = fixture(undefined, "managed");
     const first = f.adapter.sendTurn(turn, f.emit);

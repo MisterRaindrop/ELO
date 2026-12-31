@@ -2435,6 +2435,54 @@ describe("mobile device permissions over the in-memory relay", () => {
   });
   afterEach(async () => { await server?.stop(); await rm(directory, { recursive: true, force: true }); });
 
+  it("authorizes and deduplicates interrupts through the same write path as chat sends", async () => {
+    const readOnly = await pair({ accessMode: "read-only" });
+    const scoped = await pair({ restrictProjects: true, allowedProjectIds: ["h::/tmp"] });
+    for (const command of ["mobile:session-chat-send", "mobile:session-chat-interrupt"]) {
+      const run = vi.fn(async () => ({ sent: true }));
+      commands.set(command, run);
+      const body = { command, requestId: randomUUID(), input: { hostId: "h", sessionId: "s", sequence: 9 } };
+      for (const device of [scoped, readOnly]) {
+        expect((await call("/v1/snapshot", undefined, device)).body.capabilities).not.toContain(command);
+        expect((await call("/v1/command", body, device)).status).toBe(403);
+      }
+      expect(run).not.toHaveBeenCalled();
+      expect((await call("/v1/snapshot")).body.capabilities).toContain(command);
+      for (let retry = 0; retry < 2; retry++) {
+        expect((await call("/v1/command", body)).status).toBe(200);
+      }
+      expect(run).toHaveBeenCalledExactlyOnceWith(body.input);
+    }
+  });
+
+  it("frames only structured Daily Chat answers for the shared V1 command parser", async () => {
+    const run = vi.fn();
+    commands.set(dailyChatChannels.answer, run);
+    const command = dailyChatChannels.answer;
+    const request = { chatId: "d", promptId: "p" };
+    const structured = { kind: "permission", decisionId: "approve" };
+    for (const answer of [{ structured }, { text: JSON.stringify({ structured }) }, { optionIds: ["allow"] }]) {
+      const input = { ...request, answer };
+      expect((await call("/v1/command", { command, input, requestId: randomUUID() })).status).toBe(200);
+      expect(run).toHaveBeenLastCalledWith("structured" in answer
+        ? { ...request, answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify(answer) } }
+        : input);
+    }
+  });
+
+  it("preserves Daily Chat interaction and event metadata across the mobile response filter", async () => {
+    const snapshot = {
+      plan: [{ title: "Check", status: "pending" }], activeTurn: { id: "t", startedAt: 1 },
+      turnDiff: { turnId: "t", revision: 1, unifiedDiff: "+x", updatedAt: "now" },
+      prompt: { interaction: { kind: "question", questions: [{ isSecret: false }] } },
+      events: [{ id: "x", kind: "tool", text: "{}", at: "now", startedAt: 1, endedAt: 2, toolStatus: "completed",
+        toolKind: "edit", artifacts: [{ id: "doc", revision: "2" }], approvalReceipt: { title: "Edit", answer: "OK" } }],
+    };
+    commands.set(dailyChatChannels.snapshot, () => ({ snapshot, apiKey: "filtered" }));
+    const reply = await call("/v1/command", { command: dailyChatChannels.snapshot, input: { chatId: "d" } });
+    expect(reply.body.result).toEqual({ snapshot });
+  });
+
   async function sessionStartFixture({ cloud = false, externalCreate = true } = {}) {
     await server.stop();
     const home = await realpath(directory);
