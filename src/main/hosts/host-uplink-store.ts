@@ -51,6 +51,7 @@ const bindingSchema: z.ZodType<StoredHostBinding> = z.object({
   sshLoopbackPort: port,
   sshHostKeys: z.array(id).optional(),
   routePolicy: z.enum(["auto", "ssh-only", "uplink-only"]),
+  summarySyncEnabled: z.boolean().optional(),
   enrolledAt: z.string(),
   lastSeenAt: z.string().optional(),
   capabilities: z.object({
@@ -209,6 +210,11 @@ export class HostUplinkStore {
       verified = await readOptional(`${this.path}.bak`);
       data = verified === undefined ? undefined : verify(verified);
       if (data) {
+        // A backup may predate the last opt-out. Never resume exporting an API
+        // key on the strength of recovered consent.
+        for (const binding of data.bindings) {
+          if (binding.summarySyncEnabled) binding.summarySyncEnabled = false;
+        }
         this.corruptedNotice = "host-uplinks.json is missing or corrupt. Recovered the previous verified backup.";
       } else if (source !== undefined || verified !== undefined || marker !== undefined) {
         throw new HostUplinkStoreCorruptionError();
@@ -297,12 +303,33 @@ export class HostUplinkStore {
         previous.uplinkHostId === binding.uplinkHostId && previous.noisePubKey === binding.noisePubKey &&
         targetSignature(previous.boundTarget) === targetSignature(binding.boundTarget)) {
       if (binding.bindingRevision < Math.max(previous.bindingRevision, current)) throw new Error("Stale host binding");
+      // Roster/capability saves can race an opt-out. Only the explicit settings
+      // transaction below may change consent for an existing binding.
+      if (previous.summarySyncEnabled === undefined) delete binding.summarySyncEnabled;
+      else binding.summarySyncEnabled = previous.summarySyncEnabled;
     } else {
+      // Imported rosters and re-enrollments must always start without consent.
+      delete binding.summarySyncEnabled;
       binding.bindingRevision = Math.max(binding.bindingRevision, current + 1, data.revision + 1);
     }
     if (previous) data.bindings[index] = binding;
     else data.bindings.push(binding);
     return binding;
+  }
+
+  setSummarySync(binding: HostBinding, enabled: boolean): Promise<void> {
+    return this.mutate((data) => {
+      const current = data.bindings.find((b) => b.localHostId === binding.localHostId);
+      if (!current || current.bindingId !== binding.bindingId || current.bindingRevision !== binding.bindingRevision ||
+          this.registry.getRevision(binding.localHostId) !== binding.bindingRevision ||
+          targetSignature(current.boundTarget) !== targetSignature(binding.boundTarget) ||
+          (enabled && (!data.space?.enabled || !sameRelay(data.space, current) ||
+            data.pendingOps.some((op) => op.localHostId === current.localHostId && op.bindingRevision === current.bindingRevision)))) {
+        throw new Error("Stale host binding");
+      }
+      // An explicit false survives restart so a disconnected host can still be cleaned up.
+      if (enabled || current.summarySyncEnabled !== undefined) current.summarySyncEnabled = enabled;
+    });
   }
 
   saveBinding(binding: StoredHostBinding, expectedRevision?: number): Promise<StoredHostBinding> {

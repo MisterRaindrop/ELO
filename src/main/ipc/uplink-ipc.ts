@@ -8,6 +8,7 @@ import {
   isSyntheticUplinkAddress,
   isValidUplinkHostId,
   type HostBinding,
+  type HostSummarySyncStatus,
   type HostUplinkRuntimeState,
   type PendingUplinkOp,
   type UplinkAttachDirectAddressInput,
@@ -39,6 +40,8 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
   getHost(hostId: string): MaybePromise<Host | undefined>;
   isLocalHost(host: Host): boolean;
   getRuntimeState(host: Host, binding?: HostBinding): MaybePromise<HostUplinkRuntimeState | undefined>;
+  summarySyncStatus?(binding: HostBinding): HostSummarySyncStatus;
+  summarySyncChanged?(hostId: string): void;
   registerSpace(config: UplinkSpaceConfig, spaceKey?: string): Promise<Pick<UplinkSpaceConfig, "clientId" | "enrolledAt">>;
   testSpace(config: UplinkSpaceConfig, spaceKey?: string): Promise<SpaceTestResult>;
   upCreateCommand(input: UplinkCreateUpCommandInput): Promise<UplinkCreateUpCommandResult>;
@@ -72,6 +75,7 @@ const deployCoreRequest = hostRequest.extend({
   roots: z.array(z.string().refine(validCoreRoot)).min(1).max(64).optional(),
 });
 const policyRequest = hostRequest.extend({ routePolicy: z.enum(["auto", "ssh-only", "uplink-only"]) });
+const summarySyncRequest = hostRequest.extend({ enabled: z.boolean() });
 const ticketRequest = z.strictObject({ ticketId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u) });
 const createRequest = z.strictObject({
   autoSshKey: z.boolean().optional(),
@@ -306,7 +310,8 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
       op.localHostId === host.id && targetSignature(op.target) === targetSignature(host) && space && sameSpace(space, op),
     ).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const runtime = await deps.getRuntimeState(host, binding);
-    return { spaceConfigured: !!space?.enabled, binding, runtime, operation };
+    const summarySyncStatus = binding && deps.summarySyncStatus?.(binding);
+    return { spaceConfigured: !!space?.enabled, binding, runtime, operation, ...(summarySyncStatus && { summarySyncStatus }) };
   });
 
   const busy = new Set<string>();
@@ -357,6 +362,20 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
       const saved = await store.saveBinding({ ...binding, routePolicy });
       orchestrator.onRoutePolicyChanged(saved);
     });
+  });
+  handle(uplinkChannels.hostSetSummarySync, async (payload) => {
+    const input = summarySyncRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid summary sync request");
+    const { hostId, enabled } = input.data;
+    await withRemoteHost(hostId, async (host) => {
+      await store.setSummarySync(await requireBinding(host), enabled);
+      deps.summarySyncChanged?.(hostId);
+    });
+  });
+  handle(uplinkChannels.hostSummarySyncStatus, async (payload) => {
+    const host = await getHost(hostRequest.parse(payload).hostId);
+    const binding = await requireBinding(host);
+    return deps.summarySyncStatus?.(binding) ?? "off";
   });
   handle(uplinkChannels.hostUpgrade, async (payload) => {
     await withRemoteHost(hostRequest.parse(payload).hostId, async (host) => {

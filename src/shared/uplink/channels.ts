@@ -13,6 +13,8 @@ export const uplinkChannels = {
   hostStatus: "uplink:host:status",
   hostEnable: "uplink:host:enable",
   hostSetPolicy: "uplink:host:set-policy",
+  hostSetSummarySync: "uplink:set-summary-sync",
+  hostSummarySyncStatus: "uplink:summary-sync-status",
   hostRevokeThisDevice: "uplink:host:revoke-this-device",
   hostDecommission: "uplink:host:decommission",
   hostUpgrade: "uplink:host:upgrade",

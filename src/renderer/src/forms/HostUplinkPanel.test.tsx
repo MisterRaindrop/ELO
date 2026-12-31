@@ -64,6 +64,34 @@ describe("HostUplinkPanel", () => {
   }
 
   it.each([
+    ["zh-CN", "同步 AI 总结模型到该主机（离线自动总结标题与进展）", "模型配置已同步", "已移除远端配置"],
+    ["en", "Sync AI summary model to this host (offline auto-titles & summaries)", "Model settings synced", "Remote settings removed"],
+  ] as const)("explains key export and shows live per-host sync and removal in %s", async (language, label, synced, removed) => {
+    const data: HostUplinkStatusResponse = activeHost("launchd");
+    const invoke = vi.fn(async (channel: string, input?: { enabled?: boolean }) => {
+      if (channel === uplinkChannels.hostSetSummarySync) {
+        data.binding!.summarySyncEnabled = input?.enabled;
+        data.summarySyncStatus = input?.enabled ? "pending" : "removed";
+        return;
+      }
+      if (channel === uplinkChannels.hostSummarySyncStatus) return "synced";
+      return { ...data };
+    });
+    render(<HostUplinkPanel hostId="h1" language={language} invoke={invoke as never} />);
+    const toggle = await screen.findByRole("switch", { name: label }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByText(/API (?:key|密钥)/u)).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.hostSetSummarySync, { hostId: "h1", enabled: true });
+    expect(await screen.findByText(synced, {}, { timeout: 3000 })).toBeTruthy();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.hostSetSummarySync, { hostId: "h1", enabled: false });
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(toggle.checked).toBe(false);
+  });
+
+  it.each([
     ["en", "Ready · Relay", "Ready · Direct", "Re-verify / Repair", "Direct LAN IP or hostname", "Attach Direct IP"],
     ["zh-CN", "就绪 · 中继", "就绪 · 直连", "重新校验 / 修复", "局域网直连 IP 或主机名", "绑定直连地址"],
   ] as const)("only offers relay routing until a direct address is attached in %s", async (language, relay, direct, repair, address, attach) => {

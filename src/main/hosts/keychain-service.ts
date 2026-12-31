@@ -80,6 +80,18 @@ const REFERENCE_SCHEME = "keychain://";
 /** Credentials addressed by a keychain:// reference on every supported desktop platform. */
 export class KeychainService {
   private readonly encryptedStore: EncryptedSecretStore | undefined;
+  private readonly changeListeners = new Set<(reference: string) => void>();
+
+  onSecretChanged(listener: (reference: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  private changed(reference: string) {
+    for (const listener of this.changeListeners) {
+      try { listener(reference); } catch { /* A subscriber cannot roll back a credential edit. */ }
+    }
+  }
 
   constructor(
     private readonly runner: ExecFileRunner = new NodeExecFileRunner(),
@@ -161,6 +173,11 @@ export class KeychainService {
   }
 
   async setSecret(reference: string, secret: string): Promise<void> {
+    await this.save(reference, secret);
+    this.changed(reference);
+  }
+
+  private async save(reference: string, secret: string): Promise<void> {
     if (secret.length === 0 || secret.includes("\0")) {
       throw new KeychainError("Credential must be a non-empty string");
     }
@@ -207,6 +224,12 @@ export class KeychainService {
   }
 
   async deleteSecret(reference: string): Promise<boolean> {
+    const removed = await this.remove(reference);
+    this.changed(reference);
+    return removed;
+  }
+
+  private async remove(reference: string): Promise<boolean> {
     const { service, account } = parseReference(reference);
     if (this.encryptedStore) return this.encryptedStore.delete(service, account);
     try {

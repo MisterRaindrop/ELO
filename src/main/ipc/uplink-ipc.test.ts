@@ -70,6 +70,7 @@ async function setup() {
     isLocalHost: vi.fn(() => false),
     isTrustedSender: vi.fn((sender: IpcMainInvokeEvent) => sender === event),
     getRuntimeState: vi.fn(() => runtime),
+    summarySyncChanged: vi.fn(),
     registerSpace: vi.fn(async () => ({ clientId: "this-mac", enrolledAt: now })),
     upCreateCommand: vi.fn(), upListTickets: vi.fn(), upPollTicket: vi.fn(), upCancelTicket: vi.fn(),
     testSpace: vi.fn(async (): Promise<{ ok: boolean; latencyMs?: number; error?: string }> => ({ ok: true, latencyMs: 7 })),
@@ -93,6 +94,28 @@ async function setup() {
 }
 
 describe("Uplink IPC boundary", () => {
+  it("requires an explicit boolean from a trusted window and a valid remote binding for summary sync", async () => {
+    const { deps, invoke, bind, reopen, registry } = await setup();
+    const enable = { ...request, enabled: true };
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("No valid");
+    await bind();
+    for (const payload of [request, { ...request, enabled: 1 }, { ...request, enabled: "yes" }, { ...enable, apiKey: "forged" }]) {
+      await expect(invoke(ch.hostSetSummarySync, payload)).rejects.toThrow("Invalid summary sync request");
+    }
+    deps.isTrustedSender.mockReturnValueOnce(false);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("Untrusted");
+    deps.isLocalHost.mockReturnValueOnce(true);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("remote host");
+    expect(deps.summarySyncChanged).not.toHaveBeenCalled();
+    await invoke(ch.hostSetSummarySync, enable);
+    expect(await invoke(ch.hostStatus, request)).toMatchObject({ binding: { summarySyncEnabled: true } });
+    await invoke(ch.hostSetSummarySync, { ...request, enabled: false });
+    expect((await reopen().getBinding(host.id))?.summarySyncEnabled).toBe(false);
+    expect(deps.summarySyncChanged.mock.calls).toEqual([[host.id], [host.id]]);
+    registry.bumpRevision(host.id);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("No valid");
+  });
+
   it("validates owner, recovery and OOB session requests before dispatching to Main", async () => {
     const { invoke, deps: { roster } } = await setup();
     for (const [channel, handler] of [

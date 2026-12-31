@@ -146,6 +146,8 @@ const invokeChannels = new Set<string>([
   uplinkChannels.hostStatus,
   uplinkChannels.hostEnable,
   uplinkChannels.hostSetPolicy,
+  uplinkChannels.hostSetSummarySync,
+  uplinkChannels.hostSummarySyncStatus,
   uplinkChannels.hostRevokeThisDevice,
   uplinkChannels.hostDecommission,
   uplinkChannels.hostUpgrade,

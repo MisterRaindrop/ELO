@@ -5,6 +5,7 @@ import {
   isSyntheticUplinkAddress,
   type HostBinding,
   type HostRoutePolicy,
+  type HostSummarySyncStatus,
   type HostUplinkRuntimeState,
   type UplinkDeployCoreInput,
   type UplinkDeployCoreResult,
@@ -24,6 +25,20 @@ export interface HostUplinkStatusResponse {
   binding?: HostBinding;
   runtime?: HostUplinkRuntimeState;
   operation?: UplinkOnboardingOperation;
+  summarySyncStatus?: HostSummarySyncStatus;
+}
+
+function summarySyncLabel(status: HostSummarySyncStatus, enabled: boolean, en: boolean): string {
+  const labels: Record<HostSummarySyncStatus, [string, string]> = {
+    off: ["", ""],
+    pending: enabled ? ["正在同步…", "Syncing…"] : ["正在移除远端配置…", "Removing remote settings…"],
+    waiting: enabled ? ["连接后将自动同步", "Will sync on connection"] : ["连接后将移除远端密钥", "Will remove the key on connection"],
+    synced: ["模型配置已同步", "Model settings synced"],
+    removed: ["已移除远端配置", "Remote settings removed"],
+    unconfigured: ["AI 总结未启用或配置不完整，已移除远端配置", "AI summaries are off or incomplete. Remote settings removed."],
+    failed: ["同步失败，重新连接后将重试", "Sync failed. Will retry on reconnect."],
+  };
+  return labels[status]?.[en ? 1 : 0] ?? "";
 }
 
 function errorText(error: unknown): string {
@@ -105,7 +120,7 @@ export function HostUplinkPanel({
 }): React.JSX.Element {
   const en = activeLanguage(language) === "en";
   const [data, setData] = useState<HostUplinkStatusResponse>();
-  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | "core" | undefined>("loading");
+  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | "core" | "summary" | undefined>("loading");
   const [enableHooks, setEnableHooks] = useState(true);
   const [core, setCore] = useState<UplinkDeployCoreResult>();
   const [directAddress, setDirectAddress] = useState("");
@@ -154,7 +169,7 @@ export function HostUplinkPanel({
   };
 
   const runAction = async (
-    kind: "enable" | "policy" | "revoke" | "decommission" | "attach",
+    kind: "enable" | "policy" | "revoke" | "decommission" | "attach" | "summary",
     channel: string,
     payload: unknown,
   ): Promise<void> => {
@@ -181,6 +196,24 @@ export function HostUplinkPanel({
 
   const badge = statusBadge(data, busy === "loading", en);
   const binding = data?.binding;
+  const summaryEnabled = binding?.summarySyncEnabled === true;
+  const summaryLabel = en ? "Sync AI summary model to this host (offline auto-titles & summaries)" : "同步 AI 总结模型到该主机（离线自动总结标题与进展）";
+  const syncStatus = data?.summarySyncStatus ?? (summaryEnabled ? "pending" : "off");
+  useEffect(() => {
+    if (!binding || busy || (!summaryEnabled && (syncStatus === "off" || syncStatus === "removed"))) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    // Poll only the local sync state. Refreshing hostStatus would also probe the relay.
+    const poll = async () => {
+      try {
+        const status = await invoke<HostSummarySyncStatus>(uplinkChannels.hostSummarySyncStatus, { hostId });
+        if (!cancelled) setData((previous) => previous && { ...previous, summarySyncStatus: status });
+      } catch { /* The binding may have just changed. */ }
+      if (!cancelled) timer = setTimeout(poll, 2000);
+    };
+    timer = setTimeout(poll, syncStatus === "pending" ? 750 : 2000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [binding, busy, hostId, invoke, summaryEnabled, syncStatus]);
   const synthetic = binding && isSyntheticUplinkAddress(binding.boundTarget.address);
   const runtime = data?.runtime;
   const caps = runtime?.capabilities ?? binding?.capabilities;
@@ -303,6 +336,25 @@ export function HostUplinkPanel({
               </div>
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {binding && (summaryEnabled || (data?.spaceConfigured && !runtime?.identityConflict && !targetChanged(data))) ? (
+        <div className="uplink-switch-group">
+          <label className="uplink-switch-row">
+            <span>
+              <strong>{summaryLabel}</strong>
+              <small>{en
+                ? "This saves the provider API key on the host. Enable only for a host you trust."
+                : "开启后会在远端保存模型 API 密钥。请仅为信任的主机开启。"}</small>
+              <small aria-live="polite">{summarySyncLabel(syncStatus, summaryEnabled, en)}</small>
+            </span>
+            <input type="checkbox" role="switch" aria-label={summaryLabel} checked={summaryEnabled}
+              disabled={Boolean(busy)}
+              onChange={(event) => void runAction("summary", uplinkChannels.hostSetSummarySync, {
+                hostId, enabled: event.target.checked,
+              })} />
+          </label>
         </div>
       ) : null}
 

@@ -116,6 +116,13 @@ describe("the phone's snapshot of daemon sessions", () => {
     expect(sessions[0]).toMatchObject({ id: "m", name: "ELO-c092361f", title: "修复 iOS 侧边栏会话标题" });
     expect(sessions[1]).toMatchObject({ id: "s", name: "shell:1" });
     expect(sessions[1]).not.toHaveProperty("title");
+    snapshot.hosts[0].sessions[0].agentType = "agy";
+    const projected = mobileSnapshot(snapshot, {
+      sessionTitleFor: (id) => titles.get(id),
+      sessionConversationIdFor: (id) => id === "m" ? " native-1 " : " ",
+    });
+    expect(projected.sessions[0]).toMatchObject({ agentType: "antigravity", agentSessionID: "native-1", title: sessions[0].title });
+    expect(projected.sessions[1]).not.toHaveProperty("agentSessionID");
   });
 });
 
@@ -198,6 +205,7 @@ it.each([
   ["mobile:plugin-restart-worker", false],
   ["mobile:plugin-toggle", false],
   ["mobile:account-failover-set", false],
+  ["mobile:session-title-set", false],
   ["mobile:hibernation-policy-save", false],
   ["mobile:cloud-vm-action", false],
   ["cloud-projects:list", true],

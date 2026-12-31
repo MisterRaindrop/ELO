@@ -6,6 +6,21 @@ import {
 const path = "/home/example/.moshi/attachments/batch/secret.pdf";
 const block = `<elo_attachments>\n- secret.pdf (document): ${path}\n  contents: private-report\n</elo_attachments>`;
 describe("attachment-free activity previews", () => {
+  it("uses a redacted host summary without a transcript only for an AI preview of the same event", async () => {
+    const summarize = vi.fn();
+    const cachedHostSummary = vi.fn(async ({ eventId }) => eventId === "done"
+      ? { title: "Task", summary: "Wrote fixture", progress: "1/1" } : undefined);
+    const reader = new ActivityPreviewReader(async () => ({ available: false }), { aiSummary: { summarize, cachedHostSummary } });
+    const input = { hostId: "h", sessionId: "s", eventId: "done" };
+    await expect(reader.preview(input)).resolves.toMatchObject({ available: false });
+    expect(cachedHostSummary).not.toHaveBeenCalled();
+    await expect(reader.preview({ ...input, useAiSummary: true }, "en", (s) => s.replace("fixture", "…"))).resolves.toEqual({
+      available: true, text: "", summarySource: "llm", title: "Task", summary: "Wrote …", progress: "1/1",
+    });
+    await expect(reader.preview({ ...input, eventId: "another", useAiSummary: true })).resolves.toMatchObject({ available: false });
+    expect(summarize).not.toHaveBeenCalled();
+  });
+
   it("removes multiline blocks before choosing a title or clipping an assistant reply", () => {
     expect(extractActivityTitle([{ kind: "user", text: block }, { kind: "user", text: "检查日志" }])).toBe("检查日志");
     expect(extractActivityTitle([{ kind: "user", text: block }])).toBeUndefined();

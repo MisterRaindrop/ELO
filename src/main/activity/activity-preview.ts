@@ -202,7 +202,7 @@ export class ActivityPreviewReader {
       tailBytes?: number;
       headBytes?: number;
       aiSummary?: Pick<ActivityAiSummaryService, "summarize">
-        & Partial<Pick<ActivityAiSummaryService, "isEnabled" | "peekTitle" | "loadCachedSummaries">>;
+        & Partial<Pick<ActivityAiSummaryService, "isEnabled" | "peekTitle" | "loadCachedSummaries" | "cachedHostSummary">>;
       getLanguage?: () => Language;
     } = {},
   ) {}
@@ -211,7 +211,18 @@ export class ActivityPreviewReader {
     const key = JSON.stringify([input.hostId, input.sessionId, input.useAiSummary ? "ai" : "raw", input.eventId ?? "", language, Boolean(redact)]);
     const known = this.inFlight.get(key);
     if (known) return known;
-    const pending = this.readOnce(input, language, redact).finally(() => this.inFlight.delete(key));
+    const pending = this.readOnce(input, language, redact).then(async (preview): Promise<ActivityPreview> => {
+      if (preview.available || !input.useAiSummary || !this.options.aiSummary?.cachedHostSummary) return preview;
+      const cached = await this.options.aiSummary.cachedHostSummary({
+        sessionId: input.sessionId, eventId: input.eventId, language,
+      }).catch(() => undefined);
+      if (!cached?.summary) return preview;
+      const clean = (text: string) => redact?.(text) ?? text;
+      return {
+        available: true, text: "", summarySource: "llm", summary: clean(cached.summary),
+        ...(cached.title && { title: clean(cached.title) }), ...(cached.progress && { progress: clean(cached.progress) }),
+      };
+    }).finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, pending);
     return pending;
   }

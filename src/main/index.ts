@@ -586,8 +586,13 @@ app.whenReady().then(async () => {
     },
   });
   const resumeUplink = () => { void uplink.onSystemResume(); };
+  const providerRefs = new Set(Object.values(pluginModelProviderInfo).map(({ secretId }) => keychain.referenceForAgent(secretId)));
+  const offProviderKeys = keychain.onSecretChanged((ref) => {
+    if (providerRefs.has(ref)) uplink.scheduleSummaryProvider();
+  });
   powerMonitor.on("resume", resumeUplink);
   disposeUplink = () => {
+    offProviderKeys();
     powerMonitor.removeListener("resume", resumeUplink);
     uplink.dispose();
   };
@@ -1713,6 +1718,7 @@ app.whenReady().then(async () => {
     const nextPluginModelSettings = JSON.stringify(saved.pluginModel);
     if (nextPluginModelSettings !== lastPluginModelSettings) {
       lastPluginModelSettings = nextPluginModelSettings;
+      uplink.scheduleSummaryProvider();
       dailyModelCatalog.invalidate();
       dailyChats?.cancelAutoTitleJobs();
       plugins.notifyKnowledgeStatusChanged();
@@ -2244,7 +2250,49 @@ app.whenReady().then(async () => {
   // Phones cannot follow a paged snapshot. Request the whole buffer, then apply
   // the mobile replay and per-transport byte limits to the actual encoded text.
   mobileTerminal = new TerminalManager(terminalOptions(mirrorScrollback));
-  const commandRegistry = createMobileCommandRegistry({ coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests: secretRequestService });
+  // The sidebar's activity view: a thread's latest reply, the Dock badge, notifications that open their session.
+  const summarySettings = new ActivityAiSummarySettingsStore(coreDatabase);
+  const scheduleSessionMeta = (id: string) => {
+    const host = coordinator.getSnapshot().hosts.find((entry) => entry.sessions.some((session) => session.id === id));
+    if (host) uplink.scheduleSessionMeta(host.host.id);
+  };
+  const activityAiSummary = new ActivityAiSummaryService({
+    settingsStore: summarySettings,
+    pluginModelSettings,
+    apiKey: readPluginModelSecret,
+    onSettingsChanged: uplink.scheduleSummaryProvider,
+    beforeSummarize: uplink.prepareSessionMeta,
+    onSummary: scheduleSessionMeta,
+    cacheFile: join(dataDirectory, "activity-ai-summaries.json"),
+  });
+  const activityPreview = new ActivityPreviewReader((input) => sessionChat.read(input), {
+    aiSummary: activityAiSummary,
+    getLanguage: () => coordinator.getSnapshot().language,
+  });
+  const sessionTitleChangeListeners = new Set<() => void>();
+  let sessionTitlesRevision = 0;
+  const sessionTitles = new SessionTitleService({
+    beforeResolve: uplink.prepareSessionMeta,
+    onTitleChanged: scheduleSessionMeta,
+    readRecord: (input) => sessionChat.read(input),
+    getSnapshot: () => coordinator.getSnapshot(),
+    aiSummary: activityAiSummary,
+    readNativeChatTitle: (chat) => {
+      if (chat.agent !== "antigravity" || !chat.agentSessionId) return undefined;
+      const host = coordinator.getSnapshot().hosts.find((entry) => entry.host.id === chat.hostId)?.host;
+      return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
+    },
+    cacheFile: join(dataDirectory, "session-titles.json"),
+    publish: (titles) => {
+      sessionTitlesRevision += 1;
+      sendToWindow(activitySessionTitlesChannel, titles);
+      for (const listener of sessionTitleChangeListeners) listener();
+    },
+  });
+  const commandRegistry = createMobileCommandRegistry({
+    coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests: secretRequestService,
+    sessionTitleService: sessionTitles,
+  });
   commandRegistry.set(mobileGuestLinkSecretsCommand, getMobileProviderSecrets);
   const mobileRuntimeControls = createMobileRuntimeControlsHandlers({
     providerAccounts,
@@ -2489,35 +2537,6 @@ app.whenReady().then(async () => {
     providerAccounts,
     trustedIpcSender,
   );
-  // The sidebar's activity view: a thread's latest reply, the Dock badge, notifications that open their session.
-  const activityAiSummary = new ActivityAiSummaryService({
-    settingsStore: new ActivityAiSummarySettingsStore(coreDatabase),
-    pluginModelSettings,
-    apiKey: readPluginModelSecret,
-    cacheFile: join(dataDirectory, "activity-ai-summaries.json"),
-  });
-  const activityPreview = new ActivityPreviewReader((input) => sessionChat.read(input), {
-    aiSummary: activityAiSummary,
-    getLanguage: () => coordinator.getSnapshot().language,
-  });
-  const sessionTitleChangeListeners = new Set<() => void>();
-  let sessionTitlesRevision = 0;
-  const sessionTitles = new SessionTitleService({
-    readRecord: (input) => sessionChat.read(input),
-    getSnapshot: () => coordinator.getSnapshot(),
-    aiSummary: activityAiSummary,
-    readNativeChatTitle: (chat) => {
-      if (chat.agent !== "antigravity" || !chat.agentSessionId) return undefined;
-      const host = coordinator.getSnapshot().hosts.find((entry) => entry.host.id === chat.hostId)?.host;
-      return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
-    },
-    cacheFile: join(dataDirectory, "session-titles.json"),
-    publish: (titles) => {
-      sessionTitlesRevision += 1;
-      sendToWindow(activitySessionTitlesChannel, titles);
-      for (const listener of sessionTitleChangeListeners) listener();
-    },
-  });
   void workspaceChats.list().then((chats) => sessionTitles.observeStructuredChats(chats)).catch(() => undefined);
   const offNativeChatTitles = workspaceChats.observeNativeTitles((chat, title, current) => {
     void sessionTitles.observeNativeChatTitle(chat, title, current).catch(() => undefined);
@@ -2592,12 +2611,11 @@ app.whenReady().then(async () => {
     },
   });
   const observeAgentSessions = (snapshot: AppSnapshot): void => {
+    uplink.observeHostSessions(snapshot);
     sessionTitles.observe(snapshot);
     void agentNotifications.observe(snapshot.hosts.flatMap((host) => host.sessions)).catch((error) => console.error("Agent notification failed", error));
   };
   // The main-process hook snapshots are shared by local daemon and SSH/tmux sessions.
-  observeAgentSessions(coordinator.getSnapshot());
-  const unsubscribeAgentNotifications = coordinator.subscribe(observeAgentSessions, { businessOnly: true });
   const unregisterActivityIpc = registerActivityIpc({
     preview: (input) => activityPreview.preview(input),
     aiSummarySettingsGet: () => activityAiSummary.getSnapshot(),
@@ -2658,6 +2676,7 @@ app.whenReady().then(async () => {
   });
   const activityInbox = new ActivityInboxService({
     dataDirectory,
+    onSessionMarksChanged: uplink.scheduleSessionMeta,
     loadCachedSummaries: () => activityAiSummary.loadCachedSummaries(),
     peekAiSummary: (input) => activityAiSummary.peekCached(input),
     peekAiTitle: (input) => activityAiSummary.peekTitle(input),
@@ -2677,6 +2696,13 @@ app.whenReady().then(async () => {
     },
     publish: (update) => sendToWindow(activityInboxChannels.updated, update),
   });
+  uplink.connectActivity({
+    titles: sessionTitles, summaries: activityAiSummary, inbox: activityInbox, redactionSecrets: getMobileProviderSecrets,
+  }, {
+    settings: () => summarySettings.get(), pluginModelSettings, apiKey: readPluginModelSecret,
+  });
+  observeAgentSessions(coordinator.getSnapshot());
+  const unsubscribeAgentNotifications = coordinator.subscribe(observeAgentSessions, { businessOnly: true });
   for (const [channel, handler] of [
     [activityInboxChannels.marks, (input: unknown) => activityInbox.desktopMarks(input)],
     [activityInboxChannels.action, (input: unknown) => activityInbox.desktopAction(input)],
@@ -3073,6 +3099,7 @@ app.whenReady().then(async () => {
       sessionTitlesRevision,
     ]),
     sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
+    sessionConversationIdFor: (sessionId) => sessionTitles.peekConversationId(sessionId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput: ipc.terminalInput,
     terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),

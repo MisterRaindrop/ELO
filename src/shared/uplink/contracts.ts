@@ -53,9 +53,36 @@ export interface HostBinding {
   fingerprint?: string;
   sshLoopbackPort: number;
   routePolicy: HostRoutePolicy;
+  /** Only an explicit opt-in on this verified binding may export a provider credential. */
+  summarySyncEnabled?: boolean;
   enrolledAt: string;
   lastSeenAt?: string;
   capabilities?: UplinkCapabilityReport;
+}
+
+export type HostSummarySyncStatus = "off" | "waiting" | "pending" | "synced" | "removed" | "unconfigured" | "failed";
+
+export interface HostSessionMetaEntryV1 {
+  title?: string;
+  titleSource?: "custom" | "native" | "llm" | "rule";
+  titleLocked?: boolean;
+  summary?: string;
+  progress?: string;
+  summarySource?: "llm" | "rule";
+  summaryLanguage?: "zh" | "en";
+  contentHash?: string;
+  archived?: boolean;
+  archivedAt?: string | null;
+  readEventId?: string | null;
+  readAt?: string | null;
+  updatedAt: string;
+}
+
+export interface HostSessionMetaV1 {
+  v: 1;
+  hostId: string;
+  updatedAt: string;
+  entries: Record<string, HostSessionMetaEntryV1>;
 }
 
 export interface ResourceHandle {

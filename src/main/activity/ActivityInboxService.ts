@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { Language, SessionRecord, SessionRuntimeState } from "../../shared/contracts";
+import type { HostSessionMetaEntryV1 } from "../../shared/uplink/contracts";
 import { withTerminalActivity } from "../../shared/session-turn-state";
 import {
   activityAttentionCount, activityCanArchive, activityCanUnarchive, activityEventId, activityInHostScope, activitySearchText,
@@ -16,6 +17,7 @@ type InboxSources = Omit<ActivitySources, "marks" | "now" | "notes" | "unreadCom
 type InboxThreads = { threads: ActivityThread[]; language: Language };
 type PeekAiSummary = ActivityAiSummaryService["peekCached"];
 type PeekAiTitle = ActivityAiSummaryService["peekTitle"];
+type SessionMarks = Pick<HostSessionMetaEntryV1, "archived" | "archivedAt" | "readAt" | "readEventId" | "updatedAt">;
 type InboxSummary = {
   summaryTitle?: string;
   summaryText?: string;
@@ -124,6 +126,9 @@ function publicItem(
 /** The marks file is committed before it is published to any device. */
 export class ActivityInboxService {
   private marks = noActivityMarks;
+  // Reconciliation creates automatic read/settled baselines. Only explicit edits
+  // (including removals) take part in cross-device last-writer-wins comparisons.
+  private sessionMarks = new Map<string, SessionMarks>();
   private loaded = false;
   private migrated = false;
   private preMigrationEdits = new Set<string>();
@@ -144,6 +149,7 @@ export class ActivityInboxService {
     dataDirectory: string;
     sources: () => InboxSources | Promise<InboxSources>;
     publish: (update: ActivityMarksUpdate) => void;
+    onSessionMarksChanged?: (hostId: string) => void;
     now?: () => number;
     loadCachedSummaries?: ActivityAiSummaryService["loadCachedSummaries"];
     peekAiSummary?: PeekAiSummary;
@@ -248,6 +254,60 @@ export class ActivityInboxService {
     });
   }
 
+  hostSessionMarks(hostId: string) {
+    return this.serial(async () => {
+      const { threads } = await this.threads(undefined, false);
+      const result = new Map<string, { eventId?: string; marks?: SessionMarks }>();
+      for (const thread of threads) {
+        if (thread.session?.hostId !== hostId) continue;
+        result.set(thread.session.id, { eventId: thread.event, marks: this.sessionMarks.get(thread.key) });
+      }
+      return result;
+    });
+  }
+
+  importHostMarks(hostId: string, incoming: ReadonlyMap<string, SessionMarks>) {
+    return this.serial(async () => {
+      const { threads } = await this.threads(undefined, false);
+      const live = new Set(threads.map((thread) => thread.key));
+      const edits = new Map(this.sessionMarks);
+      let marks = this.marks;
+      const changed: string[] = [];
+      for (const thread of threads) {
+        if (thread.session?.hostId !== hostId) continue;
+        const meta = incoming.get(thread.session.id);
+        if (!meta) continue;
+        const { key } = thread;
+        const previous = edits.get(key);
+        const edit = { ...previous, updatedAt: meta.updatedAt };
+        const archiveTime = Date.parse(meta.archivedAt ?? meta.updatedAt);
+        const readTime = Date.parse(meta.readAt ?? meta.updatedAt);
+        let modified = false;
+        if (meta.archived !== undefined && (previous?.archived === undefined ||
+            archiveTime > Date.parse(previous.archivedAt ?? previous.updatedAt))) {
+          marks = applyActivityMarks(marks, meta.archived ? "archive" : "unarchive", [thread], archiveTime, live);
+          edit.archived = meta.archived;
+          edit.archivedAt = meta.archivedAt;
+          modified = true;
+        }
+        // Core's event IDs differ from the Mac hook/pane IDs. Bind the read to
+        // the current event locally, but retain the wire ID for the reverse trip.
+        if (meta.readAt !== undefined && (previous?.readAt === undefined ||
+            readTime > Date.parse(previous.readAt ?? previous.updatedAt))) {
+          marks = applyActivityMarks(marks, meta.readAt ? "markRead" : "markUnread", [thread], readTime, live);
+          edit.readEventId = meta.readEventId;
+          edit.readAt = meta.readAt;
+          modified = true;
+        }
+        if (modified) {
+          changed.push(key);
+          edits.set(key, edit);
+        }
+      }
+      if (changed.length) await this.commit(marks, this.migrated, changed, edits);
+    });
+  }
+
   private async apply(input: unknown, desktop: boolean) {
     const value = input as { action?: InboxMarkAction | "acknowledge"; items?: unknown; hostId?: unknown } | null;
     const action = value?.action;
@@ -288,12 +348,34 @@ export class ActivityInboxService {
       if (action === "markAllRead") return !thread.settled && (thread.unread || thread.bell);
       return true;
     });
-    const next = applyActivityMarks(this.marks, action, eligible, this.now(), new Set(threads.map((thread) => thread.key)));
-    if (next !== this.marks) await this.commit(next, this.migrated, eligible.map((thread) => thread.key));
+    const now = this.now();
+    const next = applyActivityMarks(this.marks, action, eligible, now, new Set(threads.map((thread) => thread.key)));
+    if (next !== this.marks) {
+      const edits = new Map(this.sessionMarks);
+      const changedHosts = new Set<string>();
+      const updatedAt = new Date(now).toISOString();
+      for (const { session, key, event } of eligible) {
+        if (!session || (action === "acknowledge" && next.reads[key] === this.marks.reads[key])) continue;
+        const edit: SessionMarks = { ...edits.get(key), updatedAt };
+        if (action === "archive" || action === "archiveAll" || action === "unarchive" || action === "markUnread") {
+          edit.archived = action === "archive" || action === "archiveAll";
+          edit.archivedAt = edit.archived ? updatedAt : null;
+        }
+        if (action !== "unarchive") {
+          edit.readAt = action === "markUnread" ? null : updatedAt;
+          // Child activity identifiers may embed entire messages.
+          edit.readEventId = action === "markUnread" || event?.includes("s:[") ? null : event ?? "";
+        }
+        edits.set(key, edit);
+        changedHosts.add(session.hostId);
+      }
+      await this.commit(next, this.migrated, eligible.map((thread) => thread.key), edits);
+      for (const id of changedHosts) this.options.onSessionMarksChanged?.(id);
+    }
     return sources;
   }
 
-  private async threads(current?: InboxSources): Promise<InboxThreads> {
+  private async threads(current?: InboxSources, warm = true): Promise<InboxThreads> {
     const sources = current ?? await this.options.sources();
     const live = new Set(sources.hosts.flatMap(({ sessions }) => sessions.map(({ id }) => id)));
     for (const collection of [this.phoneStates, this.phoneNotes, this.phoneCompletions]) {
@@ -315,7 +397,7 @@ export class ActivityInboxService {
       threads = build();
     }
     const result = { threads, language: sources.language };
-    this.scheduleAiWarm(result);
+    if (warm) this.scheduleAiWarm(result);
     return result;
   }
 
@@ -426,6 +508,11 @@ export class ActivityInboxService {
         try {
           const raw = JSON.parse(await readFile(this.file, "utf8"));
           this.marks = normalizeActivityMarks(raw.marks);
+          if (Array.isArray(raw.sessionMarks)) for (const pair of raw.sessionMarks) {
+            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1]?.updatedAt === "string") {
+              this.sessionMarks.set(pair[0], pair[1]);
+            }
+          }
           this.migrated = raw.migrated === true;
           if (!this.migrated && Array.isArray(raw.preMigrationEdits)) {
             this.preMigrationEdits = new Set(raw.preMigrationEdits.filter((key: unknown) => typeof key === "string"));
@@ -441,17 +528,20 @@ export class ActivityInboxService {
     return result;
   }
 
-  private async commit(marks: ActivityMarks, migrated = this.migrated, edited: string[] = []) {
+  private async commit(marks: ActivityMarks, migrated = this.migrated, edited: string[] = [], edits = this.sessionMarks) {
     const preMigrationEdits = migrated ? [] : [...new Set([...this.preMigrationEdits, ...edited])];
+    const sessionMarks = [...edits].filter(([key]) => marks.reads[key] !== undefined || marks.unread[key] !== undefined ||
+      marks.settled?.[key] !== undefined || marks.readAt?.[key] !== undefined);
     const temporary = `${this.file}.${randomUUID()}.tmp`;
     await mkdir(dirname(this.file), { recursive: true });
     try {
-      await writeFile(temporary, JSON.stringify({ version: 1, marks, migrated, preMigrationEdits }), { mode: 0o600, flag: "wx" });
+      await writeFile(temporary, JSON.stringify({ version: 1, marks, migrated, preMigrationEdits, sessionMarks }), { mode: 0o600, flag: "wx" });
       await rename(temporary, this.file);
     } finally {
       await rm(temporary, { force: true }).catch(() => undefined);
     }
     this.marks = marks;
+    this.sessionMarks = new Map(sessionMarks);
     this.migrated = migrated;
     this.preMigrationEdits = new Set(preMigrationEdits);
     this.publish();

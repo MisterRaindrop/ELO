@@ -9,6 +9,8 @@ import { TLSSocket } from "node:tls";
 import type { IpcMainInvokeEvent } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels, type AppSnapshot, type HostRecord } from "../../shared/contracts";
+import { normalizeActivityAiSummarySettings } from "../../shared/activity";
+import { defaultPluginModelSettings } from "../../shared/plugins/plugin-model-settings";
 import { tailscaleChannels, uplinkChannels as ch } from "../../shared/uplink/channels";
 import type { HostBinding, UplinkCreateUpCommandResult, UplinkSpaceConfig, UplinkUpTicketSummary } from "../../shared/uplink/contracts";
 import type {
@@ -458,6 +460,8 @@ async function mockSshHost(arch: "x64" | "arm64", {
         output = JSON.stringify({ running: true, persistence });
       } else if (args.includes("stage")) {
         output = uploadedHash;
+      } else if (args.includes("read-host-session-meta")) {
+        output = JSON.stringify({ v: 1, hostId: binding.uplinkHostId, updatedAt: "2026-01-01T00:00:00Z", entries: {} });
       } else if (args.includes("core-roots")) {
         output = "/home/dev\0/home/dev\0";
       } else if (args.includes("install-core")) {
@@ -519,6 +523,57 @@ async function remoteShell(...tools: string[]) {
 }
 
 describe.skipIf(process.platform !== "darwin")("SSH enrollment", () => {
+  it("wires summary opt-in, verified stdin writes, language refresh, removal and metadata reconnects", async () => {
+    vi.useFakeTimers();
+    const snapshot: AppSnapshot = {
+      language: "en", stages: [], tasks: [], hosts: [{ host, runtimeState: "online",
+        sessions: [{ id: "s", hostId: host.id, provider: "tmux", runtimeState: "ready", remoteSessionId: "app" }] }],
+    };
+    const subsystem = await install({ snapshot });
+    const { calls, inspection } = await mockSshHost("x64", { system: "Linux x86_64 22" });
+    Object.assign(inspection, {
+      host_id: binding.uplinkHostId, noise_pub_key: key, space_id: space.spaceId, relay_url: space.relayUrl, ssh_loopback_port: 22,
+    });
+    await subsystem.store.saveSpace(space);
+    await subsystem.store.saveBinding(binding);
+    const apiKey = vi.fn(async () => "test-key-on-stdin");
+    subsystem.connectActivity({
+      titles: { getSnapshot: async () => ({}), peekConversationId: () => undefined, importHostTitle: vi.fn(),
+        hostTitle: () => ({ title: "Dev title", titleSource: "custom", updatedAt: "2026-02-01T00:00:00Z" }) },
+      summaries: { loadCachedSummaries: async () => {}, hostSummary: vi.fn(), importHostSummary: vi.fn() },
+      inbox: { hostSessionMarks: async () => new Map(), importHostMarks: vi.fn() },
+    }, { settings: () => normalizeActivityAiSummarySettings({ enabled: true }), pluginModelSettings: () => defaultPluginModelSettings, apiKey });
+    await vi.advanceTimersByTimeAsync(500);
+    const writes = (label: string) => calls.filter(({ args }) => args.includes(label));
+    await vi.waitFor(() => expect(writes("write-host-session-meta")).toHaveLength(1));
+    expect(JSON.parse(writes("write-host-session-meta")[0].input).entries["tmux:app"].title).toBe("Dev title");
+    expect(apiKey).not.toHaveBeenCalled();
+    await invoke(ch.hostSetSummarySync, { hostId: host.id, enabled: true });
+    await vi.advanceTimersByTimeAsync(500);
+    const status = () => invoke(ch.hostSummarySyncStatus, { hostId: host.id });
+    await vi.waitFor(async () => expect(await status()).toBe("synced"));
+    expect(JSON.parse(writes("summary-provider")[0].input)).toMatchObject({ language: "en", apiKey: "test-key-on-stdin" });
+    snapshot.language = "zh-CN";
+    subsystem.observeHostSessions(snapshot);
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() => expect(writes("summary-provider")).toHaveLength(2));
+    expect(JSON.parse(writes("summary-provider")[1].input).language).toBe("zh");
+    snapshot.hosts[0].runtimeState = "disconnected";
+    subsystem.observeHostSessions(snapshot);
+    await invoke(ch.hostSetSummarySync, { hostId: host.id, enabled: false });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await status()).toBe("waiting");
+    expect(writes("summary-provider")).toHaveLength(2);
+    snapshot.hosts[0].runtimeState = "online";
+    subsystem.observeHostSessions(snapshot);
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(async () => expect(await status()).toBe("removed"));
+    expect(writes("summary-provider")[2].input).toBe("");
+    expect(writes("summary-provider")[2].args[2]).toContain("rm -f");
+    expect(JSON.stringify(calls.map(({ args }) => args))).not.toMatch(/test-key-on-stdin|Dev title/u);
+    expect(JSON.stringify(await subsystem.store.read())).not.toContain("test-key-on-stdin");
+  });
+
   it("checks the bound SSH identity before projection or Core deployment and keeps task JSON on stdin", async () => {
     vi.useFakeTimers();
     const snapshot: AppSnapshot = {
