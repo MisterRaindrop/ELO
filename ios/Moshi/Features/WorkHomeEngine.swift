@@ -50,8 +50,7 @@ enum WorkHomeEngine {
             case .unavailable: .unavailable
             }
             let host = item.host?.name ?? session.hostID
-            let isLocal = ["mac", "local", "localhost"].contains(session.hostID.lowercased())
-                || (!macName.isEmpty && host.caseInsensitiveCompare(macName) == .orderedSame)
+            let isLocal = SidebarGroupingEngine.hostKind(for: item.host, hostID: session.hostID, macName: macName) == .local
             let date = session.activityDate ?? item.task?.updatedAt
             append(MinimalWorkHomeItem(
                 id: "session:\(item.id)", target: .session(id: item.id), hostID: session.hostID, isBot: false,
@@ -477,7 +476,8 @@ extension WorkHomeEngine {
                     target: target,
                     title: resolvedTitle,
                     projectLabel: projectLabel(for: item, resolved: resolvedSession),
-                    hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName),
+                    hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName,
+                                         host: topology.hosts.first { $0.id == item.hostId }),
                     tone: tone,
                     statusLabel: statusLabel,
                     timeText: relativeTimeLabel(from: date, now: now),
@@ -757,10 +757,13 @@ extension WorkHomeEngine {
         hostID: String?,
         hostName: String?,
         resolved: ResolvedSession?,
-        macName: String
+        macName: String, host: MoshiCore.Host? = nil
     ) -> String {
         let rawHostID = (hostID ?? resolved?.session.hostID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawName = (hostName ?? resolved?.host?.name ?? rawHostID).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let owner = host ?? resolved?.host, let local = owner.isLocal {
+            return local ? "本机" : owner.name
+        }
         let isLocal = ["mac", "local", "localhost"].contains(rawHostID.lowercased())
             || (!macName.isEmpty && rawName.caseInsensitiveCompare(macName) == .orderedSame)
         if isLocal { return "本机" }
@@ -788,6 +791,13 @@ final class WorkInboxStore {
         }
     }
     private(set) var inboxClient: MacClient?
+    private var direct = false
+
+    func ingestFederated(_ snapshot: MobileInboxSnapshot, store: WorkspaceStore) {
+        guard store.isFederated else { return }
+        inboxSnapshot = snapshot
+        SessionTitleStore.shared.ingestInbox(snapshot, store: store)
+    }
     private(set) var archivedSessionIDs: Set<String> = SessionArchiveStore.archivedIDs() {
         didSet { if oldValue != archivedSessionIDs { revision &+= 1 } }
     }
@@ -804,7 +814,8 @@ final class WorkInboxStore {
     private(set) var errorMessage: String?
 
     func activeSnapshot(for store: WorkspaceStore) -> MobileInboxSnapshot? {
-        guard store.isRemote, connection == store.connectionGeneration, inboxClient === store.macClient else { return nil }
+        if store.isFederated { return store.federatedInbox }
+        guard !direct, store.isRemote, connection == store.connectionGeneration, inboxClient === store.macClient else { return nil }
         return inboxSnapshot
     }
 
@@ -813,11 +824,13 @@ final class WorkInboxStore {
     }
 
     func activeErrorMessage(for store: WorkspaceStore) -> String? {
-        store.isRemote && connection == store.connectionGeneration && inboxClient === store.macClient ? errorMessage : nil
+        direct == store.isFederated && store.isRemote && connection == store.connectionGeneration &&
+            inboxClient === store.macClient ? errorMessage : nil
     }
 
     func syncClientIfNeeded(_ store: WorkspaceStore) {
-        if connection != store.connectionGeneration || inboxClient !== store.macClient {
+        if direct != store.isFederated || connection != store.connectionGeneration || inboxClient !== store.macClient {
+            direct = store.isFederated
             connection = store.connectionGeneration
             loading = false
             inboxClient = store.macClient
@@ -837,19 +850,20 @@ final class WorkInboxStore {
 
     func refresh(store: WorkspaceStore, silent: Bool) async {
         syncClientIfNeeded(store)
+        if store.isFederated, let next = store.federatedInbox { ingestFederated(next, store: store); return }
         guard store.isRemote, let client = store.macClient else { return }
         let generation = store.connectionGeneration
         if !silent { loading = true }
         defer { if !silent, connection == generation { loading = false } }
         do {
             let next = try await store.mobileInbox()
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !store.isFederated, !Task.isCancelled else { return }
             if inboxClient !== client { inboxClient = client }
             inboxSnapshot = next
             if errorMessage != nil { errorMessage = nil }
             SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !store.isFederated, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -860,9 +874,9 @@ final class WorkInboxStore {
         guard let inboxItem = item.inboxItem,
               inboxSnapshot?.isFallback == false,
               inboxItem.unread,
-              inboxItem.actions.contains(.markRead),
-              let client = store.macClient else { return }
+              inboxItem.actions.contains(.markRead), store.isRemote else { return }
         do {
+            let client = store.macClient
             let next = try await store.performInboxAction(.markRead, event: inboxItem.event)
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
             inboxClient = client
@@ -883,9 +897,9 @@ final class WorkInboxStore {
 
         if let inboxItem = item.inboxItem,
            inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.archive),
-           let client = store.macClient {
+           inboxItem.actions.contains(.archive), store.isRemote {
             do {
+                let client = store.macClient
                 let next = try await store.performInboxAction(.archive, event: inboxItem.event)
                 guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
                 inboxClient = client
@@ -934,9 +948,9 @@ final class WorkInboxStore {
 
         if let inboxItem = item.inboxItem,
            inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.unarchive),
-           let client = store.macClient {
+           inboxItem.actions.contains(.unarchive), store.isRemote {
             do {
+                let client = store.macClient
                 let next = try await store.performInboxAction(.unarchive, event: inboxItem.event)
                 guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
                 inboxClient = client

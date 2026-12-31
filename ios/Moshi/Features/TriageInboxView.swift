@@ -36,6 +36,7 @@ struct TriageInboxView: View {
     }
 
     private var effectiveInbox: MobileInboxSnapshot {
+        if let direct = store.federatedInbox { return direct }
         if inboxClient === store.macClient, let inboxSnapshot {
             return inboxSnapshot
         }
@@ -334,7 +335,8 @@ struct TriageInboxView: View {
     }
 
     private func refreshInbox(silent: Bool) async {
-        guard store.isRemote, let client = store.macClient else { return }
+        guard store.isRemote else { return }
+        let client = store.macClient
         if !silent { loading = true }
         defer { if !silent { loading = false } }
         do {

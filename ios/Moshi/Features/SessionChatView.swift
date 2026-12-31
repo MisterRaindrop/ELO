@@ -479,7 +479,7 @@ struct SessionChatView: View {
                         }
                         if store.isRemote {
                             Button("访客分享链接", systemImage: "person.2.badge.plus") {
-                                guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
+                                guestLinksStore.configure(threadId: sessionID, macClient: store.client(forSessionID: sessionID))
                                 showGuestShareSheet = true
                             }
                             .accessibilityIdentifier("sessionChat.guestShare")
@@ -582,8 +582,8 @@ struct SessionChatView: View {
                 await model.run(store: store, sessionID: sessionID) { true }
             }
             .task(id: "\(sessionID)-\(visible)-\(scenePhase == .active)-\(store.connectionGeneration)") {
-                guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
-                guard visible, scenePhase == .active, store.isRemote, store.macClient != nil else { return }
+                guestLinksStore.configure(threadId: sessionID, macClient: store.client(forSessionID: sessionID))
+                guard visible, scenePhase == .active, store.isRemote, store.client(forSessionID: sessionID) != nil else { return }
                 while !Task.isCancelled {
                     await guestLinksStore.refresh(silent: true)
                     do { try await Task.sleep(for: .seconds(12)) } catch { return }
@@ -949,7 +949,7 @@ struct SessionChatView: View {
                 } else {
                     Text(">").foregroundStyle(c.secondary).padding(.bottom, 6)
                 }
-                if store.capabilities.contains("mobile:session-upload-directory") {
+                if store.supports(command: "mobile:session-upload-directory", forSessionID: sessionID) {
                     Button { openAttachments(nil) } label: { Text("[+]").foregroundStyle(c.blue).frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .buttonStyle(.plain).padding(.bottom, 6).accessibilityLabel("添加文件或照片")
                 }
@@ -1080,7 +1080,7 @@ struct SessionChatView: View {
     }
 
     private var canUpload: Bool {
-        conversationScope != nil && store.capabilities.contains("mobile:session-upload-directory")
+        conversationScope != nil && store.supports(command: "mobile:session-upload-directory", forSessionID: sessionID)
     }
 
     private func openAttachments(_ picker: TerminalAttachmentView.Picker?) {

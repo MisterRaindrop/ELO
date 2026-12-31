@@ -382,7 +382,7 @@ enum DirectoryPathHelpers {
         if revision == editRevision { draft = nil }
 
         // A failed Git inspection leaves the saved worktree hint and listing usable.
-        if store.isRemote, store.capabilities.contains("remote-git:inspect"),
+        if store.isRemote, store.supports(command: "remote-git:inspect", forHostID: env.hostID),
            let status = try? await store.command(
                "remote-git:inspect",
                input: ["hostId": .string(env.hostID), "directory": .string(listing.path)],
@@ -394,13 +394,26 @@ enum DirectoryPathHelpers {
         return isCurrent() && revision == editRevision
     }
 
-    private func discoverHome(store: WorkspaceStore) async throws {
-        struct Home: Decodable, Sendable { let path: String }
+    // Home discovery, navigation and debounced completions must all use the selected host.
+    private func listDirectory<Result: Decodable & Sendable>(
+        at path: String, store: WorkspaceStore, as type: Result.Type
+    ) async throws -> Result {
         try Task.checkCancellation()
+        guard store.supports(command: "remote-directory:list", forHostID: env.hostID) else {
+            throw MacError.server("所选主机当前不支持浏览目录。")
+        }
         let generation = store.connectionGeneration
-        let result = try await store.command("remote-directory:list", input: ["hostId": .string(env.hostID)], as: Home.self)
+        var input: [String: JSONValue] = ["hostId": .string(env.hostID)]
+        if path != "~" { input["path"] = .string(resolvedPath(path)) }
+        let result = try await store.command("remote-directory:list", input: .object(input), as: type)
         try Task.checkCancellation()
         guard generation == store.connectionGeneration else { throw MacError.disconnected }
+        return result
+    }
+
+    private func discoverHome(store: WorkspaceStore) async throws {
+        struct Home: Decodable, Sendable { let path: String }
+        let result = try await listDirectory(at: "~", store: store, as: Home.self)
         guard result.path.hasPrefix("/") else { throw MacError.invalidResponse }
         remoteHome = DirectoryPathHelpers.normalized(result.path)
     }
@@ -414,12 +427,7 @@ enum DirectoryPathHelpers {
 
     private func fetchListing(at path: String, store: WorkspaceStore) async throws -> Listing {
         guard store.isRemote else { return try previewListing(at: path) }
-        let generation = store.connectionGeneration
-        var input: [String: JSONValue] = ["hostId": .string(env.hostID)]
-        if path != "~" { input["path"] = .string(resolvedPath(path)) }
-        let listing = try await store.command("remote-directory:list", input: .object(input), as: Listing.self)
-        try Task.checkCancellation()
-        guard generation == store.connectionGeneration else { throw MacError.disconnected }
+        let listing = try await listDirectory(at: path, store: store, as: Listing.self)
         guard listing.path.hasPrefix("/") else { throw MacError.invalidResponse }
         if path == "~" { remoteHome = DirectoryPathHelpers.normalized(listing.path) }
         return listing

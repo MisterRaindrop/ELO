@@ -603,7 +603,7 @@ struct HistorySearchOperation: Sendable {
              catchUp: () -> Bool) async {
         let connection = store.connectionGeneration
         let hostID = store.session(sessionID)?.hostID
-        let run = beginPolling(pairingKey: store.macClient?.pairingCacheKey ?? "local",
+        let run = beginPolling(pairingKey: store.client(forSessionID: sessionID)?.pairingCacheKey ?? "local",
                                sessionID: sessionID, hostID: hostID ?? "")
         func current() -> Bool {
             !Task.isCancelled && isPolling(run) && connection == store.connectionGeneration && hostID == store.session(sessionID)?.hostID && isCurrent()
@@ -726,14 +726,22 @@ struct HistorySearchOperation: Sendable {
 
     // MARK: Permission prompts
 
+    // The host Core's hook cards are answered with permissionSeq. Its shared command
+    // catalog can also list the Hub's screen-prompt commands.
+    private func usesCoreApproval(_ store: WorkspaceStore, _ sessionID: String) -> Bool {
+        store.client(forSessionID: sessionID)?.isUplink == true &&
+            store.supports(command: "mobile:session-approval", forSessionID: sessionID)
+    }
+
     func loadApproval(store: WorkspaceStore, sessionID: String, isCurrent: () -> Bool = { true }) async {
         guard let session = store.session(sessionID) else {
             if approval != nil { approval = nil }
             if approvalError != nil { approvalError = nil }
             return
         }
-        let supportsRichPrompt = store.capabilities.contains("mobile:session-chat-prompt")
-        let supportsLegacy = store.capabilities.contains("mobile:session-approval")
+        let supportsRichPrompt = !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-prompt", forSessionID: sessionID)
+        let supportsLegacy = store.supports(command: "mobile:session-approval", forSessionID: sessionID)
         guard supportsRichPrompt || supportsLegacy else {
             if approval != nil { approval = nil }
             if approvalError != nil { approvalError = nil }
@@ -847,11 +855,13 @@ struct HistorySearchOperation: Sendable {
         guard !deciding, let session = store.session(sessionID), let current = approval, current["open"].bool else { return }
         let promptID = current["id"].string
         let seq = current["permissionSeq"].number
-        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        let useRich = promptID != nil && !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID)
         guard useRich || seq != nil else { return }
         deciding = true
         defer { deciding = false }
         let connection = store.connectionGeneration
+        let originalClient = store.client(forSessionID: sessionID)
         if allow {
             let verified = await BiometricSecurityManager.shared.authenticateForApproval(
                 reason: EloL10n.t("Authenticate to approve this remote session action", zh: "验证身份以批准远程会话操作")
@@ -859,6 +869,7 @@ struct HistorySearchOperation: Sendable {
             guard verified else { return }
         }
         guard !Task.isCancelled, store.connectionGeneration == connection,
+              store.client(forSessionID: sessionID) === originalClient,
               Self.promptIdentifier(current) == approval.flatMap(Self.promptIdentifier) else { return }
         approvalGeneration += 1
         do {
@@ -898,7 +909,7 @@ struct HistorySearchOperation: Sendable {
               let session = store.session(sessionID),
               let current = approval, current["open"].bool,
               let promptID = current["id"].string,
-              store.capabilities.contains("mobile:session-chat-answer") else { return }
+              store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID) else { return }
         deciding = true
         defer { deciding = false }
         let connection = store.connectionGeneration
@@ -923,7 +934,8 @@ struct HistorySearchOperation: Sendable {
               let current = approval, current["open"].bool else { return }
         let promptID = current["id"].string
         let seq = current["permissionSeq"].number
-        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        let useRich = promptID != nil && !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID)
         guard useRich || seq != nil else { return }
         deciding = true
         defer { deciding = false }
@@ -959,7 +971,7 @@ struct HistorySearchOperation: Sendable {
     /// Keep the old transcript's paused messages accessible for explicit
     /// recovery. Eligibility is checked per message, never inferred from this key.
     func queue(store: WorkspaceStore, sessionID: String) -> AgentMessageQueue? {
-        guard let fingerprint = store.macClient?.credentials.fingerprint,
+        guard let fingerprint = store.client(forSessionID: sessionID)?.credentials.fingerprint,
               let key = scope(store: store, sessionID: sessionID)?.session.storageKey,
               let queues = store.agentMessageQueues,
               let queue = queues[key] ?? queues[sessionID], queue.macFingerprint == fingerprint else { return nil }
@@ -967,7 +979,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func canQueue(store: WorkspaceStore) -> Bool {
-        store.macClient != nil && !transcriptUnavailable && !transcriptIdentity.isEmpty && !showingCachedPreview
+        store.isRemote && !transcriptUnavailable && !transcriptIdentity.isEmpty && !showingCachedPreview
             && ["working", "waiting", "waiting_permission", "idle"].contains(transcriptState)
     }
 

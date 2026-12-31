@@ -186,6 +186,7 @@ public struct Host: Identifiable, Codable, Equatable, Sendable {
     public var provider: String? = nil
     public var hibernated: Bool? = nil
     public var uplinkHostID: String? = nil
+    public var alwaysOn: Bool? = nil
 }
 
 public struct BoardStage: Identifiable, Codable, Equatable, Sendable {
@@ -207,6 +208,9 @@ public struct WorkTask: Identifiable, Codable, Equatable, Sendable {
     public var checklist: [TaskChecklist]? = nil
     public var repo: String? = nil
     public var editRevision: String? = nil
+    public var directory: String? = nil
+    public var hostID: String? = nil
+    public var sessionIds: [String]? = nil
 }
 public struct TaskChecklist: Identifiable, Codable, Equatable, Sendable {
     public var id: String
@@ -266,6 +270,7 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     public var remoteSessionID: String? = nil
     public var state: String? = nil
     public var agentType: String? = nil
+    public var agentSessionID: String? = nil
     public var attentionType: String? = nil
     public var pendingTool: String? = nil
     public var preview: String? = nil

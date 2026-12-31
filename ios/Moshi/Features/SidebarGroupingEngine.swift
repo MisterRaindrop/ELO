@@ -67,6 +67,11 @@ import Observation
 
 enum SidebarGroupingEngine {
     static func hostKind(for host: MoshiCore.Host?, hostID: String, macName: String) -> WorkHostKind {
+        if let local = host?.isLocal {
+            if local { return .local }
+            if host?.uplinkHostID != nil { return .ssh }
+            return host?.environmentKind == "cloud" ? .cloud : .ssh
+        }
         let id = hostID.lowercased()
         let name = host?.name.lowercased() ?? ""
         let address = host?.address.lowercased() ?? ""
@@ -278,11 +283,12 @@ final class SessionTitleStore {
         if changed {
             titlesBySessionID = nextTitles
             persistCache()
+            store?.cacheSessionTitles(titlesBySessionID)
         }
     }
 
     func syncConnectionIfNeeded(_ store: WorkspaceStore) {
-        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        let macKey = store.workspaceCacheKey
         if activeConnectionGeneration != store.connectionGeneration || activeMacKey != macKey {
             activeConnectionGeneration = store.connectionGeneration
             activeMacKey = macKey
@@ -290,6 +296,7 @@ final class SessionTitleStore {
             inFlight.removeAll()
             failedAt.removeAll()
             titlesBySessionID = macKey.isEmpty ? [:] : loadCache(for: macKey)
+            store.cacheSessionTitles(titlesBySessionID)
         }
     }
 
@@ -297,8 +304,7 @@ final class SessionTitleStore {
         syncConnectionIfNeeded(store)
         ingestInbox(inboxSnapshot ?? WorkInboxStore.shared.activeSnapshot(for: store))
 
-        guard store.isRemote,
-              let client = store.macClient else { return }
+        guard store.isRemote else { return }
         let canPreview = store.capabilities.contains("mobile:activity-preview")
         let canChat = store.capabilities.contains("mobile:session-chat")
         guard canPreview || canChat else { return }
@@ -325,14 +331,20 @@ final class SessionTitleStore {
         for _ in 0..<workerCount {
             let worker = Task { @MainActor in
                 while !Task.isCancelled, nextIndex < candidates.count,
-                      store.macClient === client, store.connectionGeneration == generation {
+                      store.connectionGeneration == generation {
                     let target = candidates[nextIndex]
                     nextIndex += 1
                     guard !self.inFlight.contains(target.id) else { continue }
                     self.inFlight.insert(target.id)
+                    guard let client = store.client(forSessionID: target.id) else {
+                        self.inFlight.remove(target.id)
+                        continue
+                    }
                     await self.fetchOne(
                         resolved: target, store: store, client: client,
-                        generation: generation, canPreview: canPreview, canChat: canChat
+                        generation: generation,
+                        canPreview: store.supports(command: "mobile:activity-preview", forSessionID: target.id),
+                        canChat: store.supports(command: "mobile:session-chat", forSessionID: target.id)
                     )
                 }
             }
@@ -370,7 +382,7 @@ final class SessionTitleStore {
         }
 
         if resolvedTitle == nil, canChat, !Task.isCancelled,
-           store.macClient === client, store.connectionGeneration == generation {
+           store.client(forSessionID: session.id) === client, store.connectionGeneration == generation {
             let cursor = #"{"tail":16384,"head":32768}"#
             if let page = try? await store.command("mobile:session-chat", input: [
                 "hostId": .string(session.hostID),
@@ -383,7 +395,7 @@ final class SessionTitleStore {
             }
         }
 
-        guard !Task.isCancelled, store.macClient === client, store.connectionGeneration == generation else { return }
+        guard !Task.isCancelled, store.client(forSessionID: session.id) === client, store.connectionGeneration == generation else { return }
         // Never let a slower fallback fetch overwrite a fresher inbox summary title.
         if inboxSessionIDs.contains(session.id) { return }
         if let resolvedTitle {
@@ -391,6 +403,7 @@ final class SessionTitleStore {
             if titlesBySessionID[session.id] != resolvedTitle {
                 titlesBySessionID[session.id] = resolvedTitle
                 persistCache()
+                store.cacheSessionTitles(titlesBySessionID)
             }
         } else {
             failedAt[session.id] = Date()

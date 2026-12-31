@@ -13,7 +13,7 @@ struct SettingsNodeDetailView: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
-    private enum Action { case switchNode, sync, probe, unpair }
+    private enum Action { case sync, probe, unpair }
     @State private var action: Action?
     @State private var loaded = false
     @State private var confirmingUnpair = false
@@ -40,8 +40,12 @@ struct SettingsNodeDetailView: View {
                 let active = discovery.isNodeActive(node, in: store)
                 Group {
                     Section { statusCard(node, active: active) }
-                    connectionMethod(node)
-                    statusRows(node, active: active)
+                    if let uid = node.uplinkHostID {
+                        uplinkDetails(node, uid: uid)
+                    } else {
+                        connectionMethod(node)
+                        statusRows(node, active: active)
+                    }
                     Section {
                         Button {
                             path.append(.nodeDiagnostics(nodeID: nodeID))
@@ -60,7 +64,7 @@ struct SettingsNodeDetailView: View {
                     unpairSection(node)
                 }
                 .listRowBackground(palette.settingsCard)
-                .disabled(action != nil || discovery.switchingNodeID != nil || discovery.joiningMacSpace)
+                .disabled(action != nil || discovery.joiningMacSpace)
             }
         }
         .eloSettingsListChrome()
@@ -99,17 +103,13 @@ struct SettingsNodeDetailView: View {
     private func statusCard(_ node: PairedNode, active: Bool) -> some View {
         let icon: EloLineIconKind
         let endpoint: URL?
-        let canSwitch: Bool
         switch node.endpoint {
         case .mac(let mac):
             icon = .laptop
             endpoint = mac.relay?.relayURL ?? mac.baseURL
-            // An inactive Mac has no relay presence record. Verify it before switching.
-            canSwitch = discovery.isNodeOnline(node, in: store) != false
         case .uplink:
             icon = .server
             endpoint = discovery.catalog?.account?.relayURL
-            canSwitch = discovery.discoveredHost(for: node)?.isCoreReadyOnline == true
         }
         let syncing = action == .sync || (active && store.isRefreshing)
         return VStack(alignment: .leading, spacing: 12) {
@@ -119,19 +119,13 @@ struct SettingsNodeDetailView: View {
                     .background(palette.fill, in: Circle())
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(node.name)
+                        Text(discovery.friendlyName(node, store: store))
                             .font(EloTypography.settingsTitle)
                             .tracking(EloTypography.settingsTitleTracking)
                             .foregroundStyle(palette.ink)
-                        if active {
-                            // Same pill as the device list one level up, so the two screens pair.
-                            Text(lang.t("Current", zh: "当前"))
-                                .font(EloTypography.settingsBadge)
-                                .foregroundStyle(palette.dotOk)
-                                .padding(.horizontal, 7).padding(.vertical, 2)
-                                .background(palette.dotOk.opacity(0.12), in: Capsule())
-                                .fixedSize()
-                        }
+                        Text(discovery.status(node, store: store, lang: lang))
+                            .font(EloTypography.settingsBadge)
+                            .foregroundStyle(palette.secondary)
                     }
                     if let endpoint {
                         Text(endpoint.absoluteString)
@@ -142,14 +136,6 @@ struct SettingsNodeDetailView: View {
                 }
             }
             HStack(spacing: 8) {
-                if !active && canSwitch {
-                    Button {
-                        Task { await perform(.switchNode, for: node) }
-                    } label: {
-                        Text(action == .switchNode ? lang.t("Switching…", zh: "正在切换…") : lang.t("Switch to Device", zh: "切换至此设备"))
-                    }
-                    .buttonStyle(SettingsCardCapsuleStyle(prominent: true))
-                }
                 Button {
                     Task { await perform(.sync, for: node) }
                 } label: {
@@ -171,6 +157,52 @@ struct SettingsNodeDetailView: View {
     private var chevron: some View {
         EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
             .foregroundStyle(palette.muted)
+    }
+
+    private func uplinkDetails(_ node: PairedNode, uid: String) -> some View {
+        let latest = store.federation.status[uid]
+        let capabilities = latest?.capabilities ?? discovery.discoveredHost(for: node)?.capabilities ?? []
+        return Section {
+            LabeledContent(lang.t("Host ID", zh: "主机 ID"), value: uid).textSelection(.enabled)
+            LabeledContent(lang.t("Route", zh: "链路"), value: "Relay · WSS")
+            LabeledContent(lang.t("Latency", zh: "延迟"), value: latest.map { "\($0.latencyMs) ms" } ?? "—")
+            LabeledContent(lang.t("Core version", zh: "Core 版本"), value: latest?.version ?? "—")
+            LabeledContent(lang.t("Last sync", zh: "上次同步")) {
+                if let latest { Text(latest.lastSync, style: .relative) } else { Text("—") }
+            }
+            DisclosureGroup(lang.t("Capabilities (\(capabilities.count))", zh: "服务能力（\(capabilities.count)）")) {
+                ForEach(capabilities.sorted(), id: \.self) { capability in
+                    Text(capability).font(EloTypography.settingsMono).textSelection(.enabled)
+                }
+            }
+            Button {
+                Task { await testUplink(node) }
+            } label: {
+                HStack {
+                    Text(lang.t("Test this host", zh: "测试此主机连接"))
+                    Spacer()
+                    if action == .probe { ProgressView().controlSize(.small) }
+                    else if let feedback { Text(feedback).foregroundStyle(palette.secondary) }
+                }
+            }
+            .accessibilityIdentifier("probeNodeRoute")
+        }
+        .font(EloTypography.settingsValue)
+    }
+
+    private func testUplink(_ node: PairedNode) async {
+        guard action == nil else { return }
+        action = .probe
+        errorMessage = nil
+        feedback = nil
+        defer { action = nil }
+        do {
+            let result = try await store.federation.testConnection(to: node)
+            feedback = lang.t("OK · \(result.latencyMs) ms", zh: "正常 · \(result.latencyMs) ms")
+        } catch {
+            errorMessage = ConnectionDiagnosis.explain(error, language: lang, isUplink: true,
+                targetName: discovery.friendlyName(node, store: store)).cause
+        }
     }
 
     private func connectionMethod(_ node: PairedNode) -> some View {
@@ -273,38 +305,28 @@ struct SettingsNodeDetailView: View {
     }
 
     private func perform(_ requested: Action, for node: PairedNode) async {
-        guard action == nil, discovery.switchingNodeID == nil, !discovery.joiningMacSpace else { return }
+        guard action == nil, !discovery.joiningMacSpace else { return }
         action = requested
         defer { action = nil }
         feedback = nil
         errorMessage = nil
-        let active = discovery.isNodeActive(node, in: store)
         switch requested {
-        case .switchNode:
-            // Connecting loads the destination's cached workspace preferences.
-            let selectedRoute = store.preferences.preferredConnectionPathsByNodeID?[nodeID]
-            if await discovery.switchToNode(node, store: store, verifyFirst: true) {
-                if let selectedRoute { setRoute(selectedRoute, for: node) }
-                errorMessage = store.connectionError
-            } else {
-                errorMessage = discovery.lastSwitchError ?? lang.t("Could not switch devices.", zh: "无法切换设备。")
-            }
         case .sync:
-            if active {
-                await store.refreshRemote()
+            if node.uplinkHostID == nil {
+                await store.probePrimaryMac()
                 errorMessage = store.connectionError
             } else {
                 await discovery.refreshRosterAndPresence(store: store)
-                errorMessage = discovery.lastSwitchError
+                errorMessage = discovery.lastDiscoveryError
             }
         case .probe:
-            if active, store.macClient?.credentials.relay != nil {
+            if store.primaryMacClient?.credentials.relay != nil {
                 await store.macClient?.probeDirectNow()
                 feedback = store.preferences.resolvedConnectionPath(forNodeID: nodeID) == "Relay"
                     ? lang.t("Relay forced", zh: "已强制中继") : lang.t("Probe requested", zh: "已请求探测")
             } else {
                 await discovery.refreshRosterAndPresence(store: store)
-                errorMessage = discovery.lastSwitchError
+                errorMessage = discovery.lastDiscoveryError
                 if errorMessage == nil { feedback = lang.t("Refreshed", zh: "已刷新") }
             }
         case .unpair:
@@ -718,7 +740,7 @@ struct SettingsAddDeviceView: View {
             pendingUplinkClientID = nil
             _ = try? await NodeCatalogStore.shared.activate(PairedNode(mac: client.credentials).id)
             try await store.connect(to: client)
-            await discovery.reloadCatalog()
+            await discovery.restoreOnStartup(store: store)
             await store.refreshRemote()
             await discovery.refreshMacSpaceStatus(store: store, force: true)
             finishPairing()
@@ -760,17 +782,14 @@ struct SettingsAddDeviceView: View {
             pendingUplinkClientID = nil
             throw UplinkSpaceError.differentSpace
         }
-        guard let node = discovery.onlineCoreReadyUplinkNodes.first ?? discovery.uplinkNodes.first else {
+        guard !discovery.uplinkNodes.isEmpty else {
             pendingUplinkClientID = account.clientID
             errorMessage = lang.t("Space joined. Refresh the device list once the primary Mac publishes your access.",
                                   zh: "已加入空间，正在等待主控 Mac 更新授权。请稍后刷新设备列表。")
             return
         }
         pendingUplinkClientID = nil
-        guard await discovery.switchToNode(node, store: store, verifyFirst: false) else {
-            errorMessage = discovery.lastSwitchError ?? lang.t("Could not switch devices.", zh: "无法切换设备。")
-            return
-        }
+        await discovery.restoreOnStartup(store: store)
         finishPairing()
     }
 

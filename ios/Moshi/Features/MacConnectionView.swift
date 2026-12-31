@@ -100,7 +100,7 @@ struct MacConnectionView: View {
                             Task {
                                 await discovery.joinMacSpace(store: store)
                                 catalog = discovery.catalog
-                                if let err = discovery.lastSwitchError { error = err }
+                                if let err = discovery.lastDiscoveryError { error = err }
                             }
                         } label: {
                             HStack {
@@ -128,36 +128,15 @@ struct MacConnectionView: View {
             if let activeCatalog = discovery.catalog ?? catalog, !activeCatalog.nodes.isEmpty || activeCatalog.account != nil {
                 Section {
                     ForEach(activeCatalog.nodes) { node in
-                        let isActive = discovery.isNodeActive(node, in: store)
-                        let discovered = discovery.discoveredHost(for: node)
-                        let online = discovery.isNodeOnline(node, in: store)
-                        Button {
-                            Task { await switchNode(node) }
-                        } label: {
-                            HStack {
-                                Image(systemName: node.alwaysOn ? "server.rack" : "laptopcomputer")
-                                    .foregroundStyle(palette.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(node.name).foregroundStyle(.primary)
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(online == true ? palette.okDot : (online == false ? palette.faint : palette.accent.opacity(0.6)))
-                                            .frame(width: 6, height: 6)
-                                        Text(nodeDetailLabel(node: node, discovered: discovered))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                if discovery.switchingNodeID == node.id {
-                                    ProgressView().controlSize(.small)
-                                } else if isActive {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(palette.accent)
-                                }
+                        HStack {
+                            Image(systemName: node.uplinkHostID == nil ? "laptopcomputer" : "server.rack")
+                                .foregroundStyle(palette.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(discovery.friendlyName(node, store: store)).foregroundStyle(.primary)
+                                Text(discovery.status(node, store: store, lang: lang))
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        .disabled(working || discovery.switchingNodeID != nil)
                         .accessibilityIdentifier("nodeRow_\(node.id)")
                     }
                     if activeCatalog.account != nil {
@@ -178,7 +157,7 @@ struct MacConnectionView: View {
                         .disabled(working)
                     }
                 } header: {
-                    Text(lang.t("Nodes & Linux Direct Uplink", zh: "节点切换与中继发现"))
+                    Text(lang.t("Nodes & Linux Direct Uplink", zh: "中继空间自动聚合"))
                 } footer: {
                     if let account = activeCatalog.account {
                         Text(lang.t("Space \(account.spaceID) · Roster v\(activeCatalog.rosterVersion ?? 0). New servers added to this relay Space are discovered automatically without re-pairing.",
@@ -262,7 +241,7 @@ struct MacConnectionView: View {
                         pairingFields
                     }
                 }
-                if store.macClient?.isUplink != true {
+                if store.primaryMacClient != nil {
                     Section {
                         Button(lang.t("Unpair This iPhone", zh: "解除这台手机与 Mac 的连接"), role: .destructive) { forget = true }.disabled(working)
                     }
@@ -279,7 +258,7 @@ struct MacConnectionView: View {
             .confirmationDialog(lang.t("Unpair Mac?", zh: "解除连接？"), isPresented: $forget, titleVisibility: .visible) {
                 Button(lang.t("Unpair", zh: "解除连接"), role: .destructive) {
                     Task {
-                        do { try await store.disconnect(); invitation = "" }
+                        do { try await store.disconnect(); await discovery.restoreOnStartup(store: store); invitation = "" }
                         catch { self.error = error.localizedDescription }
                     }
                 }
@@ -297,11 +276,8 @@ struct MacConnectionView: View {
                             }
                             catalog = updated
                             await discovery.reloadCatalog()
-                            if let active = updated.activeNode, let client = try? updated.makeClient(for: active.id) {
-                                try await store.connect(to: client)
-                            } else {
-                                store.detach()
-                            }
+                            store.removeFederation()
+                            await store.probePrimaryMac()
                         } catch { self.error = error.localizedDescription }
                     }
                 }
@@ -426,25 +402,6 @@ struct MacConnectionView: View {
         return client.credentials.relay?.relayURL ?? client.credentials.baseURL
     }
 
-    private func nodeDetailLabel(node: PairedNode, discovered: RelayDiscoveredHost?) -> String {
-        if case .mac = node.endpoint {
-            return lang.t("Mac Hub", zh: "Mac 主控中心")
-        }
-        guard let discovered else {
-            return lang.t("Always-on Linux Uplink", zh: "常驻 Linux 直连中继")
-        }
-        if discovered.identityConflict {
-            return lang.t("Identity conflict on relay", zh: "中继身份冲突")
-        }
-        if !discovered.online {
-            return lang.t("Offline on relay", zh: "中继离线")
-        }
-        if discovered.supportsCore == false {
-            return lang.t("Online · SSH only (missing --with-core)", zh: "在线 · 仅 SSH（未启用 --with-core）")
-        }
-        return lang.t("Online · Direct Relay Ready", zh: "在线 · 支持中继直连")
-    }
-
     private func reloadCatalogAndCompatibility() async {
         let generation = store.connectionGeneration
         compatibilityWarning = nil
@@ -467,16 +424,7 @@ struct MacConnectionView: View {
         working = true; error = nil; defer { working = false }
         await discovery.refreshRosterAndPresence(store: store)
         catalog = discovery.catalog
-        if let err = discovery.lastSwitchError {
-            self.error = err
-        }
-    }
-
-    private func switchNode(_ node: PairedNode) async {
-        working = true; error = nil; defer { working = false }
-        let ok = await discovery.switchToNode(node, store: store, verifyFirst: true)
-        catalog = discovery.catalog
-        if !ok, let err = discovery.lastSwitchError {
+        if let err = discovery.lastDiscoveryError {
             self.error = err
         }
     }
@@ -499,29 +447,14 @@ struct MacConnectionView: View {
                     #endif
                     try? await NodeCatalogStore.shared.syncPushToken(token, topic: bundleID, environment: env)
                 }
-                func firstUplinkNode(in cat: NodeCatalog) -> PairedNode? {
-                    cat.nodes.first {
-                        if case .uplink = $0.endpoint { return true }
-                        return false
-                    }
+                for _ in 0..<5 where updated.uplinkNodes.isEmpty {
+                    try await Task.sleep(for: .seconds(1))
+                    if let refreshed = try? await NodeCatalogStore.shared.refreshRoster() { updated = refreshed }
                 }
-                var uplinkNode = firstUplinkNode(in: updated)
-                if uplinkNode == nil {
-                    for _ in 0..<5 {
-                        try await Task.sleep(for: .seconds(1))
-                        if let refreshed = try? await NodeCatalogStore.shared.refreshRoster() {
-                            updated = refreshed
-                            catalog = refreshed
-                            uplinkNode = firstUplinkNode(in: refreshed)
-                            if uplinkNode != nil { break }
-                        }
-                    }
-                }
-                if let linuxNode = uplinkNode {
-                    await discovery.reloadCatalog()
-                    let switched = await discovery.switchToNode(linuxNode, store: store, verifyFirst: false)
-                    catalog = discovery.catalog
-                    if switched, store.connectionError == nil { dismiss() }
+                await discovery.restoreOnStartup(store: store)
+                catalog = discovery.catalog
+                if !updated.uplinkNodes.isEmpty {
+                    dismiss()
                 } else {
                     self.error = lang.t(
                         "Enrolled into Space. Waiting for your Primary Mac to publish the updated DeviceRoster — tap “Refresh Space Roster” in a few seconds.",
@@ -534,7 +467,7 @@ struct MacConnectionView: View {
             try await MacCredentials.shared.save(client.credentials)
             _ = try? await NodeCatalogStore.shared.activate(PairedNode(mac: client.credentials).id)
             try await store.connect(to: client)
-            await discovery.reloadCatalog()
+            await discovery.restoreOnStartup(store: store)
             await store.refreshRemote()
             await discovery.refreshMacSpaceStatus(store: store, force: true)
             catalog = discovery.catalog

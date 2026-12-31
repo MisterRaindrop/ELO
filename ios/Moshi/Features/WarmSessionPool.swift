@@ -40,6 +40,7 @@ import MoshiCore
         var transportNetworkChange: Int?
         var observedNetworkChange: Int
         var target: TerminalSession?
+        var routedClient: MacClient?
         var surface: NativeTerminalSurface?
         var transport: ManagedTransport?
         var terminalTask: Task<Void, Never>?
@@ -157,6 +158,7 @@ import MoshiCore
         if entering, entry.agentTask != nil { entry.agent.wake() }
         entry.wasVisited = true
         activeEntry = entry
+        store.setActiveSession(sessionID)
         if store.session(sessionID) == nil { waitForSnapshot(in: entry) }
         synchronize(with: store)
         if entering, entry.terminal.connected { entry.terminal.syncSize() }
@@ -167,6 +169,7 @@ import MoshiCore
         guard let entry = activeEntry, entry.terminal === terminal else { return }
         entry.nextSessionID = nil
         entry.chatVisible = false
+        store?.setActiveSession(nil)
         activeEntry = nil
         networkChangeTask?.cancel()
         // Closing a shell screen still ends its live PTY. tmux can keep running headless.
@@ -342,7 +345,7 @@ import MoshiCore
 
     private func bindPreview(in entry: Entry, hostID: String) {
         entry.hostID = hostID
-        if let cache, let client {
+        if let cache, let client = store?.client(forSessionID: entry.id) {
             let key = SessionInstantCache.Key(pairingKey: client.pairingCacheKey, sessionID: entry.id, hostID: hostID)
             if let cached = cache.peekMemory(key) {
                 entry.terminal.hydratePreview(cached.terminalText)
@@ -424,6 +427,8 @@ import MoshiCore
     private func observeStore(_ store: WorkspaceStore, id: UUID) {
         withObservationTracking {
             _ = store.macClient
+            _ = store.federatedClientsByHostID
+            _ = store.activeSessionID
             _ = store.remoteInstanceID
             _ = store.sessionsRevision
             _ = store.hostsRevision
@@ -445,7 +450,12 @@ import MoshiCore
 
     private func synchronize(with store: WorkspaceStore) {
         updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
-        let sessions = store.sessions
+        var sessions = store.sessions
+        if let activeSessionID, let current = store.session(activeSessionID) {
+            if let index = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+                if sessions[index] != current { sessions[index] = current }
+            } else { sessions.append(current) }
+        }
         let index = Dictionary(sessions.indices.lazy.map { (sessions[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
         prune { index[$0] != nil }
         if let activeSessionID { discardMismatchedTarget(activeSessionID, in: store) }
@@ -459,7 +469,7 @@ import MoshiCore
         let recentIDs: [String]
         if underMemoryPressure {
             recentIDs = []
-        } else if tracksRecentSessions, prewarmIDs.isEmpty, store.macClient != nil, !store.capabilities.isEmpty {
+        } else if tracksRecentSessions, prewarmIDs.isEmpty, store.isRemote, !store.capabilities.isEmpty {
             let remembered = RecentSessions.shared.ids
             if remembered.isEmpty {
                 recentIDs = store.topology.sessions.filter { $0.column == .running && $0.isOpenable }.map(\.id)
@@ -483,12 +493,12 @@ import MoshiCore
         // A persisted reservation temporarily makes the head ineligible.
         // Reserve its slot until the command or the preflight rollback finishes.
         var candidates = recency.filter { entries[$0]?.agent.inFlightID != nil }
-        if !underMemoryPressure, let client {
+        if !underMemoryPressure, store.isRemote {
             // Keep a pending send in scope even after navigating elsewhere.
             // Unscoped legacy drafts cannot start work for a different target.
             let queued = store.agentMessageQueues?.values.compactMap { queue -> String? in
                 guard let message = queue.messages.first, message.failure == nil,
-                      let scope = message.scope, scope.isAgent, scope.pairingKey == client.pairingCacheKey,
+                      let scope = message.scope, scope.isAgent, scope.pairingKey == store.client(forSessionID: scope.sessionID)?.pairingCacheKey,
                       let i = index[scope.sessionID], sessions[i].hostID == scope.hostID else { return nil }
                 return scope.sessionID
             }
@@ -516,7 +526,7 @@ import MoshiCore
         var scheduled = Set<String>()
         let runOrder = ([activeSessionID].compactMap { $0 } + preferred + recency.reversed())
             .filter { scheduled.insert($0).inserted }
-        let budget = Budget(capacity: limit, isUplink: client?.isUplink == true,
+        let budget = Budget(capacity: limit, isUplink: store.isUplink,
                             route: store.activeRoute.kind, constrained: constrained())
         let candidatesForWarming = runOrder.filter(eligible)
         let warmIDs = Set(candidatesForWarming.prefix(budget.warmTerminals))
@@ -544,7 +554,15 @@ import MoshiCore
             self.client = client
             self.instanceID = instanceID
         } else if let instanceID, instanceID != self.instanceID {
-            if self.instanceID != nil { removeAllEntries() }
+            if self.instanceID != nil {
+                // A restarted Hub invalidates its own handles, not a visible direct Core PTY.
+                if let activeEntry, activeEntry.routedClient?.isUplink == true,
+                   store?.client(forSessionID: activeEntry.id) === activeEntry.routedClient {
+                    for id in recency where id != activeEntry.id { removeEntry(id) }
+                } else {
+                    removeAllEntries()
+                }
+            }
             self.instanceID = instanceID
         }
     }
@@ -597,7 +615,16 @@ import MoshiCore
         if entry.hostID == nil { bindPreview(in: entry, hostID: session.hostID) }
         let previousTarget = entry.target
         entry.target = session
-        guard !suspended, let client, store.macClient === client else { return }
+        guard !suspended, let client = store.client(forSessionID: entry.id) else { return }
+        if let previous = entry.routedClient, previous !== client {
+            stopTerminal(in: entry)
+            stopAgent(in: entry)
+            entry.terminalEnded = false
+            entry.previewLoad?.cancel()
+            entry.resumeLoad?.cancel()
+            bindPreview(in: entry, hostID: session.hostID)
+        }
+        entry.routedClient = client
         if let waitedAt = entry.waitForSnapshotAfter, let syncedAt = store.lastSyncedAt, syncedAt > waitedAt {
             entry.waitForSnapshotAfter = nil
             entry.terminalEnded = false
@@ -605,8 +632,9 @@ import MoshiCore
         let scope = DeviceScope(client)
         let used = terminalLeases.values.filter { $0 == scope }.count
         let budget = terminalBudget - (activeEntry == nil ? 1 : 0)
-        if canStartTerminal, entry.terminalLease == nil, !entry.terminalEnded, entry.waitForSnapshotAfter == nil, used < budget {
-            startTerminal(in: entry, session: session, client: client, store: store, scope: scope)
+        if canStartTerminal, !store.isTranscriptOnly(entry.id), entry.terminalLease == nil,
+           !entry.terminalEnded, entry.waitForSnapshotAfter == nil, used < budget {
+            startTerminal(in: entry, session: store.wireSession(session), client: client, store: store, scope: scope)
         }
         let head = entry.agent.queue(store: store, sessionID: entry.id)?.messages.first
         let pending = allowQueued && head?.failure == nil && head?.scope?.isAgent == true
@@ -614,7 +642,7 @@ import MoshiCore
         let changed = entry.pendingMessageID != pending || previousTarget?.state != session.state
             || previousTarget?.attentionType != session.attentionType || previousTarget?.hookEvent != session.hookEvent
         entry.pendingMessageID = pending
-        guard session.kind == .tmux, store.capabilities.contains("mobile:session-chat"),
+        guard session.kind == .tmux, store.supports(command: "mobile:session-chat", forSessionID: entry.id),
               canPoll || (entry === activeEntry && entry.chatVisible) || pending != nil || entry.agent.inFlightID != nil
         else {
             stopAgent(in: entry)
@@ -636,7 +664,7 @@ import MoshiCore
         entry.transport = transport
         entry.livePollSucceeded = false
         entry.transportNetworkChange = networkChange()
-        entry.terminal.prefersBinaryStream = store.capabilities.isEmpty || store.capabilities.contains("mobile:terminal-stream")
+        entry.terminal.prefersBinaryStream = store.capabilities.isEmpty || store.supports(command: "mobile:terminal-stream", forSessionID: entry.id)
         entry.terminal.keepRemoteAttachmentOnCancel = false
         entry.terminal.onDiagnostic = { [weak entry] line in
             entry?.livePollSucceeded = false
@@ -710,8 +738,8 @@ import MoshiCore
             guard !Task.isCancelled, let agent = entry?.agent, let target = entry?.target else { return }
             await agent.run(store: store, sessionID: target.id, isCurrent: {
                 guard let self, self.scopeGeneration == scopeGeneration,
-                      store.macClient === client, store.connectionGeneration == connection else { return false }
-                if let current = store.remoteInstanceID, let known = self.instanceID, current != known { return false }
+                      store.client(forSessionID: target.id) === client, store.connectionGeneration == connection else { return false }
+                if !client.isUplink, let current = store.remoteInstanceID, let known = self.instanceID, current != known { return false }
                 return store.session(target.id)?.hostID == target.hostID && store.session(target.id)?.kind == .tmux
             }, allowsActions: { [weak self, weak entry] in
                 guard let self, let entry else { return false }

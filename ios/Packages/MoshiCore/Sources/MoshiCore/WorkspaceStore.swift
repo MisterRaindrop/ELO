@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import CryptoKit
 
 /// Small read-only slices for views. The Codable document remains the single
 /// source of truth for persistence, bindings and the Mac protocol.
@@ -258,13 +259,32 @@ public struct SystemPreferences: Equatable, Sendable {
     public private(set) var lastSyncedAt: Date?
     public private(set) var capabilities: [String] = [] {
         didSet {
-            let hasEvents = capabilities.contains("mobile:events")
+            let hasEvents = !isFederated && capabilities.contains("mobile:events")
             if hasEvents != oldValue.contains("mobile:events") { eventCapabilityUpdates?.yield(hasEvents) }
         }
     }
     public private(set) var macName = "Mac"
     public private(set) var macClient: MacClient?
-    public var isUplink: Bool { macClient?.isUplink == true }
+    public let federation = HostClientPool()
+    public var primaryMacClient: MacClient? { federation.primaryMacClient }
+    public var isFederated: Bool { federation.isDirect }
+    public var isUplink: Bool { isFederated || macClient?.isUplink == true }
+    public private(set) var federatedClientsByHostID: [String: MacClient] = [:]
+    public private(set) var federatedInbox: MobileInboxSnapshot?
+    public private(set) var primaryLastSyncedAt: Date?
+    public private(set) var primaryLatencyMs: Int?
+    public private(set) var activeSessionID: String?
+    private(set) var retainedSession: FederatedSessionRoute?
+    @ObservationIgnored var federatedOutput = FederatedSnapshotBuilder.Output()
+    @ObservationIgnored private var hubSnapshot: WorkspaceSnapshot?
+    @ObservationIgnored private var hubCapabilities: [String] = []
+    @ObservationIgnored private var topologyCache = FederatedTopologyCache()
+    @ObservationIgnored private var topologyKey: String?
+    @ObservationIgnored private var savedTopology: FederatedTopologyCache?
+    @ObservationIgnored private var topologyWrite: Task<Void, Never>?
+    @ObservationIgnored private var federationDefaults: UserDefaults = .standard
+    @ObservationIgnored private var primaryFailed = false
+    public var workspaceCacheKey: String { macClient?.pairingCacheKey ?? federation.scope ?? "" }
     public private(set) var activeRoute = TransportRouteStatus(kind: .direct)
     public private(set) var isEventStreamConnected = false
     public private(set) var botEventVersion: UInt64 = 0
@@ -292,6 +312,7 @@ public struct SystemPreferences: Equatable, Sendable {
             asyncWrites: true
         )
         drainPendingWrites()
+        resetFederation()
         detachAgentQueues()
         canSave = false
         isRestoringCache = true
@@ -336,6 +357,7 @@ public struct SystemPreferences: Equatable, Sendable {
         if let document { snapshot = document.snapshot }
         if let restored = document?.preferences ?? fallbackPreferences { preferences = restored }
         macClient = client
+        federation.reset(primary: client.isUplink ? nil : client)
         isRestoringCache = false
         let preferred = PreferredConnectionRoute(preferenceString: preferences.resolvedConnectionPath(forNodeID: client.pairedNodeID))
         Task { await client.setPreferredRoute(preferred) }
@@ -377,6 +399,7 @@ public struct SystemPreferences: Equatable, Sendable {
     /// Leave the current workspace without removing the saved Mac pairing.
     public func detach() {
         drainPendingWrites()
+        resetFederation()
         detachAgentQueues()
         canSave = false
         isRestoringCache = false
@@ -450,7 +473,7 @@ public struct SystemPreferences: Equatable, Sendable {
         let (workspaceUpdates, invalidateWorkspace) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         eventCapabilityUpdates = continuation
         if snapshotRefreshRequested { invalidateWorkspace.yield(()) }
-        continuation.yield(capabilities.contains("mobile:events"))
+        continuation.yield(!isFederated && capabilities.contains("mobile:events"))
         let worker = Task {
             await previous?.value
             guard !Task.isCancelled, eventStreamID == id else { return }
@@ -489,7 +512,7 @@ public struct SystemPreferences: Equatable, Sendable {
             guard status != activeRoute else { continue }
             let changedPath = activeRoute.kind != status.kind
             activeRoute = status
-            if changedPath, capabilities.contains("mobile:events") {
+            if changedPath, !isFederated, capabilities.contains("mobile:events") {
                 eventCapabilityUpdates?.yield(true)
             }
         }
@@ -521,7 +544,7 @@ public struct SystemPreferences: Equatable, Sendable {
         reconnectSleep: @Sendable (Duration) async throws -> Void
     ) async {
         var backoff = 1
-        while !Task.isCancelled, eventStreamID == id, capabilities.contains("mobile:events") {
+        while !Task.isCancelled, eventStreamID == id, !isFederated, capabilities.contains("mobile:events") {
             do {
                 let stream = try await client.openEventStream()
                 for try await event in stream {
@@ -561,6 +584,15 @@ public struct SystemPreferences: Equatable, Sendable {
     }
 
     public func refreshRemote() async {
+        if isFederated {
+            for uid in federation.uplinkClients.keys { federation.refresh(uid) }
+            return
+        }
+        await probePrimaryMac()
+    }
+
+    /// The primary stays attached during failover. Never persist a composite as a Hub response.
+    public func probePrimaryMac() async {
         await refreshRemote(explicit: true)
     }
 
@@ -574,7 +606,7 @@ public struct SystemPreferences: Equatable, Sendable {
         if explicit { snapshotRefreshRequested = false }
         repeat {
             await fetchSnapshot(client: client, generation: generation, updateSyncTime: updateSyncTime) {
-                try await client.snapshotIfModified(etag: snapshotETag)
+                try await client.snapshotIfModified(etag: isFederated ? nil : snapshotETag)
             }
             // A late response must not consume a new connection's invalidation.
             guard connectionGeneration == generation, refreshID == operation else { return }
@@ -603,14 +635,29 @@ public struct SystemPreferences: Equatable, Sendable {
     private func fetchSnapshot(client: MacClient, generation: UUID, updateSyncTime: Bool,
                                using fetch: () async throws -> MacSnapshotFetchResult) async {
         let request = responseOrder.begin()
+        let started = Date()
         do {
             let result = try await fetch()
             guard macClient === client, generation == connectionGeneration, !isRepairingCache, !Task.isCancelled else { return }
+            primaryLatencyMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
             switch result {
             case .unchanged:
+                if isFederated, let hubSnapshot {
+                    capabilities = hubCapabilities
+                    applyRemote(hubSnapshot)
+                    return
+                }
                 markConnectionRecovered(updateSyncTime: updateSyncTime || connectionDiagnosis != nil)
             case let .updated(response, etag):
-                guard responseOrder.accept(response.sync, for: request) else { return }
+                guard responseOrder.accept(response.sync, for: request) else {
+                    // An unchanged Hub revision can still prove recovery after the grace window.
+                    if isFederated, response.sync != nil, response.sync?.instanceID == remoteInstanceID,
+                       !responseOrder.hasAcceptedResponse(since: request), let hubSnapshot {
+                        capabilities = hubCapabilities
+                        applyRemote(hubSnapshot)
+                    }
+                    return
+                }
                 applyMetadata(response)
                 applyRemote(response.workspace, updateSyncTime: updateSyncTime)
                 snapshotETag = etag
@@ -619,6 +666,12 @@ public struct SystemPreferences: Equatable, Sendable {
         } catch {
             guard macClient === client, generation == connectionGeneration, !isRepairingCache, !Task.isCancelled,
                   !responseOrder.hasAcceptedResponse(since: request) else { return }
+            primaryFailed = true
+            if isFederated { return }
+            if !federation.nodes.isEmpty, !client.isUplink {
+                beginFederation()
+                return
+            }
             let diagnosis = ConnectionDiagnosis.explain(error, isUplink: client.isUplink, targetName: client.credentials.name)
             lastConnectionFailure = error
             lastConnectionWasUplink = client.isUplink
@@ -664,8 +717,8 @@ public struct SystemPreferences: Equatable, Sendable {
         guard generation == connectionGeneration else { throw MacError.disconnected }
         var nextOrder = responseOrder
         let useResponse = nextOrder.accept(response.sync, for: request)
-        guard useResponse || lastSyncedAt != nil else { throw MacError.invalidResponse }
-        let workspace = useResponse ? response.workspace : snapshot
+        guard useResponse || (isFederated ? primaryLastSyncedAt : lastSyncedAt) != nil else { throw MacError.invalidResponse }
+        let workspace = useResponse ? response.workspace : (hubSnapshot ?? snapshot)
         let next = validatedPreferences(preferences, for: workspace)
         let replacement = WorkspaceDocument(snapshot: workspace, preferences: next)
         let rebuild = Task {
@@ -688,7 +741,14 @@ public struct SystemPreferences: Equatable, Sendable {
         }
         // A command or preference edit may have completed during the backup.
         let accepted = responseOrder.accept(response.sync, for: request)
-        if accepted { snapshot = workspace; applyMetadata(response) }
+        if accepted {
+            applyMetadata(response)
+            if isFederated { leaveFederation(retainSession: true) }
+            snapshot = workspace
+            if topologyKey != nil {
+                cacheHubTopology(workspace)
+            }
+        }
         preferences = validatedPreferences(preferences, for: snapshot)
         cacheNeedsRepair = false; canSave = true; persistenceError = nil
         if snapshot != workspace || preferences != next { persist(.all) }
@@ -707,15 +767,17 @@ public struct SystemPreferences: Equatable, Sendable {
         guard generation == connectionGeneration else { throw MacError.disconnected }
     }
     @discardableResult public func command(_ name: String, input: JSONValue = [:], requestID: String = UUID().uuidString) async throws -> JSONValue {
-        guard let client = macClient else { throw MacError.disconnected }
-        return try await performRemoteCommand(using: { try await client.command(name, input: input, requestID: requestID) }).result
+        return try await routedCommand(name, input: input) { client, wire in
+            try await client.command(name, input: wire, requestID: requestID)
+        }.result
     }
     @discardableResult public func command<Result: Decodable & Sendable>(
         _ name: String, input: JSONValue = [:], requestID: String = UUID().uuidString,
         as type: Result.Type = Result.self
     ) async throws -> Result {
-        guard let client = macClient else { throw MacError.disconnected }
-        return try await performRemoteCommand(using: { try await client.command(name, input: input, requestID: requestID, as: type) }).result
+        return try await routedCommand(name, input: input) { client, wire in
+            try await client.command(name, input: wire, requestID: requestID, as: type)
+        }.result
     }
     @discardableResult func performRemoteCommand<Response: WorkspaceCommandResponse>(
         applyingWorkspaceIf shouldApply: () -> Bool = { true },
@@ -725,7 +787,7 @@ public struct SystemPreferences: Equatable, Sendable {
         let generation = connectionGeneration; let request = responseOrder.begin()
         let response = try await execute()
         guard macClient === client, generation == connectionGeneration else { throw MacError.disconnected }
-        if shouldApply(), responseOrder.accept(response.sync, for: request) {
+        if !isFederated, shouldApply(), responseOrder.accept(response.sync, for: request) {
             if remoteInstanceID != response.sync?.instanceID {
                 snapshotETag = nil
                 remoteInstanceID = response.sync?.instanceID
@@ -786,10 +848,14 @@ public struct SystemPreferences: Equatable, Sendable {
     }
 
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
+        if isFederated { leaveFederation(retainSession: true) }
         // Some bridges provide projects only via RPC. An explicit [] clears the list.
         var workspace = value
         if workspace.cloudProjects == nil { workspace.cloudProjects = storedSnapshot.cloudProjects }
         let snapshotChanged = replaceSnapshot(workspace)
+        if topologyKey != nil, !isUplink, snapshotChanged || primaryLastSyncedAt == nil {
+            cacheHubTopology(workspace)
+        }
         let firstSync = !hasCompletedInitialSync
         let hadFailure = connectionDiagnosis != nil || connectionError != nil || connectionStatus != "已连接"
         if snapshotChanged { snapshotETag = nil }
@@ -801,6 +867,8 @@ public struct SystemPreferences: Equatable, Sendable {
         markConnectionRecovered(updateSyncTime: updateSyncTime || snapshotChanged || firstSync || hadFailure)
     }
     private func markConnectionRecovered(updateSyncTime: Bool = true) {
+        primaryFailed = false
+        if primaryMacClient != nil, updateSyncTime || primaryLastSyncedAt == nil { primaryLastSyncedAt = .now }
         if connectionDiagnosis != nil {
             connectionLog.record("已恢复连接")
             connectionDiagnosis = nil
@@ -815,6 +883,7 @@ public struct SystemPreferences: Equatable, Sendable {
 
     public func localizedConnectionStatus(in language: ResolvedAppLanguage) -> String {
         switch connectionStatus {
+        case "自动直连": language.t("Direct hosts", zh: "自动直连")
         case "本地预览": language.t("Local Preview", zh: "本地预览")
         case "正在连接": language.t("Connecting", zh: "正在连接")
         case "无法恢复连接": language.t("Could Not Restore Connection", zh: "无法恢复连接")
@@ -893,14 +962,17 @@ public struct SystemPreferences: Equatable, Sendable {
 
     public func host(_ id: String?) -> Host? {
         let rows = hosts
-        return id.flatMap { hostIndices[$0] }.map { rows[$0] }
+        if let id, let index = hostIndices[id] { return rows[index] }
+        if let retainedSession, id == retainedSession.host.id { return retainedSession.host }
+        return nil
     }
 
     public func session(_ id: String?) -> TerminalSession? {
         let rows = sessions
+        if let retainedSession, id == retainedSession.session.id { return retainedSession.session }
         return id.flatMap { sessionIndices[$0] }.map { rows[$0] }
     }
-    public func hostForTask(_ task: WorkTask) -> Host? { host(session(task.sessionID)?.hostID) }
+    public func hostForTask(_ task: WorkTask) -> Host? { host(task.hostID ?? session(task.sessionID)?.hostID) }
     public func tasks(in stageID: String? = nil) -> [WorkTask] {
         let hostID = navigationPreferences.selectedHostID
         if stageID == nil, hostID == nil { return workTasks }
@@ -908,6 +980,7 @@ public struct SystemPreferences: Equatable, Sendable {
         return workTasks.filter { task in
             guard stageID == nil || task.stageID == stageID else { return false }
             guard let hostID else { return true }
+            if let owner = task.hostID { return owner == hostID }
             guard let id = task.sessionID, let index = sessionIndices[id] else { return false }
             return sessions[index].hostID == hostID
         }
@@ -1055,6 +1128,7 @@ public struct SystemPreferences: Equatable, Sendable {
 
     /// A lifecycle boundary must not leave the latest edit waiting for a timer.
     public func flushPersistence() async {
+        flushTopology()
         drainPendingWrites()
         _ = await writeTail?.result
     }
@@ -1124,7 +1198,7 @@ public struct SystemPreferences: Equatable, Sendable {
         in scope: ConversationScope, delivery: AgentDelivery? = nil,
         _ edit: @escaping @MainActor (inout AgentMessageQueue) throws -> Void
     ) async throws {
-        guard let client = macClient, conversationScope(scope.sessionID) == scope.session else {
+        guard let client = client(forSessionID: scope.sessionID), conversationScope(scope.sessionID) == scope.session else {
             throw MacError.disconnected
         }
         guard canSave, let disk = activeDisk else { throw MacError.server("无法保存队列，请先恢复手机缓存。") }
@@ -1164,7 +1238,7 @@ public struct SystemPreferences: Equatable, Sendable {
             pendingSnapshot?.cancel()
             pendingSnapshot = nil
         }
-        let captured = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
+        let captured = WorkspaceDocument(snapshot: hubSnapshot ?? snapshot, preferences: preferences ?? self.preferences)
         let task = Task { [weak self, previous = writeTail, generation = connectionGeneration, queueState] in
             _ = await previous?.result
             // Rebase snapshots captured while an earlier transaction was waiting on disk.
@@ -1193,5 +1267,214 @@ public struct SystemPreferences: Equatable, Sendable {
         }
         writeTail = task
         return task
+    }
+}
+
+// MARK: - Automatic Hub / Space transitions
+
+extension WorkspaceStore {
+    /// The catalog has already verified the owner signature, device grant and allowed host scope.
+    public func configureFederation(catalog: NodeCatalog, discovery: SpaceDiscoverySnapshot) async {
+        guard let account = catalog.account else {
+            if federation.scope != nil { removeFederation() }
+            return
+        }
+        let identity = [account.relayURL.absoluteString, account.spaceID, account.clientID,
+                        account.ownerPublicKey.base64EncodedString(), primaryMacClient?.pairingCacheKey ?? ""]
+        let scope = SHA256.hash(data: Data(identity.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
+        if primaryMacClient == nil, federation.scope != scope {
+            guard !isRestoringCache else { return }
+            // Space-only enrollment has one preferences file independent of roster order.
+            let disk = FileWorkspacePersistence(url: URL.applicationSupportDirectory.appending(path: "Moshi/space-\(scope).json"),
+                                                asyncWrites: true)
+            detach()
+            let generation = connectionGeneration
+            isRemote = true
+            isRestoringCache = true
+            remotePersistence = disk
+            do {
+                let document = try await disk.load(defaultSnapshot: .empty)
+                guard connectionGeneration == generation else { return }
+                if let document { preferences = document.preferences }
+                canSave = true
+            } catch {
+                guard connectionGeneration == generation else { return }
+                persistenceError = error.localizedDescription
+            }
+            isRestoringCache = false
+        }
+        guard !Task.isCancelled else { return }
+        configureFederation(scope: scope, nodes: catalog.uplinkNodes, discovery: discovery) { node in
+            try catalog.makeClient(for: node.id)
+        }
+    }
+
+    func configureFederation(scope: String, nodes: [PairedNode], discovery: SpaceDiscoverySnapshot,
+                             defaults: UserDefaults = .standard, makeClient: @escaping (PairedNode) throws -> MacClient) {
+        let scopeChanged = federation.scope != scope
+        let addedHost = nodes.contains { !federation.nodes.contains($0) }
+        if scopeChanged {
+            if isFederated { leaveFederation(retainSession: false) }
+            retainedSession = nil
+            flushTopology()
+            federationDefaults = defaults
+            topologyKey = "elo.hostTopology.v1." + scope
+            savedTopology = topologyKey.flatMap { defaults.data(forKey: $0) }
+                .flatMap { try? JSONDecoder().decode(FederatedTopologyCache.self, from: $0) }
+            topologyCache = savedTopology ?? .init()
+        }
+        // The first signed roster can arrive after the Hub snapshot. Do not overwrite newer
+        // direct projections with the on-disk Hub document on a cold launch.
+        if scopeChanged || addedHost, primaryMacClient != nil, !isFederated, !snapshot.hosts.isEmpty {
+            if savedTopology == nil || primaryLastSyncedAt != nil {
+                topologyCache.recordHub(snapshot, name: macName)
+            } else if nodes.contains(where: { $0.uplinkHostID.map { topologyCache.hosts[$0] == nil } == true }) {
+                var disk = FederatedTopologyCache()
+                disk.recordHub(snapshot, name: macName)
+                topologyCache.hosts.merge(disk.hosts) { current, _ in current }
+            }
+        }
+        if let retainedSession, !nodes.contains(retainedSession.node) { self.retainedSession = nil }
+        federation.onUpdate = { [weak self] in self?.publishFederation() }
+        topologyCache.restrictToRoster(Set(nodes.compactMap(\.uplinkHostID)))
+        federation.configure(scope: scope, nodes: nodes, discovery: discovery, makeClient: makeClient)
+        saveTopology()
+        if primaryMacClient == nil || primaryFailed { beginFederation() }
+    }
+
+    public func updateFederationPresence(_ value: SpaceDiscoverySnapshot, returned: String? = nil) {
+        if let retainedSession, let uid = retainedSession.node.uplinkHostID,
+           value.lastSnapshotSeq != nil, value.discoveredHost(for: uid)?.isCoreReadyOnline != true {
+            self.retainedSession = nil
+        }
+        federation.updatePresence(value, returned: returned)
+    }
+
+    public func beginFederation() {
+        guard !isFederated, federation.scope != nil, !isRestoringCache,
+              primaryMacClient == nil || !federation.nodes.isEmpty && (primaryFailed || primaryLastSyncedAt == nil) else { return }
+        hubSnapshot = snapshot
+        hubCapabilities = capabilities
+        snapshotETag = nil
+        snapshotRefreshRequested = false
+        eventCapabilityUpdates?.yield(false)
+        isEventStreamConnected = false
+        isRemote = true
+        connectionError = nil
+        connectionDiagnosis = nil
+        connectionStatus = "自动直连"
+        federation.activate()
+    }
+
+    private func publishFederation() {
+        guard isFederated else { return }
+        let snapshots = federation.workers.compactMapValues(\.snapshot)
+        let output = FederatedSnapshotBuilder.build(
+            primaryName: primaryMacClient == nil ? nil : macName, nodes: federation.nodes,
+            discovery: federation.discovery, snapshots: snapshots, inboxes: federation.workers.compactMapValues(\.inbox),
+            cache: &topologyCache)
+        federatedOutput = output
+        var clients: [String: MacClient] = [:]
+        for uid in snapshots.keys { clients[topologyCache.hostID(for: uid)] = federation.uplinkClients[uid] }
+        if clients.count != federatedClientsByHostID.count || clients.contains(where: { federatedClientsByHostID[$0.key] !== $0.value }) {
+            federatedClientsByHostID = clients
+        }
+        let union = Set(snapshots.values.flatMap(\.capabilities)).sorted()
+        if capabilities != union { capabilities = union }
+        snapshot = output.workspace
+        if federatedInbox != output.inbox { federatedInbox = output.inbox }
+        if let latest = snapshots.keys.compactMap({ federation.status[$0]?.lastSync }).max(), lastSyncedAt != latest {
+            lastSyncedAt = latest
+            hasCompletedInitialSync = true
+        }
+        saveTopology()
+    }
+
+    /// Keep the visible PTY and chat bound to their original Core until the screen closes.
+    public func setActiveSession(_ id: String?) {
+        activeSessionID = id
+        if id != retainedSession?.session.id { retainedSession = nil }
+    }
+
+    private func leaveFederation(retainSession: Bool) {
+        if retainSession, let activeSessionID, let session = session(activeSessionID),
+           let host = host(session.hostID), let uid = host.uplinkHostID, let worker = federation.workers[uid],
+           let node = federation.nodes.first(where: { $0.uplinkHostID == uid }) {
+            retainedSession = FederatedSessionRoute(node: node, host: host, session: session, wire: wireSession(session),
+                                                    client: worker.client, capabilities: worker.snapshot?.capabilities ?? [])
+        } else if !retainSession { retainedSession = nil }
+        federation.deactivate()
+        federatedClientsByHostID = [:]
+        federatedInbox = nil
+        federatedOutput = .init()
+        if let hubSnapshot { snapshot = hubSnapshot }
+        hubSnapshot = nil
+        if capabilities.contains("mobile:events") { eventCapabilityUpdates?.yield(true) }
+    }
+
+    public func removeFederation() {
+        if primaryMacClient == nil { detach(); return }
+        if isFederated {
+            capabilities = hubCapabilities
+            leaveFederation(retainSession: false)
+            lastSyncedAt = primaryLastSyncedAt
+            connectionStatus = "正在连接"
+        }
+        retainedSession = nil
+        topologyWrite?.cancel()
+        if let topologyKey { federationDefaults.removeObject(forKey: topologyKey) }
+        topologyKey = nil
+        savedTopology = nil
+        topologyCache = .init()
+        federation.reset(primary: primaryMacClient)
+    }
+
+    private func resetFederation() {
+        flushTopology()
+        topologyKey = nil
+        savedTopology = nil
+        topologyCache = .init()
+        retainedSession = nil
+        activeSessionID = nil
+        primaryLastSyncedAt = nil
+        primaryLatencyMs = nil
+        primaryFailed = false
+        hubSnapshot = nil
+        hubCapabilities = []
+        federatedClientsByHostID = [:]
+        federatedInbox = nil
+        federatedOutput = .init()
+        federation.reset(primary: nil)
+    }
+
+    private func cacheHubTopology(_ workspace: WorkspaceSnapshot) {
+        topologyCache.recordHub(workspace, name: macName)
+        topologyCache.restrictToRoster(Set(federation.nodes.compactMap(\.uplinkHostID)))
+        saveTopology()
+    }
+
+    public func cacheSessionTitles(_ titles: [String: String]) {
+        guard topologyKey != nil else { return }
+        topologyCache.recordTitles(titles, sessions: sessions)
+        saveTopology()
+    }
+
+    private func saveTopology() {
+        guard topologyKey != nil, topologyWrite == nil, topologyCache != savedTopology else { return }
+        topologyWrite = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.flushTopology()
+        }
+    }
+
+    private func flushTopology() {
+        topologyWrite?.cancel()
+        topologyWrite = nil
+        guard let topologyKey, topologyCache != savedTopology else { return }
+        topologyCache.trim(sessions: sessions)
+        if let bytes = try? JSONEncoder().encode(topologyCache) {
+            federationDefaults.set(bytes, forKey: topologyKey)
+            savedTopology = topologyCache
+        }
     }
 }

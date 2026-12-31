@@ -73,7 +73,7 @@ struct TaskInfoView: View {
                     LabeledContent("主机", value: store.hostForTask(task)?.name ?? "未关联主机")
                     LabeledContent("会话", value: store.session(task.sessionID)?.name ?? "未关联会话")
                     LabeledContent("助手", value: task.assistant)
-                    LabeledContent("数据来源", value: store.isRemote ? store.macName : "本地预览")
+                    LabeledContent("数据来源", value: store.isFederated ? "主机投影与缓存" : store.isRemote ? store.macName : "本地预览")
                 }
             }
         }.navigationTitle("任务信息").navigationBarTitleDisplayMode(.inline)

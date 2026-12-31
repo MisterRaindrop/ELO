@@ -150,7 +150,7 @@ struct RemoteFilesView: View {
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let baseDir = listing["path"].string ?? path
-        if RemoteGitActionsClient.canSearchFiles(store: store), !baseDir.isEmpty {
+        if RemoteGitActionsClient.canSearchFiles(store: store, hostID: hostID), !baseDir.isEmpty {
             searching = true
             defer { searching = false }
             if let hits = try? await RemoteGitActionsClient.searchFiles(store: store, hostID: hostID, directory: baseDir, query: trimmed) {
@@ -656,8 +656,8 @@ struct RemoteFilePreview: View {
             try Task.checkCancellation()
             let isPDF = (path as NSString).pathExtension.lowercased() == "pdf"
             if isImagePath || isPDF {
-                guard let client = store.macClient else { throw MacError.disconnected }
-                let localFile = try await client.downloadFile(hostID: file.hostID, path: path)
+                guard let client = store.client(forHostID: file.hostID) else { throw MacError.disconnected }
+                let localFile = try await client.downloadFile(hostID: store.wireHostID(file.hostID), path: path)
                 defer { try? FileManager.default.removeItem(at: localFile.deletingLastPathComponent()) }
                 try Task.checkCancellation()
                 if isPDF {

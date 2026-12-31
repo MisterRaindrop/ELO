@@ -23,6 +23,7 @@ struct LiveTerminalScreen: View {
     @State private var dismissedPrompt: String?
     /// Approval and queue recovery can temporarily take the user to the other mode.
     @State private var showChatOverride: Bool?
+    @State private var resumingTranscript = false
     @State private var initialProjectCommand: String?
     private struct ProjectCommand {
         let text: String
@@ -62,9 +63,10 @@ struct LiveTerminalScreen: View {
     @State private var terminalComposerHeight: CGFloat = 84
     private var session: TerminalSession? { store.session(sessionID) }
     private var queueFailed: Bool { agent.queue(store: store, sessionID: sessionID)?.messages.first?.failure != nil }
-    private var chatAvailable: Bool { session?.kind == .tmux && store.capabilities.contains("mobile:session-chat") }
+    private var chatAvailable: Bool { session?.kind == .tmux && store.supports(command: "mobile:session-chat", forSessionID: sessionID) }
+    private var transcriptOnly: Bool { store.isTranscriptOnly(sessionID) }
     private var showChat: Bool {
-        chatAvailable && (simulator.layout == .split || (showChatOverride ?? (store.preferences.resolvedDefaultSessionView == .chat)))
+        chatAvailable && (transcriptOnly || simulator.layout == .split || (showChatOverride ?? (store.preferences.resolvedDefaultSessionView == .chat)))
     }
 
     private var simulatorExpanded: Bool { simulator.layout == .expanded }
@@ -89,7 +91,7 @@ struct LiveTerminalScreen: View {
     private var suspended: Bool { scenePhase == .background }
     private var isSplitCockpitActive: Bool {
         SplitWorkspaceLayoutPrefs.shouldUseSplit(width: Double(viewportWidth), isRegularWidth: horizontalSizeClass == .regular)
-            && chatAvailable && !simulatorExpanded && simulator.layout != .split && session != nil
+            && chatAvailable && !transcriptOnly && !simulatorExpanded && simulator.layout != .split && session != nil
     }
     private var chatRenderingVisible: Bool { !simulatorExpanded && (isSplitCockpitActive || showChat) }
     private var terminalPaneVisible: Bool {
@@ -99,11 +101,17 @@ struct LiveTerminalScreen: View {
     }
     private var terminalRenderingVisible: Bool { terminalPaneVisible && !suspended }
     private var warmScopeKey: String {
-        "\(sessionID)-\(session?.hostID ?? "")-\(store.macClient.map(ObjectIdentifier.init)?.hashValue ?? 0)-\(store.remoteInstanceID ?? "")"
+        let client = store.client(forSessionID: sessionID)
+        let instance = client?.isUplink == true ? "" : store.remoteInstanceID ?? ""
+        return "\(sessionID)-\(session?.hostID ?? "")-\(client.map(ObjectIdentifier.init)?.hashValue ?? 0)-\(instance)"
     }
     @State private var openedFile: RemoteFilePreview.Request?
     @State private var openedPreviewURL: URL?
-    private var canUpload: Bool { store.capabilities.contains("mobile:session-upload-directory") }
+    private var canUpload: Bool { store.supports(command: "mobile:session-upload-directory", forSessionID: sessionID) }
+    private var prefersBinaryStream: Bool {
+        store.supports(command: "mobile:terminal-stream", forSessionID: sessionID)
+            || (!store.isFederated && store.capabilities.isEmpty)
+    }
     /// The usable terminal height before the keyboard appeared.
     @State private var keyboardHold: CGFloat?
     @State private var terminalSize: CGSize = .zero
@@ -143,7 +151,7 @@ struct LiveTerminalScreen: View {
         }
         bindScratch()
         model.predictiveEchoEnabled = store.preferences.resolvedTerminalPredictiveEcho
-        model.prefersBinaryStream = store.capabilities.contains("mobile:terminal-stream") || store.capabilities.isEmpty
+        model.prefersBinaryStream = prefersBinaryStream
         let file = $openedFile
         model.onOpenDetectedFile = { [store, sessionID] raw, line in
             guard let session = store.session(sessionID) else { return }
@@ -154,7 +162,7 @@ struct LiveTerminalScreen: View {
         model.onRendered = { scheduleMeasure() }
         model.fontSizeChanged = { [store] size in _ = store.setTerminalSize(String(min(24, max(10, size)))) }
         WarmSessionPool.shared.setChatVisible(chatRenderingVisible, terminal: model)
-        if let client = store.macClient, store.session(sessionID) != nil {
+        if let client = store.client(forSessionID: sessionID), store.session(sessionID) != nil {
             RecentSessions.shared.note(sessionID)
             var preferences = store.preferences
             if preferences.lastTerminalSessionID != sessionID || preferences.lastTerminalMacFingerprint != client.credentials.fingerprint {
@@ -235,7 +243,11 @@ struct LiveTerminalScreen: View {
                         }
                         .accessibilityLabel(splitRightPaneVisible ? "隐藏右侧面板" : "显示右侧面板")
                     }
-                    if chatAvailable && !isSplitCockpitActive && !simulatorExpanded {
+                    if transcriptOnly, store.isFederated, store.supports(command: "mobile:session-resume", forSessionID: sessionID) {
+                        Button("恢复") { Task { await resumeTranscript() } }
+                            .disabled(resumingTranscript)
+                            .accessibilityIdentifier("terminal.resumeTranscript")
+                    } else if !transcriptOnly && chatAvailable && !isSplitCockpitActive && !simulatorExpanded {
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
                                 showChatOverride = !showChat
@@ -322,8 +334,8 @@ struct LiveTerminalScreen: View {
             .onChange(of: store.preferences.resolvedTerminalPredictiveEcho, initial: true) { _, enabled in
                 model.predictiveEchoEnabled = enabled
             }
-            .onChange(of: store.capabilities.contains("mobile:terminal-stream"), initial: true) { _, supported in
-                model.prefersBinaryStream = supported || store.capabilities.isEmpty
+            .onChange(of: prefersBinaryStream, initial: true) { _, supported in
+                model.prefersBinaryStream = supported
             }
             .onDisappear {
                 model.scratch.keepPresentation(chatDraft: chatDraft, directInput: directInput)
@@ -345,7 +357,7 @@ struct LiveTerminalScreen: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in if phase != .active { simulator.stop() } }
-            .onChange(of: store.macClient.map(ObjectIdentifier.init)) { _, _ in
+            .onChange(of: store.client(forSessionID: sessionID).map(ObjectIdentifier.init)) { _, _ in
                 simulator.macChanged()
             }
             .onChange(of: conversationScope) { old, new in
@@ -429,6 +441,18 @@ struct LiveTerminalScreen: View {
             },
             terminalPane: { terminal }
         )
+    }
+
+    private func resumeTranscript() async {
+        guard !resumingTranscript, let session, let id = store.directTranscriptID(for: session) else { return }
+        resumingTranscript = true
+        defer { resumingTranscript = false }
+        do {
+            let result = try await store.resumeDirectSession(hostID: session.hostID, transcriptID: id,
+                                                            agent: session.agentType ?? String(id.prefix { $0 != ":" }))
+            guard store.activeSessionID == sessionID else { return }
+            MoshiDeepLinkRouter.shared.enqueueLaunchedSession(id: result.sessionId, launchError: result.launchError)
+        } catch { agent.error = error.localizedDescription }
     }
 
     private func returnToTerminal() {
@@ -516,11 +540,11 @@ struct LiveTerminalScreen: View {
     }
 
     @ViewBuilder private var sessionMenu: some View {
-        let previewEnabled = store.capabilities.contains("mobile:preview")
-        let liveScreenEnabled = previewEnabled || store.capabilities.contains("mobile:simulator-direct")
-        let canHandoff = SessionHandoffClient.supportsHandoff(store)
-        let canFork = RemoteGitActionsClient.canFork(store: store)
-        let canCheckpoint = SessionCheckpointClient.isSupported(store)
+        let previewEnabled = store.supports(command: "mobile:preview", forSessionID: sessionID)
+        let liveScreenEnabled = previewEnabled || store.supports(command: "mobile:simulator-direct", forSessionID: sessionID)
+        let canHandoff = store.supports(command: "mobile:session-handoff", forSessionID: sessionID)
+        let canFork = store.isRemote && store.supports(command: "mobile:session-fork", forSessionID: sessionID)
+        let canCheckpoint = store.supports(command: "mobile:checkpoint-list", forSessionID: sessionID)
 
         Section {
             Button("Git 变更与 PR", systemImage: "arrow.triangle.branch") { openTool(.git) }
@@ -827,7 +851,7 @@ struct LiveTerminalScreen: View {
                     Button("知道了") { model.inputNotice = nil }.font(.caption)
                 }.padding(.horizontal, 12).padding(.vertical, 4)
             }
-            if let scope = conversationScope, model.scratch.matches(scope), let client = store.macClient {
+            if let scope = conversationScope, model.scratch.matches(scope), let client = store.client(forSessionID: sessionID) {
                 LegacyDraftRecovery(keys: [.scoped(.terminal, scope.session),
                                            .sessionTerminal(sessionID: "\(client.credentials.fingerprint)|\(sessionID)"),
                                            .sessionTerminal(sessionID: sessionID)],

@@ -100,6 +100,13 @@ struct MinimalNewWorkView: View {
             didBootstrap = true
             flow.bootstrap(store: store, prefill: prefill)
         }
+        .onChange(of: store.hostsRevision) { _, _ in
+            guard store.isFederated, !flow.isSubmitting,
+                  flow.env.hostID.isEmpty || (flow.env.kind == .local && prefill == nil && !isCloudAgent),
+                  let first = sshHostChoices.first(where: { store.supports(command: "mobile:session-start", forHostID: $0.id) })
+                    ?? sshHostChoices.first else { return }
+            flow.selectEnvironment(.init(kind: .ssh, label: first.name, hostID: first.id), store: store)
+        }
         .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
             if talkBar != newValue { talkBar = newValue }
         }
@@ -461,7 +468,7 @@ struct MinimalNewWorkView: View {
         ) {
             switch envSheetPage {
             case .root:
-                envRootRows
+                if store.isFederated { envSSHRows } else { envRootRows }
             case .cloud:
                 envCloudRows
             case .ssh:
@@ -618,10 +625,10 @@ struct MinimalNewWorkView: View {
         return NewWorkInsetGroup {
             if hosts.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("暂无远端 SSH 主机")
+                    Text(store.isFederated ? "暂无在线直连主机" : "暂无远端 SSH 主机")
                         .font(.system(.subheadline, weight: .medium))
                         .foregroundStyle(palette.secondary)
-                    Text("可在设置 › 主机与 Mosh 连接中配置远端主机。")
+                    Text(store.isFederated ? "可在连接与设备中查看主机状态。" : "可在设置 › 主机与 Mosh 连接中配置远端主机。")
                         .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
@@ -654,7 +661,7 @@ struct MinimalNewWorkView: View {
                         }
                         Spacer(minLength: 8)
                         HStack(spacing: 6) {
-                            Text(host.online ? sshHostMeta(host) : "离线")
+                            Text(store.isFederated ? "中继直连" : host.online ? sshHostMeta(host) : "离线")
                                 .font(.system(.caption, weight: .regular))
                                 .foregroundStyle(palette.secondary)
                                 .lineLimit(1)

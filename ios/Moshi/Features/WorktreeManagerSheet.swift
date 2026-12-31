@@ -34,11 +34,11 @@ struct WorktreeManagerSheet: View {
     ]
 
     private var canCreateWorktree: Bool {
-        !store.isRemote || store.capabilities.contains("remote-git:worktree-create")
+        !store.isRemote || store.supports(command: "remote-git:worktree-create", forHostID: hostID)
     }
 
     private var canRemoveWorktree: Bool {
-        !store.isRemote || store.capabilities.contains("remote-git:worktree-remove")
+        !store.isRemote || store.supports(command: "remote-git:worktree-remove", forHostID: hostID)
     }
 
     private var shouldLaunchAfterCreate: Bool {
@@ -250,7 +250,7 @@ struct WorktreeManagerSheet: View {
         let sessionName = "\(agent)-\(sanitizedBranch)".prefix(40)
         do {
             let session: TerminalSession
-            if !store.isRemote || store.capabilities.contains("mobile:session-start") {
+            if !store.isRemote || store.supports(command: "mobile:session-start", forHostID: hostID) {
                 let started = try await store.startSession(
                     hostID: hostID,
                     directory: path,
@@ -266,8 +266,9 @@ struct WorktreeManagerSheet: View {
                     directory: path,
                     kind: .tmux
                 )
-                if let client = store.macClient, let command = agentLaunchCommand(for: agent) {
-                    if let opened = try? await client.openTerminal(hostID: hostID, sessionID: session.id, columns: 120, rows: 36) {
+                if let client = store.client(forSessionID: session.id), let command = agentLaunchCommand(for: agent) {
+                    let wire = store.wireSession(session)
+                    if let opened = try? await client.openTerminal(hostID: wire.hostID, sessionID: wire.id, columns: 120, rows: 36) {
                         try? await client.writeTerminal(opened.connectionId, data: "\(command)\r")
                         await client.closeTerminal(opened.connectionId)
                     }

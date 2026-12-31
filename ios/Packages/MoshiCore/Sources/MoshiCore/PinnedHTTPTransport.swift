@@ -810,7 +810,8 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         if let header = streamHeader, decoder.statusCode != 0 {
             guard decoder.statusCode == 200 else {
                 let message = "Mac 请求失败（\(decoder.statusCode)）"
-                if url.path == "/v1/terminal/stream" || url.path == "/v1/simulator/stream" {
+                // A legacy Core can advertise events yet return 404/501. Preserve the status for polling fallback.
+                if url.path == "/v1/terminal/stream" || url.path == "/v1/simulator/stream" || url.path == "/v1/events" {
                     throw MacError.http(statusCode: decoder.statusCode, code: nil, message: message)
                 }
                 throw MacError.server(message)

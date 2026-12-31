@@ -901,7 +901,13 @@ public final class MacClient: Sendable {
     }
     private static func decodeResponse<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
+        // Hub snapshots use epoch seconds, while a Core host-task projection uses RFC 3339.
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer()
+            if let seconds = try? value.decode(Double.self) { return Date(timeIntervalSince1970: seconds) }
+            if let date = mobileISODate(try value.decode(String.self)) { return date }
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid workspace timestamp")
+        }
         return try decoder.decode(type, from: data)
     }
     private func requestData(_ path: String, body: JSONValue?, timeout: TimeInterval? = nil,
@@ -923,7 +929,7 @@ public final class MacClient: Sendable {
         if acceptsNotModified, let response = response as? HTTPURLResponse, response.statusCode == 304 {
             return (data, response)
         }
-        let includeStatus = path == "/v1/terminal/open" || path == "/v1/terminal/poll" || path.hasPrefix("/v1/simulator/")
+        let includeStatus = isUplink || path == "/v1/terminal/open" || path == "/v1/terminal/poll" || path.hasPrefix("/v1/simulator/")
         return (data, try validate(response, data: data, includeStatus: includeStatus))
     }
 

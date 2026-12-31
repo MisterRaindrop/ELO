@@ -175,9 +175,9 @@ extension WorkspaceStore {
         if !directory.isEmpty { input["cwd"] = .string(directory) }
         let sessionResult = try await command("session:create", input: .object(input))
         if let createdID = sessionResult["createdSessionId"].string, !createdID.isEmpty {
-            if let created = session(createdID) { return created }
-            await refreshRemote()
-            guard let created = session(createdID) else { throw WorkspaceError.missingSession }
+            if let created = session(canonicalSessionID(createdID, on: hostID)), created.hostID == hostID { return created }
+            await refreshAfterLaunch(hostID: hostID)
+            guard let created = session(canonicalSessionID(createdID, on: hostID)), created.hostID == hostID else { throw WorkspaceError.missingSession }
             return created
         }
 
@@ -218,7 +218,7 @@ extension WorkspaceStore {
         }
         if cloud != nil {
             try requireCloudSessionStart()
-        } else if !capabilities.contains("mobile:session-start") {
+        } else if !supports(command: "mobile:session-start", forHostID: hostID) {
             throw MacError.server("当前 Mac 的手机连接服务不支持此操作，请更新 ELO。")
         }
         var input: [String: JSONValue] = ["hostId": .string(hostID)]
@@ -233,6 +233,7 @@ extension WorkspaceStore {
         } else {
             input["agent"] = .string(agent)
             input["checkout"] = .string(createWorktree ? "worktree" : "current")
+            if isFederated { input["createWorktree"] = .bool(createWorktree) }
             if createWorktree {
                 fields["worktreeTask"] = worktreeTask
                 fields["worktreeBranch"] = worktreeBranch
@@ -244,9 +245,31 @@ extension WorkspaceStore {
             input[key] = .string(value)
         }
         let result = try await command("mobile:session-start", input: .object(input), as: MobileSessionStartResult.self)
-        if let created = session(result.sessionId) { return (created, result) }
-        await refreshRemote()
-        guard let created = session(result.sessionId) else { throw WorkspaceError.missingSession }
-        return (created, result)
+        return try await resolveLaunch(result, on: hostID)
+    }
+
+    public func resumeDirectSession(hostID: String, transcriptID: String, agent: String) async throws -> MobileSessionStartResult {
+        guard isFederated, supports(command: "mobile:session-resume", forHostID: hostID) else {
+            throw MacError.server("所选主机当前不支持恢复会话。")
+        }
+        let result = try await command("mobile:session-resume", input: [
+            "hostId": .string(hostID), "sessionId": .string(transcriptID), "agent": .string(agent)
+        ], as: MobileSessionStartResult.self)
+        return try await resolveLaunch(result, on: hostID).result
+    }
+
+    private func resolveLaunch(_ result: MobileSessionStartResult, on hostID: String) async throws
+        -> (session: TerminalSession, result: MobileSessionStartResult) {
+        let direct = isFederated
+        func launched() -> TerminalSession? {
+            guard let created = session(canonicalSessionID(result.sessionId, on: hostID)),
+                  !direct || created.hostID == hostID else { return nil }
+            return created
+        }
+        if launched() == nil { await refreshAfterLaunch(hostID: hostID) }
+        guard let created = launched() else { throw WorkspaceError.missingSession }
+        guard direct else { return (created, result) }
+        return (created, MobileSessionStartResult(sessionId: created.id, hostId: hostID, directory: result.directory,
+                                                  worktree: result.worktree, launch: result.launch, launchError: result.launchError))
     }
 }
