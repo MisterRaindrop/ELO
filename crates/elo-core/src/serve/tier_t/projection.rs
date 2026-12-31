@@ -1,5 +1,5 @@
-//! Lightweight, read-only views for a headless host.
-use std::collections::HashSet;
+//! Session and inbox projections share one immutable metadata snapshot per request.
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,10 +10,13 @@ use elo_mobile::events::EventHub;
 use elo_mobile::handlers::sha256_hex;
 use elo_mobile::relay::uplink_uds::effective_uid;
 use elo_mobile::server::{gateway_timestamp, valid_gateway_timestamp};
+use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::{HostHandlers, owned_bytes};
+use super::session_meta::{conversation_key, resolve_title};
+use super::summarizer::Provider;
+use super::{HostHandlers, owned_bytes, session_meta, summarizer};
 use crate::serve::tier_a;
 
 const TASKS: &str = ".moshi/state/host-tasks.json";
@@ -94,10 +97,46 @@ fn projection(path: &Path, host: &str) -> Option<(Vec<Value>, Vec<Value>)> {
     ))
 }
 
-fn inbox_snapshot(rows: Vec<Value>, host: &str, name: &str, now: i64) -> Value {
+struct Projection {
+    rows: Vec<Value>,
+    metadata: Arc<Value>,
+    enabled: bool,
+    now: i64,
+}
+
+fn running(row: &Value) -> bool {
+    let id = row["id"].as_str().unwrap_or_default();
+    let live = id.starts_with("tmux:") || id.starts_with("daemon:") || id.starts_with("shell:");
+    match row["state"].as_str() {
+        Some("running" | "working" | "active") => true,
+        Some("waiting_permission") => false,
+        Some("ended" | "completed" | "done" | "idle") => live && !row["agentSessionID"].is_string(),
+        _ => live,
+    }
+}
+
+fn rule_title(row: &Value) -> &str {
+    ["title", "name", "id"]
+        .into_iter()
+        .find_map(|key| row[key].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("Session")
+}
+
+fn archived(row: &Value, meta: &Value, now: i64) -> bool {
+    row["state"] != "waiting_permission"
+        && !running(row)
+        && meta["archived"].as_bool().unwrap_or_else(|| {
+            row["lastActivityAtMs"]
+                .as_i64()
+                .is_some_and(|ms| now.saturating_sub(ms) > DAY_MS)
+        })
+}
+
+fn inbox_snapshot(view: &Projection, host: &str, name: &str) -> Value {
+    let now = view.now;
     let mut seen = HashSet::new();
     let mut items = Vec::new();
-    for row in rows {
+    for row in &view.rows {
         let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -105,52 +144,68 @@ fn inbox_snapshot(rows: Vec<Value>, host: &str, name: &str, now: i64) -> Value {
         if !seen.insert(thread.clone()) {
             continue;
         }
+        let meta = &view.metadata["entries"][conversation_key(row)];
         let time = row["lastActivityAtMs"]
             .as_i64()
             .filter(|v| v.unsigned_abs() <= 8_640_000_000_000_000);
         let timestamp = time.unwrap_or(now);
         let waiting = row["state"] == "waiting_permission";
-        let live = id.starts_with("tmux:") || id.starts_with("daemon:") || id.starts_with("shell:");
-        let active = matches!(
-            row["state"].as_str(),
-            Some("running" | "working" | "active")
-        );
-        let (priority, bucket, state, unread, archived) = if waiting {
-            (0, "inbox", "waiting", true, false)
-        } else if active
-            || (live
-                && (!row["agentSessionID"].is_string()
-                    || !matches!(
-                        row["state"].as_str(),
-                        Some("ended" | "completed" | "done" | "idle")
-                    )))
-        {
-            (2, "working", "running", false, false)
+        let archived = row["archived"] == true;
+        // An archive or read edit is not a new session event. In particular
+        // the event ID must survive an archive/unarchive round trip.
+        let state = if waiting {
+            "waiting"
+        } else if running(row) {
+            "running"
         } else if now.saturating_sub(timestamp) <= DAY_MS {
-            (1, "inbox", "completed", true, false)
+            "completed"
         } else {
-            (3, "settled", "idle", false, true)
+            "idle"
         };
-        let title = row["title"]
-            .as_str()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| row["name"].as_str())
-            .unwrap_or(id);
+        let (priority, bucket) = if waiting {
+            (0, "inbox")
+        } else if state == "running" {
+            (2, "working")
+        } else if archived {
+            (3, "settled")
+        } else {
+            (1, "inbox")
+        };
         let event = format!(
             "{thread}:{state}:{}:{}",
             time.unwrap_or(0),
             row["approvalId"].as_str().unwrap_or_default()
         );
+        let unread = !archived
+            && meta["readEventId"] != event
+            && (waiting
+                || state != "running"
+                || meta.get("readEventId").is_some_and(Value::is_null));
+        let mut actions = vec![
+            "open",
+            if unread || waiting {
+                "markRead"
+            } else {
+                "markUnread"
+            },
+            if archived { "unarchive" } else { "archive" },
+        ];
+        if waiting {
+            actions.extend(["approve", "deny"]);
+        }
+        let title = rule_title(row);
         let mut item = json!({
             "threadKey":thread,"eventId":event,"source":"session","hostId":host,"hostName":name,
             "sessionId":id,"title":title,"directory":row["directory"].as_str().unwrap_or("~"),
             "agentType":row["agentType"].as_str().unwrap_or("shell"),"priority":priority,
             "timestamp":timestamp,"state":state,"bucket":bucket,"unread":unread,"bell":waiting,
-            "archived":archived,"actions":["open"],"canApprove":waiting
+            "archived":archived,"actions":actions,"canApprove":waiting,
+            "summaryTitle":title, "summaryText":meta["summary"].as_str(),
+            "summaryProgress":meta["progress"].as_str(),
+            "summarySource":if meta["summarySource"] == "llm" { "llm" } else { "rule" },
         });
         if waiting {
             item["waitingKind"] = json!("permission");
-            item["actions"] = json!(["open", "approve", "deny"]);
             item["permissionSeq"] = row["permissionSeq"].clone();
             item["approvalId"] = row["approvalId"].clone();
         }
@@ -169,7 +224,48 @@ fn inbox_snapshot(rows: Vec<Value>, host: &str, name: &str, now: i64) -> Value {
                 && (item["state"] == "waiting" || item["unread"] == true || item["bell"] == true)
         })
         .count();
-    json!({"items":items,"badgeCount":badge,"updatedAt":gateway_timestamp(now),"aiSummaryEnabled":false})
+    json!({"items":items,"badgeCount":badge,"updatedAt":gateway_timestamp(now),"aiSummaryEnabled":view.enabled})
+}
+
+fn action_targets(
+    view: &Projection,
+    snapshot: &Value,
+    input: &Value,
+    bulk: bool,
+) -> CoreResult<Vec<(String, String)>> {
+    let invalid = || CoreError::invalid_argument("invalid inbox reference");
+    let items = snapshot["items"].as_array().ok_or_else(invalid)?;
+    let refs = if bulk {
+        match input.get("items") {
+            Some(value) => value.as_array().ok_or_else(invalid)?.as_slice(),
+            None => items.as_slice(),
+        }
+    } else {
+        std::slice::from_ref(input)
+    };
+    let keys: HashMap<_, _> = view
+        .rows
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, conversation_key(row))))
+        .collect();
+    let events: HashMap<_, _> = items
+        .iter()
+        .filter_map(|item| Some((item["threadKey"].as_str()?, item)))
+        .collect();
+    refs.iter()
+        .map(|reference| {
+            let thread = reference["threadKey"].as_str().ok_or_else(invalid)?;
+            let event = reference["eventId"].as_str().ok_or_else(invalid)?;
+            let item = events
+                .get(thread)
+                .filter(|item| item["eventId"] == event)
+                .ok_or_else(|| CoreError::new(ErrorCode::Conflict, "inbox event has changed"))?;
+            let key = keys
+                .get(item["sessionId"].as_str().ok_or_else(invalid)?)
+                .ok_or_else(invalid)?;
+            Ok((key.clone(), event.to_owned()))
+        })
+        .collect()
 }
 
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -204,13 +300,130 @@ impl HostHandlers {
         self.agents.qualify(key).await
     }
 
+    async fn projected(&self, schedule: bool) -> Projection {
+        let ((mut rows, transcripts), metadata, provider) = tokio::join!(
+            self.session_rows(),
+            self.meta.snapshot(),
+            self.summaries.config()
+        );
+        let now = now_ms();
+        let enabled = provider.is_some();
+        let can_schedule = schedule && enabled && metadata.is_ok();
+        let metadata = metadata.unwrap_or_default();
+        for row in &mut rows {
+            let key = conversation_key(row);
+            let entry = &metadata["entries"][&key];
+            let transcript = transcripts.iter().find(|t| t.id == key);
+            let native = transcript.and_then(|t| t.native_title.as_deref());
+            let rule = transcript.map_or_else(|| rule_title(row), |t| t.rule_title.as_str());
+            let (title, _) = resolve_title(entry, native, rule);
+            row["title"] = json!(Provider::display_title(provider.as_ref(), title));
+            let archived = archived(row, entry, now);
+            row["archived"] = json!(archived);
+            if can_schedule
+                && !archived
+                && let Some(t) = transcript
+            {
+                let active = running(row) || row["state"] == "waiting_permission";
+                let updated = row["lastActivityAtMs"].as_i64().unwrap_or(t.updated);
+                if active || now.saturating_sub(updated) <= DAY_MS {
+                    self.summaries.enqueue(t, entry);
+                }
+            }
+        }
+        Projection {
+            rows,
+            metadata,
+            enabled,
+            now,
+        }
+    }
+
+    pub(super) async fn sessions(&self) -> Vec<Value> {
+        self.projected(true).await.rows
+    }
+
     pub(super) async fn inbox(&self) -> Value {
         inbox_snapshot(
-            self.sessions().await,
+            &self.projected(true).await,
             &self.host_id,
             &self.display_name,
-            now_ms(),
         )
+    }
+
+    pub(super) async fn inbox_action(&self, input: &Value) -> CoreResult<Value> {
+        let (read, archive) = match input["action"].as_str() {
+            Some("markRead" | "markAllRead") => (Some(true), None),
+            Some("markUnread") => (Some(false), None),
+            Some("archive" | "archiveAll") => (Some(true), Some(true)),
+            Some("unarchive") => (None, Some(false)),
+            _ => return Err(CoreError::invalid_argument("invalid inbox action")),
+        };
+        let bulk = matches!(input["action"].as_str(), Some("markAllRead" | "archiveAll"));
+        let view = self.projected(false).await;
+        let snapshot = inbox_snapshot(&view, &self.host_id, &self.display_name);
+        // Validate every event before touching the file, including bulk edits.
+        let targets = action_targets(&view, &snapshot, input, bulk)?;
+        self.meta
+            .update(move |entries, now| {
+                for (key, event) in &targets {
+                    let item = &mut entries[key];
+                    item["updatedAt"] = json!(now);
+                    if let Some(read) = read {
+                        item["readEventId"] = json!(read.then_some(event));
+                        item["readAt"] = json!(read.then_some(now));
+                    }
+                    if let Some(archive) = archive {
+                        item["archived"] = json!(archive);
+                        item["archivedAt"] = json!(archive.then_some(now));
+                    }
+                }
+            })
+            .await?;
+        Ok(self.inbox().await)
+    }
+
+    pub(super) async fn set_session_title(&self, input: &Value) -> CoreResult<Value> {
+        let id = tier_a::session_id(input)?;
+        let title = match &input["title"] {
+            Value::String(text) => text.as_str(),
+            Value::Null => "",
+            _ => return Err(CoreError::invalid_argument("invalid session title")),
+        };
+        let ((rows, transcripts), provider) =
+            tokio::join!(self.session_rows(), self.summaries.config());
+        let title = Provider::display_title(provider.as_ref(), title);
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == id)
+            .ok_or_else(|| CoreError::not_found("unknown session"))?;
+        let key = conversation_key(row);
+        let edit_key = key.clone();
+        let doc = self
+            .meta
+            .update(move |entries, now| {
+                if title.is_empty() && entries[&edit_key]["titleSource"] != "custom" {
+                    return;
+                }
+                let item = &mut entries[&edit_key];
+                if title.is_empty() {
+                    let fields = item.as_object_mut().unwrap();
+                    fields.remove("title");
+                    fields.remove("titleSource");
+                    item["titleLocked"] = json!(false);
+                } else {
+                    item["title"] = json!(title);
+                    item["titleSource"] = json!("custom");
+                    item["titleLocked"] = json!(true);
+                }
+                item["updatedAt"] = json!(now);
+            })
+            .await?;
+        let transcript = transcripts.iter().find(|t| t.id == key);
+        let native = transcript.and_then(|t| t.native_title.as_deref());
+        let (resolved, _) = resolve_title(&doc["entries"][&key], native, rule_title(row));
+        let resolved = Provider::display_title(provider.as_ref(), resolved);
+        Ok(json!({"ok":true,"sessionId":id,"conversationKey":key,"title":resolved}))
     }
 
     pub(super) async fn tasks(&self) -> (Vec<Value>, Vec<Value>) {
@@ -230,7 +443,17 @@ impl HostHandlers {
         let host = Arc::downgrade(self);
         let hook = self.home.join(HOOK);
         let tasks = self.home.join(TASKS);
-        let mut files = (stamp(&hook), stamp(&tasks));
+        let metadata = self.home.join(session_meta::PATH);
+        let provider = self.home.join(summarizer::PATH);
+        let stamps = move || {
+            (
+                stamp(&hook),
+                stamp(&tasks),
+                stamp(&metadata),
+                stamp(&provider),
+            )
+        };
+        let mut files = stamps();
         runtime.spawn(async move {
             let mut last = None;
             let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -245,7 +468,7 @@ impl HostHandlers {
                 if !events.has_subscribers() {
                     continue;
                 }
-                let current = (stamp(&hook), stamp(&tasks));
+                let current = stamps();
                 if current != files {
                     if current.0 != files.0 {
                         host.agents.invalidate().await;

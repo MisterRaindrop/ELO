@@ -99,6 +99,9 @@ async fn workspace_scopes_and_capabilities() {
                 "remote-directory:list",
                 "mobile:approvals",
                 "mobile:session-chat",
+                "mobile:inbox",
+                "mobile:inbox-action",
+                "mobile:session-title-set",
             ] {
                 call(&mut peer, name, json!({}), 404).await;
             }
@@ -873,6 +876,8 @@ async fn default_home_root_and_folder_transfer_keep_uplink_credentials_private()
     let config = home.join(".config/elo-uplink");
     fs::create_dir_all(&config).unwrap();
     fs::write(config.join("host_secret"), "fixture").unwrap();
+    let provider = config.join("summary-provider.json");
+    fs::write(&provider, r#"{"apiKey":"private-fixture"}"#).unwrap();
     fs::create_dir(home.join("bundle")).unwrap();
     fs::write(home.join("bundle/data"), b"data").unwrap();
     let host = UplinkHost::new("host_test".into(), true, home.clone(), vec![], None).unwrap();
@@ -888,6 +893,31 @@ async fn default_home_root_and_folder_transfer_keep_uplink_credentials_private()
         403,
     )
     .await;
+    for scope in ["read-only", "full-control"] {
+        let mut client = connect(&host, scope).await;
+        call(
+            &mut client,
+            "remote-file:read",
+            json!({"path":provider}),
+            403,
+        )
+        .await;
+        call(
+            &mut client,
+            "remote-files:search",
+            json!({"directory":config,"query":"summary-provider"}),
+            403,
+        )
+        .await;
+        let search = call(
+            &mut client,
+            "remote-files:search",
+            json!({"directory":home,"query":"summary-provider"}),
+            200,
+        )
+        .await;
+        assert_eq!(search["files"], json!([]));
+    }
     peer.request(
         "/v1/files/download?hostId=host_test&path=.config&kind=directory",
         None,
@@ -1071,7 +1101,10 @@ async fn inbox_filters_probes_orphans_and_paths_and_counts_real_attention() {
     assert_eq!(history[0]["waitingKind"], "permission");
     assert_eq!(history[0]["bell"], true);
     assert_eq!(history[0]["canApprove"], true);
-    assert_eq!(history[0]["actions"], json!(["open", "approve", "deny"]));
+    assert_eq!(
+        history[0]["actions"],
+        json!(["open", "markRead", "archive", "approve", "deny"])
+    );
     assert_eq!(history[1]["title"], "Investigate the build");
     assert_eq!(history[1]["state"], "completed");
     assert_eq!(history[1]["bucket"], "inbox");
@@ -1504,4 +1537,208 @@ async fn watcher_refreshes_transcript_summaries_without_a_hook() {
             .iter()
             .any(|s| s["id"] == "codex:watch-demo" && s["title"] == "Diagnose the failed build")
     );
+}
+
+fn inbox_item<'a>(inbox: &'a Value, id: &str) -> &'a Value {
+    let items = inbox["items"].as_array().unwrap();
+    assert_eq!(
+        inbox["badgeCount"],
+        items
+            .iter()
+            .filter(|i| i["archived"] != true
+                && (i["state"] == "waiting" || i["unread"] == true || i["bell"] == true))
+            .count()
+    );
+    items.iter().find(|item| item["sessionId"] == id).unwrap()
+}
+
+#[tokio::test]
+async fn host_session_rename_clear_and_desktop_reload_use_the_same_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let host = host(&home, None);
+    let root = home.join("workspace");
+    let log = transcript(&home, "claude", "one", &root, "Investigate a build");
+    let mut text = fs::read_to_string(&log).unwrap();
+    text.push_str("\n{\"type\":\"ai-title\",\"aiTitle\":\"Native title\"}\n");
+    fs::write(&log, text).unwrap();
+    transcript(&home, "codex", "two", &root, "Review the changes");
+    let mut writer = connect(&host, "full-control").await;
+    let mut reader = connect(&host, "read-only").await;
+    let mut events = host.server.events().subscribe(None).unwrap();
+    let cmd = "mobile:session-title-set";
+    let title = format!("  Test\u{0}{} \n", "改".repeat(100));
+    let input = json!({"sessionID":"claude:one","title":title});
+    call(&mut reader, cmd, input.clone(), 403).await;
+    call(
+        &mut writer,
+        cmd,
+        json!({"sessionId":"claude:missing","title":"Oops"}),
+        404,
+    )
+    .await;
+    call(
+        &mut writer,
+        cmd,
+        json!({"sessionId":"claude:one","title":42}),
+        400,
+    )
+    .await;
+    let result = call(&mut writer, cmd, input, 200).await;
+    assert_eq!(
+        result,
+        json!({"ok":true,"sessionId":"claude:one","conversationKey":"claude:one",
+        "title":format!("Test{}","改".repeat(76))})
+    );
+    timeout(Duration::from_secs(1), events.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let snap = reader.request("/v1/snapshot", None, 200).await;
+    let row = snap["workspace"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "claude:one")
+        .unwrap();
+    assert_eq!(row["agentSessionID"], "one");
+    assert_eq!(row["title"], result["title"]);
+    let path = home.join(".moshi/state/host-session-meta.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["entries"]["claude:one"]["titleSource"], "custom");
+    assert_eq!(doc["entries"]["claude:one"]["titleLocked"], true);
+    let now = doc["updatedAt"].clone();
+    doc["entries"]["codex:two"] = json!({"title":"Generated","titleSource":"llm","titleLocked":true,
+        "summary":"Desktop summary","summarySource":"llm","progress":"2/3","summaryLanguage":"en","updatedAt":now});
+    let other = path.with_extension("new");
+    fs::write(&other, doc.to_string()).unwrap();
+    fs::rename(&other, &path).unwrap();
+    let inbox = call(&mut reader, "mobile:inbox", json!({}), 200).await;
+    let one = inbox_item(&inbox, "claude:one");
+    assert_eq!(one["title"], result["title"]);
+    assert_eq!(one["summaryTitle"], one["title"]);
+    assert_eq!(one["summarySource"], "rule");
+    let two = inbox_item(&inbox, "codex:two");
+    assert_eq!(two["summaryTitle"], "Generated");
+    assert_eq!(two["summaryText"], "Desktop summary");
+    assert_eq!(two["summaryProgress"], "2/3");
+    assert_eq!(two["summarySource"], "llm");
+    assert_eq!(
+        call(
+            &mut writer,
+            cmd,
+            json!({"sessionId":"claude:one","title":null}),
+            200
+        )
+        .await["title"],
+        "Native title"
+    );
+    call(
+        &mut writer,
+        cmd,
+        json!({"sessionId":"codex:two","title":"Override"}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        call(
+            &mut writer,
+            cmd,
+            json!({"sessionId":"codex:two","title":"   "}),
+            200
+        )
+        .await["title"],
+        "Generated"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["entries"]["codex:two"]["summary"], "Desktop summary");
+    assert_eq!(doc["entries"]["claude:one"]["titleLocked"], false);
+}
+
+#[tokio::test]
+async fn host_inbox_actions_are_atomic_persistent_and_do_not_hide_waiting_or_old_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let host = host(&home, None);
+    let root = home.join("workspace");
+    transcript(&home, "claude", "one", &root, "Review pending work");
+    let old = transcript(&home, "codex", "two", &root, "Investigate old changes");
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10))
+        .unwrap();
+    let mut writer = connect(&host, "full-control").await;
+    let mut reader = connect(&host, "read-only").await;
+    let mut events = host.server.events().subscribe(None).unwrap();
+    let inbox = call(&mut writer, "mobile:inbox", json!({}), 200).await;
+    let one = inbox_item(&inbox, "claude:one");
+    let two = inbox_item(&inbox, "codex:two");
+    assert_eq!(one["actions"], json!(["open", "markRead", "archive"]));
+    assert_eq!(two["actions"], json!(["open", "markUnread", "unarchive"]));
+    let action = |item: &Value, action: &str| json!({"action":action,"threadKey":item["threadKey"],"eventId":item["eventId"]});
+    let cmd = "mobile:inbox-action";
+    call(&mut reader, cmd, action(one, "markRead"), 403).await;
+    let read = call(&mut writer, cmd, action(one, "markRead"), 200).await;
+    timeout(Duration::from_secs(1), events.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inbox_item(&read, "claude:one")["actions"],
+        json!(["open", "markUnread", "archive"])
+    );
+    assert_eq!(read["badgeCount"], 0);
+    let unread = call(&mut writer, cmd, action(one, "markUnread"), 200).await;
+    assert_eq!(inbox_item(&unread, "claude:one")["unread"], true);
+    let unarchived = call(&mut writer, cmd, action(two, "unarchive"), 200).await;
+    assert_eq!(inbox_item(&unarchived, "codex:two")["bucket"], "inbox");
+    assert_eq!(inbox_item(&unarchived, "codex:two")["archived"], false);
+    let path = home.join(".moshi/state/host-session-meta.json");
+    let before = fs::read(&path).unwrap();
+    call(&mut writer,cmd,json!({"action":"archiveAll","items":[one,{"threadKey":two["threadKey"],"eventId":"stale"}]}),409).await;
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let partial = call(
+        &mut writer,
+        cmd,
+        json!({"action":"markAllRead","items":[one]}),
+        200,
+    )
+    .await;
+    assert_eq!(inbox_item(&partial, "claude:one")["unread"], false);
+    assert_eq!(inbox_item(&partial, "codex:two")["unread"], true);
+    let all = call(&mut writer, cmd, json!({"action":"markAllRead"}), 200).await;
+    assert_eq!(all["badgeCount"], 0);
+    let settled = call(&mut writer, cmd, action(one, "archive"), 200).await;
+    let archived = inbox_item(&settled, "claude:one");
+    assert_eq!(archived["bucket"], "settled");
+    assert_eq!(archived["unread"], false);
+    let rest = call(&mut writer, cmd, json!({"action":"archiveAll"}), 200).await;
+    assert_eq!(inbox_item(&rest, "codex:two")["archived"], true);
+    let restarted =
+        UplinkHost::new("host_test".into(), true, home.clone(), vec![root], None).unwrap();
+    let mut client = connect(&restarted, "full-control").await;
+    let after = call(&mut client, "mobile:inbox", json!({}), 200).await;
+    assert_eq!(inbox_item(&after, "claude:one")["archived"], true);
+    let approval = queue(&restarted).await;
+    let waiting = call(&mut client, "mobile:inbox", json!({}), 200).await;
+    let item = inbox_item(&waiting, "claude:one");
+    assert_eq!(item["state"], "waiting");
+    assert_eq!(item["archived"], false);
+    assert_eq!(item["unread"], true);
+    let marked = call(&mut client, cmd, action(item, "markRead"), 200).await;
+    let read = inbox_item(&marked, "claude:one");
+    assert_eq!(read["unread"], false);
+    assert_eq!(marked["badgeCount"], 1);
+    assert_eq!(
+        read["actions"],
+        json!(["open", "markRead", "archive", "approve", "deny"])
+    );
+    call(
+        &mut client,
+        "mobile:approval-resolve",
+        json!({"id":item["approvalId"],"allowed":false}),
+        200,
+    )
+    .await;
+    assert!(!approval.await.unwrap());
 }

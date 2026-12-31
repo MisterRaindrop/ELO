@@ -1,11 +1,11 @@
 //! Local, bounded projections of Claude and Codex JSONL. A phone can select
 //! an indexed session, never supply a transcript path or a tmux target.
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use elo_mobile::handlers::{OpenedEntry, approvals::MobileApprovals, sha256_hex};
 use elo_mobile::server::gateway_timestamp;
@@ -17,11 +17,22 @@ use super::tier_f::Files;
 use crate::io_error;
 
 const PAGE: u64 = 1024 * 1024;
+const TAIL: u64 = PAGE / 4;
+const EXCERPT_BYTES: usize = 6 * 1024;
+type Stamp = (SystemTime, u64, u64, u64);
+
+#[derive(Default)]
+struct Index {
+    completed: Option<Instant>,
+    items: Arc<Vec<Transcript>>,
+    codex_stamp: Option<Stamp>,
+    codex_titles: HashMap<String, String>,
+}
 
 pub(super) struct Agents {
     home: PathBuf,
     scope: Option<Files>,
-    cache: Mutex<Option<(Instant, Arc<Vec<Transcript>>)>>,
+    cache: Mutex<Index>,
     pub approvals: Arc<MobileApprovals>,
 }
 
@@ -34,15 +45,18 @@ struct Pane {
 }
 
 #[derive(Clone)]
-struct Transcript {
+pub(super) struct Transcript {
     agent: &'static str,
     path: PathBuf,
     native: String,
-    id: String,
+    pub(super) id: String,
     cwd: String,
-    updated: i64,
-    stamp: (std::time::SystemTime, u64, u64, u64),
-    title: String,
+    pub(super) updated: i64,
+    stamp: Stamp,
+    pub(super) native_title: Option<String>,
+    pub(super) rule_title: String,
+    pub(super) content_hash: String,
+    pub(super) excerpt: String,
 }
 
 fn invalid() -> CoreError {
@@ -67,31 +81,34 @@ impl Agents {
             home,
             scope,
             approvals,
-            cache: Mutex::new(None),
+            cache: Mutex::default(),
         }
     }
 
     async fn index(&self) -> Arc<Vec<Transcript>> {
         let mut cache = self.cache.lock().await;
-        if let Some((at, items)) = cache.as_ref()
-            && at.elapsed() < Duration::from_secs(2)
+        if cache
+            .completed
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
         {
-            return items.clone();
+            return cache.items.clone();
         }
         let home = self.home.clone();
         let scope = self.scope.clone();
-        let previous = cache.take().map(|(_, old)| old).unwrap_or_default();
-        let items = Arc::new(
-            tokio::task::spawn_blocking(move || discover(&home, scope.as_ref(), &previous))
-                .await
-                .unwrap_or_default(),
-        );
-        *cache = Some((Instant::now(), items.clone()));
-        items
+        let mut index = std::mem::take(&mut *cache);
+        *cache = tokio::task::spawn_blocking(move || {
+            index.refresh_codex(&home);
+            index.items = Arc::new(discover(&home, scope.as_ref(), &index));
+            index.completed = Some(Instant::now());
+            index
+        })
+        .await
+        .unwrap_or_default();
+        cache.items.clone()
     }
 
     pub async fn invalidate(&self) {
-        *self.cache.lock().await = None;
+        self.cache.lock().await.completed = None;
     }
 
     pub async fn qualify(&self, key: String) -> Option<String> {
@@ -112,7 +129,7 @@ impl Agents {
         Ok((t.agent, t.native.clone(), t.cwd.clone()))
     }
 
-    pub async fn project(&self, rows: &mut Vec<Value>) {
+    pub async fn project(&self, rows: &mut Vec<Value>) -> Arc<Vec<Transcript>> {
         let tmux = rows
             .iter()
             .any(|r| r["id"].as_str().is_some_and(|id| id.starts_with("tmux:")));
@@ -145,7 +162,7 @@ impl Agents {
                 live.insert(pos);
                 row["agentType"] = json!(t.agent);
                 row["agentSessionID"] = json!(t.native);
-                row["title"] = json!(t.title);
+                row["title"] = json!(t.title());
                 if row["directory"] == "~" {
                     row["directory"] = json!(t.cwd);
                 }
@@ -168,12 +185,13 @@ impl Agents {
         {
             // A transcript-only row enables chat, but never grants a PTY route.
             let mut row = json!({"id":t.id,"remoteSessionID":t.id,"kind":"tmux","agentType":t.agent,
-                "agentSessionID":t.native,"name":format!("{} · {}",t.agent,t.native), "title":t.title,
+                "agentSessionID":t.native,"name":format!("{} · {}",t.agent,t.native), "title":t.title(),
                 "directory":t.cwd,"lastActivityAt":gateway_timestamp(t.updated),"lastActivityAtMs":t.updated,
                 "state":"idle"});
             add_card(&mut row, lookup(&t.id));
             rows.push(row);
         }
+        index
     }
 
     fn card(&self, session: &str) -> Option<Value> {
@@ -448,6 +466,257 @@ fn open_transcript(path: &Path) -> CoreResult<OpenedEntry> {
     OpenedEntry::walk(parent, Path::new(name), false)
 }
 
+fn file_stamp(meta: &std::fs::Metadata) -> Stamp {
+    (
+        meta.modified().unwrap_or(UNIX_EPOCH),
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+    )
+}
+
+// Read one extra byte to distinguish an incomplete first record from a record
+// that happens to begin exactly on the boundary. Never parse a partial prefix.
+fn window(entry: &mut OpenedEntry, start: u64, end: u64) -> Option<Vec<u8>> {
+    let offset = start.saturating_sub(1);
+    entry.file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    (&mut entry.file)
+        .take(end - offset)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if start > 0 {
+        let skip = bytes.iter().position(|&b| b == b'\n')? + 1;
+        bytes.drain(..skip);
+    }
+    if end < entry.metadata.len() {
+        bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+    }
+    Some(bytes)
+}
+
+impl Index {
+    fn refresh_codex(&mut self, home: &Path) {
+        let Ok(mut entry) = open_transcript(&home.join(".codex/session_index.jsonl")) else {
+            self.codex_titles.clear();
+            self.codex_stamp = None;
+            return;
+        };
+        let stamp = file_stamp(&entry.metadata);
+        if self.codex_stamp == Some(stamp) {
+            return;
+        }
+        self.codex_titles.clear();
+        self.codex_stamp = Some(stamp);
+        // The index is append-only. Prefer the most recent names on large installs.
+        let Some(bytes) = window(&mut entry, stamp.3.saturating_sub(2 * PAGE), stamp.3) else {
+            return;
+        };
+        for line in bytes.split(|&b| b == b'\n') {
+            if let Ok(record) = serde_json::from_slice::<Value>(line)
+                && let Some(id) = record["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 200)
+                && let Some(name) = record["thread_name"].as_str()
+            {
+                if let Some(title) = codex_title(name) {
+                    self.codex_titles.insert(id.to_owned(), title);
+                } else {
+                    self.codex_titles.remove(id);
+                }
+            }
+        }
+    }
+}
+
+fn clipped(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut title: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        title.pop();
+        title.truncate(title.trim_end().len());
+        title.push('…');
+    }
+    title
+}
+
+fn codex_title(mut text: &str) -> Option<String> {
+    loop {
+        text = text.trim().trim_start_matches('#').trim_start();
+        let Some(rest) = text.strip_prefix("Codex Companion Task:") else {
+            break;
+        };
+        text = rest;
+    }
+    clean_native(text)
+}
+
+fn clean_native(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    (!text.trim().is_empty()).then(|| clipped(text.trim()))
+}
+
+fn git_title(text: &str) -> Option<String> {
+    let url = text
+        .split_whitespace()
+        .map(|word| word.trim_matches(['<', '>', '(', ')', '[', ']', ',', '.', '"', '`']))
+        .find(|word| word.starts_with("https://") || word.starts_with("http://"))?;
+    if !text
+        .trim_start_matches(['<', '(', '[', '`'])
+        .starts_with(url)
+        && url.len() * 2 < text.len()
+    {
+        return None;
+    }
+    let (host, path) = url.split_once("://")?.1.split_once('/')?;
+    let path = path.split(['#', '?']).next()?.trim_matches('/');
+    let parts: Vec<_> = path.split('/').collect();
+    let marker = parts.iter().position(|part| {
+        matches!(
+            *part,
+            "-" | "issues"
+                | "pull"
+                | "pulls"
+                | "merge_requests"
+                | "tree"
+                | "blob"
+                | "commit"
+                | "commits"
+        )
+    });
+    let git = host.contains("github")
+        || host.contains("gitlab")
+        || host.starts_with("git.")
+        || host.starts_with("code.")
+        || path.ends_with(".git");
+    if marker.is_none() && !git {
+        return None;
+    }
+    let index = marker.unwrap_or(parts.len());
+    let repo = parts.get(index.checked_sub(1)?)?.trim_end_matches(".git");
+    if repo.is_empty() {
+        return None;
+    }
+    let rest = parts[index..]
+        .strip_prefix(&["-"])
+        .unwrap_or(&parts[index..]);
+    let label = match rest {
+        [kind, number, ..] if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => {
+            match *kind {
+                "issues" => format!("{repo} · issue #{number}"),
+                "merge_requests" => format!("{repo} · MR !{number}"),
+                "pull" | "pulls" => format!("{repo} · PR #{number}"),
+                _ => repo.to_owned(),
+            }
+        }
+        _ => repo.to_owned(),
+    };
+    Some(label)
+}
+
+fn strip_wrappers(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        if text.starts_with("<pasted_content")
+            && let Some((_, body)) = text.split_once('>')
+        {
+            text = match body.split_once("</pasted_content>") {
+                Some((_, rest)) if !rest.trim().is_empty() => rest,
+                Some((inner, _)) => inner,
+                None => body,
+            };
+            continue;
+        }
+        let mut words = text.split_whitespace();
+        if matches!(
+            (words.next(), words.next()),
+            (Some("claude" | "laude"), Some("--resume")) | (Some("codex"), Some("resume"))
+        ) && words.next().is_some()
+        {
+            for _ in 0..3 {
+                text = text
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .map_or("", |(_, r)| r);
+            }
+            text = text.trim_start_matches([' ', ':', ';', '-', '\n', '\r']);
+            continue;
+        }
+        return text;
+    }
+}
+
+// Redact whole credential lines before clipping or collapsing whitespace. This
+// includes short test tokens, quoted assignments and truncated PEM blocks.
+pub(super) fn redacted(text: &str) -> String {
+    let mut pem = false;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if line.contains("-----BEGIN ") {
+            pem = true;
+        }
+        if pem || line.contains("-----END ") {
+            pem = !line.contains("-----END ");
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let assignment = line.trim_start();
+        let assignment = assignment.strip_prefix("export ").unwrap_or(assignment);
+        let env = assignment.split_once('=').is_some_and(|(name, _)| {
+            let name = name.trim_end();
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        });
+        let secret = env
+            || lower.contains("ghp_")
+            || lower.contains("github_pat_")
+            || lower.contains("glpat-")
+            || lower
+                .match_indices("sk-")
+                .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
+            || lower
+                .match_indices("bearer")
+                .any(|(i, _)| lower[i + 6..].starts_with(char::is_whitespace))
+            || lower.split("://").skip(1).any(|s| {
+                s.split(['/', '?', '#', ' ', '\t'])
+                    .next()
+                    .is_some_and(|v| v.contains('@'))
+            })
+            || lower.match_indices(['=', ':']).any(|(i, _)| {
+                let label = lower[..i]
+                    .trim_end_matches([' ', '\t', '"', '\'', '`'])
+                    .rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+                    .next()
+                    .unwrap_or("");
+                [
+                    "key",
+                    "password",
+                    "passwd",
+                    "passphrase",
+                    "secret",
+                    "token",
+                    "authorization",
+                    "credential",
+                    "credentials",
+                    "cookie",
+                    "密码",
+                    "密钥",
+                    "令牌",
+                    "口令",
+                ]
+                .iter()
+                .any(|suffix| label.ends_with(suffix))
+            });
+        if !secret {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
+}
+
 fn user_text(mut text: &str) -> Option<String> {
     if let Some((_, request)) = text.rsplit_once("## My request for Codex:") {
         text = request;
@@ -479,8 +748,28 @@ fn user_text(mut text: &str) -> Option<String> {
     {
         return None;
     }
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(text)
+    let text = strip_wrappers(text);
+    if text.trim().is_empty() {
+        return None;
+    }
+    // Pasted context may also follow the actual instruction.
+    let mut remaining = text;
+    let mut cleaned = String::new();
+    while let Some((before, body)) = remaining.split_once("<pasted_content") {
+        cleaned.push_str(before);
+        cleaned.push(' ');
+        remaining = body
+            .split_once("</pasted_content>")
+            .map_or("", |(_, rest)| rest);
+    }
+    cleaned.push_str(remaining);
+    let safe = redacted(&cleaned);
+    let text = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(if text.is_empty() {
+        "[redacted]".into()
+    } else {
+        text
+    })
 }
 
 fn probe(text: &str) -> bool {
@@ -499,79 +788,152 @@ struct Conversation {
     first: Option<String>,
     users: usize,
     replies: usize,
+    requests: VecDeque<(usize, String)>,
+    answers: VecDeque<(usize, String)>,
 }
 
 impl Conversation {
-    fn observe(&mut self, record: &Value) {
+    fn observe(&mut self, order: usize, record: &Value) {
         let mut events = Vec::new();
-        normalize(record, 0, &mut events);
+        normalize(record, 0, &mut events, false);
         // Count each message once, even if it contains multiple text blocks.
         let mut user = false;
         let mut reply = false;
         for event in events {
             let text = event["text"].as_str().unwrap_or_default().trim();
-            match event["role"].as_str() {
+            let (recent, text) = match event["role"].as_str() {
                 Some("user") if !user => {
-                    if let Some(text) = user_text(text) {
-                        if self.first.as_deref().is_none_or(probe) {
-                            self.first = Some(text);
-                        }
-                        self.users += 1;
-                        user = true;
+                    let Some(text) = user_text(text) else {
+                        continue;
+                    };
+                    if self.first.as_deref().is_none_or(probe) {
+                        self.first = Some(text.clone());
                     }
+                    self.users += 1;
+                    user = true;
+                    (&mut self.requests, text)
                 }
                 Some("assistant") if !reply && !text.is_empty() && text != "(no content)" => {
                     self.replies += 1;
                     reply = true;
+                    (&mut self.answers, redacted(text))
                 }
-                _ => {}
+                _ => continue,
+            };
+            if !text.is_empty() {
+                if recent.len() == 3 {
+                    recent.pop_front();
+                }
+                recent.push_back((order, text));
             }
         }
     }
 
-    fn title(self, fallback: Self) -> Option<String> {
-        let (text, users) = match self.first {
+    fn title(&self, fallback: &Self) -> Option<String> {
+        let (text, users) = match &self.first {
             Some(text) => (text, self.users),
-            None => (fallback.first?, fallback.users),
+            None => (fallback.first.as_ref()?, fallback.users),
         };
         let replies = self.replies.max(fallback.replies);
-        if replies == 0 || (users == 1 && replies <= 1 && probe(&text)) {
+        if replies == 0 || (users == 1 && replies <= 1 && probe(text)) {
             return None;
         }
-        let mut chars = text.chars();
-        let mut title: String = chars.by_ref().take(80).collect();
-        if chars.next().is_some() {
-            title.pop();
-            title.truncate(title.trim_end().len());
-            title.push('…');
+        Some(clipped(git_title(text).as_deref().unwrap_or(text)))
+    }
+
+    fn excerpt(&self, fallback: &Self) -> String {
+        let goal = self
+            .first
+            .as_ref()
+            .or(fallback.first.as_ref())
+            .map_or("", String::as_str);
+        let mut result = format!(
+            "Initial request: {}",
+            &goal[..goal.floor_char_boundary(1536)]
+        );
+        // Reserve room for both sides even if several long assistant
+        // messages follow the last user request. Prefer response_item over
+        // Codex's duplicate event_msg, but retain a newer event-only turn.
+        let mut turns = Vec::new();
+        for (role, messages, secondary) in [
+            ("user", &self.requests, &fallback.requests),
+            ("assistant", &self.answers, &fallback.answers),
+        ] {
+            let mut remaining = (EXCERPT_BYTES - result.len()) / 2;
+            let last = messages.back().map(|(i, _)| *i);
+            let newer = secondary.iter().filter(|(i, text)| {
+                last.is_none_or(|at| *i > at) && !messages.iter().any(|(_, t)| text == t)
+            });
+            for (order, text) in messages.iter().chain(newer).rev() {
+                if role == "user" && text == goal {
+                    continue;
+                }
+                let prefix = format!("\n{role}: ");
+                if remaining < prefix.len() + 4 {
+                    break;
+                }
+                let limit = (remaining - prefix.len()).min(2048);
+                let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(limit))..];
+                remaining -= prefix.len() + tail.len();
+                turns.push((*order, format!("{prefix}{tail}")));
+            }
         }
-        Some(title)
+        turns.sort_by_key(|(i, _)| *i);
+        result.extend(turns.into_iter().map(|(_, text)| text));
+        result
     }
 }
 
-// Bound both record size and work per file. A large tool result can separate
-// the opening prompt from the first real assistant answer by many megabytes.
-fn summarize(mut entry: OpenedEntry, native: &mut String) -> Option<(String, String)> {
+struct Overview {
+    cwd: String,
+    native_title: Option<String>,
+    rule_title: String,
+    excerpt: String,
+}
+
+// A large tool result can separate the opening prompt, first reply and last
+// title record by many megabytes. Always visit the tail, even after a complete
+// exchange in the header. Adjacent windows are read together to avoid a split.
+fn summarize(mut entry: OpenedEntry, native: &mut String, agent: &str) -> Option<Overview> {
     let mut cwd = None;
     let mut primary = Conversation::default();
     let mut fallback = Conversation::default();
+    let mut titles = [None, None, None];
+    let mut order = 0;
     let size = entry.metadata.len();
-    let mut buf = Vec::new();
-    for start in [0, size.saturating_sub(PAGE / 4).max(PAGE)] {
-        if start >= size {
-            break;
+    let head = if size <= PAGE + TAIL { size } else { PAGE };
+    for (start, end) in [(0, head), (size.saturating_sub(TAIL).max(head), size)] {
+        if start >= end {
+            continue;
         }
-        entry.file.seek(SeekFrom::Start(start)).ok()?;
-        let mut input = BufReader::new((&mut entry.file).take(PAGE));
-        for _ in 0..2048 {
-            buf.clear();
-            if input.read_until(b'\n', &mut buf).ok()? == 0 {
-                break;
-            }
-            let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
+        let Some(bytes) = window(&mut entry, start, end) else {
+            continue;
+        };
+        for line in bytes.split(|&b| b == b'\n') {
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
-            if record["isMeta"] == true || record["isSidechain"] == true {
+            if record["isSidechain"] == true {
+                continue;
+            }
+            if agent == "claude" {
+                let field = match record["type"].as_str() {
+                    Some("custom-title") => Some((0, "customTitle")),
+                    Some("ai-title") => Some((1, "aiTitle")),
+                    Some("summary") => Some((2, "summary")),
+                    _ => None,
+                };
+                if let Some((slot, key)) = field {
+                    if let Some(title) = [key, "title"]
+                        .iter()
+                        .find_map(|k| record[*k].as_str().and_then(clean_native))
+                    {
+                        titles[slot] = Some(title);
+                    }
+                    continue;
+                }
+            }
+            if record["isMeta"] == true {
                 continue;
             }
             let (meta, key) = match record["type"].as_str() {
@@ -594,26 +956,23 @@ fn summarize(mut entry: OpenedEntry, native: &mut String) -> Option<(String, Str
             {
                 cwd = Some(dir.to_owned());
             }
+            order += 1;
             if record["type"] == "event_msg" {
-                fallback.observe(&record);
+                fallback.observe(order, &record);
             } else {
-                primary.observe(&record);
+                primary.observe(order, &record);
             }
-            if primary.replies > 0
-                && primary.first.as_deref().is_some_and(|text| !probe(text))
-                && cwd.is_some()
-            {
-                break;
-            }
-        }
-        if primary.replies > 0 && primary.first.as_deref().is_some_and(|text| !probe(text)) {
-            break;
         }
     }
-    Some((cwd.unwrap_or_else(|| "~".into()), primary.title(fallback)?))
+    Some(Overview {
+        cwd: cwd.unwrap_or_else(|| "~".into()),
+        native_title: titles.into_iter().flatten().next(),
+        rule_title: primary.title(&fallback)?,
+        excerpt: primary.excerpt(&fallback),
+    })
 }
 
-fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<Transcript> {
+fn discover(home: &Path, scope: Option<&Files>, previous: &Index) -> Vec<Transcript> {
     let mut sessions = Vec::new();
     for (agent, base) in [("claude", ".claude/projects"), ("codex", ".codex/sessions")] {
         let mut pending = vec![(home.join(base), 0)];
@@ -641,17 +1000,25 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<
             }
         }
         found.sort_unstable_by(|a, b| b.cmp(a));
-        for (time, path) in found.into_iter().take(100) {
+        for (_, path) in found.into_iter().take(100) {
             let Ok(entry) = open_transcript(&path) else {
                 continue;
             };
-            let meta = &entry.metadata;
-            let stamp = (time, meta.dev(), meta.ino(), meta.len());
-            if let Some(old) = previous.iter().find(|t| t.path == path && t.stamp == stamp) {
+            let stamp = file_stamp(&entry.metadata);
+            let time = stamp.0;
+            if let Some(old) = previous
+                .items
+                .iter()
+                .find(|t| t.path == path && t.stamp == stamp)
+            {
                 if scope.is_none_or(|files| files.directory(&old.cwd).is_ok())
                     && !sessions.iter().any(|t: &Transcript| t.id == old.id)
                 {
-                    sessions.push(old.clone());
+                    let mut item = old.clone();
+                    if agent == "codex" {
+                        item.native_title = previous.codex_titles.get(&item.native).cloned();
+                    }
+                    sessions.push(item);
                 }
                 continue;
             }
@@ -677,7 +1044,13 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<
             {
                 native = uuid.to_owned();
             }
-            let Some((cwd, title)) = summarize(entry, &mut native) else {
+            let Some(Overview {
+                cwd,
+                mut native_title,
+                rule_title,
+                excerpt,
+            }) = summarize(entry, &mut native, agent)
+            else {
                 continue;
             };
             if let Some(files) = scope
@@ -694,6 +1067,14 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<
                 .unwrap_or_default()
                 .as_millis()
                 .min(253_402_300_799_999) as i64;
+            if agent == "codex" {
+                native_title = previous.codex_titles.get(&native).cloned();
+            }
+            let nanos = time
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let content_hash = sha256_hex(format!("{nanos}:{}:{excerpt}", stamp.3).as_bytes());
             sessions.push(Transcript {
                 agent,
                 path,
@@ -702,7 +1083,10 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<
                 cwd,
                 updated: ms,
                 stamp,
-                title,
+                native_title,
+                rule_title,
+                content_hash,
+                excerpt,
             });
         }
     }
@@ -711,6 +1095,16 @@ fn discover(home: &Path, scope: Option<&Files>, previous: &[Transcript]) -> Vec<
 }
 
 impl Transcript {
+    fn title(&self) -> &str {
+        self.native_title.as_deref().unwrap_or(&self.rule_title)
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && file_stamp(&m) == self.stamp)
+    }
+
     fn identity(&self, meta: &std::fs::Metadata) -> String {
         sha256_hex(format!("{}:{}:{}", self.id, meta.dev(), meta.ino()).as_bytes())
     }
@@ -757,7 +1151,7 @@ impl Transcript {
                 } else {
                     &mut events
                 };
-                normalize(&record, offset, target);
+                normalize(&record, offset, target, true);
             } else if !complete && line.len() < PAGE as usize {
                 // Retry an incomplete final JSONL record on the next poll.
                 break;
@@ -804,7 +1198,7 @@ fn display(value: &Value) -> String {
     value.to_string().chars().take(24000).collect()
 }
 
-fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>) {
+fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>, include_tools: bool) {
     if record["isSidechain"] == true {
         return;
     }
@@ -843,7 +1237,7 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>) {
         events.push(event);
     };
     match msg["type"].as_str().unwrap_or_default() {
-        "function_call" | "custom_tool_call" | "local_shell_call" => {
+        "function_call" | "custom_tool_call" | "local_shell_call" if include_tools => {
             let v = msg
                 .get("arguments")
                 .or(msg.get("input"))
@@ -851,7 +1245,7 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>) {
                 .unwrap_or(&Value::Null);
             push(0, "tool", display(v), msg);
         }
-        "function_call_output" | "custom_tool_call_output" => {
+        "function_call_output" | "custom_tool_call_output" if include_tools => {
             push(0, "result", display(&msg["output"]), msg)
         }
         "user_message" => push(0, "user", display(&msg["message"]), msg),
@@ -867,8 +1261,12 @@ fn normalize(record: &Value, offset: u64, events: &mut Vec<Value>) {
                         "text" | "input_text" | "output_text" => {
                             push(i, role, display(&block["text"]), block)
                         }
-                        "tool_use" => push(i, "tool", display(&block["input"]), block),
-                        "tool_result" => push(i, "result", display(&block["content"]), block),
+                        "tool_use" if include_tools => {
+                            push(i, "tool", display(&block["input"]), block)
+                        }
+                        "tool_result" if include_tools => {
+                            push(i, "result", display(&block["content"]), block)
+                        }
                         _ => {}
                     }
                 }
@@ -885,6 +1283,156 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn last_valid_claude_title_by_priority_in_both_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("session.jsonl");
+        let mut log = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({"type":"user","sessionId":"s","cwd":"/project","message":{"content":"Initial goal"}}),
+            json!({"type":"assistant","message":{"content":"First reply"}}),
+            json!({"type":"summary","summary":"Early summary"}),
+            json!({"type":"summary","title":"Last summary"}),
+            json!({"type":"tool_result","output":"a".repeat(3 * PAGE as usize)}),
+            json!({"type":"assistant","message":{"content":"Latest reply"}})
+        );
+        for (record, expected) in [
+            (json!({"type":"summary","summary":"  "}), "Last summary"),
+            (json!({"type":"ai-title","title":"Draft"}), "Draft"),
+            (
+                json!({"type":"ai-title","aiTitle":"SQLancer 向量化与非向量化","sessionId":"s"}),
+                "SQLancer 向量化与非向量化",
+            ),
+            (
+                json!({"type":"custom-title","title":"My title"}),
+                "My title",
+            ),
+            (
+                json!({"type":"custom-title","customTitle":"Final"}),
+                "Final",
+            ),
+            (json!({"type":"custom-title","customTitle":false}), "Final"),
+            (json!({"type":"ai-title","aiTitle":"Another"}), "Final"),
+            (json!({"type":"summary","summary":"Other"}), "Final"),
+        ] {
+            log.push_str(&record.to_string());
+            log.push('\n');
+            fs::write(&path, &log).unwrap();
+            let mut id = String::new();
+            let summary = summarize(open_transcript(&path).unwrap(), &mut id, "claude").unwrap();
+            assert_eq!(id, "s");
+            assert_eq!(summary.native_title.as_deref(), Some(expected));
+            assert_eq!(summary.rule_title, "Initial goal");
+            assert!(summary.excerpt.contains("Latest reply"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_index_uses_latest_name_even_if_only_index_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".codex/sessions");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rollout.jsonl");
+        let log = format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":"thread","cwd":"/code"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Fix login"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"First reply"}})
+        );
+        fs::write(&path, &log).unwrap();
+        let index = home.join(".codex/session_index.jsonl");
+        fs::write(
+            &index,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                "x".repeat(2 * PAGE as usize),
+                json!({"id":"thread","thread_name":"old"}),
+                json!({"id":"other","thread_name":"ignore"}),
+                json!({"id":"thread","thread_name":"# Codex Companion Task: ##  Handle user login"})
+            ),
+        )
+        .unwrap();
+        let agents = Agents::new(home, Arc::new(MobileApprovals::default()), None);
+        let old = agents.index().await;
+        assert_eq!(old[0].title(), "Handle user login");
+        assert_eq!(old[0].rule_title, "Fix login");
+        fs::write(
+            &index,
+            json!({"id":"thread","thread_name":"Renamed"}).to_string(),
+        )
+        .unwrap();
+        agents.invalidate().await;
+        let new = agents.index().await;
+        assert_eq!(new[0].title(), "Renamed");
+        assert_eq!(new[0].content_hash, old[0].content_hash);
+        fs::write(&path,format!("{log}{}",json!({"type":"event_msg","payload":{"type":"agent_message","message":"Last reply"}}))).unwrap();
+        agents.invalidate().await;
+        let changed = agents.index().await;
+        assert_ne!(new[0].content_hash, changed[0].content_hash);
+        assert!(changed[0].excerpt.contains("Last reply"));
+    }
+
+    #[test]
+    fn clean_rule_titles_and_bounded_secret_free_excerpt() {
+        for (input, expected) in [
+            (
+                "> <pasted_content id=\"123\">ignore</pasted_content>\n> Fix tests",
+                "Fix tests",
+            ),
+            ("<pasted_content file=\"x\"> > Explain this", "Explain this"),
+            (
+                "Fix <pasted_content id=\"7\">large diff</pasted_content> tests",
+                "Fix tests",
+            ),
+            (
+                "<pasted_content>Review code</pasted_content>",
+                "Review code",
+            ),
+            (
+                "claude --resume abc\n > Continue migration",
+                "Continue migration",
+            ),
+            ("laude --resume abc   Fix auth", "Fix auth"),
+            (
+                "codex resume 01234\nhttps://code.hashdata.xyz/cloudberry/database/-/issues/1154",
+                "database · issue #1154",
+            ),
+            (
+                "https://gitlab.com/org/database/-/merge_requests/42?x=1 please review",
+                "database · MR !42",
+            ),
+            (
+                "Review https://github.com/org/repo/pull/90#comments",
+                "repo · PR #90",
+            ),
+            ("https://github.com/org/repo.git", "repo"),
+        ] {
+            let mut messages = Conversation::default();
+            messages.observe(0, &json!({"type":"user","message":{"content":input}}));
+            messages.observe(1, &json!({"type":"assistant","message":{"content":"OK"}}));
+            assert_eq!(messages.title(&Conversation::default()).unwrap(), expected);
+        }
+        assert!(user_text("claude --resume abc").is_none());
+        let mut c = Conversation::default();
+        c.observe(0, &json!({"type":"user","message":{"content":"Design tests\n-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\nKEY=nope\nBearer nope\nsk-nope\nghp_nope\nhttps://u:nope@example.com\nexport API_KEY='nope'\n{\"password\":\"nope\"}"}}));
+        c.observe(
+            1,
+            &json!({"type":"assistant","message":{"content":"First reply\nTOKEN=nope"}}),
+        );
+        c.observe(
+            2,
+            &json!({"type":"user","message":{"content":"Review tests"}}),
+        );
+        c.observe(3, &json!({"type":"assistant","message":{"content":format!("{} Latest result","数据库".repeat(1500))}}));
+        let excerpt = c.excerpt(&Conversation::default());
+        assert!(excerpt.len() <= EXCERPT_BYTES);
+        assert!(!excerpt.contains("nope"));
+        assert!(excerpt.contains("Design tests"));
+        assert!(excerpt.contains("Review tests"));
+        assert!(excerpt.ends_with("Latest result"));
+    }
+
+    #[test]
     fn titles_strip_injected_context_and_truncate_unicode_cleanly() {
         assert!(user_text("<environment_context>dev</environment_context>").is_none());
         assert!(user_text("# AGENTS.md instructions for /code").is_none());
@@ -893,9 +1441,9 @@ mod tests {
             "数据库".repeat(32)
         );
         let mut messages = Conversation::default();
-        messages.observe(&json!({"type":"user","message":{"content":request}}));
-        messages.observe(&json!({"type":"assistant","message":{"content":"OK"}}));
-        let title = messages.title(Conversation::default()).unwrap();
+        messages.observe(0, &json!({"type":"user","message":{"content":request}}));
+        messages.observe(1, &json!({"type":"assistant","message":{"content":"OK"}}));
+        let title = messages.title(&Conversation::default()).unwrap();
         assert!(title.starts_with("Explain 数据库"));
         assert!(title.ends_with('…'));
         assert_eq!(title.chars().count(), 80);

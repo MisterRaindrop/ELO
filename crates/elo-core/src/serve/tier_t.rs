@@ -3,6 +3,8 @@ mod daemon;
 mod launch;
 mod projection;
 mod pty;
+mod session_meta;
+mod summarizer;
 mod terminal;
 
 use std::collections::BTreeMap;
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     push_wake::{PushWake, WakeEvent},
-    tier_a::Agents,
+    tier_a::{Agents, Transcript},
     tier_f::Files,
 };
 use elo_mobile::auth::AuthService;
@@ -35,6 +37,8 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::{BoxFuture, CORE_VERSION, io_error};
+use session_meta::HostSessionMetaV1;
+use summarizer::Summarizer;
 use terminal::{Action, Terminal};
 
 pub(super) fn owned_bytes(path: &Path, limit: u64, private: bool) -> io::Result<Vec<u8>> {
@@ -200,7 +204,10 @@ impl UplinkHost {
         let username = os_value("id", &["-un"]).unwrap_or_else(|| effective_uid().to_string());
         let scoped = !roots.is_empty();
         let files = Files::new(roots, &home)?;
+        let meta = HostSessionMetaV1::new(&home, &host_id);
         let handlers = Arc::new(HostHandlers {
+            summaries: Summarizer::new(&home, meta.clone(), pending.clone()),
+            meta,
             home: home.clone(),
             host_id: host_id.clone(),
             display_name: display_name.clone(),
@@ -253,6 +260,8 @@ struct Discovery {
 }
 
 struct HostHandlers {
+    meta: Arc<HostSessionMetaV1>,
+    summaries: Arc<Summarizer>,
     home: PathBuf,
     display_name: String,
     address: String,
@@ -337,11 +346,11 @@ impl HostHandlers {
         found
     }
 
-    async fn sessions(&self) -> Vec<Value> {
+    async fn session_rows(&self) -> (Vec<Value>, Arc<Vec<Transcript>>) {
         let found = self.discover().await;
         let mut sessions = found.tmux.clone();
         sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
-        self.agents.project(&mut sessions).await;
+        let transcripts = self.agents.project(&mut sessions).await;
         let terminals = self.terminals.lock().unwrap();
         for term in terminals.values() {
             if term.transport == "shell" && term.live() {
@@ -351,7 +360,7 @@ impl HostHandlers {
         for session in &mut sessions {
             session["hostID"] = json!(self.host_id);
         }
-        sessions
+        (sessions, transcripts)
     }
 
     async fn prompt(&self, owner: &str, input: Value) -> CoreResult<Value> {
@@ -583,6 +592,8 @@ impl MobileHandlers for HostHandlers {
             match command.name() {
                 "mobile:sessions" => Ok(json!(self.sessions().await)),
                 "mobile:inbox" => Ok(self.inbox().await),
+                "mobile:inbox-action" => self.inbox_action(&input).await,
+                "mobile:session-title-set" => self.set_session_title(&input).await,
                 "mobile:session-start" => self.start(&input).await,
                 "mobile:session-resume" => self.resume(&input).await,
                 "mobile:session-chat" => {

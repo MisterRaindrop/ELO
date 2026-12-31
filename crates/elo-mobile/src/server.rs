@@ -343,11 +343,12 @@ impl MobileServer {
             return handlers::supports(self.0.handlers.as_ref(), command);
         }
         // Fail closed even if a desktop adapter claims to support every command.
-        (matches!(
-            command.name(),
-            "mobile:sessions" | "mobile:health" | "mobile:server-info"
-        ) || (!self.terminal_only() && (command.host_files() || command.host_agent())))
-            && self.0.handlers.supports(command)
+        let allowed = match command.name() {
+            "mobile:sessions" | "mobile:health" | "mobile:server-info" => true,
+            _ if self.terminal_only() => false,
+            _ => command.host_files() || command.host_agent(),
+        };
+        allowed && self.0.handlers.supports(command)
     }
 
     fn check_host(&self, input: &Value) -> CoreResult<()> {
@@ -591,6 +592,8 @@ impl MobileServer {
                     command.name(),
                     "mobile:session-start"
                         | "mobile:session-resume"
+                        | "mobile:inbox-action"
+                        | "mobile:session-title-set"
                         | "mobile:approval-resolve"
                         | "mobile:session-approval-decide"
                 )
@@ -939,7 +942,14 @@ pub async fn serve_http(
 }
 
 pub fn valid_gateway_timestamp(value: &str) -> bool {
-    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).is_ok()
+    gateway_timestamp_nanos(value).is_some()
+}
+
+/// Compare wire timestamps with different UTC offsets or fractional precision.
+pub fn gateway_timestamp_nanos(value: &str) -> Option<i128> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|time| time.unix_timestamp_nanos())
 }
 
 pub fn gateway_timestamp(ms: i64) -> String {

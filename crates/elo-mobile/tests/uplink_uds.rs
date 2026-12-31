@@ -242,6 +242,8 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                     | "remote-git:branches"
                     | "remote-git-commit:read"
                     | "mobile:inbox"
+                    | "mobile:inbox-action"
+                    | "mobile:session-title-set"
                     | "mobile:session-start"
                     | "mobile:session-resume"
                     | "mobile:session-chat"
@@ -265,7 +267,6 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
             "task:create",
             "mobile:task-read",
             "mobile:bot-items",
-            "mobile:inbox-action",
             "mobile:knowledge-status",
             "stage:create",
             "mobile:autopilot-summary",
@@ -283,6 +284,8 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                 "remote-git:commit",
                 "remote-git:checkout",
                 "mobile:session-start",
+                "mobile:inbox-action",
+                "mobile:session-title-set",
                 "mobile:session-resume",
                 "mobile:session-chat-send",
                 "mobile:approval-resolve",

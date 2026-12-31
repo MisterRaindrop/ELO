@@ -42,6 +42,8 @@ impl Command {
         matches!(
             self.name,
             "mobile:inbox"
+                | "mobile:inbox-action"
+                | "mobile:session-title-set"
                 | "mobile:session-start"
                 | "mobile:session-resume"
                 | "mobile:session-chat"
@@ -334,6 +336,7 @@ mobile_commands! {
         "mobile:session-image-thumb" => true,
         "mobile:session-resume" => false,
         "mobile:session-start" => false,
+        "mobile:session-title-set" => false,
         "mobile:session-upload-directory" => false,
         "session:create" => false,
         "session:delete" => false,
@@ -485,6 +488,8 @@ mod tests {
     fn secret_and_parity_writes_require_full_control() {
         for name in [
             "mobile:session-start",
+            "mobile:session-title-set",
+            "mobile:inbox-action",
             "mobile:secret-submit",
             "mobile:secret-cancel",
             "mobile:account-failover-set",

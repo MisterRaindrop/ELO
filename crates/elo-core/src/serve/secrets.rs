@@ -354,14 +354,13 @@ mod tests {
             tokio::spawn(async move { caller.request(&json!({"name":"expiry"})).await.unwrap() });
         let id = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                let mut state = broker.state.lock().unwrap();
-                if let Some(mut first) = state.requests.first_entry() {
-                    let id = first.key().clone();
-                    let entry = first.get_mut();
-                    entry.ttl = Duration::from_millis(50);
-                    break id;
+                {
+                    let mut state = broker.state.lock().unwrap();
+                    if let Some(mut first) = state.requests.first_entry() {
+                        first.get_mut().ttl = Duration::from_millis(50);
+                        break first.key().clone();
+                    }
                 }
-                drop(state);
                 tokio::task::yield_now().await;
             }
         })
