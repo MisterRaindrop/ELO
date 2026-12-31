@@ -38,7 +38,7 @@ struct DailyChatMessageList: View {
     var body: some View {
         let config = configuration
         ChatFeedCollectionView(
-            items: items, dark: palette.dark, spacing: 10, horizontalInset: 14, verticalInset: 22,
+            items: items, dark: palette.dark, spacing: 10, horizontalInset: 16, verticalInset: 22,
             bottomExtraInset: 6, leadingMargin: 6, trailingMargin: 0, startAtBottom: config.chatID != nil,
             centersShortContent: config.chatID == nil && cache.rows.isEmpty && config.fetchError == nil,
             latestTurnAnchorID: cache.turns.last?.anchorRowKey, enableLatestTurnReserve: config.chatID != nil,

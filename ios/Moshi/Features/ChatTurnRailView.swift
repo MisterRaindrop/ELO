@@ -40,7 +40,7 @@ struct ChatTurnRailView: View {
     @State private var scrubOrigin: Int?
     @State private var scrubCenter: Int?
     @State private var edge = 0
-    @State private var cardHeight: CGFloat = 128
+    @State private var cardHeight: CGFloat = 96
     @State private var lastTouch = Date.distantPast
 
     private var current: Int { min(max(0, currentTurnIndex), max(0, turns.count - 1)) }
@@ -66,11 +66,8 @@ struct ChatTurnRailView: View {
                         }
                     if preview != nil, width > 0 {
                         Button { jump(selected) } label: {
-                            previewCard(turns[selected])
+                            ChatTurnRailPreviewCard(turn: turns[selected], turnCount: turns.count, viewportHeight: size.height)
                                 .frame(width: width)
-                                .frame(maxHeight: max(0, size.height - 12))
-                                .clipped()
-                                .chatFloatingSurface(radius: 16)
                                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { cardHeight = $0 }
                         }
                         .buttonStyle(.plain)
@@ -139,20 +136,6 @@ struct ChatTurnRailView: View {
         .accessibilityAction(named: Text(lang.t("Next turn", zh: "下一条提问"))) { jump(selected + 1) }
     }
 
-    private func previewCard(_ turn: ChatTurnNode) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(turn.userSummary).font(.footnote.weight(.semibold)).foregroundStyle(palette.ink).lineLimit(2)
-            if let summary = turn.assistantSummary {
-                Text(summary).font(.caption).foregroundStyle(palette.secondary).lineLimit(3)
-            }
-            HStack {
-                Text("\(turn.ordinal)/\(turns.count)")
-                Spacer()
-                if let label = turn.timeLabel { Text(label) }
-            }.font(.caption2.monospacedDigit()).foregroundStyle(palette.faint)
-        }.multilineTextAlignment(.leading).padding(14)
-    }
-
     private func select(_ index: Int) {
         guard preview != index else { return }
         if preview != nil { Haptics.select() }
@@ -170,6 +153,75 @@ struct ChatTurnRailView: View {
         clear()
         guard turns.indices.contains(index) else { return }
         onJumpToTurn(turns[index])
+    }
+}
+
+/// A finite height proposal is a ceiling here. Always measure at the actual
+/// wrapping width with an unspecified height before positioning the preview.
+private struct CappedHeightLayout: Layout {
+    let limit: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let natural = subviews[0].sizeThatFits(.init(width: proposal.width, height: nil))
+        guard natural.height > limit else { return natural }
+        let compact = subviews[0].sizeThatFits(.init(width: proposal.width, height: limit))
+        return CGSize(width: natural.width, height: min(limit, max(44, compact.height)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                          proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+struct ChatTurnRailPreviewCard: View {
+    let turn: ChatTurnNode
+    let turnCount: Int
+    let viewportHeight: CGFloat
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        CappedHeightLayout(limit: max(44, viewportHeight - 16)) {
+            ViewThatFits(in: .vertical) {
+                card(compact: false)
+                card(compact: true)
+                // A very short viewport (e.g. above the keyboard) can still show the question.
+                title.lineLimit(1).padding(.horizontal, 13).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .clipped()
+        .chatFloatingSurface(radius: 14)
+    }
+
+    private func card(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            title.lineLimit(compact ? 1 : 2)
+            if let summary = turn.assistantSummary {
+                Text(summary)
+                    .font(ChatTypography.railSummary.font(for: typeSize))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(compact ? 1 : 3)
+                    .lineSpacing(ChatTypography.railSummary.lineSpacing)
+            }
+            HStack {
+                Text("\(turn.ordinal)/\(turnCount)")
+                Spacer()
+                if let label = turn.timeLabel { Text(label) }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(palette.faint)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+    }
+
+    private var title: some View {
+        Text(turn.userSummary)
+            .font(ChatTypography.railTitle.font(for: typeSize))
+            .foregroundStyle(palette.ink)
+            .lineSpacing(ChatTypography.railTitle.lineSpacing)
     }
 }
 

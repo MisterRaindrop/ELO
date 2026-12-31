@@ -256,76 +256,133 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
     nonisolated static func makeProseAttributedString(
         from rendered: ChatRenderedDocument, dark: Bool, traitCollection: UITraitCollection? = nil
     ) -> NSAttributedString? {
-        guard rendered.citations.isEmpty, rendered.mediaLinks.isEmpty, !rendered.segments.isEmpty else { return nil }
-        guard rendered.segments.allSatisfy({
-            if case .prose = $0 { return true }
-            return false
-        }) else { return nil }
+        guard rendered.citations.isEmpty, rendered.mediaLinks.isEmpty, !rendered.blocks.isEmpty,
+              rendered.blocks.allSatisfy({ if case .prose = $0 { true } else { false } }) else { return nil }
 
-        let traits = traitCollection ?? UITraitCollection(preferredContentSizeCategory: .large)
-        let palette = Palette(dark: dark)
-        let ink = UIColor(palette.ink)
-        let linkColor = UIColor(palette.link)
-        let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
-        let title = UIFont.preferredFont(forTextStyle: .title3, compatibleWith: traits)
-        let headline = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: traits)
-        let swiftUITitle = Font.title3.bold()
-        let swiftUIHeadline = Font.headline.bold()
-        // The render model already carries the paragraph and list breaks.
-        let paragraphStyle = NSParagraphStyle.default
-        let result = NSMutableAttributedString(string: "")
+        let builder = ProseBuilder(palette: Palette(dark: dark),
+                                   traits: traitCollection ?? UITraitCollection(preferredContentSizeCategory: .large))
+        for case .prose(let blocks) in rendered.blocks {
+            for block in blocks { builder.append(block) }
+        }
+        return builder.finish()
+    }
 
-        for segment in rendered.segments {
-            guard case .prose(let prose) = segment else { return nil }
-            if result.length > 0 {
-                result.append(NSAttributedString(string: "\n\n", attributes: [
-                    .font: body, .foregroundColor: ink, .paragraphStyle: paragraphStyle,
-                ]))
+    /// TextKit draws these in the margin, without adding a bar glyph to selectable text.
+    enum Decoration: String {
+        case quote, rule
+        static let key = NSAttributedString.Key("ELOChatProseDecoration")
+    }
+
+    private struct ProseBuilder {
+        let palette: Palette
+        let traits: UITraitCollection
+        private let result = NSMutableAttributedString(string: "")
+
+        func append(_ block: ChatRenderedProseBlock) {
+            let style = block.typography
+            switch block {
+            case .paragraph(let text), .heading(_, let text):
+                appendParagraph(text, style: style)
+            case .list(let items):
+                for (index, item) in items.enumerated() {
+                    let after = index == items.count - 1 ? style.after : ChatTypography.listItemSpacing
+                    appendParagraph(item.text, style: style, item: item, after: after)
+                }
+            case .quote(let lines):
+                let start = result.length
+                for (index, line) in lines.enumerated() {
+                    let after = index == lines.count - 1 ? style.after : 0
+                    appendParagraph(line, style: style, quote: true, continuation: index > 0, after: after)
+                }
+                decorate(.quote, from: start)
+            case .rule:
+                let start = result.length
+                appendParagraph(AttributedString("\u{200B}"), style: style)
+                decorate(.rule, from: start)
             }
-            for run in prose.runs {
+        }
+
+        private func decorate(_ decoration: Decoration, from start: Int) {
+            guard result.length > start else { return }
+            result.addAttribute(Decoration.key, value: decoration.rawValue,
+                                range: NSRange(location: start, length: result.length - start - 1))
+        }
+
+        private func appendParagraph(_ text: AttributedString, style: ChatTypography,
+                                     item: ChatRenderedListItem? = nil, quote: Bool = false,
+                                     continuation: Bool = false, after: CGFloat? = nil) {
+            let marker = item.map { ChatTypography.listMarker($0.marker, depth: $0.depth, compatibleWith: traits) }
+            let paragraph = style.paragraphStyle(first: result.length == 0 || continuation, marker: marker,
+                                                 indent: quote ? ChatTypography.quoteIndent : 0, spacingAfter: after)
+            let base: [NSAttributedString.Key: Any] = [
+                .font: style.uiFont(compatibleWith: traits), .paragraphStyle: paragraph,
+                .kern: style.tracking, .foregroundColor: UIColor(quote ? palette.secondary : palette.ink)
+            ]
+            if let item, let marker {
+                result.append(NSAttributedString(string: "\(item.marker)\t", attributes: [
+                    .font: marker.font, .paragraphStyle: paragraph, .foregroundColor: UIColor(palette.secondary)
+                ]))
+            } else if text.characters.isEmpty {
+                // Preserve an explicitly empty quote line without creating a second paragraph break.
+                guard quote else { return }
+                result.append(NSAttributedString(string: "\u{200B}", attributes: base))
+            }
+            for run in text.runs {
                 let intent = run.inlinePresentationIntent ?? []
-                let isTitle = run.swiftUI.font == swiftUITitle
-                let isHeadline = run.swiftUI.font == swiftUIHeadline
-                let font = isTitle ? title : (isHeadline ? headline : body)
-                let styledFont = Self.styledFont(
-                    font, intent: intent, bold: isTitle || isHeadline
-                )
-                var attributes: [NSAttributedString.Key: Any] = [
-                    .font: styledFont,
-                    .foregroundColor: run.swiftUI.foregroundColor.map { UIColor($0) } ?? ink,
-                    .paragraphStyle: paragraphStyle,
-                ]
+                var attributes = base
+                if intent.contains(.code) {
+                    attributes[.font] = ChatTypography.inlineCodeUI(compatibleWith: traits, intent: intent)
+                    attributes[.kern] = 0
+                    attributes[.backgroundColor] = UIColor(palette.fill)
+                    attributes[.foregroundColor] = UIColor(palette.ink)
+                } else if !intent.intersection([.stronglyEmphasized, .emphasized]).isEmpty {
+                    attributes[.font] = style.uiFont(compatibleWith: traits, intent: intent)
+                }
                 if let link = run.link {
                     attributes[.link] = link
-                    attributes[.foregroundColor] = linkColor
+                    attributes[.foregroundColor] = UIColor(palette.link)
+                    attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attributes[.underlineColor] = UIColor(palette.ink.opacity(0.32))
                 }
                 if intent.contains(.strikethrough) {
                     attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
-                result.append(NSAttributedString(string: String(prose[run.range].characters), attributes: attributes))
+                // A source line break within a paragraph must not add another paragraph margin.
+                let value = String(text[run.range].characters).replacingOccurrences(of: "\n", with: "\u{2028}")
+                result.append(NSAttributedString(string: value, attributes: attributes))
             }
+            // Terminate with this paragraph's attributes, never the next block's or a trailing link's.
+            result.append(NSAttributedString(string: "\n", attributes: base))
         }
-        return result.length == 0 ? nil : NSAttributedString(attributedString: result)
-    }
 
-    private static func styledFont(_ font: UIFont, intent: InlinePresentationIntent, bold: Bool) -> UIFont {
-        let isCode = intent.contains(.code)
-        let isBold = bold || intent.contains(.stronglyEmphasized)
-        let isItalic = intent.contains(.emphasized)
-        guard isCode || isBold || isItalic else { return font }
-        var descriptor = font.fontDescriptor
-        if isCode, let monospaced = descriptor.withDesign(.monospaced) { descriptor = monospaced }
-        var traits = descriptor.symbolicTraits
-        if isBold { traits.insert(.traitBold) }
-        if isItalic { traits.insert(.traitItalic) }
-        if traits != descriptor.symbolicTraits, let styled = descriptor.withSymbolicTraits(traits) { descriptor = styled }
-        return UIFont(descriptor: descriptor, size: font.pointSize)
+        func finish() -> NSAttributedString? {
+            guard result.length > 0 else { return nil }
+            result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
+            return NSAttributedString(attributedString: result)
+        }
     }
 
     nonisolated static func measureHeight(for attributed: NSAttributedString, width: CGFloat) -> CGFloat {
         guard attributed.length > 0, width.isFinite, width > 0 else { return 0 }
-        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
         let constraints = CGSize(width: width, height: .greatestFiniteMagnitude)
+        if attributed.string.contains("\n") || attributed.string.contains("\t") {
+            // CoreText charges line spacing to the preceding paragraph, TextKit 2 to
+            // the following one. Use an isolated, worker-local TextKit stack for mixed
+            // paragraphs so tab wrapping and the final baseline match the native cell.
+            let storage = NSTextContentStorage()
+            storage.textStorage = NSTextStorage(attributedString: attributed)
+            let manager = NSTextLayoutManager()
+            storage.addTextLayoutManager(manager)
+            let container = NSTextContainer(size: constraints)
+            container.lineFragmentPadding = 0
+            manager.textContainer = container
+            let height = withExtendedLifetime(storage) {
+                manager.ensureLayout(for: manager.documentRange)
+                return manager.usageBoundsForTextContainer.height
+            }
+            if height.isFinite, height > 0 { return ceil(height * 2) / 2 }
+        }
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
         let size = CTFramesetterSuggestFrameSizeWithConstraints(
             framesetter, CFRange(location: 0, length: 0), nil, constraints, nil
         )

@@ -220,7 +220,7 @@ struct SessionChatFeed: View {
                 window: prepared,
                 dark: claude ? palette.terminalDark : palette.dark,
                 spacing: claude ? 8 : 10,
-                horizontalInset: claude ? 12 : 14,
+                horizontalInset: claude ? 12 : 16,
                 verticalInset: claude ? 8 : 22,
                 bottomExtraInset: claude ? 36 : 6,
                 leadingMargin: simulator?.stashedSide == .left ? 24 : (claude ? 0 : 6),
@@ -363,8 +363,8 @@ struct SessionChatFeed: View {
             switch block {
             case .entry(let entry):
                 row(entry)
-                    .padding(.top, entry.kind == "user" ? (first ? 8 : 25) : 0)
-                    .padding(.bottom, entry.kind == "user" ? 10 : 0)
+                    .padding(.top, entry.kind == "user" ? (first ? 8 : 22) : 0)
+                    .padding(.bottom, entry.kind == "user" ? 8 : 0)
             case .process(let row):
                 process(row)
             case .artifact(_, _, let artifact):
@@ -407,9 +407,10 @@ struct SessionChatFeed: View {
                 ChatMessageActionsView(event: ChatRowEvent(entry), onQuote: { cite(entry, "你") }, onRewind: onCheckpoints)
             }
         } else if entry.kind == "assistant" {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 ChatMarkdownView(
                     source: entry.text,
+                    style: .body,
                     onOpenFile: openFile,
                     onOpenCitation: openCitation
                 )

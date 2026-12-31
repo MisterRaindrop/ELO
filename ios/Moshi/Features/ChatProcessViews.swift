@@ -334,14 +334,13 @@ struct ChatDisclosureLine<Label: View, Detail: View>: View {
 struct ChatThinkingLineView: View {
     let event: ChatRowEvent
     let disclosures: ChatDisclosureStore
-    @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
     var body: some View {
         ChatDisclosureLine(id: event.id, accessibilityID: "chat.thinking.\(event.id)", disclosures: disclosures) {
             Text(lang.t("Thinking", zh: "思考过程")).fontWeight(.medium)
         } detail: {
-            ChatMarkdownView(source: event.text).font(.footnote).foregroundStyle(palette.secondary)
+            ChatMarkdownView(source: event.text, style: .compact)
         }
     }
 }
