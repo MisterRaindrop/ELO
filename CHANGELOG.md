@@ -6,6 +6,32 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.3] - 2026-12-31
+
+### Added
+
+- Added multi-host Relay Space federation on iOS with a unified Work Inbox, per-host routing, and connection diagnostics. Primary Owners can back up and restore owner kits with iCloud Keychain. (#84)
+- Added persistent remote structured chat through the self-hosted, headless `elo-chat-host` service on Node.js 22.5 or later. (#84)
+- Added a remote AI summarizer and bidirectional `HostSessionMetaV1` sync for titles, summaries, progress, and inbox state. (#84)
+- Added high-frame-rate WebRTC streaming and remote control of individual Mac windows from mobile without a VPN. (#58)
+- Added Typora-style live Markdown previews, independent editor windows, and a docking toggle. (#80)
+
+### Changed
+
+- Bumped Desktop to v0.28.3 and iOS to 0.11.1 (build 28). Bundled MiSans for iOS chat, tightened turn rail previews, and rounded message action icons. (#84)
+- Aligned the chat flow with Antigravity Desktop and added background task tracking across desktop, mobile, Work, and Daily Chat. (#81, #82)
+- Simplified the iOS terminal menu to four workspace tools and a Session Actions submenu. Replaced the directory picker controls with one editable path bar, debounced completion, `~` home abbreviation, and dotfile filtering. (#83)
+- Gave the iOS composer a full-width input and cached model lists separately for each Mac. (#61)
+- Refined desktop icons, panel transitions, streaming replies, and native macOS window chrome. (#60)
+- Migrated to Vite 8, electron-vite 6, and TypeScript 7 and updated dependencies to resolve npm security advisories. (#78, #79)
+- Shortened CI and macOS release builds with targeted Rust tests, cached binaries, and parallel asset uploads. (#59)
+
+### Fixed
+
+- Unified session title precedence across Desktop and iOS (`custom > native > llm > rule`) so AI summaries no longer override user or agent titles. (#84)
+- Fixed disconnected Codex Cloud sessions staying offline by reconnecting silently on focus. (#62)
+- Fixed iOS Work Inbox flicker and swipe conflicts when archiving or restoring rows. Prevented duplicate session names and lost worktree selections in New Work. (#61)
+
 ## [0.28.2] - 2026-12-30
 
 ### Added
