@@ -260,13 +260,22 @@ public struct CloudProjectRecord: Identifiable, Codable, Equatable, Hashable, Se
     }
 }
 
-public enum SessionKind: String, Codable, Sendable { case tmux, shell }
+public enum SessionKind: String, Codable, Sendable {
+    case tmux, shell, structuredChat = "structured_chat"
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .tmux
+    }
+}
+
 public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var hostID: String
     public var name: String
     public var kind: SessionKind
     public var directory: String
+    public var chatID: String? = nil
     public var remoteSessionID: String? = nil
     public var state: String? = nil
     public var agentType: String? = nil
@@ -295,7 +304,8 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     // Keep defaults on the initializer so synthesized Decodable can populate the immutable fields.
     public init(
         id: String, hostID: String, name: String, kind: SessionKind, directory: String,
-        remoteSessionID: String? = nil, state: String? = nil, agentType: String? = nil, agentSessionID: String? = nil,
+        chatID: String? = nil, remoteSessionID: String? = nil, state: String? = nil,
+        agentType: String? = nil, agentSessionID: String? = nil,
         attentionType: String? = nil, pendingTool: String? = nil, preview: String? = nil,
         lastActivityAt: String? = nil, subagentCount: Int? = nil,
         programStatusState: String? = nil, programStatusKind: String? = nil, programStatusLabel: String? = nil,
@@ -309,6 +319,7 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
         self.name = name
         self.kind = kind
         self.directory = directory
+        self.chatID = chatID
         self.remoteSessionID = remoteSessionID
         self.state = state
         self.agentType = agentType
@@ -332,6 +343,14 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
         self.cloudProjectId = cloudProjectId
         self.cloudProjectName = cloudProjectName
         self.cloudRepo = cloudRepo
+    }
+
+    public var isStructuredChat: Bool { kind == .structuredChat || chatID != nil || id.hasPrefix("chat:") }
+
+    public var resolvedChatID: String? {
+        if let chatID, !chatID.isEmpty { return chatID }
+        if id.hasPrefix("chat:") { return String(id.dropFirst(5)) }
+        return nil
     }
 
     /// Stable across Hub session records, direct tmux panes and transcript-only rows.

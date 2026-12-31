@@ -225,10 +225,14 @@ struct HomeNavigationShell: View {
         case .createWorkspace(let kind, let session):
             WorkspaceCreateView(initialKind: kind, coordinator: coordinator, sessionPrefill: session)
         case .sessionDetail(let sessionID):
-            SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            }
         case .terminal(let sessionID, let siblingIDs, let messageID, let openChat):
-            SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
-                             messageID: messageID, openChat: openChat)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
+                                 messageID: messageID, openChat: openChat)
+            }
         case .chat(let id):
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
@@ -387,10 +391,14 @@ private struct HomeTabContent: View, Equatable {
         case .createWorkspace(let kind, let session):
             WorkspaceCreateView(initialKind: kind, coordinator: coordinator, sessionPrefill: session)
         case .sessionDetail(let sessionID):
-            SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            }
         case .terminal(let sessionID, let siblingIDs, let messageID, let openChat):
-            SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
-                             messageID: messageID, openChat: openChat)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
+                                 messageID: messageID, openChat: openChat)
+            }
         case .chat(let id):
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
@@ -419,6 +427,22 @@ private struct HomeTabContent: View, Equatable {
         case .web: HostPreviewView()
         case .simulator: SimulatorPreviewView()
         case .mcp: WorkbenchMCPView()
+        }
+    }
+}
+
+/// Work can route an unlinked or failed session to details instead of the
+/// pager. Neither path should construct a terminal for a structured chat.
+private struct WorkSessionDestination<Fallback: View>: View {
+    let sessionID: String
+    @ViewBuilder let fallback: () -> Fallback
+    @Environment(WorkspaceStore.self) private var store
+
+    var body: some View {
+        if store.session(sessionID)?.isStructuredChat == true || sessionID.hasPrefix("chat:") {
+            RemoteStructuredChatView(sessionID: sessionID)
+        } else {
+            fallback()
         }
     }
 }

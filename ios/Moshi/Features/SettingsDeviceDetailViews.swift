@@ -34,6 +34,20 @@ struct SettingsNodeDetailView: View {
         return mac.id == nodeID ? mac : nil
     }
 
+    private var chatHostTarget: ChatHostDiagnosticTarget? {
+        guard let node else { return nil }
+        let id: String?
+        if let uid = node.uplinkHostID {
+            id = store.hosts.first { $0.uplinkHostID == uid }?.id
+        } else {
+            guard !store.isFederated, discovery.isNodeActive(node, in: store) else { return nil }
+            id = store.defaultChatHostID ?? store.host("local")?.id ?? store.hosts.first {
+                $0.isLocal == nil && ($0.id == "mac" || $0.name.caseInsensitiveCompare(store.macName) == .orderedSame)
+            }?.id
+        }
+        return store.chatHostDiagnosticTargets.first { $0.id == id }
+    }
+
     var body: some View {
         List {
             if let node {
@@ -92,6 +106,9 @@ struct SettingsNodeDetailView: View {
         .task(id: nodeID) {
             await discovery.reloadCatalog()
             loaded = true
+        }
+        .task(id: chatHostTarget) {
+            if let target = chatHostTarget { await store.refreshChatHostHealth(forHostID: target.id) }
         }
         .task(id: feedback) {
             guard feedback != nil else { return }
@@ -167,6 +184,7 @@ struct SettingsNodeDetailView: View {
             LabeledContent(lang.t("Route", zh: "链路"), value: "Relay · WSS")
             LabeledContent(lang.t("Latency", zh: "延迟"), value: latest.map { "\($0.latencyMs) ms" } ?? "—")
             LabeledContent(lang.t("Core version", zh: "Core 版本"), value: latest?.version ?? "—")
+            chatHostStatus
             LabeledContent(lang.t("Last sync", zh: "上次同步")) {
                 if let latest { Text(latest.lastSync, style: .relative) } else { Text("—") }
             }
@@ -260,6 +278,7 @@ struct SettingsNodeDetailView: View {
                 Text(active ? store.activeRoute.shortLabel(in: lang) : inactiveRoute(node))
             }
             if active {
+                chatHostStatus
                 statusRow(lang.t("Sync Channel", zh: "同步通道")) {
                     Text(store.isEventStreamConnected
                          ? lang.t("Live Push", zh: "实时推送") : lang.t("Polling", zh: "定时轮询"))
@@ -278,6 +297,13 @@ struct SettingsNodeDetailView: View {
             }
         } header: {
             EloSettingsSectionHeader(lang.t("Status", zh: "状态"))
+        }
+    }
+
+    @ViewBuilder private var chatHostStatus: some View {
+        if let target = chatHostTarget, let health = store.chatHostHealth(forHostID: target.id) {
+            statusRow("Chat Host") { Text(health.statusText(lang)) }
+                .accessibilityIdentifier("nodeChatHostHealth")
         }
     }
 

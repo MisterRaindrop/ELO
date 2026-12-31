@@ -275,6 +275,10 @@ public struct MacSnapshotResponse: Decodable, Sendable {
     }
 }
 
+public struct ServerInfo: Decodable, Equatable, Sendable {
+    public let chatHost: RemoteChatHostHealth?
+}
+
 public struct MacPushEvent: Decodable, Equatable, Sendable {
     public let type: String
     public let chatId: String?
@@ -407,6 +411,7 @@ public final class MacClient: Sendable {
     // keep their existing requestId receipt semantics.
     private static let readCommands: Set<String> = [
         "cloud-projects:list",
+        "mobile:server-info", "remote-chat:list", "remote-chat:models", "remote-chat:snapshot",
         "daily-chat:list", "daily-chat:models", "daily-chat:snapshot", "daily-chat:promote-preview",
         "mobile:usage", "mobile:usage-stats", "mobile:inbox", "mobile:autopilot-summary", "mobile:session-chat", "mobile:session-chat-prompt", "mobile:session-approval", "mobile:agent-history",
         "mobile:activity-preview", "mobile:ai-settings-get", "mobile:plugin-model-catalog",
@@ -610,6 +615,12 @@ public final class MacClient: Sendable {
     }
 
     public func openEventStream() async throws -> AsyncThrowingStream<MacPushEvent, any Error> {
+        try await openEventStream(observe: nil)
+    }
+
+    func openEventStream(
+        observe: (@Sendable (MacPushEvent) async -> Void)?
+    ) async throws -> AsyncThrowingStream<MacPushEvent, any Error> {
         guard isUplink || !credentials.token.isEmpty else { throw MacError.disconnected }
         var request = URLRequest(url: credentials.baseURL.appending(path: "/v1/events"), timeoutInterval: requestTimeout)
         authorizeMac(&request)
@@ -623,7 +634,11 @@ public final class MacClient: Sendable {
             throw MacError.invalidResponse
         }
         let reader = MacPushEventReader(stream: stream)
-        return AsyncThrowingStream(unfolding: { try await reader.next() })
+        return AsyncThrowingStream(unfolding: {
+            guard let event = try await reader.next() else { return nil }
+            await observe?(event)
+            return event
+        })
     }
 
     private func openStream(for request: URLRequest, readTimeout: TimeInterval? = nil) async throws -> PinnedHTTPStream {
@@ -645,6 +660,27 @@ public final class MacClient: Sendable {
         as type: Result.Type = Result.self
     ) async throws -> MacTypedCommandResponse<Result> {
         try await requestCommand(command, input: input, requestID: requestID)
+    }
+
+    private struct ReadResponse<Result: Decodable & Sendable>: Decodable, Sendable {
+        let result: Result
+    }
+
+    /// Avoid rebuilding the whole workspace for an unchanged chat poll. Both
+    /// transports accept an opt-in envelope and legacy full replies also decode.
+    func chatRead<Result: Decodable & Sendable>(
+        _ command: String, input: JSONValue, requestID: String, core: Bool, as type: Result.Type
+    ) async throws -> Result {
+        guard Self.readCommands.contains(command) else { throw MacError.invalidResponse }
+        var body: [String: JSONValue] = [
+            "command": .string(command), "input": input, "requestId": .string(requestID)
+        ]
+        if core { body["resultOnly"] = true }
+        else { body["responseMode"] = "result-only" }
+        let response: ReadResponse<Result> = try await request(
+            "/v1/command", body: .object(body), replaySafe: true, isIdempotentRead: true
+        )
+        return response.result
     }
 
     /// Sends a raw HTTP request (such as `/v1/guest/...` REST endpoints) through the
@@ -673,7 +709,7 @@ public final class MacClient: Sendable {
         let timeout: TimeInterval? = switch command {
         case "mobile:discussion-send", "voice:chat": 900
         case "mobile:session-handoff", "mobile:issue-thread-launch", "mobile:cli-update": 130
-        case "mobile:session-start", "remote-git:worktree-create": 130
+        case "mobile:session-start", "remote-git:worktree-create", "remote-chat:create": 130
         case "mobile:knowledge-generate-report", "mobile:knowledge-review": 130
         case "mobile:tracker-sources": 35
         case "mobile:tracker-items": 50
@@ -696,6 +732,8 @@ public final class MacClient: Sendable {
         lastCursor: Int? = nil,
         generation: String? = nil
     ) async throws -> TerminalOpened {
+        // A restored terminal shortcut can point at a projected chat row.
+        guard !sessionID.hasPrefix("chat:") else { throw WorkspaceError.invalidSession }
         var body: [String: JSONValue] = [
             "requestId": .string(requestID),
             "hostID": .string(hostID),

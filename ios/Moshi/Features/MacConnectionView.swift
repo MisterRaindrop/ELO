@@ -5,6 +5,45 @@ import VisionKit
 import AVFoundation
 import Network
 
+extension RemoteChatHostHealth {
+    func statusText(_ lang: ResolvedAppLanguage, forReport: Bool = false) -> String {
+        let state: String
+        if running == true { state = lang.t("Running", zh: "运行中") }
+        else if scriptPresent == false { state = lang.t("Not installed", zh: "未部署") }
+        else if available { state = lang.t("Ready", zh: "就绪") }
+        else { state = lang.t("Unavailable", zh: "不可用") }
+        var parts = [state]
+        if let nodeVersion, nodeVersion.range(of: #"^v?[0-9]+(?:\.[0-9]+){0,3}$"#, options: .regularExpression) != nil {
+            parts.append("Node \(nodeVersion)")
+        }
+        if let chatCount { parts.append(lang.t("\(chatCount) chats", zh: "\(chatCount) 个聊天")) }
+        if let busyCount, busyCount > 0 { parts.append(lang.t("\(busyCount) busy", zh: "\(busyCount) 个忙碌")) }
+        if let reason, !reason.isEmpty {
+            // Never put an arbitrary remote error (which may contain paths or credentials) on the clipboard.
+            if !forReport || ["elo-chat-host not installed", "Node.js >= 22.5 required",
+                              "cannot connect to elo-chat-host"].contains(reason) {
+                parts.append(reason)
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct ChatHostDiagnosticTarget: Equatable {
+    let id: String
+    let client: ObjectIdentifier
+}
+
+extension WorkspaceStore {
+    var chatHostDiagnosticTargets: [ChatHostDiagnosticTarget] {
+        hosts.compactMap { host in
+            guard host.online, supports(command: "mobile:server-info", forHostID: host.id),
+                  let client = client(forHostID: host.id) else { return nil }
+            return ChatHostDiagnosticTarget(id: host.id, client: ObjectIdentifier(client))
+        }
+    }
+}
+
 enum MacConnectionRoute {
     static func activeRouteLabel(for url: URL?, language: ResolvedAppLanguage = EloL10n.currentLanguage) -> String {
         guard let host = url?.host?.lowercased(), !host.isEmpty else { return language.t("Not Paired", zh: "未配对") }
@@ -171,6 +210,12 @@ struct MacConnectionView: View {
                         .accessibilityIdentifier("macActiveRoute")
                     LabeledContent("同步通道", value: store.isEventStreamConnected ? "实时推送" : "定时轮询")
                         .accessibilityIdentifier("macEventStreamState")
+                    ForEach(store.hosts) { host in
+                        if let health = store.chatHostHealth(forHostID: host.id) {
+                            LabeledContent("Chat Host · \(host.name)", value: health.statusText(lang))
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
                     if store.macClient?.credentials.relay != nil {
                         Button("立即探测局域网 / Tailscale 直连", systemImage: "bolt.horizontal") {
                             Task { await store.macClient?.probeDirectNow() }
@@ -286,6 +331,12 @@ struct MacConnectionView: View {
                 guard !store.isRestoringCache else { return }
                 await reloadCatalogAndCompatibility()
             }
+            .task(id: store.chatHostDiagnosticTargets) {
+                for target in store.chatHostDiagnosticTargets {
+                    guard !Task.isCancelled else { return }
+                    await store.refreshChatHostHealth(forHostID: target.id)
+                }
+            }
             .task(id: copyID) {
                 guard copyID != nil else { return }
                 do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
@@ -359,6 +410,11 @@ struct MacConnectionView: View {
         Last Synced: \(syncTime)
         Recent Error: \(recentError)
         """
+        for (index, host) in store.hosts.enumerated() {
+            if let health = store.chatHostHealth(forHostID: host.id) {
+                report += "\nChat Host #\(index + 1) · \(health.statusText(lang, forReport: true))"
+            }
+        }
         if let diagnosis = store.localizedConnectionDiagnosis(in: lang) {
             report += lang.isChinese
                 ? "\n故障原因：\(diagnosis.cause)\n建议检查：\(diagnosis.check)"

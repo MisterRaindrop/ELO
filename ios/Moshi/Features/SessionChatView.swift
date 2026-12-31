@@ -575,6 +575,14 @@ struct SessionChatView: View {
     }
 
     var body: some View {
+        if store.session(sessionID)?.isStructuredChat == true {
+            RemoteStructuredChatView(sessionID: sessionID)
+        } else {
+            terminalChat
+        }
+    }
+
+    private var terminalChat: some View {
         chatWithWorkflowSheets
             .chatLinkPreviews(hostID: store.session(sessionID)?.hostID, workingDirectory: store.session(sessionID)?.directory)
             .task(id: "\(stashSessionKey)-\(store.connectionGeneration)-\(scenePhase)-\(agent == nil ? model.refresh : -1)") {
