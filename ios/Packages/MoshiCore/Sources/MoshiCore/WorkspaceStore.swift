@@ -1371,7 +1371,8 @@ extension WorkspaceStore {
         let snapshots = federation.workers.compactMapValues(\.snapshot)
         let output = FederatedSnapshotBuilder.build(
             primaryName: primaryMacClient == nil ? nil : macName, nodes: federation.nodes,
-            discovery: federation.discovery, snapshots: snapshots, inboxes: federation.workers.compactMapValues(\.inbox),
+            discovery: federation.discovery, snapshots: snapshots,
+            inboxes: federation.workers.compactMapValues { $0.inbox?.applying($0.pendingInboxActions) },
             cache: &topologyCache)
         federatedOutput = output
         var clients: [String: MacClient] = [:]
@@ -1457,6 +1458,38 @@ extension WorkspaceStore {
         guard topologyKey != nil else { return }
         topologyCache.recordTitles(titles, sessions: sessions)
         saveTopology()
+    }
+
+    func applySessionTitle(_ title: String?, to target: TerminalSession, confirmed: Bool) {
+        guard let current = session(target.id), current.hostID == target.hostID,
+              current.conversationKey == target.conversationKey else { return }
+        if retainedSession?.session.id == target.id {
+            retainedSession?.session.title = title
+            retainedSession?.wire.title = title
+        } else if let index = sessionIndices[target.id] {
+            snapshot.sessions[index].title = title
+        }
+        guard confirmed else { return }
+        invalidateMobileActivityPreviews()
+        if let uid = host(target.hostID)?.uplinkHostID {
+            topologyCache.hosts[uid]?.setTitle(title, for: target)
+            // A cleared title must also disappear from a former Hub ID retained by a board task.
+            if let key = target.conversationKey, let hubSnapshot {
+                for alias in hubSnapshot.sessions where alias.hostID == target.hostID && alias.conversationKey == key {
+                    topologyCache.hosts[uid]?.setTitle(title, for: alias)
+                }
+            }
+            saveTopology()
+            // A sibling publishing its workspace must not restore this worker's pre-rename title.
+            if let worker = federation.workers[uid], let raw = federatedOutput.wireSessions[target.id],
+               let index = worker.snapshot?.workspace.sessions.firstIndex(where: { $0.id == raw }) {
+                worker.snapshot?.workspace.sessions[index].title = title
+            }
+        }
+        if !isFederated, retainedSession?.session.id != target.id {
+            snapshotETag = nil
+            persist()
+        }
     }
 
     private func saveTopology() {

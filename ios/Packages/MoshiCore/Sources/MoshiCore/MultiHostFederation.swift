@@ -60,8 +60,20 @@ public struct FederatedTopologyCache: Codable, Equatable, Sendable {
         var stages: [BoardStage] = []
         var tasks: [WorkTask] = []
         var titles: [String: String] = [:]
+        var titlesByConversationKey: [String: String] = [:]
         var sessionIDs: [String: String] = [:]
         var directories: [String: String] = [:]
+
+        mutating func setTitle(_ title: String?, for session: TerminalSession) {
+            titles[session.id] = title
+            if let key = session.conversationKey { titlesByConversationKey[key] = title }
+        }
+
+        func cachedTitle(for session: TerminalSession) -> String? {
+            let conversation = session.conversationKey.flatMap { titlesByConversationKey[$0] }
+            return TerminalSession.semanticTitle(conversation, agentSessionID: session.agentSessionID)
+                ?? TerminalSession.semanticTitle(titles[session.id], agentSessionID: session.agentSessionID)
+        }
     }
     var primaryID: String?
     var primaryName: String?
@@ -102,7 +114,11 @@ public struct FederatedTopologyCache: Codable, Equatable, Sendable {
                         projection.sessionIDs["tmux:\(remote)"] = session.id
                     }
                 }
-                if let title = session.title ?? titles[session.id] { projection.titles[session.id] = title }
+                if let title = session.semanticTitle
+                    ?? TerminalSession.semanticTitle(titles[session.id], agentSessionID: session.agentSessionID)
+                    ?? projection.cachedTitle(for: session) {
+                    projection.setTitle(title, for: session)
+                }
                 projection.directories[session.id] = session.directory
             }
             hosts[uid] = projection
@@ -126,8 +142,9 @@ public struct FederatedTopologyCache: Codable, Equatable, Sendable {
 
     mutating func recordTitles(_ titles: [String: String], sessions: [TerminalSession]) {
         for session in sessions {
-            guard let title = titles[session.id], let uid = uplinkHostID(for: session.hostID) else { continue }
-            hosts[uid]?.titles[session.id] = title
+            guard let title = TerminalSession.semanticTitle(titles[session.id], agentSessionID: session.agentSessionID),
+                  let uid = uplinkHostID(for: session.hostID) else { continue }
+            hosts[uid]?.setTitle(title, for: session)
         }
     }
 
@@ -139,14 +156,34 @@ public struct FederatedTopologyCache: Codable, Equatable, Sendable {
     mutating func trim(sessions: [TerminalSession]) {
         for uid in Array(hosts.keys) {
             guard var host = hosts[uid] else { continue }
-            var keep = Set(sessions.lazy.filter { $0.hostID == host.canonicalID }.map(\.id))
+            let current = sessions.filter { $0.hostID == host.canonicalID }
+            var keep = Set(current.map(\.id))
             keep.formUnion(host.tasks.compactMap(\.sessionID))
             guard !keep.isEmpty else { continue }
             host.titles = host.titles.filter { keep.contains($0.key) }
+            let conversations = Set(current.compactMap(\.conversationKey))
+            if !conversations.isEmpty {
+                host.titlesByConversationKey = host.titlesByConversationKey.filter { conversations.contains($0.key) }
+            }
             host.directories = host.directories.filter { keep.contains($0.key) }
             host.sessionIDs = host.sessionIDs.filter { keep.contains($0.value) }
             hosts[uid] = host
         }
+    }
+}
+
+extension FederatedTopologyCache.Projection {
+    // Existing v1 projections predate the conversation index. Keep their host aliases and board intact.
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalID = try fields.decode(String.self, forKey: .canonicalID)
+        name = try fields.decode(String.self, forKey: .name)
+        stages = try fields.decode([BoardStage].self, forKey: .stages)
+        tasks = try fields.decode([WorkTask].self, forKey: .tasks)
+        titles = try fields.decode([String: String].self, forKey: .titles)
+        titlesByConversationKey = try fields.decodeIfPresent([String: String].self, forKey: .titlesByConversationKey) ?? [:]
+        sessionIDs = try fields.decode([String: String].self, forKey: .sessionIDs)
+        directories = try fields.decode([String: String].self, forKey: .directories)
     }
 }
 
@@ -217,8 +254,8 @@ struct FederatedSnapshotBuilder {
                 result.wireSessions[canonical] = raw
                 session.id = canonical
                 session.hostID = id
-                if let title = session.title, !title.isEmpty { projection.titles[canonical] = title }
-                else { session.title = projection.titles[canonical] }
+                session.title = session.semanticTitle ?? projection.cachedTitle(for: session)
+                if let title = session.title { projection.setTitle(title, for: session) }
                 sessions.append(session)
             }
             result.sessionIDs[id] = ids

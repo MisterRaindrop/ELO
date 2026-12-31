@@ -295,7 +295,7 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     // Keep defaults on the initializer so synthesized Decodable can populate the immutable fields.
     public init(
         id: String, hostID: String, name: String, kind: SessionKind, directory: String,
-        remoteSessionID: String? = nil, state: String? = nil, agentType: String? = nil,
+        remoteSessionID: String? = nil, state: String? = nil, agentType: String? = nil, agentSessionID: String? = nil,
         attentionType: String? = nil, pendingTool: String? = nil, preview: String? = nil,
         lastActivityAt: String? = nil, subagentCount: Int? = nil,
         programStatusState: String? = nil, programStatusKind: String? = nil, programStatusLabel: String? = nil,
@@ -312,6 +312,7 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
         self.remoteSessionID = remoteSessionID
         self.state = state
         self.agentType = agentType
+        self.agentSessionID = agentSessionID
         self.attentionType = attentionType
         self.pendingTool = pendingTool
         self.preview = preview
@@ -333,22 +334,40 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
         self.cloudRepo = cloudRepo
     }
 
-    /// Preferred user-facing session title: semantic summary title when available, otherwise raw session name.
-    public var displayTitle: String {
-        if let semantic = title?.trimmingCharacters(in: .whitespacesAndNewlines), !semantic.isEmpty {
-            let normalized = semantic.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            let lower = normalized.lowercased()
-            let placeholders = [
-                "无标题", "新会话", "新对话", "新聊天",
-                "untitled", "untitled chat", "untitled conversation", "untitled session",
-                "new chat", "new conversation", "new session",
-            ]
-            if !placeholders.contains(lower) {
-                return normalized
+    /// Stable across Hub session records, direct tmux panes and transcript-only rows.
+    /// This is a title lookup key, never a command routing ID.
+    public var conversationKey: String? {
+        guard let agent = agentType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !agent.isEmpty,
+              let native = agentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !native.isEmpty else { return nil }
+        return "\(agent):\(native)"
+    }
+
+    private static let placeholderTitles: Set<String> = [
+        "无标题", "新会话", "新对话", "新聊天",
+        "untitled", "untitled chat", "untitled conversation", "untitled session",
+        "new chat", "new conversation", "new session",
+    ]
+
+    public static func semanticTitle(_ raw: String?, agentSessionID: String? = nil) -> String? {
+        guard let raw else { return nil }
+        let title = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !title.isEmpty, !placeholderTitles.contains(title.lowercased()) else { return nil }
+        // Older Cores can return a generated transcript label in the title field.
+        if let dot = title.firstIndex(of: "·") {
+            let agent = title[..<dot].trimmingCharacters(in: .whitespaces).lowercased()
+            let suffix = title[title.index(after: dot)...].trimmingCharacters(in: .whitespaces)
+            if suffix == agentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                || (["claude", "codex", "antigravity"].contains(agent) &&
+                    (UUID(uuidString: suffix) != nil || suffix.lowercased() == "<uuid>" ||
+                     (suffix.count >= 8 && suffix.allSatisfy(\.isHexDigit)))) {
+                return nil
             }
         }
-        return name
+        return title
     }
+
+    public var semanticTitle: String? { Self.semanticTitle(title, agentSessionID: agentSessionID) }
+    public var displayTitle: String { semanticTitle ?? name }
 }
 
 public struct Bot: Identifiable, Codable, Equatable, Sendable {

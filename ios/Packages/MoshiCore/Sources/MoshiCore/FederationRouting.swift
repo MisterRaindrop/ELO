@@ -3,8 +3,8 @@ import Foundation
 struct FederatedSessionRoute {
     let node: PairedNode
     let host: Host
-    let session: TerminalSession
-    let wire: TerminalSession
+    var session: TerminalSession
+    var wire: TerminalSession
     let client: MacClient
     let capabilities: [String]
 }

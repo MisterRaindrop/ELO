@@ -52,6 +52,33 @@ private func liveInbox(raw: String = "tmux:main", archived: Bool = false) throws
     return try .parse(["items": [item], "badgeCount": .number(archived ? 0 : 1), "updatedAt": "2026-12-31T00:00:00Z"])
 }
 
+private func richInbox(archived: Bool = false, unread: Bool = true, ai: Bool = true) -> JSONValue {
+    let actions: [InboxActionKind] = [.open, archived ? .unarchive : .archive, unread ? .markRead : .markUnread]
+    let item: JSONValue = [
+        "threadKey": "same", "eventId": "event", "bucket": .string(archived ? "settled" : "inbox"),
+        "source": "session", "sessionId": "tmux:main", "hostId": "local", "title": "Main",
+        "summaryTitle": "Review plan", "summaryText": "Checked the API", "summaryProgress": "2/3",
+        "summarySource": .string(ai ? "llm" : "rule"), "state": "completed", "priority": 1,
+        "timestamp": 100, "unread": .bool(unread), "bell": false, "archived": .bool(archived),
+        "actions": .array(actions.map { .string($0.rawValue) })
+    ]
+    return ["items": [item], "badgeCount": .number(unread && !archived ? 1 : 0),
+            "aiSummaryEnabled": .bool(ai), "updatedAt": "2026-12-31T00:00:00Z"]
+}
+
+private func commandReply(_ result: JSONValue, workspace: WorkspaceSnapshot) throws -> Data {
+    let encoder = JSONEncoder()
+    let space = try JSONDecoder().decode(JSONValue.self, from: encoder.encode(workspace))
+    return try scriptedHTTPResponse(body: encoder.encode(["result": result, "workspace": space]))
+}
+
+private func sentCommands(_ connection: TestPinnedConnection) throws -> [JSONValue] {
+    try connection.sent.map { message in
+        let split = try #require(message.range(of: Data("\r\n\r\n".utf8)))
+        return try JSONDecoder().decode(JSONValue.self, from: message[split.upperBound...])
+    }
+}
+
 private actor Calls {
     var count: [String: Int] = [:]
     func increment(_ key: String) { count[key, default: 0] += 1 }
@@ -119,6 +146,94 @@ private actor Calls {
         #expect(inbox.items.last?.hostId == "uplink:b")
         let restored = try JSONDecoder().decode(FederatedTopologyCache.self, from: JSONEncoder().encode(cache))
         #expect(restored == cache)
+    }
+
+    @Test func conversationTitlesSurviveDifferentHubAndCoreIDsAndPreferAuthoritativeUpdates() throws {
+        let nodes = try [node("a"), node("b")]
+        let native = "AEDF9D5E-3299-4072-8B42-2B3AC2A1D018"
+        let key = "claude:\(native)"
+        var hub = WorkspaceSnapshot.empty
+        hub.hosts = [.init(id: "hub-a", name: "A", address: "a", username: "", port: 22,
+                           online: true, isLocal: false, uplinkHostID: "a")]
+        var row = TerminalSession(id: "hub-record", hostID: "hub-a", name: "main", kind: .tmux, directory: "/repo",
+                                  agentType: " Claude ", agentSessionID: " \(native)\n", title: "Hub title")
+        #expect(row.conversationKey == key)
+        hub.sessions = [row]
+        row.agentType = "Antigravity"
+        #expect(row.conversationKey == "antigravity:\(native)")
+        row.agentType = " "
+        #expect(row.conversationKey == nil)
+        row.agentType = "codex"
+        row.agentSessionID = "\n"
+        #expect(row.conversationKey == nil)
+
+        var cache = FederatedTopologyCache()
+        cache.recordHub(hub, name: "Mac")
+        #expect(cache.hosts["a"]?.titles["hub-record"] == "Hub title")
+        #expect(cache.hosts["a"]?.titlesByConversationKey[key] == "Hub title")
+        cache.recordTitles(["hub-record": "Inbox title"], sessions: hub.sessions)
+        cache = try JSONDecoder().decode(FederatedTopologyCache.self, from: JSONEncoder().encode(cache))
+        #expect(cache.hosts["a"]?.titles["hub-record"] == "Inbox title")
+        #expect(cache.hosts["a"]?.titlesByConversationKey[key] == "Inbox title")
+
+        func direct(_ title: String?) -> [TerminalSession] {
+            var a = response("a", raw: "direct")
+            a.workspace.sessions[0].agentType = "CLAUDE"
+            a.workspace.sessions[0].agentSessionID = native
+            var b = response("b", raw: "other")
+            b.workspace.sessions[0].agentType = "claude"
+            b.workspace.sessions[0].agentSessionID = native
+            a.workspace.sessions[0].title = title
+            return FederatedSnapshotBuilder.build(primaryName: "Mac", nodes: nodes, discovery: discovery(nodes),
+                snapshots: ["a": a, "b": b], inboxes: [:], cache: &cache).workspace.sessions
+        }
+        for fallback in [nil, " ", "Untitled", "claude · \(native)"] {
+            let rows = direct(fallback)
+            #expect(rows.first?.id == "direct" && rows.first?.title == "Inbox title")
+            #expect(rows.last?.title == nil)
+        }
+        #expect(direct("Remote custom title").first?.title == "Remote custom title")
+        #expect(direct(nil).first?.title == "Remote custom title")
+        hub.sessions[0].title = nil
+        cache.recordHub(hub, name: "Mac")
+        #expect(cache.hosts["a"]?.titles["hub-record"] == "Remote custom title")
+        hub.sessions[0].title = "Back on Hub"
+        cache.recordHub(hub, name: "Mac")
+        #expect(direct(nil).first?.title == "Back on Hub")
+    }
+
+    @Test func legacyProjectionDecodesWithoutConversationIndex() throws {
+        let legacy = """
+        {"hosts":{"a":{"canonicalID":"hub-a","name":"A","stages":[],"tasks":[],
+        "titles":{"s":"Prior title"},"sessionIDs":{"tmux:main":"s"},"directories":{"s":"/repo"}}},
+        "hubStages":[],"otherTasks":[]}
+        """
+        let cache = try JSONDecoder().decode(FederatedTopologyCache.self, from: Data(legacy.utf8))
+        let host = try #require(cache.hosts["a"])
+        #expect(host.titlesByConversationKey.isEmpty && host.titles["s"] == "Prior title")
+        #expect(host.sessionIDs["tmux:main"] == "s" && host.directories["s"] == "/repo")
+        #expect(try JSONDecoder().decode(FederatedTopologyCache.self, from: JSONEncoder().encode(cache)) == cache)
+    }
+
+    @Test func federatedInboxKeepsRichMetadataAndUsesOnlineHostFlags() throws {
+        let nodes = try [node("a"), node("b")]
+        let inboxes: [String: MobileInboxSnapshot] = [
+            "a": try .parse(richInbox(ai: false)), "b": try .parse(richInbox(archived: true, unread: false))
+        ]
+        var cache = FederatedTopologyCache()
+        func build(_ snapshots: [String: MacSnapshotResponse]) -> MobileInboxSnapshot? {
+            FederatedSnapshotBuilder.build(primaryName: "Mac", nodes: nodes, discovery: discovery(nodes),
+                snapshots: snapshots, inboxes: inboxes, cache: &cache).inbox
+        }
+        #expect(build(["a": response("a")])?.aiSummaryEnabled == false)
+        let inbox = try #require(build(["a": response("a"), "b": response("b")]))
+        #expect(inbox.aiSummaryEnabled == true && inbox.badgeCount == 1)
+        #expect(inbox.items.count == 2 && inbox.items.first?.summarySource == .rule)
+        let archived = try #require(inbox.items.last)
+        #expect(archived.hostId == "uplink:b" && archived.archived && !archived.unread)
+        #expect(archived.summaryTitle == "Review plan" && archived.summaryText == "Checked the API")
+        #expect(archived.summaryProgress == "2/3" && archived.summarySource == .llm)
+        #expect(archived.actions == [.open, .unarchive, .markUnread])
     }
 
     @Test func collisionMappingSurvivesLateArrivalAndNoAmbiguousRelink() throws {
@@ -501,6 +616,222 @@ private actor Calls {
         #expect(json["input"]["threadKey"].string == "same" && json["input"]["hostId"].string == "a")
         await #expect(throws: MacError.invalidResponse) { try await store.performInboxAction(.archive, event: item.event) }
         #expect(channel.sent.count == 1)
+    }
+
+    @Test func inboxMutationsUseOnlyTheOwningCoreAndReconcileItsFullReply() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        let nodes = try [node("a"), node("b")]
+        let steps: [(InboxActionKind, Bool, Bool)] = [
+            (.archive, true, true), (.unarchive, false, true), (.markRead, false, false), (.markUnread, false, true)
+        ]
+        let ownerChannel = TestPinnedConnection(.scripted(try steps.map { _, archived, unread in
+            try commandReply(richInbox(archived: archived, unread: unread), workspace: response("b").workspace)
+        }))
+        let otherChannel = TestPinnedConnection(.failed)
+        let owner = scriptedMacClient(using: ownerChannel)
+        let other = scriptedMacClient(using: otherChannel)
+        store.federation.transport.snapshot = {
+            response($0 === owner ? "b" : "a", caps: ["mobile:inbox", "mobile:inbox-action"])
+        }
+        store.federation.transport.inbox = { _ in try .parse(richInbox()) }
+        store.configureFederation(scope: UUID().uuidString, nodes: nodes, discovery: discovery(nodes)) {
+            $0.name == "b" ? owner : other
+        }
+        try await waitUntil { store.federatedInbox?.badgeCount == 2 }
+        let initial = try await store.mobileInbox()
+        let sibling = try #require(initial.items.first { $0.hostId == "uplink:a" })
+        let target = try #require(initial.items.first { $0.hostId == "uplink:b" })
+        for (action, archived, unread) in steps {
+            let next = try await store.performInboxAction(action, event: target.event)
+            #expect(next == store.federatedInbox)
+            #expect(next.items.contains(sibling) && next.aiSummaryEnabled == true)
+            let changed = try #require(next.items.first { $0.event == target.event })
+            #expect(changed.unread == unread && changed.archived == archived)
+            #expect(changed.summaryText == target.summaryText && changed.summaryProgress == target.summaryProgress)
+            #expect(changed.actions.contains(archived ? .unarchive : .archive))
+            #expect(changed.actions.contains(unread ? .markRead : .markUnread))
+            #expect(next.badgeCount == (unread && !archived ? 2 : 1))
+        }
+        let sent = try sentCommands(ownerChannel)
+        #expect(sent.map { $0["input"]["action"].string } == steps.map { Optional($0.0.rawValue) })
+        #expect(sent.allSatisfy { $0["command"].string == "mobile:inbox-action" && $0["input"]["hostId"].string == "b"
+            && $0["input"]["threadKey"].string == "same" && $0["input"]["eventId"].string == "event" })
+        #expect(otherChannel.sent.isEmpty)
+    }
+
+    @Test func delayedInboxPollCannotUndoADirectActionReceipt() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        let nodes = try [node("a")]
+        let connection = TestPinnedConnection(.scripted([
+            try commandReply(richInbox(unread: false), workspace: response("a").workspace)
+        ]))
+        store.federation.transport.snapshot = { _ in response("a", caps: ["mobile:inbox", "mobile:inbox-action"]) }
+        store.federation.transport.inbox = { _ in try .parse(richInbox()) }
+        store.configureFederation(scope: UUID().uuidString, nodes: nodes, discovery: discovery(nodes)) { _ in
+            scriptedMacClient(using: connection)
+        }
+        let (stream, poll) = AsyncStream.makeStream(of: MobileInboxSnapshot.self)
+        defer { poll.finish(); store.detach() }
+        try await waitUntil { store.federatedInbox?.badgeCount == 1 }
+        let event = try #require(store.federatedInbox?.items.first?.event)
+        let calls = Calls()
+        store.federation.transport.inbox = { _ in
+            await calls.increment("poll")
+            for await value in stream { return value }
+            throw CancellationError()
+        }
+        store.refreshFederatedHost("a")
+        try await waitUntil { await calls.total("poll") == 1 }
+        _ = try await store.performInboxAction(.markRead, event: event)
+        poll.yield(try .parse(richInbox()))
+        await store.federation.workers["a"]?.refresh?.value
+        #expect(store.federatedInbox?.items.first?.unread == false)
+        #expect(store.federatedInbox?.badgeCount == 0)
+    }
+
+    @Test func cancelledDirectActionsRollBackOptimisticChanges() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        let nodes = try [node("a")]
+        let channel = TestPinnedConnection(.stallAfterReady)
+        let target = scriptedMacClient(using: channel)
+        store.federation.transport.snapshot = { _ in
+            response("a", caps: ["mobile:inbox", "mobile:inbox-action", "mobile:session-title-set"])
+        }
+        store.federation.transport.inbox = { _ in try .parse(richInbox()) }
+        store.configureFederation(scope: UUID().uuidString, nodes: nodes, discovery: discovery(nodes)) { _ in target }
+        try await waitUntil { store.federatedInbox?.badgeCount == 1 }
+        let before = try #require(store.federatedInbox)
+        let item = try #require(before.items.first)
+        let read = Task { try await store.performInboxAction(.markRead, event: item.event) }
+        try await waitUntil { !channel.sent.isEmpty }
+        #expect(store.federatedInbox?.items.first?.unread == false && store.federatedInbox?.badgeCount == 0)
+        read.cancel()
+        await #expect(throws: (any Error).self) { try await read.value }
+        #expect(store.federatedInbox == before)
+
+        let rename = Task { try await store.setSessionTitle(sessionID: "tmux:main", hostID: nil, title: "Pending") }
+        try await waitUntil { store.session("tmux:main")?.title == "Pending" }
+        rename.cancel()
+        await #expect(throws: (any Error).self) { try await rename.value }
+        #expect(store.session("tmux:main")?.title == nil)
+    }
+
+    @Test func renameTranslatesTheHubIDAndClearsBothTitleIndexesOnTheOwningCore() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        let nodes = try [node("a"), node("b")]
+        let scope = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: scope))
+        defer { defaults.removePersistentDomain(forName: scope) }
+        try await store.connect(to: client("Mac"), persistence: FederationDisk())
+        var hub = response("mac", raw: "hub-record")
+        hub.workspace.hosts.append(.init(id: "hub-a", name: "A", address: "a", username: "", port: 22, online: true,
+                                        isLocal: false, uplinkHostID: "a"))
+        hub.workspace.sessions[0].hostID = "hub-a"
+        hub.workspace.sessions[0].remoteSessionID = "main"
+        hub.workspace.sessions[0].agentSessionID = "native"
+        hub.workspace.sessions[0].title = "Before"
+        await store.refreshRemote(using: { hub })
+
+        var core = response("a", caps: ["mobile:session-title-set"])
+        core.workspace.sessions[0].agentSessionID = "native"
+        let live = core
+        let channel = TestPinnedConnection(.scripted([
+            try commandReply(["title": "Updated"], workspace: live.workspace),
+            try commandReply(["title": nil], workspace: live.workspace)
+        ]))
+        let owner = scriptedMacClient(using: channel)
+        let otherChannel = TestPinnedConnection(.failed)
+        let other = scriptedMacClient(using: otherChannel)
+        store.federation.transport.snapshot = { $0 === owner ? live : response("b") }
+        store.configureFederation(scope: scope, nodes: nodes, discovery: discovery(nodes), defaults: defaults) {
+            $0.name == "a" ? owner : other
+        }
+        await store.refreshRemote(using: { throw RelaySessionError.macOffline })
+        try await waitUntil { store.isFederated && store.sessions.count == 2 }
+        let sibling = try #require(store.sessions.first { $0.hostID == "uplink:b" })
+        #expect(store.session("hub-record")?.title == "Before")
+        await #expect(throws: WorkspaceError.invalidSession) {
+            try await store.setSessionTitle(sessionID: "hub-record", hostID: sibling.hostID, title: "Wrong host")
+        }
+        await #expect(throws: MacError.self) {
+            try await store.setSessionTitle(sessionID: sibling.id, hostID: nil, title: "Unsupported")
+        }
+        func saved() throws -> FederatedTopologyCache.Projection {
+            let data = try #require(defaults.data(forKey: "elo.hostTopology.v1." + scope))
+            let cache = try JSONDecoder().decode(FederatedTopologyCache.self, from: data)
+            return try #require(cache.hosts["a"])
+        }
+        let title = try await store.setSessionTitle(sessionID: "hub-record", hostID: "hub-a", title: "  Updated \n")
+        store.federation.onUpdate?()
+        #expect(title == "Updated" && store.session("hub-record")?.title == title)
+        await store.flushPersistence()
+        let renamed = try saved()
+        #expect(renamed.titles["hub-record"] == title && renamed.titlesByConversationKey["codex:native"] == title)
+
+        let cleared = try await store.setSessionTitle(sessionID: "hub-record", hostID: nil, title: " \n ")
+        store.federation.onUpdate?()
+        #expect(cleared == nil && store.session("hub-record")?.title == nil)
+        await store.flushPersistence()
+        let reset = try saved()
+        #expect(reset.titles["hub-record"] == nil && reset.titlesByConversationKey["codex:native"] == nil)
+        let sent = try sentCommands(channel)
+        #expect(sent.count == 2 && sent.allSatisfy { $0["command"].string == "mobile:session-title-set"
+            && $0["input"]["sessionId"].string == "tmux:main" })
+        #expect(sent.first?["input"]["title"].string == "Updated" && sent.last?["input"]["title"] == .null)
+        #expect(otherChannel.sent.isEmpty && store.session(sibling.id) == sibling)
+    }
+
+    @Test func hubRenameKeepsTheHubRecordIDAndAcceptsTheResolvedTitle() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        let hub = response("mac", caps: ["mobile:session-title-set"], raw: "hub-record")
+        let channel = TestPinnedConnection(.scripted([
+            try commandReply(["title": "Final"], workspace: hub.workspace)
+        ]))
+        let disk = FederationDisk()
+        try await store.connect(to: scriptedMacClient(using: channel), persistence: disk)
+        await store.refreshRemote(using: { hub })
+        let title = try await store.setSessionTitle(sessionID: "hub-record", hostID: nil, title: " Requested ")
+        #expect(title == "Final" && store.session("hub-record")?.title == "Final")
+        await store.flushPersistence()
+        #expect(disk.document?.snapshot.sessions.first?.title == "Final")
+        let sent = try #require(sentCommands(channel).first)
+        #expect(sent["input"]["sessionId"].string == "hub-record" && sent["input"]["title"].string == "Requested")
+    }
+
+    @Test func clearingAfterFailoverDoesNotResurrectATaskReferencedHubAlias() async throws {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        try await store.connect(to: client("Mac"), persistence: FederationDisk())
+        let nodes = try [node("a")]
+        var hub = response("mac", raw: "hub-record")
+        hub.workspace.hosts.append(.init(id: "hub-a", name: "A", address: "a", username: "", port: 22, online: true,
+                                        isLocal: false, uplinkHostID: "a"))
+        hub.workspace.sessions[0].hostID = "hub-a"
+        hub.workspace.sessions[0].agentSessionID = "native"
+        hub.workspace.sessions[0].title = "Old custom title"
+        hub.workspace.tasks = [task("task", at: 1, session: "hub-record")]
+        await store.refreshRemote(using: { hub })
+        var core = response("a", caps: ["mobile:session-title-set"])
+        core.workspace.sessions[0].agentSessionID = "native"
+        let direct = core
+        let connection = TestPinnedConnection(.scripted([try commandReply(["title": nil], workspace: direct.workspace)]))
+        store.federation.transport.snapshot = { _ in direct }
+        store.configureFederation(scope: UUID().uuidString, nodes: nodes, discovery: discovery(nodes)) { _ in
+            scriptedMacClient(using: connection)
+        }
+        await store.refreshRemote(using: { throw RelaySessionError.macOffline })
+        try await waitUntil { store.session("tmux:main")?.title == "Old custom title" }
+        await store.flushPersistence()
+        try await store.setSessionTitle(sessionID: "tmux:main", hostID: nil, title: nil)
+        hub.workspace.sessions[0].title = nil
+        await store.refreshRemote(using: { hub })
+        await store.refreshRemote(using: { throw RelaySessionError.macOffline })
+        try await waitUntil { store.isFederated && store.session("tmux:main") != nil }
+        #expect(store.session("tmux:main")?.title == nil)
     }
 
     @Test func terminalLifecycleKeepsTheSameWireTargetAcrossHubRecovery() async throws {

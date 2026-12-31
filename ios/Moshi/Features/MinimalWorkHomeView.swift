@@ -141,7 +141,7 @@ struct MinimalWorkHomeView: View {
                 if item.unread {
                     Task {
                         guard item.matches(connection: connection, store: store) else { return }
-                        await inboxStore.markReadIfNeeded(item, store: store)
+                        await inboxStore.toggleRead(item, store: store, silent: true)
                     }
                 }
                 if case .connectorAccess = item.target {
@@ -152,6 +152,7 @@ struct MinimalWorkHomeView: View {
             }
             .swipeActions(edge: .leading, allowsFullSwipe: false) {
                 archiveSwipeButton(for: item, connection: connection)
+                WorkReadSwipeButton(item: item, connection: connection)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 archiveSwipeButton(for: item, connection: connection)
@@ -323,6 +324,8 @@ struct WorkArchivedListView: View {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = needle.isEmpty ? archived : archived.filter { row in
             row.title.localizedCaseInsensitiveContains(needle)
+                || row.summaryText?.localizedCaseInsensitiveContains(needle) == true
+                || row.summaryProgress?.localizedCaseInsensitiveContains(needle) == true
                 || row.projectLabel.localizedCaseInsensitiveContains(needle)
                 || row.hostLabel.localizedCaseInsensitiveContains(needle)
                 || row.statusLabel.localizedCaseInsensitiveContains(needle)
@@ -347,6 +350,7 @@ struct WorkArchivedListView: View {
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         unarchiveSwipeButton(for: item, connection: state.connection)
+                        WorkReadSwipeButton(item: item, connection: state.connection)
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         unarchiveSwipeButton(for: item, connection: state.connection)
@@ -382,6 +386,30 @@ struct WorkArchivedListView: View {
     }
 }
 
+private struct WorkReadSwipeButton: View {
+    let item: WorkInboxRowItem
+    let connection: UUID
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.eloLanguage) private var lang
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        if let action = item.readAction, WorkInboxStore.shared.supportsActions(for: item, store: store) {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await WorkInboxStore.shared.toggleRead(item, store: store)
+                }
+            } label: {
+                Label(action == .markRead ? lang.t("Mark as Read", zh: "标为已读") : lang.t("Mark as Unread", zh: "标为未读"),
+                      systemImage: action == .markRead ? "envelope.open" : "envelope.badge")
+            }
+            .tint(palette.link)
+        }
+    }
+}
+
 private extension WorkInboxRowItem {
     @MainActor func matches(connection: UUID, store: WorkspaceStore) -> Bool {
         guard connection == store.connectionGeneration else { return false }
@@ -408,7 +436,7 @@ private extension WorkInboxRowItem {
     }
 }
 
-// MARK: - Shared Compact 2-Line Row
+// MARK: - Shared compact row with optional summary
 
 private struct WorkInboxCompactRow: View {
     let item: WorkInboxRowItem
@@ -441,11 +469,15 @@ struct WorkHomeRowLabel: View, Equatable {
     let dimmed: Bool
     @Environment(\.moshiPalette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.eloLanguage) private var lang
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.dimmed == rhs.dimmed
             && lhs.item.id == rhs.item.id
             && lhs.item.title == rhs.item.title
+            && lhs.item.summaryText == rhs.item.summaryText
+            && lhs.item.summaryProgress == rhs.item.summaryProgress
+            && lhs.item.unread == rhs.item.unread
             && lhs.item.projectLabel == rhs.item.projectLabel
             && lhs.item.hostLabel == rhs.item.hostLabel
             && lhs.item.tone == rhs.item.tone
@@ -485,14 +517,28 @@ struct WorkHomeRowLabel: View, Equatable {
             VStack(alignment: .leading, spacing: 4) {
                 layout {
                     Text(item.title)
-                        .font(.subheadline.weight(dimmed ? .medium : .semibold))
+                        .font(.subheadline.weight(item.unread ? .bold : dimmed ? .medium : .semibold))
                         .foregroundStyle(palette.ink)
                         .lineLimit(stacked ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityValue(item.unread ? lang.t("Unread", zh: "未读") : "")
                     Text(item.statusLabel)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let summary = item.summaryText {
+                    Text(summary)
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(stacked ? nil : 2)
+                }
+                if let progress = item.summaryProgress {
+                    Text(progress)
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(stacked ? nil : 1)
                 }
                 layout {
                     Text(item.metaMonoText)

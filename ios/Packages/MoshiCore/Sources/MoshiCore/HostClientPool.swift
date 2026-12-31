@@ -57,6 +57,7 @@ public struct HostSyncStatus: Equatable, Sendable {
         var order = WorkspaceResponseOrder()
         var snapshot: MacSnapshotResponse?
         var inbox: MobileInboxSnapshot?
+        var pendingInboxActions: [InboxEventReference: InboxActionKind] = [:]
         var inboxRevision: UInt64 = 0
         var refresh: Task<Void, Never>?
         var invalidated = false

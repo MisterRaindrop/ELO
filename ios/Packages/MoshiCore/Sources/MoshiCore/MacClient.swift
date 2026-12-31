@@ -234,7 +234,7 @@ private func decodeMinimumProtocol(from decoder: any Decoder) throws -> Int? {
 }
 
 public struct MacSnapshotResponse: Decodable, Sendable {
-    public let workspace: WorkspaceSnapshot
+    public internal(set) var workspace: WorkspaceSnapshot
     public let name: String
     public let version: String
     public let `protocol`: Int

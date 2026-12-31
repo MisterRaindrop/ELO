@@ -147,6 +147,49 @@ extension WorkspaceStore {
         if isRemote { try await command("task:update", input: ["taskId": .string(id), "update": ["title": .string(title)]]) }
         else { try renameTask(id, title: title) }
     }
+
+    @discardableResult
+    public func setSessionTitle(sessionID: String, hostID: String?, title: String?) async throws -> String? {
+        let capability = "mobile:session-title-set"
+        guard let target = session(sessionID), hostID == nil || hostID == target.hostID else {
+            throw WorkspaceError.invalidSession
+        }
+        guard supports(command: capability, forHostID: target.hostID),
+              supports(command: capability, forSessionID: target.id) else {
+            throw MacError.server("当前主机不支持重命名会话，请更新 ELO。")
+        }
+        guard let owner = client(forSessionID: sessionID) else { throw MacError.disconnected }
+        let generation = connectionGeneration
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let requested = trimmed.isEmpty ? nil : trimmed
+        var fields: [String: JSONValue] = ["sessionId": .string(sessionID)]
+        if let requested { fields["title"] = .string(requested) }
+
+        applySessionTitle(requested, to: target, confirmed: false)
+        do {
+            // routedCommand translates the canonical ID only on the owning Core connection.
+            let result = try await command(capability, input: .object(fields))
+            guard connectionGeneration == generation, client(forSessionID: sessionID) === owner,
+                  let updated = session(sessionID), updated.hostID == target.hostID,
+                  updated.conversationKey == target.conversationKey else {
+                throw MacError.disconnected
+            }
+            guard result != .bool(false), result["ok"] != .bool(false) else { throw MacError.invalidResponse }
+            let resolved = result["title"].string ?? result.string ?? requested
+            // On clear, the command workspace may already contain a new native or generated title.
+            let current = updated.semanticTitle
+            let display = resolved ?? (current != target.semanticTitle ? current : nil)
+            applySessionTitle(display, to: target, confirmed: true)
+            return resolved
+        } catch {
+            if connectionGeneration == generation, client(forSessionID: sessionID) === owner,
+               session(sessionID)?.title == requested {
+                applySessionTitle(target.title, to: target, confirmed: false)
+            }
+            throw error
+        }
+    }
+
     public func removeTask(_ id: String) async throws {
         if isRemote { try await command("task:delete", input: ["taskId": .string(id)]) } else { deleteTask(id) }
     }

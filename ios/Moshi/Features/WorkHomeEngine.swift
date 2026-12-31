@@ -54,7 +54,7 @@ enum WorkHomeEngine {
             let date = session.activityDate ?? item.task?.updatedAt
             append(MinimalWorkHomeItem(
                 id: "session:\(item.id)", target: .session(id: item.id), hostID: session.hostID, isBot: false,
-                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
+                title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
                 projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
                 status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
             ))
@@ -351,6 +351,13 @@ struct WorkInboxRowItem: Identifiable, Equatable, Sendable {
     let sessionID: String?
     let inboxItem: MobileInboxItem?
     var hostID: String? = nil
+    var summaryText: String? = nil
+    var summaryProgress: String? = nil
+
+    var readAction: InboxActionKind? {
+        let action: InboxActionKind = unread ? .markRead : .markUnread
+        return inboxItem?.actions.contains(action) == true ? action : nil
+    }
 
     var metaMonoText: String {
         "\(projectLabel) · \(hostLabel)"
@@ -455,7 +462,7 @@ extension WorkHomeEngine {
                     if item.bucket == .working { return .working }
                     if isOptimisticallyArchived { return .settled }
                     if isOptimisticallyUnarchived { return .inbox }
-                    if item.bucket == .settled || isLocallyArchived { return .settled }
+                    if item.archived || item.bucket == .settled || isLocallyArchived { return .settled }
                     return .inbox
                 }()
 
@@ -468,8 +475,14 @@ extension WorkHomeEngine {
 
                 let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }]
                     .lazy
-                    .compactMap(SessionTitleStore.cleanTitle)
+                    .compactMap { SessionTitleStore.cleanTitle($0, agentSessionID: resolvedSession?.session.agentSessionID) }
                     .first ?? item.title
+                var displayed = Set([resolvedTitle])
+                func detail(_ raw: String?) -> String? {
+                    guard let text = raw?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                          !text.isEmpty, displayed.insert(text).inserted else { return nil }
+                    return text
+                }
 
                 let row = WorkInboxRowItem(
                     id: item.threadKey,
@@ -488,7 +501,9 @@ extension WorkHomeEngine {
                     canUnarchive: resolvedBucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
                     sessionID: item.sessionId,
                     inboxItem: item,
-                    hostID: item.hostId ?? resolvedSession?.session.hostID
+                    hostID: item.hostId ?? resolvedSession?.session.hostID,
+                    summaryText: detail(item.summaryText),
+                    summaryProgress: detail(item.summaryProgress)
                 )
 
                 switch resolvedBucket {
@@ -517,7 +532,7 @@ extension WorkHomeEngine {
                 working.append(WorkInboxRowItem(
                     id: key,
                     target: .session(id: item.id),
-                    title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
+                    title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
                     projectLabel: projectText,
                     hostLabel: hostText,
                     tone: .running,
@@ -574,7 +589,7 @@ extension WorkHomeEngine {
             let row = WorkInboxRowItem(
                 id: key,
                 target: .session(id: item.id),
-                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
+                title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
                 projectLabel: projectText,
                 hostLabel: hostText,
                 tone: tone,
@@ -868,50 +883,57 @@ final class WorkInboxStore {
         }
     }
 
-    func markReadIfNeeded(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+    func toggleRead(_ item: WorkInboxRowItem, store: WorkspaceStore, silent: Bool = false) async {
+        guard let action = item.readAction else { return }
+        await syncAction(action, item: item, store: store, silent: silent)
+    }
+
+    @discardableResult
+    private func syncAction(_ action: InboxActionKind, item: WorkInboxRowItem, store: WorkspaceStore, silent: Bool = false) async -> Bool {
         let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        guard let inboxItem = item.inboxItem,
-              inboxSnapshot?.isFallback == false,
-              inboxItem.unread,
-              inboxItem.actions.contains(.markRead), store.isRemote else { return }
+        let federated = store.isFederated
+        guard connection == generation, direct == federated, store.isRemote,
+              let inboxItem = item.inboxItem, inboxItem.actions.contains(action),
+              activeSnapshot(for: store)?.isFallback == false,
+              supportsActions(for: item, store: store) else { return false }
+        let client = store.macClient
+        func isCurrent() -> Bool {
+            store.connectionGeneration == generation && connection == generation && direct == federated
+                && store.macClient === client && store.isFederated == federated
+        }
         do {
-            let client = store.macClient
-            let next = try await store.performInboxAction(.markRead, event: inboxItem.event)
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
+            let next = try await store.performInboxAction(action, event: inboxItem.event)
+            guard isCurrent() else { return false }
             inboxClient = client
             inboxSnapshot = next
+            errorMessage = nil
             SessionTitleStore.shared.ingestInbox(next, store: store)
+            return true
         } catch {
-            // Non-fatal: keep navigation smooth even if markRead transiently fails.
+            if !silent, isCurrent(), !Task.isCancelled { errorMessage = error.localizedDescription }
+            return false
         }
+    }
+
+    func supportsActions(for item: WorkInboxRowItem, store: WorkspaceStore) -> Bool {
+        if let id = item.hostID { return store.supports(command: "mobile:inbox-action", forHostID: id) }
+        return !store.isFederated && store.capabilities.contains("mobile:inbox-action")
     }
 
     func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
         guard item.canArchive else { return }
         let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        optimisticallyUnarchivedIDs.remove(item.id)
-        optimisticallyArchivedIDs.insert(item.id)
-        defer { if connection == generation { optimisticallyArchivedIDs.remove(item.id) } }
-
-        if let inboxItem = item.inboxItem,
-           inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.archive), store.isRemote {
-            do {
-                let client = store.macClient
-                let next = try await store.performInboxAction(.archive, event: inboxItem.event)
-                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
-                inboxClient = client
-                inboxSnapshot = next
-                errorMessage = nil
-                SessionTitleStore.shared.ingestInbox(next, store: store)
-                return
-            } catch {
-                guard store.connectionGeneration == generation, connection == generation else { return }
-                errorMessage = error.localizedDescription
-            }
+        let federated = store.isFederated
+        guard connection == generation, direct == federated else { return }
+        // Direct hosts already publish optimistic changes scoped to a single event.
+        if !federated {
+            optimisticallyUnarchivedIDs.remove(item.id)
+            optimisticallyArchivedIDs.insert(item.id)
         }
+        defer { if !federated, connection == generation { optimisticallyArchivedIDs.remove(item.id) } }
+        if await syncAction(.archive, item: item, store: store) { return }
+        guard store.connectionGeneration == generation, connection == generation,
+              store.isFederated == federated, !Task.isCancelled else { return }
 
         // Local archive fallback (offline / non-settleable thread / legacy host).
         if let inboxItem = item.inboxItem {
@@ -933,10 +955,13 @@ final class WorkInboxStore {
     func unarchive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
         guard item.canUnarchive else { return }
         let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        optimisticallyArchivedIDs.remove(item.id)
-        optimisticallyUnarchivedIDs.insert(item.id)
-        defer { if connection == generation { optimisticallyUnarchivedIDs.remove(item.id) } }
+        let federated = store.isFederated
+        guard connection == generation, direct == federated else { return }
+        if !federated {
+            optimisticallyArchivedIDs.remove(item.id)
+            optimisticallyUnarchivedIDs.insert(item.id)
+        }
+        defer { if !federated, connection == generation { optimisticallyUnarchivedIDs.remove(item.id) } }
 
         // Always clear any local archive marks first.
         if let sid = item.sessionID, !sid.isEmpty, archivedSessionIDs.contains(sid) {
@@ -946,21 +971,6 @@ final class WorkInboxStore {
             localArchivedEvents = WorkInboxLocalArchiveStore.setArchived(false, threadKey: item.id, eventID: "")
         }
 
-        if let inboxItem = item.inboxItem,
-           inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.unarchive), store.isRemote {
-            do {
-                let client = store.macClient
-                let next = try await store.performInboxAction(.unarchive, event: inboxItem.event)
-                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
-                inboxClient = client
-                inboxSnapshot = next
-                errorMessage = nil
-                SessionTitleStore.shared.ingestInbox(next, store: store)
-            } catch {
-                guard store.connectionGeneration == generation, connection == generation else { return }
-                errorMessage = error.localizedDescription
-            }
-        }
+        await syncAction(.unarchive, item: item, store: store)
     }
 }

@@ -183,7 +183,7 @@ enum SidebarGroupingEngine {
             ?? (resolved.originalDirectory as NSString).lastPathComponent
         let resolvedTitle = SessionTitleStore.resolveTitle(
             session: session,
-            override: titleOverrides[session.id]
+            cachedTitle: titleOverrides[session.id]
         )
         return SidebarSessionRowItem(
             id: session.id, title: resolvedTitle,
@@ -212,33 +212,37 @@ enum SidebarGroupingEngine {
 
 /// Resolves and caches concise semantic session titles on iOS.
 ///
-/// Priority:
-/// 1. `session.title` pushed directly from Mac's `SessionTitleService` in `mobileSnapshot` (0 extra RPCs).
-/// 2. `summaryTitle` from live `mobile:inbox` snapshot (0 extra RPCs).
-/// 3. Lazy background fetch via `mobile:activity-preview` (`useAiSummary: false`, returning native / locked AI / rule title)
-///    with fallback to `mobile:session-chat` (`nativeTitle` or cleaned opening user prompt) for Mac builds that do not yet
-///    attach `title` in `mobileSnapshot`.
-/// 4. Raw `session.name` fallback.
+/// Explicit overrides and host titles take priority. Inbox summaries and lazy preview/chat
+/// results fill the session and conversation indexes for hosts without a semantic title.
 @Observable @MainActor
 final class SessionTitleStore {
     static let shared = SessionTitleStore()
 
     private static let cacheKey = "elo.sessionTitleCache.v1"
+    private static let conversationCacheKey = "elo.conversationTitleCache.v1"
     private static let maxCachedEntries = 300
     private static let retryCooldownSeconds: TimeInterval = 45
     private static let maxConcurrentFetches = 4
 
-    private(set) var titlesBySessionID: [String: String] = [:] {
-        didSet {
-            if oldValue != titlesBySessionID {
-                revision &+= 1
-            }
+    private struct Titles: Equatable {
+        var sessions: [String: String] = [:]
+        var conversations: [String: String] = [:]
+
+        mutating func set(_ title: String?, id: String, key: String?) {
+            sessions[id] = title
+            if let key { conversations[key] = title }
         }
     }
+    private var titles = Titles()
+    var titlesBySessionID: [String: String] { titles.sessions }
+    var titlesByConversationKey: [String: String] { titles.conversations }
     private(set) var revision: UInt64 = 0
 
     @ObservationIgnored private var activeConnectionGeneration: UUID?
     @ObservationIgnored private var activeMacKey: String = ""
+    @ObservationIgnored private var sessionsRevision: UInt64?
+    @ObservationIgnored private var conversationKeysByID: [String: String] = [:]
+    @ObservationIgnored private var renaming: Set<String> = []
     @ObservationIgnored private var inboxSessionIDs: Set<String> = []
     @ObservationIgnored private var inFlight: Set<String> = []
     @ObservationIgnored private var failedAt: [String: Date] = [:]
@@ -248,61 +252,102 @@ final class SessionTitleStore {
         self.defaults = defaults
     }
 
+    static func resolveTitle(session: TerminalSession, override: String? = nil) -> String {
+        shared.resolvedTitle(for: session, override: override)
+    }
+
     nonisolated static func resolveTitle(
         session: TerminalSession,
         override: String? = nil,
-        inboxTitle: String? = nil
+        cachedTitle: String?,
+        conversationTitle: String? = nil
     ) -> String {
-        for candidate in [session.title, inboxTitle, override] {
-            if let cleaned = cleanTitle(candidate) {
+        for candidate in [override, session.title, cachedTitle, conversationTitle] {
+            if let cleaned = cleanTitle(candidate, agentSessionID: session.agentSessionID) {
                 return cleaned
             }
         }
         return session.name
     }
 
-    func resolvedTitle(for session: TerminalSession, inboxTitle: String? = nil) -> String {
-        Self.resolveTitle(session: session, override: titlesBySessionID[session.id], inboxTitle: inboxTitle)
+    func resolvedTitle(for session: TerminalSession, override: String? = nil) -> String {
+        Self.resolveTitle(session: session, override: override, cachedTitle: titlesBySessionID[session.id],
+                          conversationTitle: session.conversationKey.flatMap { titlesByConversationKey[$0] })
     }
 
     func ingestInbox(_ snapshot: MobileInboxSnapshot?, store: WorkspaceStore? = nil) {
         if let store { syncConnectionIfNeeded(store) }
         guard let snapshot, !snapshot.isFallback else { return }
-        var nextTitles = titlesBySessionID
-        var changed = false
+        var next = titles
         for item in snapshot.items {
-            guard let sessionID = item.sessionId, !sessionID.isEmpty,
-                  let title = Self.cleanTitle(item.summaryTitle) else { continue }
+            guard let sessionID = item.sessionId, !sessionID.isEmpty, !renaming.contains(sessionID) else { continue }
+            let session = store?.session(sessionID)
+            guard let summary = Self.cleanTitle(item.summaryTitle, agentSessionID: session?.agentSessionID) else { continue }
             inboxSessionIDs.insert(sessionID)
             failedAt.removeValue(forKey: sessionID)
-            if nextTitles[sessionID] != title {
-                nextTitles[sessionID] = title
-                changed = true
-            }
+            // A delayed inbox poll must not undo a custom title pushed by the host.
+            let title = Self.cleanTitle(session?.title, agentSessionID: session?.agentSessionID) ?? summary
+            next.set(title, id: sessionID, key: session?.conversationKey)
         }
-        if changed {
-            titlesBySessionID = nextTitles
-            persistCache()
-            store?.cacheSessionTitles(titlesBySessionID)
-        }
+        update(next, store: store)
     }
 
     func syncConnectionIfNeeded(_ store: WorkspaceStore) {
         let macKey = store.workspaceCacheKey
-        if activeConnectionGeneration != store.connectionGeneration || activeMacKey != macKey {
+        let changed = activeConnectionGeneration != store.connectionGeneration || activeMacKey != macKey
+        guard changed || sessionsRevision != store.sessionsRevision else { return }
+        sessionsRevision = store.sessionsRevision
+        var next = titles
+        if changed {
             activeConnectionGeneration = store.connectionGeneration
             activeMacKey = macKey
+            conversationKeysByID.removeAll()
             inboxSessionIDs.removeAll()
+            renaming.removeAll()
             inFlight.removeAll()
             failedAt.removeAll()
-            titlesBySessionID = macKey.isEmpty ? [:] : loadCache(for: macKey)
-            store.cacheSessionTitles(titlesBySessionID)
+            next = Titles(sessions: loadCache(Self.cacheKey), conversations: loadCache(Self.conversationCacheKey))
+        }
+        // Materialize the alias for background projections, which take an immutable session-ID map.
+        for session in store.sessions where !renaming.contains(session.id) {
+            let key = session.conversationKey
+            if let oldKey = conversationKeysByID[session.id], let key, key != oldKey {
+                next.sessions[session.id] = nil
+                inboxSessionIDs.remove(session.id)
+            }
+            if let key { conversationKeysByID[session.id] = key }
+            if let title = Self.cleanTitle(session.title, agentSessionID: session.agentSessionID)
+                ?? key.flatMap({ next.conversations[$0] })
+                ?? Self.cleanTitle(next.sessions[session.id], agentSessionID: session.agentSessionID) {
+                next.set(title, id: session.id, key: key)
+            }
+        }
+        update(next, store: store)
+    }
+
+    func rename(_ session: TerminalSession, title: String?, store: WorkspaceStore) async throws {
+        syncConnectionIfNeeded(store)
+        let generation = store.connectionGeneration
+        guard renaming.insert(session.id).inserted else { return }
+        defer { if generation == activeConnectionGeneration { renaming.remove(session.id) } }
+        let result = try await store.setSessionTitle(sessionID: session.id, hostID: session.hostID, title: title)
+        guard generation == store.connectionGeneration, generation == activeConnectionGeneration else { return }
+        var next = titles
+        let resolved = Self.cleanTitle(result ?? store.session(session.id)?.semanticTitle)
+        next.set(resolved, id: session.id, key: session.conversationKey)
+        if let key = session.conversationKey {
+            for (id, alias) in conversationKeysByID where alias == key { next.sessions[id] = resolved }
+        }
+        update(next, store: store)
+        if store.isFederated, let uid = store.host(session.hostID)?.uplinkHostID {
+            store.refreshFederatedHost(uid)
+        } else if store.capabilities.contains("mobile:inbox") {
+            await WorkInboxStore.shared.refresh(store: store, silent: true)
         }
     }
 
     func prefetch(sessions: [ResolvedSession], store: WorkspaceStore, inboxSnapshot: MobileInboxSnapshot? = nil) async {
-        syncConnectionIfNeeded(store)
-        ingestInbox(inboxSnapshot ?? WorkInboxStore.shared.activeSnapshot(for: store))
+        ingestInbox(inboxSnapshot ?? WorkInboxStore.shared.activeSnapshot(for: store), store: store)
 
         guard store.isRemote else { return }
         let canPreview = store.capabilities.contains("mobile:activity-preview")
@@ -314,8 +359,9 @@ final class SessionTitleStore {
         let candidates = sessions.filter { resolved in
             let session = resolved.session
             guard session.kind == .tmux, resolved.host?.online != false else { return false }
-            if Self.cleanTitle(session.title) != nil { return false }
-            if Self.cleanTitle(titlesBySessionID[session.id]) != nil { return false }
+            if session.semanticTitle != nil || renaming.contains(session.id) { return false }
+            if Self.cleanTitle(titlesBySessionID[session.id], agentSessionID: session.agentSessionID) != nil { return false }
+            if let key = session.conversationKey, titlesByConversationKey[key] != nil { return false }
             if inFlight.contains(session.id) { return false }
             if let lastFail = failedAt[session.id], now.timeIntervalSince(lastFail) < Self.retryCooldownSeconds {
                 return false
@@ -396,31 +442,25 @@ final class SessionTitleStore {
         }
 
         guard !Task.isCancelled, store.client(forSessionID: session.id) === client, store.connectionGeneration == generation else { return }
-        // Never let a slower fallback fetch overwrite a fresher inbox summary title.
-        if inboxSessionIDs.contains(session.id) { return }
+        // Never let a slower fallback fetch overwrite a fresher snapshot, rename or inbox title.
+        guard !inboxSessionIDs.contains(session.id), !renaming.contains(session.id),
+              let current = store.session(session.id), current.conversationKey == session.conversationKey,
+              current.semanticTitle == nil else { return }
         if let resolvedTitle {
             failedAt.removeValue(forKey: session.id)
-            if titlesBySessionID[session.id] != resolvedTitle {
-                titlesBySessionID[session.id] = resolvedTitle
-                persistCache()
-                store.cacheSessionTitles(titlesBySessionID)
-            }
+            var next = titles
+            next.set(resolvedTitle, id: session.id, key: session.conversationKey)
+            update(next, store: store)
         } else {
             failedAt[session.id] = Date()
         }
     }
 
-    nonisolated static func cleanTitle(_ raw: String?) -> String? {
+    nonisolated static func cleanTitle(_ raw: String?, agentSessionID: String? = nil) -> String? {
         guard let raw else { return nil }
-        let collapsed = raw
+        let sanitized = raw
             .replacingOccurrences(of: #"[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"#, with: " ", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !collapsed.isEmpty else { return nil }
-        let lower = collapsed.lowercased()
-        let placeholders = ["无标题", "新会话", "新对话", "新聊天", "untitled", "untitled chat", "untitled conversation", "untitled session", "new chat", "new conversation", "new session"]
-        if placeholders.contains(lower) { return nil }
+        guard let collapsed = TerminalSession.semanticTitle(sanitized, agentSessionID: agentSessionID) else { return nil }
         return clip(collapsed, max: 48)
     }
 
@@ -502,22 +542,23 @@ final class SessionTitleStore {
         return "\(prefix)…"
     }
 
-    private func loadCache(for macKey: String) -> [String: String] {
-        guard let stored = defaults.dictionary(forKey: Self.cacheKey) as? [String: [String: String]] else {
+    private func loadCache(_ key: String) -> [String: String] {
+        guard !activeMacKey.isEmpty, let stored = defaults.dictionary(forKey: key) as? [String: [String: String]] else {
             return [:]
         }
-        return stored[macKey] ?? [:]
+        return stored[activeMacKey] ?? [:]
     }
 
-    private func persistCache() {
+    private func update(_ next: Titles, store: WorkspaceStore?) {
+        guard next != titles else { return }
+        titles = next
+        revision &+= 1
+        store?.cacheSessionTitles(next.sessions)
         guard !activeMacKey.isEmpty else { return }
-        var stored = defaults.dictionary(forKey: Self.cacheKey) as? [String: [String: String]] ?? [:]
-        if titlesBySessionID.count > Self.maxCachedEntries {
-            let trimmed = Dictionary(uniqueKeysWithValues: Array(titlesBySessionID.prefix(Self.maxCachedEntries)))
-            stored[activeMacKey] = trimmed
-        } else {
-            stored[activeMacKey] = titlesBySessionID
+        for (key, values) in [(Self.cacheKey, next.sessions), (Self.conversationCacheKey, next.conversations)] {
+            var stored = defaults.dictionary(forKey: key) as? [String: [String: String]] ?? [:]
+            stored[activeMacKey] = Dictionary(uniqueKeysWithValues: values.prefix(Self.maxCachedEntries).map { ($0.key, $0.value) })
+            defaults.set(stored, forKey: key)
         }
-        defaults.set(stored, forKey: Self.cacheKey)
     }
 }

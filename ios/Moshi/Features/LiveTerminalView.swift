@@ -14,6 +14,7 @@ struct LiveTerminalScreen: View {
     var switcher: SessionSwitcher? = nil
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var model: LiveTerminalModel
@@ -24,6 +25,10 @@ struct LiveTerminalScreen: View {
     /// Approval and queue recovery can temporarily take the user to the other mode.
     @State private var showChatOverride: Bool?
     @State private var resumingTranscript = false
+    @State private var renameTarget: TerminalSession?
+    @State private var titleDraft = ""
+    @State private var savingTitle = false
+    @State private var renameError: String?
     @State private var initialProjectCommand: String?
     private struct ProjectCommand {
         let text: String
@@ -270,6 +275,22 @@ struct LiveTerminalScreen: View {
 
     private var terminalWithSheets: some View {
         terminalPresentation
+            .alert(lang.t("Rename Session", zh: "重命名会话"), isPresented: Binding(
+                get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }
+            ), presenting: renameTarget) { target in
+                TextField(lang.t("Session title", zh: "会话标题"), text: $titleDraft)
+                Button(lang.t("Cancel", zh: "取消"), role: .cancel) {}
+                Button(lang.t("Save", zh: "保存")) { saveTitle(for: target, title: titleDraft) }
+            } message: { _ in
+                Text(lang.t("Leave blank to use the automatic title.", zh: "留空可恢复自动标题。"))
+            }
+            .alert(lang.t("Couldn’t Rename Session", zh: "重命名失败"), isPresented: Binding(
+                get: { renameError != nil }, set: { if !$0 { renameError = nil } }
+            )) {
+                Button(lang.t("OK", zh: "好"), role: .cancel) {}
+            } message: { Text(renameError ?? "") }
+            .onChange(of: store.connectionGeneration) { _, _ in renameTarget = nil }
+            .onChange(of: sessionID) { _, _ in renameTarget = nil }
             .sheet(item: $presentedTool, onDismiss: openPendingLaunchedThread, content: workspaceSheet)
             .sheet(item: $openedFile) { RemoteFilePreview(file: $0) }
             .sheet(isPresented: Binding(get: { openedPreviewURL != nil }, set: { if !$0 { openedPreviewURL = nil } })) {
@@ -542,6 +563,10 @@ struct LiveTerminalScreen: View {
     @ViewBuilder private var sessionMenu: some View {
         let previewEnabled = store.supports(command: "mobile:preview", forSessionID: sessionID)
         let liveScreenEnabled = previewEnabled || store.supports(command: "mobile:simulator-direct", forSessionID: sessionID)
+        let canRename = session.map {
+            store.supports(command: "mobile:session-title-set", forHostID: $0.hostID)
+                && store.supports(command: "mobile:session-title-set", forSessionID: sessionID)
+        } ?? false
         let canHandoff = store.supports(command: "mobile:session-handoff", forSessionID: sessionID)
         let canFork = store.isRemote && store.supports(command: "mobile:session-fork", forSessionID: sessionID)
         let canCheckpoint = store.supports(command: "mobile:checkpoint-list", forSessionID: sessionID)
@@ -554,9 +579,18 @@ struct LiveTerminalScreen: View {
             Button("网页预览", systemImage: "globe") { openTool(.web) }
                 .disabled(!previewEnabled)
         }
-        if canHandoff || canFork || canCheckpoint {
+        if canRename || canHandoff || canFork || canCheckpoint {
             Section {
                 Menu("会话操作", systemImage: "ellipsis.circle") {
+                    if canRename, let session {
+                        Button(lang.t("Rename", zh: "重命名会话"), systemImage: "pencil") {
+                            dismissSessionKeyboard()
+                            titleDraft = session.semanticTitle ?? SessionTitleStore.shared.resolvedTitle(for: session)
+                            renameTarget = session
+                        }
+                        .disabled(savingTitle)
+                        .accessibilityIdentifier("terminal.renameSession")
+                    }
                     if canHandoff {
                         Button("压缩交接新会话", systemImage: "arrow.right.circle") {
                             dismissSessionKeyboard()
@@ -609,6 +643,21 @@ struct LiveTerminalScreen: View {
             } catch {
                 let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
                 forkError = message.isEmpty ? "Mac 未提供失败原因，请先检查会话列表再重试。" : message
+            }
+        }
+    }
+
+    private func saveTitle(for target: TerminalSession, title: String) {
+        let generation = store.connectionGeneration
+        savingTitle = true
+        Task {
+            defer { savingTitle = false }
+            guard generation == store.connectionGeneration, let current = store.session(target.id),
+                  current.hostID == target.hostID, current.conversationKey == target.conversationKey else { return }
+            do {
+                try await SessionTitleStore.shared.rename(current, title: title, store: store)
+            } catch {
+                if generation == store.connectionGeneration { renameError = error.localizedDescription }
             }
         }
     }

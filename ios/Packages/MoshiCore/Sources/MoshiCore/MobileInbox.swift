@@ -28,7 +28,7 @@ public enum InboxWaitingKind: String, Decodable, Sendable {
     case permission, plan, question, choice, bell, waiting
 }
 
-public struct InboxEventReference: Codable, Equatable, Sendable {
+public struct InboxEventReference: Codable, Hashable, Sendable {
     public let threadKey: String
     public let eventId: String
 
@@ -46,7 +46,7 @@ public struct MobileInboxItem: Decodable, Equatable, Identifiable, Sendable {
     public var id: String { threadKey }
     public fileprivate(set) var threadKey: String
     public let eventId: String
-    public let bucket: InboxBucket
+    public fileprivate(set) var bucket: InboxBucket
     public let source: InboxSource
     public fileprivate(set) var hostId: String?
     public fileprivate(set) var hostName: String?
@@ -65,9 +65,9 @@ public struct MobileInboxItem: Decodable, Equatable, Identifiable, Sendable {
     public let waitingKind: InboxWaitingKind?
     public let priority: Int
     public let timestamp: Double
-    public let unread: Bool
+    public fileprivate(set) var unread: Bool
     public let bell: Bool
-    public let archived: Bool
+    public fileprivate(set) var archived: Bool
     public let canApprove: Bool?
     public let permissionSeq: Int?
     public let actions: [InboxActionKind]
@@ -111,6 +111,27 @@ public struct MobileInboxSnapshot: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case items, badgeCount, updatedAt, aiSummaryEnabled }
 
+    /// Overlay only the exact events in flight. A newer event on the same thread must resurface.
+    func applying(_ pending: [InboxEventReference: InboxActionKind]) -> Self {
+        guard !pending.isEmpty else { return self }
+        var rows = items
+        for index in rows.indices {
+            switch pending[rows[index].event] {
+            case .archive:
+                rows[index].archived = true
+                rows[index].bucket = .settled
+            case .unarchive:
+                rows[index].archived = false
+                rows[index].bucket = .inbox
+            case .markRead: rows[index].unread = false
+            case .markUnread: rows[index].unread = true
+            default: break
+            }
+        }
+        return Self(items: rows, badgeCount: rows.count(where: \.needsAttention), updatedAt: updatedAt,
+                    aiSummaryEnabled: aiSummaryEnabled, isFallback: isFallback)
+    }
+
     // Thread keys need only be unique within one Core. Preserve the original for actions.
     static func federated(_ sources: [(Host, Self, [String: String])]) -> Self {
         var items: [MobileInboxItem] = []
@@ -132,7 +153,7 @@ public struct MobileInboxSnapshot: Decodable, Equatable, Sendable {
         }
         return Self(items: items, badgeCount: items.count(where: \.needsAttention),
                     updatedAt: sources.map { $0.1.updatedAt }.max() ?? Date.now.ISO8601Format(),
-                    aiSummaryEnabled: sources.contains { $0.1.aiSummaryEnabled == true },
+                    aiSummaryEnabled: sources.contains { $0.0.online && $0.1.aiSummaryEnabled == true },
                     isFallback: sources.allSatisfy { $0.1.isFallback })
     }
 
@@ -408,9 +429,20 @@ extension WorkspaceStore {
                     $0.eventId == reference["eventId"].string
                 }
             }
+            var pending: InboxEventReference?
             if input["threadKey"].string != nil {
-                guard let item = original(input) else { continue }
+                guard let item = original(input), let action = input["action"].string.flatMap(InboxActionKind.init),
+                      worker.pendingInboxActions[item.event] == nil else { continue }
                 fields["threadKey"] = .string(item.threadKey)
+                pending = item.event
+                worker.pendingInboxActions[item.event] = action
+                federation.onUpdate?()
+            }
+            defer {
+                if let pending {
+                    worker.pendingInboxActions[pending] = nil
+                    if federation.workers[uid] === worker { federation.onUpdate?() }
+                }
             }
             if case .array(let references) = input["items"] {
                 let local = references.compactMap { original($0)?.event.input }
@@ -423,7 +455,7 @@ extension WorkspaceStore {
                 guard federation.workers[uid] === worker else { throw MacError.disconnected }
                 worker.inboxRevision &+= 1
                 worker.inbox = next
-                federation.onUpdate?()
+                if pending == nil { federation.onUpdate?() }
                 sent = true
             } catch {
                 guard isFederated, !Task.isCancelled else { throw error }
