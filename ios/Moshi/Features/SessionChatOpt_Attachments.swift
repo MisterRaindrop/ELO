@@ -20,7 +20,7 @@ struct SessionUserBubbleView: View {
             VStack(alignment: .leading, spacing: 6) {
                 SessionAttachmentChips(attachments: parsed.attachments, hostID: hostID, onOpen: onOpenAttachment)
                 if !renderedText.isEmpty {
-                    Text(ChatMarkdownCache.shared.linkified(for: renderedText))
+                    ChatInlineText(text: ChatMarkdownCache.shared.linkified(for: renderedText), style: .userBubble)
                         .frame(maxWidth: preview.shouldCollapse ? .infinity : nil, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -42,8 +42,8 @@ struct SessionUserBubbleView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
             .chatGlassBubble()
         }
     }

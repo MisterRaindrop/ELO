@@ -103,7 +103,7 @@ import type { MobileNotifications } from "./mobile/mobile-notifications";
 import { createMobilePluginsHandlers } from "./mobile/mobile-plugins";
 import { createMobilePrFlywheelHandlers } from "./mobile/mobile-pr-flywheel";
 import { createMobileRuntimeControlsHandlers } from "./mobile/mobile-runtime-controls";
-import { mobileGuestLinkSecretsCommand } from "./mobile/mobile-server";
+import { mobileGuestLinkSecretsCommand, registerRemoteChatCommands } from "./mobile/mobile-server";
 import { MobileSessionChat } from "./mobile/mobile-session-chat";
 import { createMobileWorktreeCleanupHandlers } from "./mobile/mobile-worktree-cleanup";
 import { registerBotIpc } from "./bots/register-bot-ipc";
@@ -153,7 +153,10 @@ import { buildConfiguredProxyEnv, normalizeProxyUrl } from "../shared/network/ne
 import { fetchWithAiHttpClient, fetchWithMainHttpClient } from "./network/http-client";
 import { createProxiedChatSocketFactory } from "./network/proxied-websocket";
 import { isProxySessionApplicationReady } from "./network/proxy-settings";
-import { StructuredChatService } from "./structured-chat/structured-chat-service";
+import { MODEL_AGENTS } from "../chat-host/chat-host-protocol";
+import { RemoteChatTransport } from "./hosts/remote-chat-transport";
+import { RemoteChatRouter } from "./structured-chat/remote-chat-router";
+import type { StructuredChatSummary } from "../shared/structured-chat";
 import { StructuredChatStore } from "./structured-chat/structured-chat-store";
 import { DailyChatStore } from "./daily-chat/daily-chat-store";
 import { DailyChatModelCatalogService } from "./daily-chat/daily-chat-models";
@@ -301,7 +304,7 @@ let stopPolling: (() => void) | undefined;
 let terminalManager: TerminalManager | undefined;
 let sshRunner: KeychainSshRunner | undefined;
 let disposeUplink: (() => void) | undefined;
-let structuredChats: StructuredChatService | undefined;
+let structuredChats: RemoteChatRouter | undefined;
 let dailyChats: DailyChatService | undefined;
 let fileTransfers: RemoteFileTransferService | undefined;
 let botScheduler: BotScheduler | undefined;
@@ -544,6 +547,8 @@ app.whenReady().then(async () => {
   const scheduleStore = new BotScheduleStore(coreDatabase);
   const taskStore = new TaskStore({ dataDirectory });
   const boardStageStore = new BoardStageStore({ dataDirectory });
+  // IPC, remote Core deployment and worktree cleanup share the sidebar's project list.
+  const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const hostStore = new UplinkHostStore(join(dataDirectory, "hosts.json"));
   let coordinatorRef: SnapshotCoordinator | undefined;
   const keychain = new KeychainService(testRoot ? createTestKeychainRunner() : undefined, runtimeProfile.keychainService);
@@ -566,6 +571,8 @@ app.whenReady().then(async () => {
     dataDirectory, runtimeProfile, testRoot, ipcMain, keychain, askpass, sshPath,
     isTrustedSender: trustedMainWindowSender,
     getHost: (id) => hostStore.get(id),
+    getSnapshot: () => coordinatorRef?.getSnapshot(),
+    getProjects: () => sidebarProjects.get(),
     saveHost: (host) => hostStore.saveVerifiedHost(host),
     removeHost: (id) => hostStore.remove(id),
     hostsChanged: async () => { await coordinatorRef?.reloadHosts(); },
@@ -582,8 +589,13 @@ app.whenReady().then(async () => {
     },
   });
   const resumeUplink = () => { void uplink.onSystemResume(); };
+  const providerRefs = new Set(Object.values(pluginModelProviderInfo).map(({ secretId }) => keychain.referenceForAgent(secretId)));
+  const offProviderKeys = keychain.onSecretChanged((ref) => {
+    if (providerRefs.has(ref)) uplink.scheduleSummaryProvider();
+  });
   powerMonitor.on("resume", resumeUplink);
   disposeUplink = () => {
+    offProviderKeys();
     powerMonitor.removeListener("resume", resumeUplink);
     uplink.dispose();
   };
@@ -837,6 +849,7 @@ app.whenReady().then(async () => {
   coordinatorRef = coordinator;
   const previousOnlineRemoteHosts = new Set<string>();
   unsubscribeAgentHubHosts = coordinator.subscribe((snapshot) => {
+    uplink.scheduleHostTasks();
     daemonBackend.retainHosts(new Set(snapshot.hosts.map((entry) => entry.host.id)));
     hostsWithDaemonSessions.clear();
     const currentOnlineRemoteHosts = new Set<string>();
@@ -1010,7 +1023,9 @@ app.whenReady().then(async () => {
   );
   // Each repository's shared directories and setup script for new worktrees (worktree-settings.json).
   const worktreeSettings = new WorktreeSettingsStore({ dataDirectory });
-  const workspaceChats = (structuredChats = new StructuredChatService({
+  const workspaceChats = (structuredChats = new RemoteChatRouter({
+    transport: new RemoteChatTransport(runner),
+    chatTitleFor: (id) => sessionTitles.peekTitle("chat:" + id),
     store: new StructuredChatStore({ dataDirectory }),
     runtimeSettingsFile: join(dataDirectory, "chat-runtime-settings.json"),
     host: (hostId) => hostStore.get(hostId),
@@ -1708,6 +1723,7 @@ app.whenReady().then(async () => {
     const nextPluginModelSettings = JSON.stringify(saved.pluginModel);
     if (nextPluginModelSettings !== lastPluginModelSettings) {
       lastPluginModelSettings = nextPluginModelSettings;
+      uplink.scheduleSummaryProvider();
       dailyModelCatalog.invalidate();
       dailyChats?.cancelAutoTitleJobs();
       plugins.notifyKnowledgeStatusChanged();
@@ -2152,7 +2168,7 @@ app.whenReady().then(async () => {
     completeTask: async (taskId) => {
       if (!(await taskStore.list()).some((task) => task.id === taskId)) return;
       await taskStore.update(taskId, { completed: true });
-      await coordinator.publish();
+      await coordinator.reloadTasks();
     },
     notify: (event) => {
       if (!testRoot && Notification.isSupported()) {
@@ -2239,8 +2255,105 @@ app.whenReady().then(async () => {
   // Phones cannot follow a paged snapshot. Request the whole buffer, then apply
   // the mobile replay and per-transport byte limits to the actual encoded text.
   mobileTerminal = new TerminalManager(terminalOptions(mirrorScrollback));
-  const commandRegistry = createMobileCommandRegistry({ coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests: secretRequestService });
+  // The sidebar's activity view: a thread's latest reply, the Dock badge, notifications that open their session.
+  const summarySettings = new ActivityAiSummarySettingsStore(coreDatabase);
+  const scheduleSessionMeta = (id: string) => {
+    const host = coordinator.getSnapshot().hosts.find((entry) => entry.sessions.some((session) => session.id === id));
+    if (host) uplink.scheduleSessionMeta(host.host.id);
+  };
+  const activityAiSummary = new ActivityAiSummaryService({
+    settingsStore: summarySettings,
+    pluginModelSettings,
+    apiKey: readPluginModelSecret,
+    onSettingsChanged: uplink.scheduleSummaryProvider,
+    beforeSummarize: uplink.prepareSessionMeta,
+    onSummary: scheduleSessionMeta,
+    cacheFile: join(dataDirectory, "activity-ai-summaries.json"),
+  });
+  const activityPreview = new ActivityPreviewReader((input) => sessionChat.read(input), {
+    aiSummary: activityAiSummary,
+    customTitleFor: (sessionId) => sessionTitles.peekCustomTitle(sessionId),
+    getLanguage: () => coordinator.getSnapshot().language,
+  });
+  const sessionTitleChangeListeners = new Set<() => void>();
+  let sessionTitlesRevision = 0;
+  let projectedChats: readonly StructuredChatSummary[] = [];
+  let chatRevision = 0;
+  const chatChangeListeners = new Set<() => void>();
+  const sessionTitles = new SessionTitleService({
+    beforeResolve: uplink.prepareSessionMeta,
+    onTitleChanged: scheduleSessionMeta,
+    readRecord: (input) => sessionChat.read(input),
+    getSnapshot: () => coordinator.getSnapshot(),
+    aiSummary: activityAiSummary,
+    readNativeChatTitle: (chat) => {
+      if (chat.agent !== "antigravity" || !chat.agentSessionId) return undefined;
+      const host = coordinator.getSnapshot().hosts.find((entry) => entry.host.id === chat.hostId)?.host;
+      return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
+    },
+    cacheFile: join(dataDirectory, "session-titles.json"),
+    publish: (titles) => {
+      sessionTitlesRevision += 1;
+      // Structured title edits and AI titles share the chat:<id> cache.
+      for (const id of new Set(projectedChats.map((chat) => chat.hostId))) uplink.scheduleSessionMeta(id);
+      sendToWindow(activitySessionTitlesChannel, titles);
+      for (const listener of sessionTitleChangeListeners) listener();
+    },
+  });
+  // A fast remote probe must see persisted custom titles on the very first import.
+  await sessionTitles.getSnapshot().catch(() => undefined);
+  const commandRegistry = createMobileCommandRegistry({
+    coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests: secretRequestService,
+    sessionTitleService: sessionTitles,
+  });
   commandRegistry.set(mobileGuestLinkSecretsCommand, getMobileProviderSecrets);
+  // Workspace snapshots are synchronous, including the revision/ETag path.
+  // Refresh this projection only at business changes, never for every token.
+  let refreshPending: Promise<void> | undefined;
+  let projectionDirty = false;
+  const changedChatIds = new Set<string>();
+  const refreshChats = () => {
+    projectionDirty = true;
+    // Imports can deliver hundreds of summaries in a single event-loop turn.
+    // Read the local store once for the batch without waiting on unrelated hosts.
+    return refreshPending ??= Promise.resolve().then(async () => {
+      while (projectionDirty) {
+        projectionDirty = false;
+        projectedChats = await workspaceChats.list({ cached: true });
+      }
+      const changedHosts = new Set(projectedChats.filter((chat) => chat.agentSessionId && changedChatIds.has(chat.id))
+        .map((chat) => chat.hostId));
+      changedChatIds.clear();
+      for (const id of changedHosts) uplink.scheduleSessionMeta(id);
+      chatRevision++;
+      for (const listener of chatChangeListeners) listener();
+    }).finally(() => {
+      refreshPending = undefined;
+      if (projectionDirty) void refreshChats().catch(() => undefined);
+    });
+  };
+  const offChatProjection = workspaceChats.subscribeActivity(({ chatId }) => {
+    changedChatIds.add(chatId);
+    void refreshChats().catch(() => undefined);
+  });
+  registerRemoteChatCommands(commandRegistry, workspaceChats, {
+    localHostId: () => coordinator.getSnapshot().hosts.find(({ host }) => isLocalHost(host, localUser))?.host.id,
+    models: async (hostId, refresh) => {
+      const host = await hostStore.get(hostId);
+      if (!host) throw new Error("找不到这台主机");
+      const [detection, catalog] = await Promise.all([
+        agentDetection.detect(hostId, refresh), isLocalHost(host, localUser) ? brainModelCatalog.get() : [],
+      ]);
+      return { agents: MODEL_AGENTS.map((id) => {
+        const rows = catalog.filter((row) => row.provider === id && row.id);
+        const models = rows.map(({ id, label, supportedEfforts }) => ({ id, label, supportedEfforts: [...supportedEfforts] }));
+        return { id, label: terminalAgent(id).label, available: detection.installed.includes(id),
+          defaultModel: rows.find((row) => row.isDefault)?.id, models };
+      }) };
+    },
+    renamed: async (id, title) => { await sessionTitles.setCustomTitle("chat:" + id, title); },
+    changed: refreshChats,
+  });
   const mobileRuntimeControls = createMobileRuntimeControlsHandlers({
     providerAccounts,
     getHibernationPolicy: () => ({ enabled: false, idleMinutes: 30 }),
@@ -2359,8 +2472,6 @@ app.whenReady().then(async () => {
     mobileBots, botSharing, botComputers, botCore, handlers, supervisor, scheduleStore, getBotScheduler: () => botScheduler,
   });
 
-  // One store for the sidebar's projects: the IPC saves it, worktree cleanup reads its directories.
-  const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const localCleanupHost = await resolveLocalCliHost({ list: async () => [] }, localUser);
   const cleanupSnapshot = () => {
     const snapshot = coordinator.getSnapshot();
@@ -2486,42 +2597,16 @@ app.whenReady().then(async () => {
     providerAccounts,
     trustedIpcSender,
   );
-  // The sidebar's activity view: a thread's latest reply, the Dock badge, notifications that open their session.
-  const activityAiSummary = new ActivityAiSummaryService({
-    settingsStore: new ActivityAiSummarySettingsStore(coreDatabase),
-    pluginModelSettings,
-    apiKey: readPluginModelSecret,
-    cacheFile: join(dataDirectory, "activity-ai-summaries.json"),
-  });
-  const activityPreview = new ActivityPreviewReader((input) => sessionChat.read(input), {
-    aiSummary: activityAiSummary,
-    getLanguage: () => coordinator.getSnapshot().language,
-  });
-  const sessionTitleChangeListeners = new Set<() => void>();
-  let sessionTitlesRevision = 0;
-  const sessionTitles = new SessionTitleService({
-    readRecord: (input) => sessionChat.read(input),
-    getSnapshot: () => coordinator.getSnapshot(),
-    aiSummary: activityAiSummary,
-    readNativeChatTitle: (chat) => {
-      if (chat.agent !== "antigravity" || !chat.agentSessionId) return undefined;
-      const host = coordinator.getSnapshot().hosts.find((entry) => entry.host.id === chat.hostId)?.host;
-      return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
-    },
-    cacheFile: join(dataDirectory, "session-titles.json"),
-    publish: (titles) => {
-      sessionTitlesRevision += 1;
-      sendToWindow(activitySessionTitlesChannel, titles);
-      for (const listener of sessionTitleChangeListeners) listener();
-    },
-  });
-  void workspaceChats.list().then((chats) => sessionTitles.observeStructuredChats(chats)).catch(() => undefined);
+  // A temporarily unreachable host must not prune cached titles for its chats.
+  void refreshChats().then(() => {
+    for (const chat of projectedChats) sessionTitles.observeStructuredChat(chat);
+  }).catch(() => undefined);
   const offNativeChatTitles = workspaceChats.observeNativeTitles((chat, title, current) => {
     void sessionTitles.observeNativeChatTitle(chat, title, current).catch(() => undefined);
   });
   const offStructuredChatTitles = workspaceChats.subscribe((patch) => {
     if (patch.removed) {
-      sessionTitles.removeStructuredChat(patch.chatId);
+      if (!workspaceChats.isArchived(patch.chatId)) sessionTitles.removeStructuredChat(patch.chatId);
       return;
     }
     const hasMessage = Boolean(
@@ -2531,8 +2616,8 @@ app.whenReady().then(async () => {
       || patch.head.status === "idle",
     );
     if (!hasMessage) return;
-    void workspaceChats.list().then((chats) => {
-      const chat = chats.find((entry) => entry.id === patch.chatId);
+    void (refreshPending ?? Promise.resolve()).then(() => {
+      const chat = projectedChats.find((entry) => entry.id === patch.chatId);
       if (!chat) return;
       sessionTitles.observeStructuredChat(chat, patch.reset?.events ?? patch.upsert);
     }).catch(() => undefined);
@@ -2589,12 +2674,12 @@ app.whenReady().then(async () => {
     },
   });
   const observeAgentSessions = (snapshot: AppSnapshot): void => {
+    if (!testRoot) void workspaceChats.observeHosts(snapshot.hosts).catch(() => undefined);
+    uplink.observeHostSessions(snapshot);
     sessionTitles.observe(snapshot);
     void agentNotifications.observe(snapshot.hosts.flatMap((host) => host.sessions)).catch((error) => console.error("Agent notification failed", error));
   };
   // The main-process hook snapshots are shared by local daemon and SSH/tmux sessions.
-  observeAgentSessions(coordinator.getSnapshot());
-  const unsubscribeAgentNotifications = coordinator.subscribe(observeAgentSessions, { businessOnly: true });
   const unregisterActivityIpc = registerActivityIpc({
     preview: (input) => activityPreview.preview(input),
     aiSummarySettingsGet: () => activityAiSummary.getSnapshot(),
@@ -2606,6 +2691,10 @@ app.whenReady().then(async () => {
     sessionTitlesGet: () => sessionTitles.getSnapshot(),
     sessionTitleSet: async ({ sessionId, title }) => {
       const snapshot = await sessionTitles.setCustomTitle(sessionId, title);
+      if (sessionId.startsWith("chat:") && title?.trim()) {
+        // Keep the local title even if an offline host has to pick it up via metadata sync.
+        void workspaceChats.remoteCommand("rename", { chatId: sessionId.slice(5), title: title.trim() }).catch(() => undefined);
+      }
       if (sessionId.startsWith("chat:") && !title?.trim()) {
         const chatId = sessionId.slice(5);
         void Promise.all([
@@ -2634,6 +2723,7 @@ app.whenReady().then(async () => {
     unsubscribeAgentNotifications();
     offNativeChatTitles();
     offStructuredChatTitles();
+    offChatProjection();
     sessionTitles.dispose();
     agentNotifications.stop();
     unregisterActivityIpc();
@@ -2655,7 +2745,9 @@ app.whenReady().then(async () => {
   });
   const activityInbox = new ActivityInboxService({
     dataDirectory,
+    onSessionMarksChanged: uplink.scheduleSessionMeta,
     loadCachedSummaries: () => activityAiSummary.loadCachedSummaries(),
+    peekSessionTitle: (sessionId) => sessionTitles.peekTitle(sessionId),
     peekAiSummary: (input) => activityAiSummary.peekCached(input),
     peekAiTitle: (input) => activityAiSummary.peekTitle(input),
     isAiSummaryEnabled: () => activityAiSummary.isEnabled(),
@@ -2663,7 +2755,7 @@ app.whenReady().then(async () => {
       activityPreview.preview({ hostId, sessionId, eventId, useAiSummary: true }, language),
     botDirectConversationId: (botId) => botRepository.findDirectConversationId(botId),
     sources: async () => {
-      const [chats, daily] = await Promise.all([workspaceChats.list(), dailyChats!.list()]);
+      const [chats, daily] = await Promise.all([workspaceChats.list({ cached: true }), dailyChats!.list()]);
       return {
         hosts: coordinator.getSnapshot().hosts,
         chats, dailyChatNeeds: dailyChatNeedsOf(daily.chats),
@@ -2674,6 +2766,14 @@ app.whenReady().then(async () => {
     },
     publish: (update) => sendToWindow(activityInboxChannels.updated, update),
   });
+  uplink.connectActivity({
+    titles: sessionTitles, summaries: activityAiSummary, inbox: activityInbox, redactionSecrets: getMobileProviderSecrets,
+    structuredChats: () => projectedChats,
+  }, {
+    settings: () => summarySettings.get(), pluginModelSettings, apiKey: readPluginModelSecret,
+  });
+  observeAgentSessions(coordinator.getSnapshot());
+  const unsubscribeAgentNotifications = coordinator.subscribe(observeAgentSessions, { businessOnly: true });
   for (const [channel, handler] of [
     [activityInboxChannels.marks, (input: unknown) => activityInbox.desktopMarks(input)],
     [activityInboxChannels.action, (input: unknown) => activityInbox.desktopAction(input)],
@@ -2887,14 +2987,21 @@ app.whenReady().then(async () => {
     },
     commandRegistry,
     onHostDisconnect: (hostId) => {
+      workspaceChats.disconnectHost(hostId);
       mobile?.closeHost(hostId);
       mobileTerminal?.closeHost(hostId);
       remoteDaemons?.close(hostId);
       agentHub?.onHostDisconnected(hostId);
       agentCliUpdateService?.onHostChanged(hostId);
     },
-    onHostIdentityChanged: (host) => agentHub?.onHostIdentityChanged(host),
-    onHostRemoved: (hostId) => agentHub?.onHostRemoved(hostId),
+    onHostIdentityChanged: (host) => {
+      workspaceChats.disconnectHost(host.id);
+      agentHub?.onHostIdentityChanged(host);
+    },
+    onHostRemoved: (hostId) => {
+      workspaceChats.disconnectHost(hostId);
+      agentHub?.onHostRemoved(hostId);
+    },
     coordinator,
     taskStore,
     boardStageStore,
@@ -3067,22 +3174,31 @@ app.whenReady().then(async () => {
     workspaceSourceVersion: () => JSON.stringify([
       coordinator.domainRevisions,
       coordinator.getSnapshot().hosts.map(({ host }) => uplink.store.getCachedUplinkHostId(host.id)),
-      sessionTitlesRevision,
+      sessionTitlesRevision, chatRevision,
     ]),
     sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
+    sessionConversationIdFor: (sessionId) => sessionTitles.peekConversationId(sessionId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput: ipc.terminalInput,
     terminalActivity: phoneActivity.terminalActivity,
-    keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),
+    keychain, localCliHost, hostStore, askpass, mobileNotifications,
+    getSnapshot: () => ({
+      ...coordinator.getSnapshot(), structuredChats: projectedChats,
+      chatTitleFor: (id: string) => sessionTitles.peekTitle("chat:" + id),
+    }),
     localUser, mobileVoiceLibrary, voiceService, fileTransfers, checkpoints,
     subscribeEvents: (emit) => {
       const offWorkspace = coordinator.subscribe(() => emit({ type: "workspace" }), { businessOnly: true });
+      const offChats = workspaceChats.subscribe(({ chatId }) => emit({ type: "remote-chat", chatId }));
       const offBots = mobileBots.onSnapshotChanged(() => emit({ type: "bot" }));
       const onDailyChatChanged = (chatId?: string) => emit({ type: "daily-chat", chatId });
       const onSessionTitlesChanged = () => emit({ type: "workspace" });
       dailyChatChangeListeners.add(onDailyChatChanged);
+      chatChangeListeners.add(onSessionTitlesChanged);
       sessionTitleChangeListeners.add(onSessionTitlesChanged);
       return () => {
         offWorkspace();
+        offChats();
+        chatChangeListeners.delete(onSessionTitlesChanged);
         offBots();
         dailyChatChangeListeners.delete(onDailyChatChanged);
         sessionTitleChangeListeners.delete(onSessionTitlesChanged);

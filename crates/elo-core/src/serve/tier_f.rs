@@ -133,6 +133,12 @@ impl Files {
         Ok(path)
     }
 
+    pub fn directory(&self, requested: &str) -> CoreResult<PathBuf> {
+        let path = self.resolve(requested, false)?;
+        self.open(&path, true)?;
+        Ok(path)
+    }
+
     fn open(&self, path: &Path, directory: bool) -> CoreResult<OpenedEntry> {
         let root = self.root(path)?;
         OpenedEntry::walk(

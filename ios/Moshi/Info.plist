@@ -7,6 +7,12 @@
     <true/>
     <key>NSSupportsLiveActivities</key>
     <true/>
+    <key>UIAppFonts</key>
+    <array>
+        <string>MiSans-Regular.otf</string>
+        <string>MiSans-Medium.otf</string>
+        <string>MiSans-Semibold.otf</string>
+    </array>
     <!-- Required for AVPictureInPictureController sample-buffer live previews. Validate in TestFlight review. -->
     <key>UIBackgroundModes</key>
     <array>

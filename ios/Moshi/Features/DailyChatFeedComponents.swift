@@ -15,8 +15,8 @@ struct DailyChatFeedBlockRow: View {
             DailyChatUserBubble(event: event, images: cache.images[event.id] ?? [],
                                 imageOnly: cache.imageOnly.contains(event.id),
                                 disclosures: cache.disclosures, onQuote: { onQuote(event.text) })
-                .padding(.top, cache.isFirst(event.id) ? 8 : 25)
-                .padding(.bottom, 10)
+                .padding(.top, cache.isFirst(event.id) ? 8 : 22)
+                .padding(.bottom, 8)
         case .message(let event):
             DailyChatAssistantRow(event: event, disclosures: cache.disclosures,
                                   model: cache.turnEndRowKeys.contains(event.id) ? cache.modelLabel(event) : nil,
@@ -47,6 +47,7 @@ private struct DailyChatUserBubble: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
     @Environment(\.chatRowWillResize) private var willResize
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let expanded = disclosures[event.id]
@@ -56,9 +57,13 @@ private struct DailyChatUserBubble: View {
                     if !imageOnly {
                         let canExpand = event.collapsesInDailyFeed
                         if canExpand && !expanded {
-                            Text(verbatim: event.text).lineLimit(6)
+                            Text(verbatim: event.text)
+                                .font(ChatTypography.userBubble.font(for: typeSize))
+                                .lineSpacing(ChatTypography.userBubbleLineSpacing)
+                                .tracking(ChatTypography.userBubbleTracking)
+                                .lineLimit(6)
                         } else {
-                            Text(ChatMarkdownCache.shared.linkified(for: event.text))
+                            ChatInlineText(text: ChatMarkdownCache.shared.linkified(for: event.text), style: .userBubble)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                         }
@@ -87,8 +92,8 @@ private struct DailyChatUserBubble: View {
                     }
                 }
                 .foregroundStyle(palette.ink)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
                 .chatGlassBubble()
                 .contextMenu {
                     if !imageOnly {
@@ -112,8 +117,8 @@ private struct DailyChatAssistantRow: View {
     @Environment(\.moshiPalette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !event.text.isEmpty { ChatMarkdownView(source: event.text) }
+        VStack(alignment: .leading, spacing: 6) {
+            if !event.text.isEmpty { ChatMarkdownView(source: event.text, style: .body) }
             if let activity = event.turnActivity { DailyChatTurnActivityLog(id: event.id, activity: activity, disclosures: disclosures) }
             if let model {
                 ChatMessageActionsView(event: event, onQuote: onQuote,

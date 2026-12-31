@@ -32,11 +32,11 @@ struct AgentHistoryView: View {
 
     var body: some View {
         List {
-            if !RemoteGitActionsClient.canBrowseHistory(store: store) {
+            if !RemoteGitActionsClient.canBrowseHistory(store: store, hostID: hostID) {
                 ContentUnavailableView(
-                    "Mac Hub 暂不支持历史会话",
+                    store.isFederated ? "所选主机暂不支持历史会话" : "Mac Hub 暂不支持历史会话",
                     systemImage: "clock.arrow.circlepath",
-                    description: Text("请更新并连接支持 mobile:agent-history 的 Mac Hub。")
+                    description: Text(store.isFederated ? "请在连接与设备中查看 Core 能力。" : "请更新并连接支持 mobile:agent-history 的 Mac Hub。")
                 )
                 .listRowBackground(palette.background)
             } else {
@@ -71,7 +71,7 @@ struct AgentHistoryView: View {
                     ContentUnavailableView(
                         query.isEmpty ? "暂无历史会话" : "没有匹配的历史会话",
                         systemImage: "clock.arrow.circlepath",
-                        description: Text(query.isEmpty ? "在 Mac 上运行过的 Claude、Codex、Antigravity 会话会显示在这里。" : "换个关键词试试。")
+                        description: Text(query.isEmpty ? (store.isFederated ? "主机快照中暂无可恢复的对话。" : "在 Mac 上运行过的 Claude、Codex、Antigravity 会话会显示在这里。") : "换个关键词试试。")
                     )
                     .listRowBackground(palette.background)
                 } else {
@@ -93,7 +93,7 @@ struct AgentHistoryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "搜索标题或目录")
         .refreshable { await load() }
-        .task { await load() }
+        .task(id: store.isFederated ? store.sessionsRevision : nil) { await load() }
     }
 
     private func historyRow(_ item: AgentHistoryItem) -> some View {
@@ -127,12 +127,12 @@ struct AgentHistoryView: View {
                 ProgressView().controlSize(.small)
             } else {
                 Menu {
-                    if RemoteGitActionsClient.canResumeHistory(store: store) {
+                    if RemoteGitActionsClient.canResumeHistory(store: store, hostID: hostID) {
                         Button("继续会话 (Resume)", systemImage: "play") {
                             Task { await launch(item, fork: false) }
                         }
                     }
-                    if RemoteGitActionsClient.canFork(store: store) {
+                    if RemoteGitActionsClient.canFork(store: store, hostID: hostID) {
                         Button("分叉新会话 (Fork)", systemImage: "arrow.triangle.branch") {
                             Task { await launch(item, fork: true) }
                         }
@@ -150,13 +150,13 @@ struct AgentHistoryView: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onTapGesture {
-            guard launchingID == nil, RemoteGitActionsClient.canResumeHistory(store: store) else { return }
+            guard launchingID == nil, RemoteGitActionsClient.canResumeHistory(store: store, hostID: hostID) else { return }
             Task { await launch(item, fork: false) }
         }
     }
 
     private func load() async {
-        guard !loading, RemoteGitActionsClient.canBrowseHistory(store: store) else { return }
+        guard !loading, RemoteGitActionsClient.canBrowseHistory(store: store, hostID: hostID) else { return }
         loading = true
         error = nil
         defer { loading = false }
@@ -175,7 +175,7 @@ struct AgentHistoryView: View {
             let result = fork
                 ? try await RemoteGitActionsClient.forkSession(store: store, item: item)
                 : try await RemoteGitActionsClient.resumeHistorySession(store: store, item: item)
-            await store.refreshRemote()
+            if !store.isFederated { await store.refreshRemote() }
             if let launchError = result.launchError, !launchError.isEmpty {
                 error = launchError
             }

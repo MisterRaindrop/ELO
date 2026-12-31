@@ -37,10 +37,8 @@ struct MoshiApp: App {
                     #endif
                     try await store.connect(to: MacClient(credentials: credentials))
                 } else if !testing, UIApplication.shared.applicationState != .background,
-                          let catalog = try? await NodeCatalogStore.shared.load(), let active = catalog.activeNode {
-                    // A foreground Uplink-only launch can restore its own cache
-                    // before discovery. Legacy notification actions stay Mac-scoped.
-                    try await store.connect(to: catalog.makeClient(for: active.id))
+                          let catalog = try? await NodeCatalogStore.shared.load(), catalog.account != nil {
+                    await store.configureFederation(catalog: catalog, discovery: .init())
                 } else {
                     await store.restorePreview(from: preview)
                 }
@@ -257,6 +255,13 @@ private struct WorkspaceSceneServices: View {
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
+            .onChange(of: foreground, initial: true) { _, active in store.federation.setSuspended(!active) }
+            .onChange(of: MobileDataSaver.shared.isOffline, initial: true) { _, offline in
+                store.federation.networkChanged(offline: offline)
+            }
+            .onChange(of: VoiceNetwork.shared.changes) { _, _ in
+                if !MobileDataSaver.shared.isOffline { store.federation.networkChanged(offline: false) }
+            }
             .task(id: foreground) {
                 guard foreground else { return }
                 // Workspace recovery runs independently of discovery and push registration.
@@ -324,28 +329,18 @@ private struct WorkspaceSceneServices: View {
 
     private func recoverWorkspace() async {
         let generation = store.connectionGeneration
-        let client = store.macClient
-        // An Uplink channel has to be awake before the first request.
-        // resumeForeground() on a Mac already probes the direct route.
-        if client?.isUplink == true { try? await client?.resumeForeground() }
+        guard let client = store.macClient else { return }
         guard !Task.isCancelled, generation == store.connectionGeneration else { return }
         // Direct route discovery may need a network timeout. Let an existing
         // relay carry the initial snapshot in the meantime.
-        async let probe: Void? = client?.isUplink == false ? client?.probeDirectNow() : nil
+        async let probe: Void? = client.isUplink ? nil : client.probeDirectNow()
         while !Task.isCancelled, generation == store.connectionGeneration {
-            await store.refreshRemote()
+            await store.probePrimaryMac()
             guard !Task.isCancelled, generation == store.connectionGeneration else { break }
             WorkspaceProjectionPublisher.shared.schedule(store)
             await discovery.refreshMacSpaceStatus(store: store)
             guard !Task.isCancelled, generation == store.connectionGeneration else { break }
-            if !store.isUplink {
-                if store.connectionError != nil {
-                    await discovery.evaluateOfflineMacFailover(store: store)
-                } else if store.lastSyncedAt != nil {
-                    discovery.noteMacHealthy(for: generation)
-                }
-            }
-            try? await Task.sleep(for: .seconds(store.isEventStreamConnected ? 30 : 4))
+            try? await Task.sleep(for: .seconds(store.isFederated ? 20 : store.isEventStreamConnected ? 30 : 4))
         }
         _ = await probe
     }

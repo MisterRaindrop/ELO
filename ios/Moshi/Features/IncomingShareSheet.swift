@@ -64,7 +64,9 @@ struct IncomingShareSheet: View {
                                 }
                                 if store.capabilities.contains("mobile:session-upload-directory") {
                                     Menu("上传附件并加入工作会话草稿") {
-                                        ForEach(store.snapshot.sessions.filter { $0.kind == .tmux }) { session in
+                                        ForEach(store.snapshot.sessions.filter {
+                                            $0.kind == .tmux && store.supports(command: "mobile:session-upload-directory", forSessionID: $0.id)
+                                        }) { session in
                                             Button("\(store.host(session.hostID)?.name ?? session.hostID) · \(session.name)") {
                                                 beginImport(item, session: session)
                                             }
@@ -72,7 +74,7 @@ struct IncomingShareSheet: View {
                                     }
                                     .buttonStyle(.borderless)
                                 }
-                                if store.macClient == nil {
+                                if store.macClient == nil && !store.isFederated {
                                     Text("请先连接目标 Mac。分享会保留在本机。").font(.footnote)
                                 }
                             }
@@ -121,7 +123,10 @@ struct IncomingShareSheet: View {
     }
 
     private func beginImport(_ item: MoshiSharedPayload, session: TerminalSession? = nil) {
-        guard !importing, store.macClient != nil else { return }
+        guard !importing else { return }
+        if let session {
+            guard store.client(forSessionID: session.id) != nil else { return }
+        } else if store.macClient == nil { return }
         let generation = store.connectionGeneration
         let daily = store.dailyScope(nil)
         importing = true

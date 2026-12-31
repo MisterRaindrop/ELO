@@ -1,6 +1,27 @@
 import { expect, it, vi } from "vitest";
 import { createMobileCommandRegistry } from "./mobile-bootstrap";
 
+it("renames only a live session on its own host and accepts the iOS clear payload", async () => {
+  const session = { id: "s", hostId: "h", remoteSessionId: "work", provider: "tmux", agentType: "codex" };
+  const setCustomTitle = vi.fn(async (_id: string, title?: string) => title ? { s: { title: title.trim() } } : {});
+  const registry = createMobileCommandRegistry({
+    coordinator: { getSnapshot: () => ({ hosts: [{ host: { id: "h" }, sessions: [session] }] }) },
+    sessionTitleService: { setCustomTitle, peekConversationId: () => "native" },
+  } as unknown as Parameters<typeof createMobileCommandRegistry>[0]);
+  const rename = registry.get("mobile:session-title-set")!;
+  for (const input of [null, { sessionId: "missing" }, { sessionId: "s", hostId: "other" }, { sessionId: "s", title: {} }]) {
+    await expect(rename(input)).rejects.toThrow();
+  }
+  expect(setCustomTitle).not.toHaveBeenCalled();
+  await expect(rename({ sessionId: "s", title: "  Test  " })).resolves.toEqual({
+    ok: true, sessionId: "s", title: "Test", conversationKey: "codex:native",
+  });
+  await expect(rename({ sessionId: "s" })).resolves.toEqual({
+    ok: true, sessionId: "s", title: null, conversationKey: "codex:native",
+  });
+  expect(setCustomTitle).toHaveBeenLastCalledWith("s", undefined);
+});
+
 const usage = vi.hoisted(() => ({
   loaded: vi.fn(),
   created: vi.fn(),

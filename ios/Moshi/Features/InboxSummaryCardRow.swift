@@ -11,6 +11,7 @@ enum InboxDisplayMode: String, CaseIterable, Identifiable, Sendable {
 /// Native ELO monochrome OLED inbox row supporting rich AI summary cards and a sleek 2-line compact mode.
 struct InboxSummaryCardRow: View {
     let item: MobileInboxItem
+    let sessionTitle: String?
     let preview: MobileActivityPreview?
     let isLoadingPreview: Bool
     let displayMode: InboxDisplayMode
@@ -29,6 +30,7 @@ struct InboxSummaryCardRow: View {
 
     init(
         item: MobileInboxItem,
+        sessionTitle: String? = nil,
         preview: MobileActivityPreview? = nil,
         isLoadingPreview: Bool = false,
         displayMode: InboxDisplayMode = .card,
@@ -43,6 +45,7 @@ struct InboxSummaryCardRow: View {
         onDeny: (() -> Void)? = nil
     ) {
         self.item = item
+        self.sessionTitle = sessionTitle
         self.preview = preview
         self.isLoadingPreview = isLoadingPreview
         self.displayMode = displayMode
@@ -123,7 +126,7 @@ struct InboxSummaryCardRow: View {
             Haptics.select()
             onOpen()
         } label: {
-            InboxSummaryContent(item: item, availablePreview: availablePreview, approvalPhrase: approvalPhrase,
+            InboxSummaryContent(item: item, sessionTitle: sessionTitle, availablePreview: availablePreview, approvalPhrase: approvalPhrase,
                                 isWaitingApproval: isWaitingApproval, displayMode: displayMode,
                                 aiSummaryEnabled: aiSummaryEnabled, isLoadingPreview: isLoadingPreview,
                                 compactFallback: displayMode == .compact ? locationText ?? crossHostName : nil,
@@ -342,6 +345,7 @@ struct InboxSummaryCardRow: View {
 /// callbacks stay on the parent so a refreshed action always uses live state.
 private struct InboxSummaryContent: View, Equatable {
     let item: MobileInboxItem
+    let sessionTitle: String?
     let availablePreview: MobileActivityPreview?
     let approvalPhrase: String?
     let isWaitingApproval: Bool
@@ -437,7 +441,8 @@ private struct InboxSummaryContent: View, Equatable {
     }
 
     private var semanticTitle: String? {
-        InboxSummaryCardRow.trimmedNonEmpty(availablePreview?.title)
+        InboxSummaryCardRow.trimmedNonEmpty(sessionTitle)
+            ?? InboxSummaryCardRow.trimmedNonEmpty(availablePreview?.title)
             ?? InboxSummaryCardRow.trimmedNonEmpty(item.summaryTitle)
     }
 

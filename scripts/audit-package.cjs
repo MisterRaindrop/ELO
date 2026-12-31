@@ -130,6 +130,9 @@ async function inspectStream(state, path, stream) {
 function inspectName(state, label, relative, packaged) {
   inspectText(state, label, relative);
   if (packaged && FORBIDDEN_SDK.test(relative)) state.report(label, "forbidden packaged Anthropic SDK");
+  if (packaged && /\.(?:provisionprofile|mobileprovision)$/i.test(relative)) {
+    state.report(label, "provisioning profile outside the app bundle signing location");
+  }
   const segments = relative.split(/[\\/]/);
   for (const segment of segments) {
     if (packaged && TEST_FILE.test(segment)) state.report(label, "packaged test file");
@@ -257,6 +260,10 @@ async function auditResources(state, resources, tar, relative = "") {
     const label = `Resources/${file}`;
     const fullPath = join(resources, file);
     inspectName(state, label, file, true);
+    if (top === "mac-icloud-keychain" && !(file === top && entry.isDirectory()) &&
+        !(file === "mac-icloud-keychain/elo-icloud-keychain.node" && entry.isFile())) {
+      state.report(label, "unexpected Apple Keychain resource");
+    }
     if (entry.isSymbolicLink()) {
       const target = readlinkSync(fullPath);
       inspectText(state, label, target);
@@ -288,6 +295,15 @@ async function auditApp(appPath) {
   const state = auditState();
   const resources = appPath.toLowerCase().endsWith(".app")
     ? join(appPath, "Contents", "Resources") : join(appPath, "resources");
+  if (appPath.toLowerCase().endsWith(".app")) {
+    const label = "Contents/embedded.provisionprofile";
+    const profile = join(appPath, label);
+    const info = lstatSync(profile, { throwIfNoEntry: false });
+    if (info && !info.isFile()) state.report(label, "expected a regular provisioning profile");
+    else if (info && inspectSize(state, "Contents", label, label, info.size)) {
+      await inspectStream(state, label, createReadStream(profile));
+    }
+  }
   const archive = join(resources, "app.asar");
   if (!lstatSync(archive, { throwIfNoEntry: false })?.isFile()) {
     throw new Error("Packaged app is missing a regular app.asar file");

@@ -36,36 +36,27 @@ struct ChatMessageActionsView: View {
                                    systemImage: "clock.arrow.circlepath", action: onRewind)
                         }
                     } label: {
-                        copyIcon("ellipsis")
+                        copyGlyph(.more)
                     }
                     .accessibilityLabel(lang.t("Message actions", zh: "消息操作"))
                     .accessibilityIdentifier("chat.message.menu.\(event.id)")
                 } else {
-                    Button(action: copy) { copyIcon("doc.on.doc") }
+                    Button(action: copy) { copyGlyph(.copy) }
                         .accessibilityLabel(copied == nil ? lang.t("Copy", zh: "复制") : lang.t("Copied", zh: "已复制"))
                         .accessibilityIdentifier("chat.message.copy.\(event.id)")
-                    Button(action: onQuote) { icon("quote.opening") }
+                    Button(action: onQuote) { ChatActionGlyph(kind: .quote) }
                         .accessibilityLabel(lang.t("Quote", zh: "引用回复"))
                         .accessibilityIdentifier("chat.message.quote.\(event.id)")
                     if let onSpeak {
-                        Button(action: onSpeak) { icon("speaker.wave.2") }
+                        Button(action: onSpeak) { ChatActionGlyph(kind: .speak) }
                             .accessibilityLabel(lang.t("Speak summary", zh: "语音朗读摘要"))
                             .accessibilityIdentifier("chat.message.speak.\(event.id)")
                     }
-                    if let modelLabel, !modelLabel.isEmpty {
-                        Text(modelLabel).font(.caption2).lineLimit(1)
-                            .truncationMode(.middle).padding(.leading, 4)
-                    }
-                    if let at = event.at {
-                        TimelineView(.everyMinute) { time in
-                            if let value = Self.relativeTime(at: at, now: time.date, zh: lang.isChinese) {
-                                Text(value).font(.caption2).lineLimit(1).padding(.leading, 6)
-                            }
-                        }
-                    }
+                    metadata
                 }
             }
-            .font(.footnote).foregroundStyle(palette.faint).buttonStyle(.plain)
+            .foregroundStyle(glyphInk)
+            .buttonStyle(ChatActionButtonStyle())
             .task(id: copied) {
                 guard copied != nil else { return }
                 do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
@@ -74,20 +65,80 @@ struct ChatMessageActionsView: View {
         }
     }
 
-    private func icon(_ name: String) -> some View {
-        Image(systemName: name).frame(minWidth: 36, minHeight: 32).contentShape(Rectangle())
+    /// Secondary ink that stays above 4.5:1 on the chat canvas in both themes.
+    private var glyphInk: Color {
+        palette.increasedContrast ? palette.ink2 : palette.ink.opacity(palette.dark ? 0.76 : 0.72)
     }
 
-    private func copyIcon(_ name: String) -> some View {
-        icon(copied == nil ? name : "checkmark")
-            .contentTransition(.symbolEffect(.replace))
-            .foregroundStyle(copied == nil ? palette.faint : ChatAccent.green)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: copied)
+    /// Model name and age. The name gives way first when the row is narrow.
+    private var metadata: some View {
+        let model = modelLabel.flatMap { $0.isEmpty ? nil : $0 }
+        return HStack(spacing: 3) {
+            if let model { Text(model).truncationMode(.middle) }
+            if let at = event.at {
+                TimelineView(.everyMinute) { time in
+                    if let value = Self.relativeTime(at: at, now: time.date, zh: lang.isChinese) {
+                        HStack(spacing: 3) {
+                            if model != nil { Text(verbatim: "·").accessibilityHidden(true) }
+                            Text(value)
+                        }
+                    }
+                }
+                .layoutPriority(1)
+            }
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        .foregroundStyle(palette.secondary)
+        .padding(.leading, 4)
+    }
+
+    /// The idle glyph, swapped for a green check while the copy is being confirmed.
+    private func copyGlyph(_ idle: EloLineIconKind) -> some View {
+        ZStack {
+            if copied == nil {
+                ChatActionGlyph(kind: idle).transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else {
+                // One thin stroke, so it needs extra weight to match the closed glyphs beside it.
+                ChatActionGlyph(kind: .check, lineWidth: 2.25)
+                    .foregroundStyle(palette.ok)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: copied)
     }
 
     private func copy() {
         UIPasteboard.general.string = event.text
         MoshiHaptics.play(.selection)
         copied = UUID()
+    }
+}
+
+/// One action glyph at the row's shared size and weight, centred in its tap target.
+private struct ChatActionGlyph: View {
+    let kind: EloLineIconKind
+    var lineWidth: CGFloat = 1.95
+    @ScaledMetric(relativeTo: .footnote) private var scaledSize: CGFloat = 19.5
+
+    var body: some View {
+        let size = min(max(scaledSize, 19.5), 44)
+        // Three bare dots carry far less ink than an outlined glyph, so they are drawn larger.
+        EloLineIcon(kind: kind, size: kind == .more ? size * 1.15 : size, lineWidth: lineWidth)
+            .frame(minWidth: max(36, size + 12), minHeight: max(32, size + 10))
+            .contentShape(Rectangle())
+    }
+}
+
+/// Press feedback: a soft pill appears and the glyph dips into it. Reduce Motion keeps only the pill.
+private struct ChatActionButtonStyle: ButtonStyle {
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.90 : 1)
+            .background(configuration.isPressed ? palette.fill : .clear, in: Capsule())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }

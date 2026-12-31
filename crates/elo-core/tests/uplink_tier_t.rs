@@ -313,7 +313,12 @@ async fn cli_uds_only_no_tcp_and_real_pty() {
     let mut child = command
         .args(["serve", "--uplink-uds"])
         .arg(&socket)
-        .args(["--enable-mcp", "--enable-webhooks"])
+        .args([
+            "--enable-mcp",
+            "--enable-webhooks",
+            "--display-name",
+            "  My workstation  ",
+        ])
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
@@ -336,7 +341,12 @@ async fn cli_uds_only_no_tcp_and_real_pty() {
             .expect("gateway must leave TCP ports free");
     }
     let mut peer = Peer::connect(first, preamble("terminal-only")).await;
-    discover_ssh_daemon(&mut peer, home.path()).await;
+    let mut writer = Peer::connect(
+        UnixStream::connect(&socket).await.unwrap(),
+        preamble("full-control"),
+    )
+    .await;
+    discover_ssh_daemon(&mut peer, &mut writer, home.path()).await;
     timeout(
         Duration::from_secs(15),
         terminal(peer, || {
@@ -350,7 +360,7 @@ async fn cli_uds_only_no_tcp_and_real_pty() {
     child.kill().await.unwrap();
 }
 
-async fn discover_ssh_daemon(peer: &mut Peer, home: &Path) {
+async fn discover_ssh_daemon(peer: &mut Peer, writer: &mut Peer, home: &Path) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let runtime = home.join(".moshi/daemon/run/test");
     std::fs::create_dir_all(&runtime).unwrap();
@@ -375,7 +385,71 @@ async fn discover_ssh_daemon(peer: &mut Peer, home: &Path) {
         let reply = json!({"id":request["id"],"ok":true,"payload":[{"id":"a","name":"SSH daemon","oscCwd":"/work","options":{"value":"private-test-token"}}]});
         tx.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
     });
+    // A second daemon relocates only its socket, so sibling *.token discovery cannot work.
+    let relocated = home.join("s-abcd.sock");
+    let announced = tokio::net::UnixListener::bind(&relocated).unwrap();
+    let details = json!({"pid":std::process::id(),"socketPath":relocated,"tokenPath":token});
+    std::fs::write(
+        runtime.join("moshi-v1-moved.ready"),
+        format!("MOSHI_DAEMON_READY {details}\n"),
+    )
+    .unwrap();
+    let logs = home.join(".claude/projects/app");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("abc.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","cwd":home,"message":{"content":"Explain how this works"}}),
+            json!({"type":"assistant","message":{"content":"An answer"}})
+        ),
+    )
+    .unwrap();
+    let moved = tokio::spawn(async move {
+        for method in ["list", "write", "create"] {
+            let (mut socket, _) = announced.accept().await.unwrap();
+            let (rx, mut tx) = socket.split();
+            let mut lines = BufReader::new(rx).lines();
+            let hello: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(hello["token"], "private-test-token");
+            tx.write_all(b"{\"type\":\"hello\",\"ok\":true,\"daemon\":{\"protocolVersion\":1}}\n")
+                .await
+                .unwrap();
+            let request: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], method);
+            let payload = match method {
+                "list" => {
+                    json!([{"id":"b","name":"relocated","agentType":"claude","agentSessionId":"abc","status":"running"}])
+                }
+                "write" => {
+                    assert_eq!(request["payload"]["id"], "b");
+                    assert_eq!(request["payload"]["data"], "continue\r");
+                    json!({"written":true})
+                }
+                _ => {
+                    assert_eq!(request["payload"]["name"], "new");
+                    assert_eq!(request["payload"]["env"]["ELO_LAUNCH_0"], "--");
+                    assert_eq!(request["payload"]["env"]["ELO_LAUNCH_1"], "do it");
+                    json!({"id":"created"})
+                }
+            };
+            let reply = json!({"ok":true,"id":request["id"],"payload":payload});
+            tx.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        }
+    });
     let snapshot = peer.request("/v1/snapshot", None, 200).await;
+    let host = &snapshot["workspace"]["hosts"][0];
+    assert_eq!(snapshot["name"], "My workstation");
+    assert_eq!(host["name"], "My workstation");
+    assert_eq!(host["id"], "host_test");
+    assert_eq!(host["uplinkHostID"], "host_test");
+    assert_eq!(host["isLocal"], false);
+    assert_eq!(host["online"], true);
+    assert_ne!(host["address"], "localhost");
+    assert!(!host["username"].as_str().unwrap().is_empty());
+    assert_eq!(host["port"], 22);
     assert!(
         snapshot["workspace"]["sessions"]
             .as_array()
@@ -385,4 +459,21 @@ async fn discover_ssh_daemon(peer: &mut Peer, home: &Path) {
     );
     assert!(!snapshot.to_string().contains("private-test-token"));
     daemon.await.unwrap();
+    let snap = writer.request("/v1/snapshot", None, 200).await;
+    let rows = snap["workspace"]["sessions"].as_array().unwrap();
+    assert!(!rows.iter().any(|r| r["id"] == "claude:abc"));
+    let live = rows.iter().find(|r| r["name"] == "relocated").unwrap();
+    assert_eq!(live["title"], "Explain how this works");
+    assert_eq!(live["agentSessionID"], "abc");
+    let chat = writer.request("/v1/command",Some(json!({"command":"mobile:session-chat","input":{"sessionId":live["id"]},"resultOnly":true})),200).await;
+    assert_eq!(chat["result"]["available"], true);
+    writer.request("/v1/command",Some(json!({"command":"mobile:session-chat-send","input":{"sessionId":live["id"],"text":"continue","identity":chat["result"]["identity"]},"requestId":"msg","resultOnly":true})),200).await;
+    let start = writer.request("/v1/command",Some(json!({"command":"mobile:session-start","input":{"name":"new","agent":"claude","prompt":"do it"},"requestId":"new","resultOnly":true})),200).await;
+    assert!(
+        start["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .ends_with(":created")
+    );
+    moved.await.unwrap();
 }

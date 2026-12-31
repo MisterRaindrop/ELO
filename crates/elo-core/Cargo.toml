@@ -23,6 +23,7 @@ elo-agents.workspace = true
 elo-mobile.workspace = true
 elo-voice-control.workspace = true
 clap.workspace = true
+rusqlite.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

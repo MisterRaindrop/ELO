@@ -33,13 +33,14 @@
     "preview:themes": "node scripts/preview-themes.mjs",
     "build": "npm run typecheck && npm run build:app",
     "build:app": "electron-vite build",
+    "build:chat-host": "vite build -c vite.chat-host.config.ts",
     "postinstall": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/patch-xterm-daemon.cjs",
     "build:icon": "bash ./scripts/build-icon.sh",
     "build:remote-daemon": "node ./scripts/remote-daemon/build-remote-daemon.mjs",
     "build:local-daemon": "node ./scripts/build-local-rust-daemon.mjs",
     "build:rust-binaries": "node ./scripts/build-local-rust-binaries.mjs",
     "build:win-daemon": "node ./scripts/build-windows-rust-daemon.mjs",
-    "prepackage:mac": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/check-node-pty-leaks.cjs && bash ./scripts/build-mobile-pairing-qr.sh && python3 scripts/prepare-simulator-preview.py --ensure && bash ./scripts/prepare-mac-window-capture.sh --ensure",
+    "prepackage:mac": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/check-node-pty-leaks.cjs && bash ./scripts/build-mobile-pairing-qr.sh && python3 scripts/prepare-simulator-preview.py --ensure && bash ./scripts/prepare-mac-window-capture.sh --ensure && bash ./scripts/prepare-mac-icloud-keychain.sh --ensure",
     "package:mac": "install-electron && npm run build && npm run build:remote-daemon -- --release && npm run build:rust-binaries && node scripts/prepare-local-voice-runtime.cjs && node scripts/remote-daemon/check-remote-daemon.mjs && electron-builder --mac dmg zip --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null -c.mac.notarize=false",
     "package:mac:signed": "bash ./scripts/release-mac.sh never",
     "package:mac:local": "bash ./scripts/release-mac.sh local",
@@ -162,6 +163,7 @@
       "node_modules/node-pty/**/*",
       "out/main/moshi-cli.js",
       "out/daemon/**/*",
+      "out/chat-host/**/*",
       "out/plugins/**/*"
     ],
     "files": [
@@ -236,6 +238,11 @@
         {
           "from": "build/mac-window-capture",
           "to": "mac-window-capture"
+        },
+        {
+          "from": "build/mac-icloud-keychain",
+          "to": "mac-icloud-keychain",
+          "filter": ["elo-icloud-keychain.node"]
         },
         {
           "from": "build/runtime/uv",
@@ -332,6 +339,11 @@
           "SHA256SUMS",
           "*.tar.gz"
         ]
+      },
+      {
+        "from": "out/chat-host",
+        "to": "chat-host",
+        "filter": ["elo-chat-host.mjs"]
       },
       {
         "from": "services/qwen-voice",

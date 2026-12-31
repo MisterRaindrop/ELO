@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::protocol::PushEvent;
+use crate::protocol::{PushEvent, PushKind};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NumberedEvent {
@@ -29,6 +29,20 @@ pub struct EventHub {
 }
 
 impl EventHub {
+    pub fn has_subscribers(&self) -> bool {
+        self.live.receiver_count() != 0
+    }
+
+    /// iOS refreshes the workspace on the existing "workspace" wire event.
+    pub fn workspace_changed(&self) {
+        self.publish(PushEvent {
+            kind: PushKind::Workspace,
+            chat_id: None,
+            revision: None,
+            ts: Some(crate::auth::now_ms()),
+        });
+    }
+
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.clamp(1, 4096);
         let (live, _) = broadcast::channel(capacity);

@@ -90,7 +90,7 @@ struct SessionPagerView: View {
             if !others.isEmpty { groups.append(.init(id: "other", title: "其他会话", sessions: others)) }
         }
 
-        let host = current?.host?.name ?? store.host(current?.session.hostID)?.name ?? "主机待确认"
+        let host = current?.host?.name ?? store.host(current?.session.hostID ?? store.session(activeSessionID)?.hostID)?.name ?? "主机待确认"
         let place = current?.worktree.map { $0.branch.isEmpty ? $0.name : $0.branch }
         var switcher = SessionSwitcher(
             subtitle: place.map { "\(host) · \($0)" } ?? host,

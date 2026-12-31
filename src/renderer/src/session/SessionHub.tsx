@@ -2172,6 +2172,7 @@ export function SessionHub({
         <Activity.Consumer>{(activity) => activity && <ActivityPanel
           language={language}
           threads={activity.threads}
+          sessionTitlesById={effectiveSessionTitlesById}
           prefs={activity.state.prefs}
           hosts={hosts}
           attention={activity.attention}

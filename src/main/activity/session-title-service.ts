@@ -15,6 +15,7 @@ import { sessionAgent } from "../../shared/activity-session";
 import { sessionCapabilities } from "../../shared/cloud-sessions";
 import type { AppSnapshot, Language, SessionRecord } from "../../shared/contracts";
 import type { ChatEvent, StructuredChatSummary } from "../../shared/structured-chat";
+import type { HostSessionMetaEntryV1 } from "../../shared/uplink/contracts";
 import type { ActivityAiSummaryService } from "./activity-ai-summary";
 import {
   clipPreview,
@@ -50,6 +51,8 @@ export interface SessionTitleServiceOptions {
   readNativeChatTitle?: (chat: Pick<StructuredChatSummary, "hostId" | "agent" | "agentSessionId">) => string | undefined | Promise<string | undefined>;
   cacheFile?: string;
   publish?: (snapshot: SessionTitlesSnapshot) => void;
+  beforeResolve?: (sessionId: string, conversationId?: string) => Promise<void>;
+  onTitleChanged?: (sessionId: string) => void;
   now?: () => number;
   concurrency?: number;
   probeDebounceMs?: number;
@@ -156,11 +159,14 @@ function sameEntry(a: StoredTitle | undefined, b: StoredTitle): boolean {
  */
 export class SessionTitleService {
   private readonly entries = new Map<string, StoredTitle>();
+  private readonly nativeIds = new Map<string, string>();
+  private readonly clears = new Map<string, { updatedAt: number; conversationId?: string }>();
   private readonly lastProbeSignature = new Map<string, string>();
   private readonly lastFailedAt = new Map<string, number>();
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly followUpTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly queuedProbes = new Map<string, () => void>();
   private readonly concurrency: number;
   private running = 0;
   private readonly waiting: Array<() => void> = [];
@@ -182,6 +188,67 @@ export class SessionTitleService {
 
   peekTitle(sessionId: string): string | undefined {
     return this.entries.get(sessionId)?.title;
+  }
+
+  peekCustomTitle(sessionId: string): string | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry?.source === "custom" ? entry.title : undefined;
+  }
+
+  peekConversationId(sessionId: string): string | undefined {
+    const known = this.nativeIds.get(sessionId);
+    if (known) return known;
+    const entry = this.entries.get(sessionId);
+    const id = entry?.conversationId ?? entry?.automatic?.conversationId ?? this.clears.get(sessionId)?.conversationId;
+    return id && !LEGACY_IDENTITY_HASH.test(id) ? id : undefined;
+  }
+
+  hostTitle(sessionId: string): HostSessionMetaEntryV1 | undefined {
+    const clear = this.clears.get(sessionId);
+    const entry = this.entries.get(sessionId);
+    if (clear && clear.conversationId === this.peekConversationId(sessionId)) {
+      return { titleLocked: false, updatedAt: new Date(clear.updatedAt).toISOString() };
+    }
+    if (!entry || (entry.conversationId && entry.conversationId !== this.peekConversationId(sessionId) &&
+        !LEGACY_IDENTITY_HASH.test(entry.conversationId))) return;
+    return {
+      title: entry.title, titleSource: entry.source, titleLocked: !entry.pendingReply,
+      updatedAt: new Date(entry.updatedAt).toISOString(),
+    };
+  }
+
+  /** Called with the winning, sanitized title. Never turn a remote edit into a new local edit. */
+  async importHostTitle(sessionId: string, meta: HostSessionMetaEntryV1, conversationId?: string): Promise<void> {
+    await this.load();
+    if (this.disposed || !this.canAutoTitle(sessionId)) return;
+    const current = this.entries.get(sessionId);
+    const updatedAt = Date.parse(meta.updatedAt);
+    if (!Number.isFinite(updatedAt)) return;
+    const custom = meta.titleSource === "custom" || (!meta.title && meta.titleLocked === false);
+    if (current?.source === "custom" && (!custom || current.updatedAt > updatedAt)) return;
+    if ((this.clears.get(sessionId)?.updatedAt ?? -1) > updatedAt) return;
+    if (custom && !meta.title) {
+      if (this.clears.get(sessionId)?.updatedAt === updatedAt) return;
+      this.clears.set(sessionId, { updatedAt, conversationId });
+      if (current?.source === "custom") {
+        if (current.automatic) this.entries.set(sessionId, current.automatic);
+        else this.entries.delete(sessionId);
+      }
+      this.lastProbeSignature.delete(sessionId);
+      await this.persistAndPublish();
+      this.observe();
+      return;
+    }
+    const title = cleanCustomTitle(meta.title);
+    if (!title || !meta.titleSource) return;
+    const next: StoredTitle = { title, source: meta.titleSource, updatedAt, conversationId };
+    if (custom) next.automatic = current?.source === "custom" ? current.automatic : current;
+    if (meta.titleSource === "llm" && meta.summaryLanguage) next.language = meta.summaryLanguage === "zh" ? "zh-CN" : "en";
+    if (meta.titleSource === "rule") next.pendingReply = meta.titleLocked === false;
+    if (sameEntry(current, next) && (!custom || current?.updatedAt === updatedAt)) return;
+    this.clears.delete(sessionId);
+    this.clearTimers(sessionId);
+    await this.setEntry(sessionId, next, true);
   }
 
   /** A delayed probe or launch callback can hold an older snapshot of the terminal. */
@@ -223,18 +290,23 @@ export class SessionTitleService {
     this.lastFailedAt.delete(sessionId);
     const current = this.entries.get(sessionId);
     if (cleaned) {
+      const conversationId = this.peekConversationId(sessionId);
+      this.clears.delete(sessionId);
       const automatic = current?.source === "custom" ? current.automatic : current;
       await this.setEntry(sessionId, {
         automatic: automatic && { ...automatic, pendingReply: false },
+        conversationId,
         title: cleaned,
         source: "custom",
         updatedAt: this.now(),
       });
     } else if (current?.source === "custom") {
+      this.clears.set(sessionId, { updatedAt: this.now(), conversationId: this.peekConversationId(sessionId) });
       if (current.automatic && this.canAutoTitle(sessionId)) this.entries.set(sessionId, current.automatic);
       else this.entries.delete(sessionId);
       this.lastProbeSignature.delete(sessionId);
       await this.persistAndPublish();
+      this.options.onTitleChanged?.(sessionId);
       this.observe();
     }
     return this.snapshotObject();
@@ -335,6 +407,7 @@ export class SessionTitleService {
     for (const timer of this.followUpTimers.values()) clearTimeout(timer);
     this.pendingTimers.clear();
     this.followUpTimers.clear();
+    this.queuedProbes.clear();
   }
 
   private observeLoaded(snapshot: Pick<AppSnapshot, "hosts" | "language">): void {
@@ -357,6 +430,8 @@ export class SessionTitleService {
 
     if (this.sawHosts) {
       let pruned = false;
+      for (const id of this.nativeIds.keys()) if (!liveIds.has(id)) pruned = this.nativeIds.delete(id) || pruned;
+      for (const id of this.clears.keys()) if (!id.startsWith("chat:") && !liveIds.has(id)) pruned = this.clears.delete(id) || pruned;
       for (const id of [...this.entries.keys()]) {
         if (!id.startsWith("chat:") && !liveIds.has(id)) {
           this.entries.delete(id);
@@ -380,7 +455,7 @@ export class SessionTitleService {
         const agent = sessionAgent(session);
         if (!TITLE_AGENTS.has(agent)) continue;
         const existing = this.entries.get(session.id);
-        if (existing?.source === "custom") continue;
+        if (existing?.source === "custom" && (!this.options.beforeResolve || this.peekConversationId(session.id))) continue;
 
         const sig = probeSignature(session);
         const previousSig = this.lastProbeSignature.get(session.id);
@@ -430,17 +505,27 @@ export class SessionTitleService {
   }
 
   private startProbe(hostId: string, session: SessionRecord, language: Language, isFollowUp = false): void {
-    if (this.disposed || this.inFlight.has(session.id)) return;
+    if (this.disposed) return;
+    // A native ID can change while a previous probe is awaiting SSH or a disk flush.
+    // Coalesce updates to the newest session instead of losing its changed signature.
+    if (this.inFlight.has(session.id)) {
+      if (!isFollowUp) this.queuedProbes.set(session.id, () => this.startProbe(hostId, session, language));
+      return;
+    }
     const task = this.probeSession(hostId, session, language, isFollowUp)
       .catch(() => undefined)
       .finally(() => {
         this.inFlight.delete(session.id);
+        const queued = this.queuedProbes.get(session.id);
+        this.queuedProbes.delete(session.id);
+        queued?.();
       });
     this.inFlight.set(session.id, task);
   }
 
   private async probeSession(hostId: string, session: SessionRecord, language: Language, isFollowUp: boolean): Promise<void> {
-    const skip = () => this.disposed || this.entries.get(session.id)?.source === "custom" || !this.canAutoTitle(session.id);
+    const skip = () => this.disposed || !this.canAutoTitle(session.id) ||
+      (this.entries.get(session.id)?.source === "custom" && (!this.options.beforeResolve || this.peekConversationId(session.id)));
     if (!sessionCapabilities(session).canAutoTitle || skip()) return;
 
     let page: RecordPage;
@@ -477,6 +562,19 @@ export class SessionTitleService {
     // Prefer the stable agent conversation ID (Claude/Codex/Antigravity session UUID) over
     // `page.identity`, which re-hashes 64 KiB sample offsets as the transcript file grows.
     const conversationId = agentSessionId ?? legacyIdentity;
+    if (agentSessionId && this.nativeIds.get(session.id) !== agentSessionId) {
+      const changed = this.peekConversationId(session.id) !== agentSessionId;
+      this.nativeIds.set(session.id, agentSessionId);
+      if (changed) {
+        const existing = this.entries.get(session.id);
+        if (existing?.source === "custom") existing.conversationId = agentSessionId;
+        const clear = this.clears.get(session.id);
+        if (clear && !clear.conversationId) clear.conversationId = agentSessionId;
+        await this.persistAndPublish();
+      }
+    }
+    if (this.options.beforeResolve) await this.options.beforeResolve(session.id, this.peekConversationId(session.id));
+    if (skip()) return;
     const head = Array.isArray(page.headEvents) && page.headEvents.length ? page.headEvents : undefined;
     const events = Array.isArray(page.events) ? page.events : [];
     await this.resolveInitialTitle(
@@ -530,7 +628,7 @@ export class SessionTitleService {
       && current!.conversationId !== conversationId && !legacyMatch;
     const initial = switched ? undefined : current;
     if (initial && !initial.pendingReply) {
-      if (legacyMatch && conversationId && initial.conversationId !== conversationId) {
+      if ((legacyMatch || !initial.conversationId) && conversationId && initial.conversationId !== conversationId) {
         await this.setEntry(key, { ...initial, conversationId });
       }
       return;
@@ -605,9 +703,9 @@ export class SessionTitleService {
     await persisted;
   }
 
-  private async setEntry(sessionId: string, next: StoredTitle): Promise<void> {
+  private async setEntry(sessionId: string, next: StoredTitle, imported = false): Promise<void> {
     const previous = this.entries.get(sessionId);
-    if (sameEntry(previous, next)) return;
+    if (sameEntry(previous, next) && (next.source !== "custom" || previous?.updatedAt === next.updatedAt)) return;
     this.entries.delete(sessionId);
     this.entries.set(sessionId, next);
     while (this.entries.size > MAX_CACHED_SESSIONS) {
@@ -616,6 +714,7 @@ export class SessionTitleService {
       this.entries.delete(oldest);
     }
     await this.persistAndPublish();
+    if (!imported && !sessionId.startsWith("chat:")) this.options.onTitleChanged?.(sessionId);
   }
 
   private clearFollowUp(sessionId: string): void {
@@ -627,6 +726,7 @@ export class SessionTitleService {
   }
 
   private clearTimers(sessionId: string): void {
+    this.queuedProbes.delete(sessionId);
     const pending = this.pendingTimers.get(sessionId);
     if (pending) {
       clearTimeout(pending);
@@ -650,6 +750,14 @@ export class SessionTitleService {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const rawEntries = (parsed as { entries?: unknown }).entries;
     if (!Array.isArray(rawEntries)) return;
+    const { clears, nativeIds } = parsed as { clears?: unknown; nativeIds?: unknown };
+    if (Array.isArray(clears)) for (const pair of clears.slice(-MAX_CACHED_SESSIONS)) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && Number.isSafeInteger(pair[1]?.updatedAt) &&
+          (pair[1].conversationId === undefined || typeof pair[1].conversationId === "string")) this.clears.set(pair[0], pair[1]);
+    }
+    if (Array.isArray(nativeIds)) for (const pair of nativeIds.slice(-MAX_CACHED_SESSIONS)) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") this.nativeIds.set(pair[0], pair[1]);
+    }
     // The cache is published before the first observe() pass, including for offline hosts.
     const manualOnly = new Set<string>();
     for (const { sessions } of this.options.getSnapshot().hosts) {
@@ -664,7 +772,7 @@ export class SessionTitleService {
       const entry = this.parseEntry(value);
       if (entry) this.entries.set(pair[0], entry);
     }
-    if (!this.disposed && this.entries.size > 0) {
+    if (!this.disposed && (this.entries.size > 0 || this.nativeIds.size > 0)) {
       this.options.publish?.(this.snapshotObject());
     }
   }
@@ -693,7 +801,10 @@ export class SessionTitleService {
     this.options.publish?.(snapshot);
     const file = this.options.cacheFile;
     if (!file) return Promise.resolve();
-    const serialized = JSON.stringify({ version: 1, entries: [...this.entries.entries()] });
+    const serialized = JSON.stringify({
+      version: 1, entries: [...this.entries], clears: [...this.clears].slice(-MAX_CACHED_SESSIONS),
+      nativeIds: [...this.nativeIds].slice(-MAX_CACHED_SESSIONS),
+    });
     const write = this.writeQueue.then(async () => {
       await mkdir(dirname(file), { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;

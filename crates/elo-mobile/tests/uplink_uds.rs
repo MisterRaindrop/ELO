@@ -28,7 +28,9 @@ struct Backend(mpsc::Sender<mpsc::Sender<TerminalFrame>>);
 impl MobileHandlers for Backend {
     async fn workspace(&self) -> CoreResult<Value> {
         Ok(
-            json!({"tasks":[1], "bots":[2], "inbox":[3], "sessions":[{"id":"local"},{"id":"claude:private","agentType":"claude"}]}),
+            json!({"tasks":[1], "bots":[2], "inbox":[3], "sessions":[{"id":"local"},
+                {"id":"claude:private","agentType":"claude"},
+                {"id":"shell:live","state":"waiting_permission","approvalId":"private"}]}),
         )
     }
     fn supports(&self, _: Command) -> bool {
@@ -167,7 +169,10 @@ async fn exercise(bind: bool) {
             "mobile:terminal-stream"
         ])
     );
-    assert_eq!(snapshot["workspace"]["sessions"], json!([{"id":"local"}]));
+    assert_eq!(
+        snapshot["workspace"]["sessions"],
+        json!([{"id":"local"},{"id":"shell:live","state":"running"}])
+    );
     assert_eq!(snapshot["workspace"]["tasks"], json!([]));
     assert_eq!(snapshot["workspace"]["bots"], json!([]));
     assert!(snapshot["workspace"].get("inbox").is_none());
@@ -241,6 +246,26 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                     | "remote-git:checkout"
                     | "remote-git:branches"
                     | "remote-git-commit:read"
+                    | "remote-chat:list"
+                    | "remote-chat:models"
+                    | "remote-chat:snapshot"
+                    | "remote-chat:create"
+                    | "remote-chat:send"
+                    | "remote-chat:answer"
+                    | "remote-chat:stop"
+                    | "remote-chat:options"
+                    | "remote-chat:rename"
+                    | "remote-chat:archive"
+                    | "remote-chat:delete"
+                    | "remote-chat:recover"
+                    | "remote-chat:runtime-settings"
+                    | "remote-chat:import"
+                    | "mobile:agent-history"
+                    | "mobile:inbox"
+                    | "mobile:inbox-action"
+                    | "mobile:session-title-set"
+                    | "mobile:session-start"
+                    | "mobile:session-resume"
                     | "mobile:session-chat"
                     | "mobile:session-chat-send"
                     | "mobile:session-chat-prompt"
@@ -262,16 +287,22 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
             "task:create",
             "mobile:task-read",
             "mobile:bot-items",
-            "mobile:inbox",
             "mobile:knowledge-status",
             "stage:create",
             "mobile:autopilot-summary",
             "mobile:hosts",
+            "structured-chat:list",
         ] {
             peer.request("/v1/commands", Some(json!({"command":name})), 404)
                 .await;
         }
         peer.request("/v1/guest/links", None, 404).await;
+        if scope == "terminal-only" {
+            for name in ["mobile:agent-history", "mobile:inbox", "remote-chat:list"] {
+                peer.request("/v1/command", Some(json!({"command":name})), 404)
+                    .await;
+            }
+        }
         if scope != "full-control" {
             for name in [
                 "remote-file:write",
@@ -279,6 +310,12 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                 "remote-git:discard",
                 "remote-git:commit",
                 "remote-git:checkout",
+                "remote-chat:answer",
+                "remote-chat:import",
+                "mobile:session-start",
+                "mobile:inbox-action",
+                "mobile:session-title-set",
+                "mobile:session-resume",
                 "mobile:session-chat-send",
                 "mobile:approval-resolve",
                 "mobile:session-approval-decide",
@@ -311,7 +348,7 @@ async fn host_features_require_handler_support() {
     let mut peer = Peer::connect(uplink::connected_pair(server), preamble("full-control")).await;
     assert_eq!(
         peer.request("/v1/snapshot", None, 200).await["capabilities"],
-        json!([])
+        json!(["mobile:events"])
     );
     for name in ["remote-file:read", "mobile:sessions", "mobile:session-chat"] {
         peer.request("/v1/command", Some(json!({"command":name})), 404)

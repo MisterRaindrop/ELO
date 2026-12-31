@@ -63,6 +63,7 @@ pub struct CommandResponse {
 #[serde(rename_all = "kebab-case")]
 pub enum PushKind {
     Workspace,
+    Inbox,
     Bot,
     DailyChat,
 }

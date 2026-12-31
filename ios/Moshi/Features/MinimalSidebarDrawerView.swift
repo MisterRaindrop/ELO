@@ -547,7 +547,7 @@ private struct MinimalSidebarDrawerPanel: View {
                         .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isCollapsed)
 
-                    EloLineIcon(kind: isCollapsed ? .folderClosed : .folderOpen, size: 14, lineWidth: 1.8)
+                    EloLineIcon(kind: prefs.groupBy == .host && group.hostKind == .ssh ? .server : isCollapsed ? .folderClosed : .folderOpen, size: 14, lineWidth: 1.8)
                         .foregroundStyle(palette.secondary)
 
                     Text(group.title)

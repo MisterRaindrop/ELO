@@ -122,8 +122,18 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
     func bootstrap(store: WorkspaceStore, prefill: SessionCreationPrefill? = nil) {
         var next = WorkEnvSelection.localDefault
-        if let local = localHost(in: store) { next.hostID = local.id }
-        if let id = prefill?.hostID, !id.isEmpty, id != "local", id != next.hostID {
+        if store.isFederated {
+            let available = sshHosts(in: store)
+            if let id = prefill?.hostID, !id.isEmpty {
+                // A prefilled worktree belongs to its original host. Never submit that path on a sibling.
+                next = WorkEnvSelection(kind: .ssh, label: store.host(id)?.name ?? "所选主机离线", hostID: id)
+            } else {
+                let host = available.first { store.supports(command: "mobile:session-start", forHostID: $0.id) }
+                    ?? available.first
+                next = WorkEnvSelection(kind: .ssh, label: host?.name ?? "等待在线主机", hostID: host?.id ?? "")
+            }
+        } else if let local = localHost(in: store) { next.hostID = local.id }
+        if !store.isFederated, let id = prefill?.hostID, !id.isEmpty, id != "local", id != next.hostID {
             let host = store.host(id)
             next = WorkEnvSelection(kind: host?.environmentKind == "cloud" ? .cloud : .ssh,
                                     label: host?.name ?? id, hostID: id)
@@ -138,7 +148,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     func loadModels(store: WorkspaceStore, refresh: Bool = false) {
         modelsTask?.cancel()
         modelsTask = nil
-        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        let macKey = store.isFederated ? "" : store.macClient?.credentials.pairingCacheKey ?? ""
         if let modelMacKey, modelMacKey != macKey {
             userPickedModel = false
             localAgentID = MinimalAgentOption.defaults[0].id
@@ -218,12 +228,16 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     }
 
     func localHost(in store: WorkspaceStore) -> Host? {
-        store.host("local") ?? store.host(store.defaultChatHostID) ?? store.snapshot.hosts.first {
+        guard !store.isFederated else { return nil }
+        return store.host("local") ?? store.host(store.defaultChatHostID) ?? store.snapshot.hosts.first {
             $0.isLocal == nil && ($0.id == "mac" || $0.name.caseInsensitiveCompare(store.macName) == .orderedSame)
         }
     }
 
     func sshHosts(in store: WorkspaceStore) -> [Host] {
+        if store.isFederated {
+            return store.hosts.filter { $0.online && $0.uplinkHostID != nil && store.client(forHostID: $0.id) != nil }
+        }
         let localID = localHost(in: store)?.id
         return store.snapshot.hosts.filter { $0.id != localID && $0.isLocal != true }
     }
@@ -283,7 +297,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
         // Topology can infer "main" for an ordinary folder. Verify it before showing the chip.
         guard store.isRemote, next.kind != .cloud, path.hasPrefix("/"), path != "/",
-              store.capabilities.contains("remote-git:inspect") else {
+              store.supports(command: "remote-git:inspect", forHostID: next.hostID) else {
             applySelectedDirectory(selected, store: store)
             return
         }
@@ -326,7 +340,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
     func refreshBranches(store: WorkspaceStore) async {
         guard store.isRemote, showsBranchChip, env.kind != .cloud,
-              store.capabilities.contains("remote-git:branches"), !Task.isCancelled else { return }
+              store.supports(command: "remote-git:branches", forHostID: env.hostID), !Task.isCancelled else { return }
         let target = env
         let directory = dir
         guard let result = try? await RemoteGitActionsClient.fetchBranches(
@@ -396,6 +410,10 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         }
         let cloud = env.cloudProvider?.target(for: project)
         let hostID = env.hostID
+        if store.isFederated && !store.supports(command: "mobile:session-start", forHostID: hostID) {
+            errorMessage = "请先选择支持新建会话的在线主机。"
+            return nil
+        }
         let directory = dir
         let createWorktree = showsBranchChip && branch == Self.newWorktree
         let currentBranch = showsBranchChip && !createWorktree ? branch : ""

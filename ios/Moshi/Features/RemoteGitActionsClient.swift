@@ -101,11 +101,17 @@ public struct AgentHistoryItem: Equatable, Identifiable, Sendable {
 public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
     /// A kept terminal can exist even when delivering the agent command failed.
     public let ok: Bool
-    public let sessionID: String
+    public private(set) var sessionID: String
     public let agent: String
     public let directory: String
     public let launch: String
     public let launchError: String?
+
+    @MainActor fileprivate func canonical(on hostID: String, store: WorkspaceStore) -> Self {
+        var mapped = self
+        mapped.sessionID = store.canonicalSessionID(sessionID, on: hostID)
+        return mapped
+    }
 
     private enum CodingKeys: String, CodingKey {
         case ok, agent, directory, launch, launchError
@@ -131,17 +137,23 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
         case sessionChat = "mobile:session-chat"
     }
 
-    public static func canCommit(store: WorkspaceStore) -> Bool { supports(.commit, store: store) }
-    public static func canPush(store: WorkspaceStore) -> Bool { supports(.push, store: store) }
-    public static func canCreatePR(store: WorkspaceStore) -> Bool { supports(.createPR, store: store) }
-    public static func canManageBranches(store: WorkspaceStore) -> Bool { supports(.branches, store: store) && supports(.checkout, store: store) }
-    public static func canStageOrDiscard(store: WorkspaceStore) -> Bool { supports(.stage, store: store) && supports(.discard, store: store) }
-    public static func canListPRs(store: WorkspaceStore) -> Bool { supports(.listPRs, store: store) }
-    public static func canMergePR(store: WorkspaceStore) -> Bool { supports(.mergePR, store: store) }
-    public static func canSearchFiles(store: WorkspaceStore) -> Bool { supports(.searchFiles, store: store) }
-    public static func canBrowseHistory(store: WorkspaceStore) -> Bool { supports(.history, store: store) }
-    public static func canResumeHistory(store: WorkspaceStore) -> Bool { supports(.resume, store: store) }
-    public static func canFork(store: WorkspaceStore) -> Bool { supports(.fork, store: store) }
+    public static func canCommit(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.commit, store: store, hostID: hostID) }
+    public static func canPush(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.push, store: store, hostID: hostID) }
+    public static func canCreatePR(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.createPR, store: store, hostID: hostID) }
+    public static func canManageBranches(store: WorkspaceStore, hostID: String? = nil) -> Bool {
+        supports(.branches, store: store, hostID: hostID) && supports(.checkout, store: store, hostID: hostID)
+    }
+    public static func canStageOrDiscard(store: WorkspaceStore, hostID: String? = nil) -> Bool {
+        supports(.stage, store: store, hostID: hostID) && supports(.discard, store: store, hostID: hostID)
+    }
+    public static func canListPRs(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.listPRs, store: store, hostID: hostID) }
+    public static func canMergePR(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.mergePR, store: store, hostID: hostID) }
+    public static func canSearchFiles(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.searchFiles, store: store, hostID: hostID) }
+    public static func canBrowseHistory(store: WorkspaceStore, hostID: String? = nil) -> Bool {
+        supports(.history, store: store, hostID: hostID) || (store.isFederated && canResumeHistory(store: store, hostID: hostID))
+    }
+    public static func canResumeHistory(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.resume, store: store, hostID: hostID) }
+    public static func canFork(store: WorkspaceStore, hostID: String? = nil) -> Bool { supports(.fork, store: store, hostID: hostID) }
 
     @discardableResult public static func commit(
         store: WorkspaceStore, hostID: String, path: String, message: String, paths: [String] = [], stageAll: Bool = false
@@ -231,6 +243,20 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
     public static func fetchAgentHistory(
         store: WorkspaceStore, hostID: String, directory: String? = nil, limit: Int = 40
     ) async throws -> [AgentHistoryItem] {
+        // Core projects both standalone transcripts and active agent bindings into /v1/snapshot.
+        if store.isFederated, !supports(.history, store: store, hostID: hostID) {
+            try require(.resume, store: store, hostID: hostID)
+            var seen = Set<String>()
+            let items = store.sessions.compactMap { session -> AgentHistoryItem? in
+                guard session.hostID == hostID, directory == nil || directory == session.directory,
+                      let transcript = store.directTranscriptID(for: session),
+                      let agent = transcript.split(separator: ":").first, seen.insert(transcript).inserted else { return nil }
+                return AgentHistoryItem(sessionID: transcript, hostID: hostID, directory: session.directory,
+                                        agentType: String(agent), title: SessionTitleStore.shared.resolvedTitle(for: session),
+                                        updatedAt: session.activityDate ?? .distantPast)
+            }
+            return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(max(0, limit)))
+        }
         var input: [String: JSONValue] = ["hostId": .string(hostID), "limit": .number(Double(limit))]
         if let directory { input["directory"] = .string(directory) }
         let history: HistoryResponse = try await execute(.history, store: store, input: .object(input))
@@ -246,9 +272,18 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
     @discardableResult public static func resumeHistorySession(
         store: WorkspaceStore, item: AgentHistoryItem
     ) async throws -> AgentHistoryLaunchResult {
-        try await execute(.resume, store: store, input: [
+        let input: JSONValue = [
             "hostId": .string(item.hostID), "sessionId": .string(item.sessionID), "agent": .string(item.agentType)
-        ])
+        ]
+        if store.isFederated {
+            let result = try await store.resumeDirectSession(hostID: item.hostID, transcriptID: item.sessionID,
+                                                             agent: item.agentType)
+            return AgentHistoryLaunchResult(ok: result.launchError == nil,
+                sessionID: result.sessionId, agent: item.agentType,
+                directory: result.directory ?? item.directory ?? "", launch: result.launch ?? "started", launchError: result.launchError)
+        }
+        let result: AgentHistoryLaunchResult = try await execute(.resume, store: store, input: input)
+        return result.canonical(on: item.hostID, store: store)
     }
 
     /// Resolves a workspace session to the native transcript ID before forking it.
@@ -259,13 +294,13 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
     ) async throws -> AgentHistoryLaunchResult {
         try require(.fork, store: store)
         guard let session = store.session(sessionID) else { throw MacError.server("找不到要分叉的会话。") }
-        let client = store.macClient
+        let client = store.client(forSessionID: sessionID)
         let transcript = try await command(.sessionChat, store: store, input: [
             "hostId": .string(session.hostID), "sessionId": .string(sessionID),
             "cursor": .string(#"{"positionOnly":true}"#)
         ])
         try Task.checkCancellation()
-        guard store.macClient === client else { throw MacError.disconnected }
+        guard store.client(forSessionID: sessionID) === client else { throw MacError.disconnected }
         guard transcript["available"].bool,
               let nativeID = transcript["agentSessionID"].string, !nativeID.isEmpty,
               let agent = transcript["agent"].string, !agent.isEmpty else {
@@ -285,7 +320,8 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
     ) async throws -> AgentHistoryLaunchResult {
         var input: [String: JSONValue] = ["hostId": .string(hostID), "sessionId": .string(nativeID), "agent": .string(agent)]
         if let branchName { input["branchName"] = .string(branchName) }
-        return try await execute(.fork, store: store, input: .object(input))
+        let result: AgentHistoryLaunchResult = try await execute(.fork, store: store, input: .object(input))
+        return result.canonical(on: hostID, store: store)
     }
 
     private struct CheckoutResponse: Decodable, Sendable {
@@ -316,22 +352,26 @@ public struct AgentHistoryLaunchResult: Decodable, Equatable, Sendable {
         let updatedAt: String
     }
 
-    private static func supports(_ command: Command, store: WorkspaceStore) -> Bool {
-        store.macClient != nil && store.capabilities.contains(command.rawValue)
+    private static func supports(_ command: Command, store: WorkspaceStore, hostID: String? = nil) -> Bool {
+        guard store.isRemote else { return false }
+        if let hostID { return store.supports(command: command.rawValue, forHostID: hostID) }
+        return store.capabilities.contains(command.rawValue)
     }
 
-    private static func require(_ command: Command, store: WorkspaceStore) throws {
-        guard store.macClient != nil else { throw MacError.disconnected }
-        guard supports(command, store: store) else { throw MacError.server("当前 Mac 的手机连接服务不支持此操作，请更新 ELO。") }
+    private static func require(_ command: Command, store: WorkspaceStore, hostID: String? = nil) throws {
+        guard store.isRemote else { throw MacError.disconnected }
+        guard supports(command, store: store, hostID: hostID) else {
+            throw MacError.server(store.isFederated ? "所选主机当前不支持此操作。" : "当前 Mac 的手机连接服务不支持此操作，请更新 ELO。")
+        }
     }
 
     private static func command(_ command: Command, store: WorkspaceStore, input: JSONValue) async throws -> JSONValue {
-        try require(command, store: store)
+        try require(command, store: store, hostID: input["hostId"].string)
         return try await store.command(command.rawValue, input: input)
     }
 
     private static func execute<Result: Decodable & Sendable>(_ name: Command, store: WorkspaceStore, input: JSONValue) async throws -> Result {
-        try require(name, store: store)
+        try require(name, store: store, hostID: input["hostId"].string)
         let result = try await store.command(name.rawValue, input: input, as: DecodedRemoteCommandResult<Result>.self)
         return try result.get()
     }

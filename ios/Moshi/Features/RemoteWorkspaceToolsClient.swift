@@ -238,20 +238,22 @@ struct RemoteHubDiagnostics: Decodable, Equatable, Sendable {
         return ["projectPath": .string(path)]
     }
 
-    private static func require(_ name: Command, store: WorkspaceStore) throws {
-        guard store.macClient != nil else { throw MacError.disconnected }
-        guard store.capabilities.contains(name.rawValue) else {
-            throw MacError.server("当前 Mac 的手机连接服务不支持此操作，请更新 ELO。")
+    private static func require(_ name: Command, store: WorkspaceStore, hostID: String?) throws {
+        guard store.isRemote else { throw MacError.disconnected }
+        let available = hostID.map { store.supports(command: name.rawValue, forHostID: $0) }
+            ?? store.capabilities.contains(name.rawValue)
+        guard available else {
+            throw MacError.server(store.isFederated ? "所选主机当前不支持此操作。" : "当前 Mac 的手机连接服务不支持此操作，请更新 ELO。")
         }
     }
 
     private static func command(_ name: Command, store: WorkspaceStore, input: JSONValue) async throws -> JSONValue {
-        try require(name, store: store)
+        try require(name, store: store, hostID: input["hostId"].string)
         return try await store.command(name.rawValue, input: input)
     }
 
     private static func execute<Result: Decodable & Sendable>(_ name: Command, store: WorkspaceStore, input: JSONValue) async throws -> Result {
-        try require(name, store: store)
+        try require(name, store: store, hostID: input["hostId"].string)
         let result = try await store.command(name.rawValue, input: input, as: DecodedRemoteCommandResult<Result>.self)
         return try result.get()
     }

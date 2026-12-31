@@ -281,13 +281,14 @@ struct PreviewBotMessageCollectionView: View {
             if message.author == .user {
                 HStack {
                     Spacer(minLength: 54)
-                    Text(message.text).font(.body).padding(.horizontal, 16).padding(.vertical, 12)
+                    ChatInlineText(text: AttributedString(message.text), style: .userBubble)
+                        .padding(.horizontal, 15).padding(.vertical, 10)
                         .background(palette.card, in: .rect(cornerRadius: 22))
                         .foregroundStyle(palette.ink).textSelection(.enabled)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(message.text).font(.body).foregroundStyle(palette.ink)
+                VStack(alignment: .leading, spacing: 6) {
+                    ChatInlineText(text: AttributedString(message.text), style: .body).foregroundStyle(palette.ink)
                         .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     Button { UIPasteboard.general.string = message.text } label: {
                         Image(systemName: "doc.on.doc").font(.caption).foregroundStyle(palette.secondary)

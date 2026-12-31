@@ -26,6 +26,40 @@ describe("authoritative Inbox", () => {
   beforeEach(async () => { dataDirectory = await mkdtemp(join(tmpdir(), "moshi-inbox-")); });
   afterEach(async () => { await rm(dataDirectory, { recursive: true, force: true }); });
 
+  it("maps phone edits to Desktop events without letting a fresh baseline or a stale phone undo a user action", async () => {
+    const changed = vi.fn();
+    const options = {
+      dataDirectory, publish: vi.fn(), now: () => now + 5000, onSessionMarksChanged: changed,
+      sources: () => ({
+        hosts: [host(session("one", { runtimeState: "failed", lastActivityAt: iso }))], language: "en" as const, botRows: [],
+      }),
+    };
+    const service = new ActivityInboxService(options);
+    expect((await service.hostSessionMarks("mac")).get("one")?.marks).toBeUndefined();
+    const edit = new Map([["one", { archived: true, archivedAt: iso, readAt: iso, readEventId: "phone-event", updatedAt: iso }]]);
+    await service.importHostMarks("mac", edit);
+    const item = (await service.snapshot()).items[0];
+    expect(item).toMatchObject({ unread: false, archived: true, eventId: `f:${iso}` });
+    expect((await service.hostSessionMarks("mac")).get("one")?.marks).toMatchObject({ readEventId: "phone-event" });
+    expect(changed).not.toHaveBeenCalled();
+    const ref = { threadKey: item.threadKey, eventId: item.eventId };
+    await service.desktopAction({ action: "unarchive", items: [ref] });
+    expect(changed).toHaveBeenCalledExactlyOnceWith("mac");
+    const restarted = new ActivityInboxService(options);
+    await restarted.importHostMarks("mac", edit);
+    expect((await restarted.snapshot()).items[0].archived).toBe(false);
+    expect((await restarted.hostSessionMarks("mac")).get("one")?.marks).toMatchObject({
+      archived: false, archivedAt: null, readAt: iso, updatedAt: new Date(now + 5000).toISOString(),
+    });
+    await restarted.action({ action: "archive", ...ref });
+    expect((await restarted.hostSessionMarks("mac")).get("one")?.marks).toMatchObject({
+      archived: true, archivedAt: new Date(now + 5000).toISOString(), readEventId: item.eventId,
+    });
+    const updatedAt = new Date(now + 10_000).toISOString();
+    await restarted.importHostMarks("mac", new Map([["one", { archived: false, archivedAt: null, readAt: null, readEventId: null, updatedAt }]]));
+    expect((await restarted.snapshot()).items[0]).toMatchObject({ archived: false, unread: true });
+  });
+
   it("reads all sources once per action even when reconciliation commits marks", async () => {
     const sources = vi.fn(() => ({
       hosts: [host(session("one", { runtimeState: "failed", lastActivityAt: iso }))],
@@ -93,6 +127,56 @@ describe("authoritative Inbox", () => {
     expect(disabled.aiSummaryEnabled).toBe(false);
     expect(disabled.items.find(({ sessionId }) => sessionId === "one")?.searchText).not.toContain("retry integration");
     expect(peekAiSummary).not.toHaveBeenCalled();
+  });
+
+  it("uses sidebar titles for sessions and structured chats while keeping AI summaries and title fallbacks", async () => {
+    const titles = new Map([
+      ["done", "  Native session  "], ["chat:done", "Custom chat"],
+      ["live", "Native live session"], ["chat:live", "Custom live chat"],
+    ]);
+    const chat = { hostId: "mac", cwd: "/repo", agent: "codex", title: "Raw chat", createdAt: iso } as const;
+    let enabled = true;
+    const service = new ActivityInboxService({
+      dataDirectory, now: () => now, publish: vi.fn(), isAiSummaryEnabled: () => enabled,
+      sources: () => ({
+        hosts: [host(session("done", { runtimeState: "failed", lastActivityAt: iso }),
+          session("live", { runtimeState: "working", lastActivityAt: iso }))],
+        chats: [
+          { ...chat, id: "done", status: "idle", lastTurn: { status: "done", endedAt: iso } },
+          { ...chat, id: "live", status: "waiting" },
+        ],
+        botRows: [], language: "en",
+      }),
+      peekSessionTitle: (id) => titles.get(id),
+      peekAiSummary: ({ sessionId }) => ({ title: `AI ${sessionId}`, summary: "Ready for review", progress: "3/4" }),
+      peekAiTitle: ({ sessionId }) => `Locked ${sessionId}`,
+    });
+    const snapshot = async () => new Map((await service.snapshot()).items.map((item) => [item.threadKey, item]));
+    const items = await snapshot();
+    const fields = { summaryText: "Ready for review", summaryProgress: "3/4", summarySource: "llm" };
+    expect(items.get("session:done")).toMatchObject({ ...fields, summaryTitle: "Native session" });
+    expect(items.get("chat:done")).toMatchObject({ ...fields, summaryTitle: "Custom chat" });
+    expect(items.get("session:done")?.searchText).toContain("native session");
+    expect(items.get("chat:done")?.searchText).toContain("custom chat");
+    expect(items.get("chat:done")?.searchText).toContain("ai chat:done");
+    expect(items.get("session:live")?.summaryTitle).toBe("Native live session");
+    expect(items.get("chat:live")?.summaryTitle).toBe("Custom live chat");
+    expect(items.get("chat:live")).not.toHaveProperty("summarySource");
+
+    enabled = false;
+    const disabled = await snapshot();
+    expect(disabled.get("session:done")?.summaryTitle).toBe("Native session");
+    expect(disabled.get("chat:done")?.summaryTitle).toBe("Custom chat");
+    expect(disabled.get("session:done")).not.toHaveProperty("summarySource");
+    expect(disabled.get("chat:done")).not.toHaveProperty("summaryText");
+
+    enabled = true;
+    titles.clear();
+    const fallback = await snapshot();
+    expect(fallback.get("session:done")?.summaryTitle).toBe("AI done");
+    expect(fallback.get("chat:done")?.summaryTitle).toBe("AI chat:done");
+    expect(fallback.get("session:live")?.summaryTitle).toBe("Locked live");
+    expect(fallback.get("chat:live")?.summaryTitle).toBe("Locked chat:live");
   });
 
   it("pre-warms uncached inbox finished sessions once when AI summary is enabled", async () => {

@@ -8,7 +8,6 @@ struct SettingsConnectionsView: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
-    @State private var inactiveMac: (id: String, online: Bool)?
     @State private var refreshing = false
     @State private var actionError: String?
     @State private var showingPicker = false
@@ -17,7 +16,6 @@ struct SettingsConnectionsView: View {
 
     /// Same card cadence as the root list: 14pt side padding, two-line rows land on 48pt.
     private static let rowInsets = EdgeInsets(top: 2, leading: 14, bottom: 2, trailing: 14)
-    /// Trailing action capsules (`切换` / `加入` / `刷新` / `解除`): 12pt Medium.
     private static let pillFont = Font.system(size: 12, weight: .medium)
 
     init(path: Binding<[SystemRoute]>) { self._path = path }
@@ -31,12 +29,12 @@ struct SettingsConnectionsView: View {
     }
 
     private var busy: Bool {
-        refreshing || discovery.joiningMacSpace || discovery.switchingNodeID != nil || discovery.isUnpairing
+        refreshing || discovery.joiningMacSpace || discovery.isUnpairing
     }
 
     var body: some View {
         List {
-            if let error = actionError ?? discovery.lastSwitchError {
+            if let error = actionError ?? discovery.lastDiscoveryError {
                 Section {
                     // The warning mark sits in the icon column, so the message lines up with device names.
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -56,6 +54,16 @@ struct SettingsConnectionsView: View {
             }
 
             devicesSection
+            if !discovery.uplinkNodes.isEmpty {
+                Section {
+                    ForEach(discovery.uplinkNodes) { node in
+                        deviceRow(node).listRowInsets(Self.rowInsets)
+                    }
+                } header: {
+                    EloSettingsSectionHeader(lang.t("Relay Space hosts (automatic)", zh: "中继空间直连主机（自动聚合）"))
+                }
+                .listRowBackground(palette.settingsCard)
+            }
             relaySection
 
             Section {
@@ -106,7 +114,6 @@ struct SettingsConnectionsView: View {
             guard !store.isRestoringCache else { return }
             await discovery.reloadCatalog()
             await discovery.refreshMacSpaceStatus(store: store, force: true)
-            await checkInactiveMac()
         }
         .refreshable { await refresh(includeWorkspace: true) }
         .sheet(isPresented: $showingPicker, onDismiss: {
@@ -128,14 +135,14 @@ struct SettingsConnectionsView: View {
 
     private var devicesSection: some View {
         Section {
-            if nodes.isEmpty {
+            if !nodes.contains(where: { $0.uplinkHostID == nil }) {
                 Text(lang.t("No paired devices yet", zh: "暂无已配对设备"))
                     .font(EloTypography.settingsValue)
                     .foregroundStyle(palette.secondary)
                     .frame(maxWidth: .infinity)
                     .listRowInsets(Self.rowInsets)
             }
-            ForEach(nodes) { node in
+            ForEach(nodes.filter { $0.uplinkHostID == nil }) { node in
                 deviceRow(node)
                     .listRowInsets(Self.rowInsets)
             }
@@ -156,7 +163,7 @@ struct SettingsConnectionsView: View {
             .disabled(busy)
             .listRowInsets(Self.rowInsets)
         } header: {
-            EloSettingsSectionHeader(lang.t("Devices", zh: "设备"))
+            EloSettingsSectionHeader(lang.t("Primary Mac", zh: "主控 Mac"))
         }
         .listRowBackground(palette.settingsCard)
     }
@@ -167,28 +174,18 @@ struct SettingsConnectionsView: View {
     }
 
     private func deviceRow(_ node: PairedNode) -> some View {
-        let active = discovery.isNodeActive(node, in: store)
-        let online = isOnline(node, active: active)
-        return HStack(spacing: 6) {
-            Button { path.append(.nodeDetail(nodeID: node.id)) } label: {
-                deviceLabel(node, active: active, online: online)
+        return Button { path.append(.nodeDetail(nodeID: node.id)) } label: {
+            HStack(spacing: 6) {
+                deviceLabel(node, online: discovery.isNodeOnline(node, in: store))
+                Spacer(minLength: 0)
+                chevron
             }
-            .accessibilityIdentifier("nodeRow_\(node.id)")
-            Spacer(minLength: 0)
-            if discovery.switchingNodeID == node.id {
-                ProgressView().controlSize(.small)
-            } else if !active, online == true {
-                pill(lang.t("Switch", zh: "切换")) {
-                    actionError = nil
-                    Task { await discovery.switchToNode(node, store: store, verifyFirst: true) }
-                }
-                .accessibilityLabel(lang.t("Switch to \(node.name)", zh: "切换到\(node.name)"))
-            }
-            chevron
+            .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("nodeRow_\(node.id)")
     }
 
-    private func deviceLabel(_ node: PairedNode, active: Bool, online: Bool?) -> some View {
+    private func deviceLabel(_ node: PairedNode, online: Bool?) -> some View {
         let icon: EloLineIconKind = switch node.endpoint {
         case .mac: .laptop
         case .uplink: .server
@@ -199,26 +196,17 @@ struct SettingsConnectionsView: View {
                 .frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(node.name)
+                    Text(discovery.friendlyName(node, store: store))
                         .font(EloTypography.settingsRow)
                         .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
-                    if active {
-                        Text(lang.t("Current", zh: "当前"))
-                            .font(EloTypography.settingsBadge)
-                            .foregroundStyle(palette.dotOk)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(palette.dotOk.opacity(0.12), in: Capsule())
-                            .fixedSize()
-                    }
                 }
                 HStack(spacing: 5) {
                     Circle()
                         .fill(online == true ? palette.dotOk : palette.dotOff)
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text(status(for: node, active: active, online: online))
+                    Text(discovery.status(node, store: store, lang: lang))
                         .font(EloTypography.settingsSubtitle)
                         .monospacedDigit()
                         .foregroundStyle(palette.secondary)
@@ -228,52 +216,6 @@ struct SettingsConnectionsView: View {
         }
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
-    }
-
-    private func isOnline(_ node: PairedNode, active: Bool) -> Bool? {
-        if active, store.connectionError != nil { return false }
-        if let online = discovery.isNodeOnline(node, in: store) { return online }
-        if active { return store.lastSyncedAt == nil ? nil : true }
-        return inactiveMac?.id == node.id ? inactiveMac?.online : nil
-    }
-
-    private func status(for node: PairedNode, active: Bool, online: Bool?) -> String {
-        guard let online else {
-            if case .uplink = node.endpoint { return lang.t("Awaiting discovery", zh: "待发现") }
-            return lang.t("Checking…", zh: "检测中…")
-        }
-        guard online else { return lang.t("Offline", zh: "离线") }
-        let relay = lang.t("Relay", zh: "中继")
-        let lan = lang.t("LAN", zh: "局域网")
-        guard case .mac(let mac) = node.endpoint else { return relay }
-        let route: String
-        switch active ? store.activeRoute.kind : (mac.relay == nil ? .direct : .relay) {
-        case .lan: route = lan
-        case .tailscale: route = "Tailscale"
-        case .relay: route = relay
-        case .direct:
-            switch MacConnectionRoute.activeRouteLabel(for: mac.baseURL, language: lang) {
-            case "LAN": route = lan
-            case "Tailscale": route = "Tailscale"
-            default: route = lang.t("Direct", zh: "直连")
-            }
-        }
-        if active, let latency = store.activeRoute.latencyMs { return "\(route) · \(latency) ms" }
-        return route
-    }
-
-    // Relay presence covers uplinks only. Check the paired Mac without switching workspaces.
-    private func checkInactiveMac() async {
-        guard let catalog = discovery.catalog, let mac = catalog.macNode,
-              !discovery.isNodeActive(mac, in: store),
-              let client = try? catalog.makeClient(for: mac.id, requestTimeout: 3) else {
-            inactiveMac = nil
-            return
-        }
-        let generation = store.connectionGeneration
-        let online = (try? await client.protocolCompatibility()) != nil
-        guard !Task.isCancelled, store.connectionGeneration == generation, discovery.catalog?.macNode?.id == mac.id else { return }
-        inactiveMac = (mac.id, online)
     }
 
     @ViewBuilder private var relaySection: some View {
@@ -378,21 +320,20 @@ struct SettingsConnectionsView: View {
         if discovery.hasSpaceAccount { await discovery.refreshRosterAndPresence(store: store) }
         if includeWorkspace {
             await store.refreshRemote()
+            if store.isFederated { await store.probePrimaryMac() }
             await discovery.refreshMacSpaceStatus(store: store, force: true)
-            await checkInactiveMac()
         }
     }
 
     private var disconnectPicker: some View {
         NavigationStack {
             List(nodes) { node in
-                let active = discovery.isNodeActive(node, in: store)
                 Button {
                     selectedNode = node
                     showingPicker = false
                 } label: {
                     HStack(spacing: 8) {
-                        deviceLabel(node, active: active, online: isOnline(node, active: active))
+                        deviceLabel(node, online: discovery.isNodeOnline(node, in: store))
                         Spacer(minLength: 8)
                         // The row is the button; the capsule only names the action, in the page's pill geometry.
                         pillLabel(lang.t("Disconnect", zh: "解除"), foreground: palette.bad, background: palette.fill)

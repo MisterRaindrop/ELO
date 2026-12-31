@@ -142,7 +142,7 @@ extension WorkspaceStore {
             else { throw MacError.disconnected }
         }
         try validate()
-        guard let client = macClient else { throw MacError.disconnected }
+        guard let client = client(forSessionID: sessionID), let target = session(sessionID) else { throw MacError.disconnected }
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
         try await TerminalAttachmentIO.shared.validate(file)
@@ -151,7 +151,7 @@ extension WorkspaceStore {
         try validate()
         guard let destination = directory["path"].string else { throw MacError.invalidResponse }
         let quoted = try TerminalShortcut.quotedPath(destination + "/" + remoteName)
-        try await client.uploadFile(file, hostID: scope.hostID, directory: destination, remoteName: remoteName)
+        try await client.uploadFile(file, hostID: wireSession(target).hostID, directory: destination, remoteName: remoteName)
         try validate()
         return quoted
     }

@@ -8,18 +8,24 @@ import {
   isSyntheticUplinkAddress,
   isValidUplinkHostId,
   type HostBinding,
+  type HostSummarySyncStatus,
   type HostUplinkRuntimeState,
   type PendingUplinkOp,
   type UplinkAttachDirectAddressInput,
   type UplinkCreateUpCommandInput,
   type UplinkCreateUpCommandResult,
+  type UplinkDeployCoreOptions,
+  type UplinkDeployCoreResult,
   type UplinkUpTicketSummary,
   type UplinkSpaceConfig,
+  type UplinkSaveRecoveryKitResult,
 } from "../../shared/uplink/contracts";
+import type { AppleICloudKeychain } from "../hosts/apple-icloud-keychain";
 import { type HostBindingRegistry, type HostTarget, targetSignature } from "../hosts/host-binding";
 import { HostStore } from "../hosts/host-store";
 import type { HostUplinkStore } from "../hosts/host-uplink-store";
 import { isDirectAddress } from "../hosts/known-hosts-writer";
+import { validCoreRoot } from "../hosts/uplink-core-deployer";
 import type { UplinkRosterManager } from "../hosts/uplink-roster-manager";
 import { discoverTailscalePeers } from "../hosts/tailscale-discovery";
 
@@ -34,14 +40,17 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
   getHost(hostId: string): MaybePromise<Host | undefined>;
   isLocalHost(host: Host): boolean;
   getRuntimeState(host: Host, binding?: HostBinding): MaybePromise<HostUplinkRuntimeState | undefined>;
+  summarySyncStatus?(binding: HostBinding): HostSummarySyncStatus;
+  summarySyncChanged?(hostId: string): void;
   registerSpace(config: UplinkSpaceConfig, spaceKey?: string): Promise<Pick<UplinkSpaceConfig, "clientId" | "enrolledAt">>;
   testSpace(config: UplinkSpaceConfig, spaceKey?: string): Promise<SpaceTestResult>;
   upCreateCommand(input: UplinkCreateUpCommandInput): Promise<UplinkCreateUpCommandResult>;
   upListTickets(): Promise<UplinkUpTicketSummary[]>;
   upPollTicket(ticketId: string): Promise<UplinkUpTicketSummary>;
   upCancelTicket(ticketId: string): Promise<void>;
+  appleKeychain: Pick<AppleICloudKeychain, "getStatus" | "saveRecoveryKit" | "getRecoveryKitBundle" | "deleteRecoveryKit">;
   roster: Pick<UplinkRosterManager,
-    "getOwnerStatus" | "initSpaceOwner" | "acknowledgeRecoveryKit" | "syncRoster" | "revokeDevice" |
+    "getOwnerStatus" | "initSpaceOwner" | "exportRecoveryKit" | "acknowledgeRecoveryKit" | "syncRoster" | "revokeDevice" |
     "recoverOwner" | "createPairingSession" | "pollPairingSession" | "cancelPairingSession" | "acceptPairingUri">;
   getClientPublicKey(space: UplinkSpaceConfig): MaybePromise<string>;
   /** Main-owned second confirmation must warn that all devices in the Space are affected. */
@@ -51,6 +60,7 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
     attachDirectAddress(input: UplinkAttachDirectAddressInput): Promise<HostBinding>;
     enableHost(host: Host): Promise<unknown>;
     upgradeHost(host: Host, binding: HostBinding): Promise<unknown>;
+    deployRemoteCore(host: Host, binding: HostBinding, options: UplinkDeployCoreOptions): Promise<UplinkDeployCoreResult>;
     /** SSH revoke only this profile's public key. */
     revokeThisDevice(host: Host, binding: HostBinding, clientPubKey: string): Promise<void>;
     /** Stop and uninstall the service, then delete this binding's platform host. */
@@ -60,7 +70,12 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
 }
 
 const hostRequest = z.strictObject({ hostId: z.string().min(1).max(256).regex(/^[^\s\0]+$/u) });
+const deployCoreRequest = hostRequest.extend({
+  enableHooks: z.boolean().optional(),
+  roots: z.array(z.string().refine(validCoreRoot)).min(1).max(64).optional(),
+});
 const policyRequest = hostRequest.extend({ routePolicy: z.enum(["auto", "ssh-only", "uplink-only"]) });
+const summarySyncRequest = hostRequest.extend({ enabled: z.boolean() });
 const ticketRequest = z.strictObject({ ticketId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u) });
 const createRequest = z.strictObject({
   autoSshKey: z.boolean().optional(),
@@ -105,6 +120,8 @@ const recoveryRequest = z.strictObject({
   spaceId: spaceFields.spaceId.optional(), rootEpoch: z.int().positive().optional(),
   fingerprint: spaceFields.fingerprint, spaceKey: spaceRequest.shape.spaceKey,
 });
+const appleKitRequest = z.strictObject({ spaceId: spaceFields.spaceId });
+const appleRecoveryRequest = appleKitRequest.extend({ spaceKey: spaceRequest.shape.spaceKey });
 const attachRequest = z.strictObject({
   localHostId: hostRequest.shape.hostId, address: z.string().trim().refine(isDirectAddress),
   sshPort: createRequest.shape.sshPort, routePolicy: policyRequest.shape.routePolicy.optional(),
@@ -145,8 +162,35 @@ function sameSpace(a: UplinkSpaceConfig, b: Pick<HostBinding, "spaceId" | "relay
   return a.relayUrl === b.relayUrl && a.spaceId === b.spaceId;
 }
 
+// Return only known categories and a bounded status code, never an exception's text.
+function spaceTestError(error: unknown): string {
+  // Node fetch wraps network failures in TypeError.cause. Limit traversal and
+  // never interpolate the host, request, or underlying error into a reply.
+  for (let depth = 0; depth < 3 && error instanceof Error; depth++, error = error.cause) {
+    const { message, code, name } = error as NodeJS.ErrnoException;
+    if (message === "Relay TLS fingerprint mismatch") return "Relay TLS fingerprint mismatch";
+    if (message === "Relay TLS handshake timed out" || code === "ERR_TLS_HANDSHAKE_TIMEOUT") {
+      return "Relay TLS handshake timed out";
+    }
+    const status = /^Uplink HTTP ([1-5]\d{2})$/u.exec(message);
+    if (status) return `Uplink HTTP ${status[1]}`;
+    if (code === "ECONNREFUSED" || message === "net::ERR_CONNECTION_REFUSED") return "Relay connection refused";
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN" || message === "net::ERR_NAME_NOT_RESOLVED") {
+      return "Relay DNS lookup failed";
+    }
+    if (name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" ||
+        message === "net::ERR_TIMED_OUT" || message === "net::ERR_CONNECTION_TIMED_OUT") {
+      return "Uplink Space test timed out";
+    }
+    if (name === "AbortError" || code === "ABORT_ERR" || message === "Relay TLS handshake aborted") {
+      return "Uplink Space test cancelled or timed out";
+    }
+  }
+  return "Uplink Space test failed";
+}
+
 export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<Host>): void {
-  const { store, orchestrator, roster } = deps;
+  const { store, orchestrator, roster, appleKeychain } = deps;
   function handle(channel: string, invoke: (payload: unknown) => Promise<unknown>): void {
     deps.ipcMain.handle(channel, async (event, payload: unknown, ...extra: unknown[]) => {
       if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || deps.isTrustedSender(event) !== true) {
@@ -167,6 +211,13 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
   for (const [channel, action] of [
     [uplinkChannels.rosterGetStatus, () => roster.getOwnerStatus()],
     [uplinkChannels.rosterInitOwner, () => roster.initSpaceOwner()],
+    [uplinkChannels.rosterExportRecoveryKit, () => roster.exportRecoveryKit()],
+    [uplinkChannels.rosterAppleKeychainStatus, () => appleKeychain.getStatus()],
+    [uplinkChannels.rosterSaveRecoveryKitToAppleKeychain, async (): Promise<UplinkSaveRecoveryKitResult> => {
+      const saved = appleKeychain.saveRecoveryKit(await roster.exportRecoveryKit());
+      const ownerStatus = await roster.acknowledgeRecoveryKit(saved);
+      return { ownerStatus, keychainStatus: appleKeychain.getStatus() };
+    }],
     [uplinkChannels.rosterAckRecoveryKit, () => roster.acknowledgeRecoveryKit()],
     [uplinkChannels.rosterSync, () => roster.syncRoster()],
   ] as const) {
@@ -175,6 +226,17 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
       return action();
     });
   }
+  handle(uplinkChannels.rosterRecoverOwnerFromAppleKeychain, async (payload) => {
+    const input = appleRecoveryRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid Apple Keychain recovery request");
+    const bundle = appleKeychain.getRecoveryKitBundle(input.data.spaceId);
+    return roster.recoverOwner({ recoveryCode: JSON.stringify(bundle), spaceKey: input.data.spaceKey });
+  });
+  handle(uplinkChannels.rosterDeleteRecoveryKitFromAppleKeychain, async (payload) => {
+    const input = appleKitRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid Apple Keychain deletion request");
+    return appleKeychain.deleteRecoveryKit(input.data.spaceId);
+  });
   handle(uplinkChannels.rosterRevokeDevice, async (payload) =>
     roster.revokeDevice(z.strictObject({ clientId: ticketRequest.shape.ticketId }).parse(payload).clientId));
   handle(uplinkChannels.rosterRecoverOwner, async (payload) => {
@@ -226,8 +288,9 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
     try {
       const { ok, latencyMs, error, uplinkV, capabilities } = await deps.testSpace(config, spaceKey);
       return { ok, latencyMs, uplinkV, capabilities, error: spaceKey ? error?.replaceAll(spaceKey, "[redacted]") : error };
-    } catch {
-      return { ok: false, error: "Uplink Space test failed" };
+    } catch (error) {
+      const message = spaceTestError(error);
+      return { ok: false, error: spaceKey ? message.replaceAll(spaceKey, "[redacted]") : message };
     }
   });
 
@@ -247,17 +310,18 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
       op.localHostId === host.id && targetSignature(op.target) === targetSignature(host) && space && sameSpace(space, op),
     ).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const runtime = await deps.getRuntimeState(host, binding);
-    return { spaceConfigured: !!space?.enabled, binding, runtime, operation };
+    const summarySyncStatus = binding && deps.summarySyncStatus?.(binding);
+    return { spaceConfigured: !!space?.enabled, binding, runtime, operation, ...(summarySyncStatus && { summarySyncStatus }) };
   });
 
   const busy = new Set<string>();
-  async function withRemoteHost(hostId: string, action: (host: Host) => Promise<void>): Promise<void> {
+  async function withRemoteHost<T>(hostId: string, action: (host: Host) => Promise<T>): Promise<T> {
     if (busy.has(hostId)) throw new Error("Uplink host operation already in progress");
     busy.add(hostId);
     try {
       const host = await getHost(hostId);
       if (deps.isLocalHost(host)) throw new Error("Uplink requires a remote host");
-      await action(host);
+      return await action(host);
     } finally {
       busy.delete(hostId);
     }
@@ -299,9 +363,34 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
       orchestrator.onRoutePolicyChanged(saved);
     });
   });
+  handle(uplinkChannels.hostSetSummarySync, async (payload) => {
+    const input = summarySyncRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid summary sync request");
+    const { hostId, enabled } = input.data;
+    await withRemoteHost(hostId, async (host) => {
+      await store.setSummarySync(await requireBinding(host), enabled);
+      deps.summarySyncChanged?.(hostId);
+    });
+  });
+  handle(uplinkChannels.hostSummarySyncStatus, async (payload) => {
+    const host = await getHost(hostRequest.parse(payload).hostId);
+    const binding = await requireBinding(host);
+    return deps.summarySyncStatus?.(binding) ?? "off";
+  });
   handle(uplinkChannels.hostUpgrade, async (payload) => {
     await withRemoteHost(hostRequest.parse(payload).hostId, async (host) => {
       await orchestrator.upgradeHost(host, await requireBinding(host));
+    });
+  });
+  handle(uplinkChannels.hostDeployCore, async (payload) => {
+    const input = deployCoreRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid Core deployment request");
+    const { hostId, ...options } = input.data;
+    return withRemoteHost(hostId, async (host) => {
+      const binding = await requireBinding(host);
+      const space = await getSpace();
+      if (!space?.enabled || !sameSpace(space, binding)) throw new Error("Uplink Space mismatch");
+      return orchestrator.deployRemoteCore(host, binding, options);
     });
   });
 

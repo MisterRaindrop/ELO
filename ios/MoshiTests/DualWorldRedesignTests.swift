@@ -329,6 +329,40 @@ import XCTest
         XCTAssertGreaterThan(titleStore.revision, revBefore)
     }
 
+    func testWorkInboxAndSidebarPreferNativeTitlesOverInboxSummaries() throws {
+        let native = "Explain relay or node discovery feature"
+        let summary = "核查 iOS 多设备中继直连功能"
+        var snapshot = makeStore().snapshot
+        snapshot.sessions = [
+            .init(id: "relay", hostID: "local", name: "ELO-relay", kind: .tmux,
+                  directory: "/ELO", state: "completed", title: native),
+            .init(id: "legacy", hostID: "local", name: "ELO-legacy", kind: .tmux,
+                  directory: "/ELO", state: "completed"),
+            .init(id: "fallback", hostID: "local", name: "ELO-fallback", kind: .tmux,
+                  directory: "/ELO", state: "completed", title: "Untitled")
+        ]
+        let topology = WorkspaceTopology(snapshot: snapshot, preferences: Preferences())
+        let inbox = try inboxSnapshot([
+            inboxEvent("relay", title: summary),
+            inboxEvent("legacy", title: "Older summary"),
+            inboxEvent("fallback", title: "Review deployment")
+        ])
+        let overrides = ["relay": "Stale cached title", "legacy": "Check host connectivity"]
+        let work = WorkHomeEngine.buildInbox(
+            inboxSnapshot: inbox, topology: topology, isRemote: true, macName: "Studio",
+            botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [], titleOverrides: overrides, now: now
+        )
+        let sidebar = SidebarGroupingEngine.buildGroups(
+            topology: topology, macName: "Studio", groupBy: .project, sortBy: .recent, hideIdle: false,
+            titleOverrides: overrides
+        ).flatMap(\.items)
+
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "relay" }?.title, native)
+        XCTAssertEqual(sidebar.first { $0.id == "relay" }?.title, native)
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "legacy" }?.title, "Check host connectivity")
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "fallback" }?.title, "Review deployment")
+    }
+
     func testSessionTitleIngestionBatchesRevision() throws {
         let titles = SessionTitleStore(defaults: try isolatedDefaults())
         let snapshot = try inboxSnapshot([

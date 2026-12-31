@@ -64,6 +64,34 @@ describe("HostUplinkPanel", () => {
   }
 
   it.each([
+    ["zh-CN", "同步 AI 总结模型到该主机（离线自动总结标题与进展）", "模型配置已同步", "已移除远端配置"],
+    ["en", "Sync AI summary model to this host (offline auto-titles & summaries)", "Model settings synced", "Remote settings removed"],
+  ] as const)("explains key export and shows live per-host sync and removal in %s", async (language, label, synced, removed) => {
+    const data: HostUplinkStatusResponse = activeHost("launchd");
+    const invoke = vi.fn(async (channel: string, input?: { enabled?: boolean }) => {
+      if (channel === uplinkChannels.hostSetSummarySync) {
+        data.binding!.summarySyncEnabled = input?.enabled;
+        data.summarySyncStatus = input?.enabled ? "pending" : "removed";
+        return;
+      }
+      if (channel === uplinkChannels.hostSummarySyncStatus) return "synced";
+      return { ...data };
+    });
+    render(<HostUplinkPanel hostId="h1" language={language} invoke={invoke as never} />);
+    const toggle = await screen.findByRole("switch", { name: label }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByText(/API (?:key|密钥)/u)).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.hostSetSummarySync, { hostId: "h1", enabled: true });
+    expect(await screen.findByText(synced, {}, { timeout: 3000 })).toBeTruthy();
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.hostSetSummarySync, { hostId: "h1", enabled: false });
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(toggle.checked).toBe(false);
+  });
+
+  it.each([
     ["en", "Ready · Relay", "Ready · Direct", "Re-verify / Repair", "Direct LAN IP or hostname", "Attach Direct IP"],
     ["zh-CN", "就绪 · 中继", "就绪 · 直连", "重新校验 / 修复", "局域网直连 IP 或主机名", "绑定直连地址"],
   ] as const)("only offers relay routing until a direct address is attached in %s", async (language, relay, direct, repair, address, attach) => {
@@ -108,6 +136,42 @@ describe("HostUplinkPanel", () => {
     await screen.findByRole("list", { name: "中继能力诊断" });
     expect(screen.getByText(/远端 Linux \/ macOS 主机/)).toBeTruthy();
     expect(container.querySelector(".uplink-callout--warn")).toBeNull();
+  });
+
+  it("deploys Core with the selected hook setting and announces socket status and remote roots", async () => {
+    let finish!: (result: unknown) => void;
+    const invoke = vi.fn(async (channel: string) => channel === uplinkChannels.hostDeployCore
+      ? new Promise((resolve) => { finish = resolve; }) : activeHost("systemd-linger"));
+    render(<HostUplinkPanel hostId="h1" language="zh-CN" invoke={invoke as never} />);
+    const deploy = await screen.findByRole("button", { name: "一键部署 / 升级手机直连 Core" });
+    const toggle = screen.getByRole("checkbox", { name: /Claude \/ Codex/ }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    fireEvent.click(deploy);
+    expect(invoke).toHaveBeenLastCalledWith(uplinkChannels.hostDeployCore, { hostId: "h1", enableHooks: false });
+    expect((deploy as HTMLButtonElement).disabled).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("验证");
+    finish({ ok: true, socketReady: true, hooksInstalled: false, coreVersion: "0.2.0", roots: ["/repo"] });
+    expect(await screen.findByText("Core 0.2.0 · 套接字就绪 · 1 个根目录")).toBeTruthy();
+    expect(screen.getByText("/repo")).toBeTruthy();
+    expect(toggle.disabled).toBe(false);
+  });
+
+  it("shows a partial hook failure and clears it on host change", async () => {
+    const invoke = vi.fn(async (channel: string, input: { hostId: string }) => {
+      if (channel === uplinkChannels.hostDeployCore) {
+        return { ok: false, coreVersion: "0.2.0", hooksInstalled: false, socketReady: true, roots: ["/repo"], error: "Bad settings" };
+      }
+      return input.hostId === "h1" ? activeHost("launchd") : { spaceConfigured: true };
+    });
+    const { rerender } = render(<HostUplinkPanel hostId="h1" language="en" invoke={invoke as never} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deploy / upgrade mobile Core" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Bad settings");
+    expect(screen.getByText(/Socket ready/)).toBeTruthy();
+    rerender(<HostUplinkPanel hostId="h2" language="en" invoke={invoke as never} />);
+    await screen.findByText("Not enabled");
+    expect(screen.queryByText(/Socket ready|Bad settings|Deploy \/ upgrade mobile Core/u)).toBeNull();
   });
 
   it.each([

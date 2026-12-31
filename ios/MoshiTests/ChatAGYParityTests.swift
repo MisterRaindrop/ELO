@@ -130,6 +130,29 @@ import XCTest
         }
     }
 
+    func testTurnPreviewHugsItsContentAndClampsInAShortViewport() throws {
+        let turns = ChatRowsEngine.deriveChatTurns(events: [
+            .init(id: "user", kind: "user", text: "怎样让消息更易读？", at: "2026-04-30T14:05:00Z"),
+            .init(id: "answer", kind: "assistant", text: "调整段落和列表的留白，让正文、标题和引用的层级更清晰。")
+        ], eventToRowKey: ["user": "user"])
+        let turn = try XCTUnwrap(turns.first)
+        func measure(viewport: CGFloat, proposal: CGFloat?) -> CGFloat {
+            let card = ChatTurnRailPreviewCard(turn: turn, turnCount: 4, viewportHeight: viewport)
+                .frame(width: 268).dynamicTypeSize(.large)
+            let renderer = ImageRenderer(content: card)
+            renderer.proposedSize = .init(width: 268, height: proposal)
+            var height: CGFloat = 0
+            renderer.render { size, _ in height = size.height }
+            return height
+        }
+
+        let natural = measure(viewport: 650, proposal: nil)
+        XCTAssertGreaterThan(natural, 70)
+        XCTAssertLessThan(natural, 150)
+        XCTAssertEqual(measure(viewport: 650, proposal: 650), natural, accuracy: 0.5)
+        XCTAssertEqual(measure(viewport: 60, proposal: 60), 44, accuracy: 0.5)
+    }
+
     func testRailClampsAtBothEdgesAndBoundsItsPreview() {
         XCTAssertNil(ChatTurnRailGeometry(count: 0, viewport: 0, center: 0).index(at: 0))
         let head = ChatTurnRailGeometry(count: 1000, viewport: 304, center: -10)

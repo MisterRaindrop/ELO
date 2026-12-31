@@ -25,6 +25,18 @@ if [[ "$publish_mode" != local && -f "$HOME/.moshi/signing/notarize.env" ]]; the
   source "$HOME/.moshi/signing/notarize.env"
 fi
 
+# Only this signed release entry point auto-discovers a local Developer ID profile.
+if [[ -z "${MAC_PROVISIONING_PROFILE+x}" && -f "$HOME/.moshi/signing/elo-mac.provisionprofile" ]]; then
+  MAC_PROVISIONING_PROFILE="$HOME/.moshi/signing/elo-mac.provisionprofile"
+fi
+if [[ -n "${MAC_PROVISIONING_PROFILE:-}" ]]; then
+  if [[ ! -f "$MAC_PROVISIONING_PROFILE" || ! -r "$MAC_PROVISIONING_PROFILE" ]]; then
+    echo "Error: MAC_PROVISIONING_PROFILE must name a readable Mac provisioning profile." >&2
+    exit 1
+  fi
+  export MAC_PROVISIONING_PROFILE
+fi
+
 if ! security find-identity -v -p codesigning | grep -F "Developer ID Application:" >/dev/null; then
   echo "Error: No 'Developer ID Application' signing identity found in Keychain." >&2
   echo "Install your Developer ID Application certificate first, then re-run." >&2

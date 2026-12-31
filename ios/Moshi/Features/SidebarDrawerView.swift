@@ -192,21 +192,17 @@ private struct SidebarDrawerPanel: View {
                     }
                     let active = discovery.isNodeActive(node, in: store)
                     let online = discovery.isNodeOnline(node, in: store)
-                    let switching = discovery.switchingNodeID == node.id
                     Button {
-                        guard !active else { coordinator.closeDrawer(); return }
-                        Task {
-                            let ok = await discovery.switchToNode(node, store: store, verifyFirst: true)
-                            if ok { coordinator.closeDrawer() }
-                        }
+                        coordinator.closeDrawer()
+                        coordinator.openFullSettings(initialRoute: .nodeDetail(nodeID: node.id))
                     } label: {
                         HStack(spacing: 9) {
-                            Image(systemName: node.alwaysOn ? "server.rack" : "laptopcomputer")
+                            Image(systemName: node.uplinkHostID != nil ? "server.rack" : "laptopcomputer")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(active ? palette.accent : palette.secondary)
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(node.name)
+                                Text(discovery.friendlyName(node, store: store))
                                     .font(.subheadline.weight(active ? .semibold : .regular))
                                     .foregroundStyle(palette.ink)
                                     .lineLimit(1)
@@ -214,15 +210,13 @@ private struct SidebarDrawerPanel: View {
                                     Circle()
                                         .fill(online == true ? palette.okDot : (online == false ? palette.faint : palette.accent.opacity(0.5)))
                                         .frame(width: 6, height: 6)
-                                    Text(node.alwaysOn ? "中继直连" : "Mac 主控")
+                                    Text(discovery.status(node, store: store, lang: EloL10n.currentLanguage))
                                         .font(.caption2)
                                         .foregroundStyle(palette.secondary)
                                 }
                             }
                             Spacer(minLength: 4)
-                            if switching {
-                                ProgressView().controlSize(.small)
-                            } else if active {
+                            if active {
                                 Image(systemName: "checkmark")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(palette.accent)
@@ -233,7 +227,6 @@ private struct SidebarDrawerPanel: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(discovery.switchingNodeID != nil)
                 }
             }
             .background(palette.fill, in: .rect(cornerRadius: 14))

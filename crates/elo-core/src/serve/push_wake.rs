@@ -23,7 +23,8 @@ const POST_BUDGET: Duration = Duration::from_secs(5);
 const CAPABILITY_TTL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: usize = 16 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum WakeEvent {
     ApprovalNeeded,
     AgentCompleted,
@@ -31,14 +32,82 @@ pub enum WakeEvent {
 }
 
 impl WakeEvent {
-    fn body(self) -> String {
-        let event = match self {
+    fn name(self) -> &'static str {
+        match self {
             Self::ApprovalNeeded => "approval_needed",
             Self::AgentCompleted => "agent_completed",
             Self::AgentError => "agent_error",
-        };
-        json!({"event":event}).to_string()
+        }
     }
+
+    fn body(self) -> String {
+        json!({"event":self.name()}).to_string()
+    }
+}
+
+/// The local stamp contains the optional routing hint. The wake POST
+/// continues to contain only the allowlisted event, never a session ID.
+pub async fn notify_hook(event: WakeEvent, session: Option<String>) -> CoreResult<()> {
+    use elo_mobile::{handlers::OpenedEntry, relay::uplink_uds::effective_uid};
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    if session
+        .as_deref()
+        .is_some_and(|s| s.is_empty() || s.len() > 512 || s.chars().any(char::is_control))
+    {
+        return Err(CoreError::invalid_argument("invalid hook session"));
+    }
+    let home = std::env::home_dir()
+        .ok_or_else(unavailable)?
+        .canonicalize()
+        .map_err(crate::io_error)?;
+    let mut dir = home.clone();
+    for part in [".moshi", "run"] {
+        dir.push(part);
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(crate::io_error(e)),
+        }
+        let entry = OpenedEntry::walk(&dir, Path::new(""), true)?;
+        if entry.metadata.uid() != effective_uid() || entry.metadata.mode() & 0o022 != 0 {
+            return Err(CoreError::forbidden("unsafe hook directory"));
+        }
+    }
+    let mut stamp = json!({"timestamp":elo_mobile::auth::now_ms(),"event":event.name()});
+    if let Some(id) = session {
+        stamp["session"] = json!(id);
+    }
+    let staging = dir.join(format!(
+        ".hook-{}",
+        super::tier_t::random_id().map_err(crate::io_error)?
+    ));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(crate::io_error)?;
+    if let Err(err) =
+        writeln!(file, "{stamp}").and_then(|_| fs::rename(&staging, dir.join("hook-notify.json")))
+    {
+        let _ = fs::remove_file(staging);
+        return Err(crate::io_error(err));
+    }
+
+    // A detached push_wake task would be cancelled on CLI exit. Await one
+    // attempt within the hook budget, regardless of relay availability.
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async move {
+        if let Ok(Ok(client)) =
+            tokio::task::spawn_blocking(move || PushWake::from_home(&home)).await
+        {
+            let _ = client.send(event).await;
+        }
+    })
+    .await;
+    Ok(())
 }
 
 #[derive(Clone)]

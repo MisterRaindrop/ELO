@@ -10,7 +10,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { deflateSync, gunzipSync, inflateRawSync } from "node:zlib";
 import { Agent as HttpsAgent, createServer as createHttpsServer, request } from "node:https";
-import { MobileServer, type MobilePushEvent, type MobileTerminal, type MobileServerOptions } from "./mobile-server";
+import { MobileServer, registerRemoteChatCommands, type MobilePushEvent, type MobileTerminal, type MobileServerOptions } from "./mobile-server";
 import type { MobilePermissions } from "./mobile-persistence";
 import { MuxStreamSocket } from "./relay/mux-stream-socket";
 import { muxPair } from "./relay/mux-test-support";
@@ -20,7 +20,10 @@ import { MobileSimulator } from "./mobile-simulator";
 import { candidate, description, socketpairSimulator } from "./mobile-simulator-rtc.test-support";
 import { relayTurnProvider } from "./mobile-simulator-turn";
 import { MobileNotifications, type PushRegistration } from "./mobile-notifications";
-import { mobileSnapshot, publicResult } from "./protocol";
+import { mobileReadCommands, mobileSnapshot, publicResult } from "./protocol";
+import { DeliveryUnknownError } from "../structured-chat/connection";
+import { RemoteChatRouter } from "../structured-chat/remote-chat-router";
+import { StructuredChatStore } from "../structured-chat/structured-chat-store";
 import { MobileSessionChat } from "./mobile-session-chat";
 import { MobileBots } from "./mobile-bots";
 import { LocalCommandRunner } from "../remote/local-runner";
@@ -74,6 +77,123 @@ function trackTerminalFrames(response: IncomingMessage) {
   const closed = new Promise<void>((resolve) => response.once("close", resolve));
   return { response, frames, closed };
 }
+
+describe("remote-chat mobile bridge", () => {
+  const commands: MobileServerOptions["commands"] = new Map();
+  const run = (method: string, input: unknown = {}) => commands.get("remote-chat:" + method)!(input);
+  const remote = { id: "box", address: "box.local", username: "dev", sshPort: 22 } as HostRecord;
+  const local = { ...remote, id: "local", address: "127.0.0.1" };
+  const row = { id: "a", hostId: "local", title: "work", cwd: "/project", agent: "codex" as const, status: "idle",
+    archived: false, pinned: false, createdAt: "2026-10-01T00:00:00.000Z" };
+  const methods = ["list", "models", "snapshot", "create", "send", "answer", "stop", "options", "rename", "archive", "delete", "recover"];
+  const call = vi.fn(async (_: string, method: string, params: unknown) => {
+    if (method === "list") return { chats: [row] };
+    if (method === "models") return { agents: [{ id: "codex", label: "Codex" }] };
+    if (method === "snapshot") return { unchanged: true, chatId: row.id, version: 4 };
+    if (method === "send") return { chat: row, queued: true };
+    if (method === "answer") return { ok: true, alreadyResolved: true };
+    if (method === "delete") return { ok: true, chatId: row.id };
+    if (method === "archive" || method === "rename") return { chat: { ...row, ...params as object } };
+    return { chat: row };
+  });
+  const renamed = vi.fn();
+  let directory: string, server: MobileServer, router: RemoteChatRouter;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "elo-mobile-chat-"));
+    commands.clear();
+    call.mockClear();
+    renamed.mockClear();
+    router = new RemoteChatRouter({
+      store: new StructuredChatStore({ dataDirectory: directory }),
+      host: async (id) => id === local.id ? local : remote, isLocal: (host) => host.id === local.id,
+      records: { run: vi.fn() }, localEnvironment: async () => ({}), findExecutable: async () => undefined,
+      transport: { probeHost: async () => ({ available: true }), subscribe: () => () => {}, close: vi.fn(), invalidate: vi.fn(), call },
+    });
+    await router.observeHosts([{ host: remote, runtimeState: "online", sessions: [] }]);
+    registerRemoteChatCommands(commands, router, {
+      localHostId: () => local.id, models: async () => ({ agents: [] }), renamed,
+    });
+    server = new MobileServer({ dataDirectory: directory, name: "test", version: "test", commands, snapshot: () => ({}),
+      terminal: { open: vi.fn(), ready: vi.fn(), write: vi.fn(), resize: vi.fn(), close: vi.fn(),
+        onData: () => () => {}, onExit: () => () => {} } });
+    await server.start();
+  });
+  afterEach(async () => {
+    await server.stop();
+    await router.closeAll(1);
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it("advertises the v1 chat API, keeping maintenance operations private and only three reads replay-free", () => {
+    const diagnostics = commands.get("mobile:diagnostics")!({}) as { capabilities: string[] };
+    const names = methods.map((method) => "remote-chat:" + method);
+    expect(diagnostics.capabilities.filter((name) => name.startsWith("remote-chat:")).sort()).toEqual(names.sort());
+    expect(names.filter((name) => mobileReadCommands.has(name))).toEqual(["remote-chat:list", "remote-chat:models", "remote-chat:snapshot"]);
+    expect(commands.has("remote-chat:import")).toBe(false);
+    expect(commands.has("remote-chat:runtime-settings")).toBe(false);
+  });
+
+  it("dispatches every host method with the canonical host and preserves conditional and delivery receipts", async () => {
+    const target = { hostId: remote.id };
+    const ref = { ...target, chatId: row.id };
+    await expect(run("list", target)).resolves.toMatchObject({ chats: [{ ...target, id: row.id }] });
+    await expect(run("models", target)).resolves.toEqual({ agents: [{ id: "codex", label: "Codex" }] });
+    await expect(run("create", { ...target, agent: "codex", directory: "/work" })).resolves.toMatchObject({ chat: target });
+    await expect(run("snapshot", { ...ref, afterVersion: 4 })).resolves.toEqual({ unchanged: true, chatId: row.id, version: 4 });
+    await expect(run("send", { ...ref, text: "next", clientMessageId: "request" })).resolves.toMatchObject({ chat: target, queued: true });
+    expect(call).toHaveBeenLastCalledWith(remote.id, "send", { chatId: row.id, text: "next", clientMessageId: "request" });
+    await expect(run("answer", { ...ref, promptId: "p", answer: { optionIds: ["yes"] } }))
+      .resolves.toEqual({ ok: true, alreadyResolved: true });
+    await run("stop", ref);
+    await run("options", { ...ref, model: "test", permission: "read-only" });
+    await run("recover", { ...ref, action: "cancel" });
+    await run("rename", { ...ref, title: "Custom" });
+    expect(renamed).toHaveBeenCalledWith(row.id, "Custom");
+    await run("archive", { ...ref, archived: true });
+    expect(await run("list", target)).toEqual({ chats: [] });
+    expect(await run("delete", ref)).toEqual({ ok: true, chatId: row.id });
+    expect(call.mock.calls.map(([, method]) => method)).toEqual(expect.arrayContaining(methods));
+  });
+
+  it("rejects wrong owners and malformed operations before dispatch", async () => {
+    call.mockClear();
+    await expect(run("send", { hostId: local.id, chatId: row.id, text: "wrong" })).rejects.toThrow("主机");
+    await expect(run("answer", { chatId: row.id, promptId: "p" })).rejects.toThrow("格式");
+    await expect(run("snapshot", { chatId: row.id, limit: -1 })).rejects.toThrow("格式");
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("reports queued and uncertain local sends without repeating the delivery", async () => {
+    const { chat } = await run("create", { hostId: local.id, cwd: directory, agent: "codex" }) as { chat: typeof row };
+    expect(chat.cwd).toBe(directory);
+    const input = { chatId: chat.id, text: "test", clientMessageId: "user-message" };
+    const send = vi.spyOn(router, "send").mockResolvedValueOnce().mockRejectedValueOnce(new DeliveryUnknownError());
+    vi.spyOn(router, "localDeliveryState")
+      .mockReturnValueOnce({ queuedId: undefined, deliveryPending: false })
+      .mockReturnValueOnce({ queuedId: "new", deliveryPending: false });
+    expect(await run("send", input)).toMatchObject({ queued: true, chat: { id: chat.id } });
+    expect(await run("send", { ...input, clientMessageId: "second" })).toMatchObject({ deliveryPending: true, chat: { id: chat.id } });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenNthCalledWith(1, input);
+  });
+
+  it("adapts local results and snapshots to the same envelope without contacting the remote", async () => {
+    call.mockClear();
+    const { chat } = await run("create", { hostId: local.id, directory, agent: "codex", accountId: "system" }) as { chat: typeof row };
+    expect(chat).toMatchObject({ hostId: local.id, archived: false, pinned: false });
+    expect(chat).not.toHaveProperty("accountId");
+    const ref = { hostId: local.id, chatId: chat.id };
+    const page = await run("snapshot", ref) as { version: number };
+    expect(page).toMatchObject({ unchanged: false, chatId: chat.id, snapshot: { agent: "codex" } });
+    expect(await run("snapshot", { ...ref, afterVersion: page.version })).toEqual({ unchanged: true, chatId: chat.id, version: page.version });
+    expect(await run("rename", { ...ref, title: "renamed" })).toMatchObject({ chat: { title: "renamed" } });
+    await run("archive", { ...ref, archived: true });
+    expect(await run("list", { hostId: local.id })).toEqual({ chats: [] });
+    expect(await run("list", { hostId: local.id, includeArchived: true })).toMatchObject({ chats: [{ id: chat.id, archived: true }] });
+    await run("delete", ref);
+    expect(call).not.toHaveBeenCalled();
+  });
+});
 
 describe("authenticated native mobile service", () => {
   const terminalInput = { hostID: "h", sessionID: "s", columns: 80, rows: 24 };
@@ -2453,6 +2573,29 @@ describe("mobile device permissions over the in-memory relay", () => {
       }
       expect(run).toHaveBeenCalledExactlyOnceWith(body.input);
     }
+  });
+
+  it("applies device permissions and write receipts to remote chat across relay connections", async () => {
+    const readOnly = await pair({ accessMode: "read-only" });
+    const scoped = await pair({ restrictProjects: true, allowedProjectIds: ["h::/tmp"] });
+    const read = vi.fn(async () => ({ chats: [{ id: "c", hostId: "h" }] }));
+    const send = vi.fn(async () => ({ chat: { id: "c", hostId: "h" }, queued: true }));
+    commands.set("remote-chat:list", read);
+    commands.set("remote-chat:send", send);
+    const input = { hostId: "h", chatId: "c", text: "next", clientMessageId: randomUUID() };
+    const write = { command: "remote-chat:send", input, requestId: randomUUID() };
+    const list = { command: "remote-chat:list", input: { hostId: "h" } };
+    expect((await call("/v1/snapshot", undefined, readOnly)).body.capabilities).toContain(list.command);
+    expect((await call("/v1/command", list, readOnly)).body.result).toEqual({ chats: [{ id: "c", hostId: "h" }] });
+    expect((await call("/v1/command", list, scoped)).status).toBe(403);
+    for (const device of [scoped, readOnly]) {
+      expect((await call("/v1/snapshot", undefined, device)).body.capabilities).not.toContain(write.command);
+      expect((await call("/v1/command", write, device)).status).toBe(403);
+    }
+    expect(send).not.toHaveBeenCalled();
+    for (let i = 0; i < 2; i++) expect((await call("/v1/command", write)).body.result).toMatchObject({ queued: true });
+    expect(send).toHaveBeenCalledExactlyOnceWith(input);
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it("frames only structured Daily Chat answers for the shared V1 command parser", async () => {

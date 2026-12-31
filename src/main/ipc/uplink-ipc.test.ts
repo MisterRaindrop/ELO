@@ -49,14 +49,20 @@ async function setup() {
     attachDirectAddress: vi.fn(),
     enableHost: vi.fn(async () => undefined),
     upgradeHost: vi.fn(async () => undefined),
+    deployRemoteCore: vi.fn(async () => ({
+      ok: true, coreVersion: "0.1.0", socketReady: true, roots: ["/work"], hooksInstalled: false,
+    })),
     revokeThisDevice: vi.fn(async () => {}),
     decommissionHost: vi.fn(async () => {}),
   };
   const deps = {
     store,
     orchestrator,
+    appleKeychain: {
+      getStatus: vi.fn(), saveRecoveryKit: vi.fn(), getRecoveryKitBundle: vi.fn(), deleteRecoveryKit: vi.fn(),
+    },
     roster: {
-      getOwnerStatus: vi.fn(), initSpaceOwner: vi.fn(), acknowledgeRecoveryKit: vi.fn(), syncRoster: vi.fn(),
+      getOwnerStatus: vi.fn(), exportRecoveryKit: vi.fn(), initSpaceOwner: vi.fn(), acknowledgeRecoveryKit: vi.fn(), syncRoster: vi.fn(),
       revokeDevice: vi.fn(), recoverOwner: vi.fn(), createPairingSession: vi.fn(), pollPairingSession: vi.fn(),
       cancelPairingSession: vi.fn(), acceptPairingUri: vi.fn(),
     },
@@ -64,6 +70,7 @@ async function setup() {
     isLocalHost: vi.fn(() => false),
     isTrustedSender: vi.fn((sender: IpcMainInvokeEvent) => sender === event),
     getRuntimeState: vi.fn(() => runtime),
+    summarySyncChanged: vi.fn(),
     registerSpace: vi.fn(async () => ({ clientId: "this-mac", enrolledAt: now })),
     upCreateCommand: vi.fn(), upListTickets: vi.fn(), upPollTicket: vi.fn(), upCancelTicket: vi.fn(),
     testSpace: vi.fn(async (): Promise<{ ok: boolean; latencyMs?: number; error?: string }> => ({ ok: true, latencyMs: 7 })),
@@ -87,10 +94,33 @@ async function setup() {
 }
 
 describe("Uplink IPC boundary", () => {
+  it("requires an explicit boolean from a trusted window and a valid remote binding for summary sync", async () => {
+    const { deps, invoke, bind, reopen, registry } = await setup();
+    const enable = { ...request, enabled: true };
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("No valid");
+    await bind();
+    for (const payload of [request, { ...request, enabled: 1 }, { ...request, enabled: "yes" }, { ...enable, apiKey: "forged" }]) {
+      await expect(invoke(ch.hostSetSummarySync, payload)).rejects.toThrow("Invalid summary sync request");
+    }
+    deps.isTrustedSender.mockReturnValueOnce(false);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("Untrusted");
+    deps.isLocalHost.mockReturnValueOnce(true);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("remote host");
+    expect(deps.summarySyncChanged).not.toHaveBeenCalled();
+    await invoke(ch.hostSetSummarySync, enable);
+    expect(await invoke(ch.hostStatus, request)).toMatchObject({ binding: { summarySyncEnabled: true } });
+    await invoke(ch.hostSetSummarySync, { ...request, enabled: false });
+    expect((await reopen().getBinding(host.id))?.summarySyncEnabled).toBe(false);
+    expect(deps.summarySyncChanged.mock.calls).toEqual([[host.id], [host.id]]);
+    registry.bumpRevision(host.id);
+    await expect(invoke(ch.hostSetSummarySync, enable)).rejects.toThrow("No valid");
+  });
+
   it("validates owner, recovery and OOB session requests before dispatching to Main", async () => {
     const { invoke, deps: { roster } } = await setup();
     for (const [channel, handler] of [
       [ch.rosterGetStatus, roster.getOwnerStatus], [ch.rosterInitOwner, roster.initSpaceOwner],
+      [ch.rosterExportRecoveryKit, roster.exportRecoveryKit],
       [ch.rosterAckRecoveryKit, roster.acknowledgeRecoveryKit], [ch.rosterSync, roster.syncRoster],
     ] as const) {
       await expect(invoke(channel, { seed: "private" })).rejects.toThrow();
@@ -122,6 +152,41 @@ describe("Uplink IPC boundary", () => {
     await expect(invoke(ch.pairAcceptUri, { ...join, clientId: "id" })).rejects.toThrow("Invalid Uplink pairing request");
     await invoke(ch.pairAcceptUri, join);
     expect(roster.acceptPairingUri).toHaveBeenCalledExactlyOnceWith(join);
+  });
+
+  it("keeps secrets within Main for Apple Keychain backup and recovery, acknowledging only a successful save", async () => {
+    const { invoke, deps: { appleKeychain, roster } } = await setup();
+    const summary = { spaceId: "team", ownerPubDigest: "0123456789abcdef" };
+    const bundle = { ...summary, code: "recovery-secret" };
+    const keychainStatus = { available: true, savedKits: [summary] };
+    const ownerStatus = { recoveryKitAcknowledged: true };
+    roster.exportRecoveryKit.mockResolvedValue(bundle);
+    roster.acknowledgeRecoveryKit.mockResolvedValue(ownerStatus);
+    appleKeychain.getStatus.mockReturnValue(keychainStatus);
+    appleKeychain.saveRecoveryKit.mockImplementationOnce(() => { throw new Error("locked"); }).mockReturnValue(summary);
+    appleKeychain.getRecoveryKitBundle.mockReturnValue(bundle);
+    roster.recoverOwner.mockResolvedValue({ ownerStatus });
+    appleKeychain.deleteRecoveryKit.mockReturnValue(true);
+
+    for (const channel of [ch.rosterAppleKeychainStatus, ch.rosterSaveRecoveryKitToAppleKeychain,
+      ch.rosterRecoverOwnerFromAppleKeychain, ch.rosterDeleteRecoveryKitFromAppleKeychain]) {
+      await expect(invoke(channel, bundle)).rejects.toThrow();
+    }
+    expect(roster.exportRecoveryKit).not.toHaveBeenCalled();
+    await expect(invoke(ch.rosterAppleKeychainStatus)).resolves.toEqual(keychainStatus);
+    await expect(invoke(ch.rosterSaveRecoveryKitToAppleKeychain)).rejects.toThrow("locked");
+    expect(roster.acknowledgeRecoveryKit).not.toHaveBeenCalled();
+    await expect(invoke(ch.rosterSaveRecoveryKitToAppleKeychain)).resolves.toEqual({ ownerStatus, keychainStatus });
+    expect(appleKeychain.saveRecoveryKit).toHaveBeenCalledWith(bundle);
+    expect(roster.acknowledgeRecoveryKit).toHaveBeenCalledExactlyOnceWith(summary);
+    const input = { spaceId: "team", spaceKey: "enrollment-only" };
+    await expect(invoke(ch.rosterRecoverOwnerFromAppleKeychain, { ...input, relayUrl: "https://other.test" })).rejects.toThrow();
+    await expect(invoke(ch.rosterRecoverOwnerFromAppleKeychain, input)).resolves.toEqual({ ownerStatus });
+    expect(appleKeychain.getRecoveryKitBundle).toHaveBeenCalledExactlyOnceWith(input.spaceId);
+    expect(roster.recoverOwner).toHaveBeenCalledExactlyOnceWith({ recoveryCode: JSON.stringify(bundle), spaceKey: input.spaceKey });
+    await expect(invoke(ch.rosterDeleteRecoveryKitFromAppleKeychain, input)).rejects.toThrow();
+    await expect(invoke(ch.rosterDeleteRecoveryKitFromAppleKeychain, { spaceId: "team" })).resolves.toBe(true);
+    expect(appleKeychain.deleteRecoveryKit).toHaveBeenCalledExactlyOnceWith("team");
   });
 
   it("restricts direct attachments to bound synthetic hosts and real destinations", async () => {
@@ -255,6 +320,23 @@ describe("Uplink IPC boundary", () => {
     },
   );
 
+  it.each([
+    [new Error("Relay TLS fingerprint mismatch"), "Relay TLS fingerprint mismatch"],
+    [new Error("Relay TLS handshake timed out"), "Relay TLS handshake timed out"],
+    [new Error("Uplink HTTP 403"), "Uplink HTTP 403"],
+    [Object.assign(new Error("private"), { code: "ETIMEDOUT" }), "Uplink Space test timed out"],
+    [Object.assign(new Error("private"), { name: "AbortError" }), "Uplink Space test cancelled or timed out"],
+    [Object.assign(new Error("private"), { code: "ECONNREFUSED" }), "Relay connection refused"],
+    [Object.assign(new Error("private"), { code: "EAI_AGAIN" }), "Relay DNS lookup failed"],
+    [new Error("net::ERR_NAME_NOT_RESOLVED"), "Relay DNS lookup failed"],
+    [new TypeError("fetch failed", { cause: Object.assign(new Error("private"), { code: "ENOTFOUND" }) }), "Relay DNS lookup failed"],
+    [new Error("Uplink HTTP 403 private"), "Uplink Space test failed"],
+  ])("returns only a safe category for %s", async (error, expected) => {
+    const { invoke, deps } = await setup();
+    deps.testSpace.mockRejectedValueOnce(error);
+    await expect(invoke(ch.testSpace, { ...space, spaceKey: "private" })).resolves.toEqual({ ok: false, error: expected });
+  });
+
   it("keeps unsaved tests read-only and strips secrets from test and registration errors", async () => {
     const { invoke, deps, store } = await setup();
     const spaceKey = "sensitive";
@@ -289,9 +371,31 @@ describe("host status and controls", () => {
     deps.getHost.mockReturnValue(moved);
     await expect(invoke(ch.hostStatus, request)).resolves.toMatchObject({ binding: undefined, operation: undefined });
     expect(deps.getRuntimeState).toHaveBeenLastCalledWith(moved, undefined);
-    for (const channel of [ch.hostUpgrade, ch.hostRevokeThisDevice, ch.hostDecommission]) {
+    for (const channel of [ch.hostUpgrade, ch.hostDeployCore, ch.hostRevokeThisDevice, ch.hostDecommission]) {
       await expect(invoke(channel, request)).rejects.toThrow("No valid Uplink binding");
     }
+  });
+
+  it("deploys Core only on a trusted, bound remote in the active Space with validated options", async () => {
+    const { invoke, bind, store, orchestrator, event, deps } = await setup();
+    const input = { ...request, roots: ["/work"], enableHooks: false };
+    await expect(invoke(ch.hostDeployCore, input, { ...event })).rejects.toThrow(/Untrusted/);
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/binding/);
+    const saved = await bind();
+    for (const fields of [{ roots: ["/"] }, { roots: ["~/../etc"] }, { roots: ["a"] }, { roots: ["/abc\n"] },
+      { roots: [] }, { roots: Array(65).fill("/a") }, { enableHooks: 1 }, { command: "bad" }, { token: "secret" }]) {
+      await expect(invoke(ch.hostDeployCore, { ...request, ...fields })).rejects.toThrow("Invalid Core deployment request");
+    }
+    deps.isLocalHost.mockReturnValueOnce(true);
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/remote host/);
+    await store.saveSpace({ ...space, spaceId: "other" });
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/Space mismatch/);
+    expect(orchestrator.deployRemoteCore).not.toHaveBeenCalled();
+    await store.saveSpace(space);
+    const deploy = invoke(ch.hostDeployCore, input);
+    await expect(invoke(ch.hostUpgrade, request)).rejects.toThrow(/in progress/);
+    await expect(deploy).resolves.toMatchObject({ ok: true, hooksInstalled: false, socketReady: true });
+    expect(orchestrator.deployRemoteCore).toHaveBeenCalledExactlyOnceWith(host, saved, { roots: ["/work"], enableHooks: false });
   });
 
   it("enables only a known remote host with an enabled Space and upgrades only a verified binding", async () => {

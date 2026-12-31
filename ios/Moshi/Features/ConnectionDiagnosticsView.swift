@@ -60,7 +60,7 @@ struct ConnectionDiagnosticsView: View {
                 .foregroundStyle(palette.ink.opacity(0.78))
                 .frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 2) {
-                Text(device.node.name)
+                Text(device.displayName)
                     .font(EloTypography.settingsRow)
                     .tracking(EloTypography.settingsRowTracking)
                     .foregroundStyle(palette.ink)
@@ -339,7 +339,7 @@ private struct DiagnosticsList<Rows: View>: View {
         let request = Request(ids: targets.map(\.id), retry: retry)
         let probing = targets.contains { run.results[$0.id] == nil }
         let all = nodeID == nil
-        let name = targets.first?.node.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = targets.first?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = name.isEmpty ? lang.t("Link Diagnostics", zh: "链路详情") : name
         let retest = all ? lang.t("Retest All", zh: "全部重测") : lang.t("Retest", zh: "重测")
         let copy = all ? lang.t("Copy All Diagnostics", zh: "复制全部诊断报告")
@@ -410,6 +410,7 @@ private struct DiagnosticsList<Rows: View>: View {
 
 private struct DiagnosticDevice: Identifiable, Sendable {
     let node: PairedNode
+    let displayName: String
     let active: Bool
     let isUplink: Bool
     let routeKind: TransportRouteStatus.Kind
@@ -417,10 +418,11 @@ private struct DiagnosticDevice: Identifiable, Sendable {
 
     @MainActor init(node: PairedNode, store: WorkspaceStore, discovery: NodeDiscoveryCoordinator) {
         self.node = node
+        displayName = discovery.friendlyName(node, store: store)
         switch node.endpoint {
         case .mac(let mac):
             // A stale catalog can still refer to the previous Mac during re-pairing.
-            active = store.isRemote && store.macClient?.credentials.deviceID == mac.deviceID
+            active = store.isRemote && !store.isFederated && store.macClient?.credentials.deviceID == mac.deviceID
                 && store.macClient?.credentials.fingerprint == mac.fingerprint
             isUplink = active && store.isUplink
             if active && store.activeRoute.kind != .direct {
@@ -435,7 +437,7 @@ private struct DiagnosticDevice: Identifiable, Sendable {
                 }
             }
         case .uplink:
-            active = discovery.isNodeActive(node, in: store)
+            active = false // Use the isolated per-host probe, never the Hub diagnostics runner.
             isUplink = true
             routeKind = .relay
         }
@@ -527,8 +529,7 @@ private struct ProbeResult {
             let report = runner.formattedRedactedReport(connectionLogLines: store.connectionLog.lines)
             activeReport = report.components(separatedBy: "\n").dropFirst().filter { !$0.hasPrefix("Wave ") }
         } else {
-            let live = discovery.lastSwitchError == nil && discovery.discovery.connected
-            let host = live ? discovery.discoveredHost(for: device.node) : nil
+            let host = discovery.discoveredHost(for: device.node)
             result = await healthProbe(device, catalog: discovery.catalog, host: host)
         }
         guard !Task.isCancelled, generation == store.connectionGeneration else { return }

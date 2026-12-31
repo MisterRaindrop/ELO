@@ -73,6 +73,7 @@ struct ServerDetailView: View {
     private var searching: Bool { query.contains { !$0.isWhitespace } }
 
     private var effectiveInbox: MobileInboxSnapshot {
+        if let direct = store.federatedInbox { return direct }
         if inboxClient === store.macClient, let inboxSnapshot {
             return inboxSnapshot
         }
@@ -243,7 +244,8 @@ struct ServerDetailView: View {
     }
 
     private func refreshInbox(silent: Bool = false) async {
-        guard store.isRemote, let client = store.macClient else { return }
+        guard store.isRemote else { return }
+        let client = store.macClient
         let request = UUID()
         inboxRequest = request
         if !silent { inboxLoading = true }
@@ -469,6 +471,9 @@ struct ServerDetailView: View {
 
         return InboxSummaryCardRow(
             item: item,
+            sessionTitle: item.sessionId.flatMap { topology.sessionsByID[$0]?.session }.flatMap {
+                SessionTitleStore.cleanTitle($0.title, agentSessionID: $0.agentSessionID)
+            },
             preview: preview,
             isLoadingPreview: isLoadingPreview,
             displayMode: inboxDisplayMode,
@@ -598,7 +603,8 @@ struct ServerDetailView: View {
     }
 
     private func updateInbox(key: String, batch: Bool, perform: () async throws -> MobileInboxSnapshot) async {
-        guard inboxActionBusyKey == nil, let client = store.macClient else { return }
+        guard inboxActionBusyKey == nil, store.isRemote else { return }
+        let client = store.macClient
         inboxActionBusyKey = key
         defer { inboxActionBusyKey = nil }
         do {

@@ -1116,9 +1116,11 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 }
 
 /// Native text cell with optional small metadata views for Daily and Bot.
-/// Uses exact CoreText pre-measured heights so scrolling skips Auto Layout entirely.
+/// Uses pre-measured heights so scrolling skips Auto Layout entirely.
 @MainActor private final class ChatProseCollectionViewCell: UICollectionViewCell, UITextViewDelegate, UIContextMenuInteractionDelegate {
-    private let textView = UITextView()
+    private let textView = UITextView(usingTextLayoutManager: true)
+    private let decorations = CAShapeLayer()
+    private var decoratedWidth: CGFloat?
     var layoutTask: Task<Void, Never>?
     isolated deinit { layoutTask?.cancel() }
     private var cachedHeight: CGFloat?
@@ -1144,6 +1146,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         textView.textContainer.lineFragmentPadding = 0
         textView.linkTextAttributes = [:]
         textView.delegate = self
+        textView.layer.addSublayer(decorations)
         contentView.addSubview(textView)
 
         let menu = UIContextMenuInteraction(delegate: self)
@@ -1168,10 +1171,44 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         super.layoutSubviews()
         let frame = contentView.bounds.inset(by: .init(top: headerHeight, left: 0, bottom: footerHeight, right: 0))
         if textView.frame != frame { textView.frame = frame }
+        if frame.width > 0, decoratedWidth != frame.width { updateDecorations() }
         if let metadataView {
-            metadataView.frame = CGRect(x: 0, y: headerHeight > 0 ? 0 : frame.maxY + 8,
-                                        width: frame.width, height: max(headerHeight - 8, footerHeight - 16))
+            metadataView.frame = CGRect(x: 0, y: headerHeight > 0 ? 0 : frame.maxY + 4,
+                                        width: frame.width, height: max(headerHeight - 8, footerHeight - 10))
         }
+    }
+
+    /// Use actual line fragments so wrapped quotes have one continuous bar, even
+    /// when the font size, line count or width changes. No extra glyphs to copy.
+    private func updateDecorations() {
+        typealias Decoration = ChatTextLayoutEngine.Decoration
+        decoratedWidth = textView.bounds.width
+        decorations.path = nil
+        guard let text = textView.attributedText, let layout = textView.textLayoutManager else { return }
+        let path = CGMutablePath()
+        let width = textView.bounds.width
+        text.enumerateAttribute(Decoration.key, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            guard let raw = value as? String, let decoration = Decoration(rawValue: raw) else { return }
+            if path.isEmpty { layout.ensureLayout(for: layout.documentRange) }
+            let origin = layout.documentRange.location
+            guard let start = layout.location(origin, offsetBy: range.location),
+                  let end = layout.location(origin, offsetBy: NSMaxRange(range) - 1),
+                  let first = layout.textLayoutFragment(for: start),
+                  let last = layout.textLayoutFragment(for: end),
+                  let top = first.textLineFragments.first?.typographicBounds.minY,
+                  let bottom = last.textLineFragments.last?.typographicBounds.maxY else { return }
+            let y = first.layoutFragmentFrame.minY + top
+            let height = last.layoutFragmentFrame.minY + bottom - y
+            switch decoration {
+            case .quote:
+                path.addRoundedRect(in: CGRect(x: 0, y: y, width: 2.5, height: height),
+                                    cornerWidth: 1.5, cornerHeight: 1.5)
+            case .rule:
+                path.addRect(CGRect(x: 0, y: y, width: width, height: 0.5))
+            }
+        }
+        decorations.frame = textView.bounds
+        decorations.path = path
     }
 
     func configure(
@@ -1213,7 +1250,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             // Sender and model names may wrap to several lines at accessibility sizes.
             let height = ceil(metadataView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
             if headerHeight > 0 { headerHeight = max(headerHeight, height + 8) }
-            else { footerHeight = max(footerHeight, height + 16) }
+            else { footerHeight = max(footerHeight, height + 10) }
         }
         let measured = exactHeight.map { $0 + headerHeight + footerHeight }
         if self.cachedHeight != measured {
@@ -1225,15 +1262,17 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         self.onOpenFile = onOpenFile
         self.onCopyText = onCopyText
         self.onSpeakText = onSpeakText
+        decorations.fillColor = UIColor(palette.line).cgColor
         if textView.attributedText != attributed {
             textView.attributedText = attributed
+            decoratedWidth = nil
         }
         setNeedsLayout()
     }
 
     override func preferredLayoutAttributesFitting(_ layoutAttributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
         if let cachedHeight, let attributes = layoutAttributes.copy() as? UICollectionViewLayoutAttributes {
-            // Bypass Auto Layout for an already measured CoreText paragraph.
+            // Allow for the text view's final pixel rounding.
             attributes.frame.size.height = max(1, cachedHeight + 1)
             return attributes
         }

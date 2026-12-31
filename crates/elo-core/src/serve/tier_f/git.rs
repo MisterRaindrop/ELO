@@ -1,6 +1,6 @@
 //! All user input is a single argv element. File arguments are literal
 //! pathspecs, never revision expressions, globs or options.
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -439,7 +439,7 @@ impl Files {
         .map_err(|_| CoreError::new(ErrorCode::Timeout, "Git timed out"))?
     }
 
-    async fn in_repository(&self, name: &str, input: &Value, dir: &Path) -> CoreResult<Value> {
+    async fn repository(&self, dir: &Path) -> CoreResult<Option<PathBuf>> {
         let dirs = Git(dir)
             .run(&[
                 "rev-parse",
@@ -449,13 +449,7 @@ impl Files {
             ])
             .await?;
         if !dirs.success || dirs.truncated {
-            return if name == "remote-git:inspect" {
-                Ok(
-                    json!({"directory":dir,"repositoryPath":null,"changes":[],"branches":[],"commits":[]}),
-                )
-            } else {
-                Err(CoreError::not_found("not a Git repository"))
-            };
+            return Ok(None);
         }
         let mut lines = dirs.text.lines();
         let repo = self.resolve(lines.next().ok_or_else(denied)?, false)?;
@@ -471,6 +465,72 @@ impl Files {
         if lines.next().is_some() || !dir.starts_with(&repo) {
             return Err(denied());
         }
+        Ok(Some(repo))
+    }
+
+    /// Share the file API's root checks, Git environment and mutation lock.
+    pub async fn worktree(
+        &self,
+        dir: &Path,
+        branch: &str,
+        base: &str,
+    ) -> CoreResult<(PathBuf, Value)> {
+        timeout(Duration::from_secs(30), async {
+            let _lock = self.git_writes.lock().await;
+            let repo = self
+                .repository(dir)
+                .await?
+                .ok_or_else(|| CoreError::not_found("not a Git repository"))?;
+            let git = Git(&repo);
+            git.checked(&["check-ref-format", "--branch", branch])
+                .await?;
+            // Resolve once and pass a commit ID, never an option or a moving ref.
+            let revision = git.revision(base).await?;
+            let parent = repo.join(".elo-worktrees");
+            match std::fs::create_dir(&parent) {
+                Ok(()) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(err) => return Err(io_error(err)),
+            }
+            self.open(&parent, true)?;
+            let path = parent.join(branch.replace('/', "-"));
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                _ => {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "worktree path already exists",
+                    ));
+                }
+            }
+            self.root(&path)?;
+            git.checked(&[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_str().ok_or_else(invalid)?,
+                &revision,
+            ])
+            .await?;
+            self.open(&path, true)?;
+            let worktree = json!({"path":path,"branch":branch,"base":base,"repo":repo});
+            Ok((path, worktree))
+        })
+        .await
+        .map_err(|_| CoreError::new(ErrorCode::Timeout, "Git worktree timed out"))?
+    }
+
+    async fn in_repository(&self, name: &str, input: &Value, dir: &Path) -> CoreResult<Value> {
+        let Some(repo) = self.repository(dir).await? else {
+            return if name == "remote-git:inspect" {
+                Ok(
+                    json!({"directory":dir,"repositoryPath":null,"changes":[],"branches":[],"commits":[]}),
+                )
+            } else {
+                Err(CoreError::not_found("not a Git repository"))
+            };
+        };
         let git = Git(&repo);
         match name {
             "remote-git:inspect" => git.inspect(dir, input).await,

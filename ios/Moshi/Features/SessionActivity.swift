@@ -101,8 +101,7 @@ import MoshiCore
             let payload = UplinkPushWakePayload(userInfo: info)
             Task { @MainActor in
                 defer { finish() }
-                guard let payload, let nodeID = try? await NodeCatalogStore.shared.nodeID(forWake: payload),
-                      (try? await NodeCatalogStore.shared.activate(nodeID)) != nil else { return }
+                guard let payload, let nodeID = try? await NodeCatalogStore.shared.nodeID(forWake: payload) else { return }
                 SessionActivity.expectedHostID = nil
                 SessionNavigation.shared.requestedMacFingerprint = nil
                 SessionNavigation.shared.requestedSessionID = nil

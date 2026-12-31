@@ -92,7 +92,7 @@ unsafe extern "C" {
     fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
 }
 
-fn effective_uid() -> u32 {
+pub fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { geteuid() }
 }

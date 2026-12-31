@@ -24,6 +24,10 @@ import {
   type CloudExecutionTarget, type CloudProviderOrUnknown, type SessionCapabilities,
 } from "../../shared/cloud-sessions";
 import { dailyChatChannels, frameDailyChatAnswer } from "../../shared/daily-chat";
+import { chatHostRequest, type ChatHostResults, type ChatHostRequest } from "../../chat-host/chat-host-protocol";
+import type { StructuredChatSummary } from "../../shared/structured-chat";
+import { DeliveryUnknownError } from "../structured-chat/connection";
+import type { RemoteChatRouter } from "../structured-chat/remote-chat-router";
 import { coreHostId } from "../../shared/execution-contracts";
 import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
 import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
@@ -69,7 +73,7 @@ const scopedSessionReads = new Set(["mobile:session-chat", "mobile:session-chat-
 const scopedTaskCommands = new Set(["mobile:task-read", "mobile:task-edit", "mobile:task-create"]);
 const scopedFileReads = new Set(["remote-file:read", "remote-directory:list"]);
 export type MobileDirectEndpoint = { url: string; fingerprint: string; kind: "lan" | "tailscale" };
-export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat"; chatId?: string; revision?: number; ts?: number };
+export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat" | "remote-chat"; chatId?: string; revision?: number; ts?: number };
 export interface MobileTerminal {
   authorityScreen?(id: string): AuthorityScreen | undefined;
   open(input: { hostId: string; sessionId: string; columns: number; rows: number }): Promise<{ connectionId: string; transport: string }>;
@@ -200,6 +204,125 @@ export interface MobileServerOptions {
     download(hostId: string, remotePath: string, localPath: string, kind?: "directory", signal?: AbortSignal): Promise<{ name: string }>;
   };
 }
+type MobileChats = Pick<RemoteChatRouter, "list" | "models" | "create" | "remoteCommand" | "snapshot" | "loadEarlier" | "localDeliveryState" |
+  "send" | "answer" | "interrupt" | "setOptions" | "setPermission" | "rename" | "archive" | "delete" | "recover">;
+
+const chatMethods = ["list", "models", "snapshot", "create", "send", "answer", "stop", "options",
+  "rename", "archive", "delete", "recover"] as const;
+
+function mobileSummary({ accountId: _, turn: _turn, usageLimit: _limit, ...chat }: StructuredChatSummary) {
+  return { archived: false, pinned: false, ...chat };
+}
+
+/** The registry is shared with MobileRuntime. The normal read-only, project
+ * scope, write replay and publicResult gates still apply to every method. */
+export function registerRemoteChatCommands(commands: MobileServerOptions["commands"], chats: MobileChats, options: {
+  localHostId(): string | undefined;
+  models(hostId: string, refresh: boolean): Promise<ChatHostResults["models"]>;
+  renamed?(chatId: string, title: string): Promise<void>;
+  changed?(): Promise<void>;
+}) {
+  async function run(request: Extract<ChatHostRequest, { method: typeof chatMethods[number] }>, hostId?: string) {
+    const { method, params } = request;
+    if (method === "list") {
+      const list = await chats.list(params);
+      return { chats: list.filter((row) => !hostId || row.hostId === hostId).map(mobileSummary) };
+    }
+    if (method === "models" || method === "create") {
+      const target = hostId ?? options.localHostId();
+      if (!target) throw new RequestError(400, "请选择主机");
+      if (method === "models") return await chats.models(target, params.refresh) ?? options.models(target, params.refresh === true);
+      const result = await chats.create({ ...params, directory: params.directory ?? params.cwd, hostId: target });
+      return { ...result, chat: mobileSummary(result.chat) };
+    }
+
+    const { chatId } = params;
+    const scoped = { ...params, hostId };
+    if (method === "rename") {
+      const chat = await chats.rename(scoped);
+      await options.renamed?.(chatId, chat.title);
+      return { chat: mobileSummary(chat) };
+    }
+    if (method === "archive") return { chat: mobileSummary(await chats.archive(scoped)) };
+    if (method === "delete") {
+      await chats.delete(scoped);
+      return { ok: true, chatId };
+    }
+    const result = await chats.remoteCommand(method, scoped);
+    if (result) return "chat" in result && result.chat ? { ...result, chat: mobileSummary(result.chat) } : result;
+    const summary = async () => {
+      const row = (await chats.list({ includeArchived: true, cached: true })).find((row) => row.id === chatId);
+      if (!row) throw new RequestError(404, "找不到这段聊天");
+      return mobileSummary(row);
+    };
+    switch (method) {
+      case "snapshot": {
+        const { beforeEventId, afterVersion, limit } = params;
+        let page = await chats.snapshot({ chatId }, { waitForHistory: true }).catch((error) => {
+          if (error instanceof Error && error.message.includes("Could not load chat history")) return chats.snapshot({ chatId });
+          throw error;
+        });
+        if (!beforeEventId && afterVersion === page.version) return { unchanged: true, chatId, version: page.version };
+        const cursor = () => beforeEventId ? page.snapshot.events.findIndex((row) => row.id === beforeEventId) : page.snapshot.events.length;
+        while (beforeEventId && page.snapshot.hasEarlier && cursor() < (limit ?? 1)) {
+          const version = page.version;
+          await chats.loadEarlier({ chatId });
+          page = await chats.snapshot({ chatId });
+          if (version === page.version) break;
+        }
+        const end = cursor();
+        if (end < 0) throw new RequestError(400, "聊天记录游标无效");
+        const start = limit ? Math.max(0, end - limit) : 0;
+        return { unchanged: false, chatId, version: page.version, chat: await summary(),
+          snapshot: { ...page.snapshot, events: page.snapshot.events.slice(start, end), hasEarlier: start > 0 || page.snapshot.hasEarlier } };
+      }
+      case "send": {
+        const clientMessageId = params.clientMessageId ?? randomUUID();
+        const before = chats.localDeliveryState(chatId, clientMessageId);
+        try {
+          await chats.send({ ...params, clientMessageId });
+        } catch (error) {
+          if (!(error instanceof DeliveryUnknownError)) throw error;
+          return { chat: await summary(), deliveryPending: true };
+        }
+        const after = chats.localDeliveryState(chatId, clientMessageId);
+        return { chat: await summary(), ...(after.queuedId && after.queuedId !== before.queuedId ? { queued: true } : {}),
+          ...(after.deliveryPending ? { deliveryPending: true } : {}) };
+      }
+      case "answer":
+        try {
+          await chats.answer({ chatId, promptId: params.promptId, ...("kind" in params.answer ? { structured: params.answer } : params.answer) });
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("这个问题已经不在等回答了")) return { ok: true, alreadyResolved: true };
+          throw error;
+        }
+        break;
+      case "stop": await chats.interrupt(params); break;
+      case "options": {
+        const permission = params.permission !== undefined ? await chats.setPermission(params) : undefined;
+        const selection = await chats.setOptions(params);
+        const chat = await summary();
+        return { ...selection, chat, permission: chat.permission ?? "default", permissionPendingRestart: permission?.applied === "next_restart" };
+      }
+      case "recover": await chats.recover(params); break;
+    }
+    return { ok: true, chat: await summary() };
+  }
+
+  for (const method of chatMethods) {
+    const command = "remote-chat:" + method;
+    commands.set(command, async (value) => {
+      const params = object(value ?? {});
+      const target = params.hostId ?? params.hostID;
+      const parsed = chatHostRequest.safeParse({ id: "mobile", method, params });
+      if (!parsed.success || parsed.data.method !== method) throw new RequestError(400, "聊天请求格式无效");
+      const result = await run(parsed.data, target === undefined ? undefined : text(target, 200));
+      if (!mobileReadCommands.has(command)) await options.changed?.();
+      return result;
+    });
+  }
+}
+
 async function registerMobileHostCommands(
   commands: MobileServerOptions["commands"], dataDirectory: string, now: () => number, directEndpoints: () => number,
   sharedCheckpoints?: MobileCheckpoints,
@@ -1445,7 +1568,7 @@ export class MobileServer {
   }
   private queueEvent(event: MobilePushEvent): void {
     if (!this.active || !this.eventStreams.size) return;
-    const key = event.type === "daily-chat" && event.chatId ? `daily-chat:${event.chatId}` : event.type;
+    const key = (event.type === "daily-chat" || event.type === "remote-chat") && event.chatId ? `${event.type}:${event.chatId}` : event.type;
     this.pendingEvents.set(key, event);
     this.eventFlush ??= setTimeout(() => {
       this.eventFlush = undefined;

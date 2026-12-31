@@ -11,7 +11,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { app, dialog, session, type IpcMain, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
-import type { HostRecord } from "../../shared/contracts";
+import type { AppSnapshot, HostRecord, SidebarProjectsState } from "../../shared/contracts";
 import { tailscaleChannels, uplinkChannels } from "../../shared/uplink/channels";
 import {
   isSyntheticUplinkAddress, isValidUplinkHostId, type HostBinding, type PendingUplinkOp, type UplinkLease,
@@ -19,13 +19,19 @@ import {
 } from "../../shared/uplink/contracts";
 import { compareSemver, normalizeReleaseVersion } from "../agent-cli-update/agent-cli-update-registry";
 import type { KeychainService, SshAskpassService } from "../hosts";
+import { AppleICloudKeychain } from "../hosts/apple-icloud-keychain";
 import { HostBindingRegistry, targetSignature } from "../hosts/host-binding";
+import type { HostSyncTransport } from "../hosts/bound-host-sync";
+import { HostSummaryProviderSync, type SummaryProviderSettings } from "../hosts/host-summary-provider-sync";
+import { HostSessionMetaSync, type SessionMetaServices } from "../hosts/host-session-meta-sync";
+import { HostTaskProjectionSync, writeProjectionScript } from "../hosts/host-task-projection";
 import { desktopId, wireId, HostUplinkStore, type HostUplinkStoreFile, type StoredHostBinding } from "../hosts/host-uplink-store";
 import { removeUplinkKnownHosts, syntheticAddress, writeVerifiedKnownHosts } from "../hosts/known-hosts-writer";
 import {
   buildUpOneLiner, ensureUpSshKey, PendingUpTickets, verifyUpAttestationMac, type PendingUpTicket, type UpOneLinerArchives,
 } from "../hosts/pending-up-tickets";
 import { UplinkOrchestrator, withServicePersistence, type UplinkHelper, type UplinkInspection, type UplinkOnboarding } from "../hosts/uplink-orchestrator";
+import { UplinkCoreDeployer } from "../hosts/uplink-core-deployer";
 import { UplinkRosterManager } from "../hosts/uplink-roster-manager";
 import { handleHostEditedForUplink, handleHostRemovedLocallyForUplink, registerUplinkIpc } from "../ipc/uplink-ipc";
 import { PinnedTLSAgent } from "../mobile/relay/pinned-tls-agent";
@@ -40,11 +46,14 @@ interface UplinkOptions {
   ipcMain: Pick<IpcMain, "handle" | "removeHandler">;
   isTrustedSender(event: IpcMainInvokeEvent): boolean;
   getHost(hostId: string): Promise<HostRecord | undefined>;
+  getSnapshot?(): AppSnapshot | undefined;
+  getProjects?(): Promise<SidebarProjectsState>;
   saveHost(host: HostRecord): Promise<HostRecord>;
   removeHost(hostId: string): Promise<boolean>;
   hostsChanged(): Promise<void>;
   knownHostsPath?: string;
   isLocalHost(host: HostRecord): boolean;
+  appleKeychain?: AppleICloudKeychain;
   keychain: Pick<KeychainService, "getSecret" | "setSecret">;
   askpass: Pick<SshAskpassService, "acquireForHost">;
   sshPath: string;
@@ -713,23 +722,39 @@ class SshUplinkOnboarding implements UplinkOnboarding {
     });
   }
 
-  private async remote(host: HostRecord, argv: string[], input = "", timeoutMs = 30_000) {
+  private async remote(host: HostRecord, argv: string[], input: string | Buffer = "", timeoutMs = 30_000,
+    guard?: HostBinding, sync?: { current(): boolean; maxBytes?: number }) {
     if (!this.available()) throw new Error("Uplink is unavailable");
     const current = await this.options.getHost(host.id);
     if (!current || targetSignature(current) !== targetSignature(host)) throw new Error("SSH target changed");
+    if (guard) {
+      const { bindings, space, pendingOps } = await this.store.read();
+      const latest = bindings.find((b) => b.localHostId === host.id);
+      if (!space?.enabled || !space.clientId || space.spaceId !== guard.spaceId || space.relayUrl !== guard.relayUrl ||
+          latest?.bindingId !== guard.bindingId || latest.bindingRevision !== guard.bindingRevision ||
+          (sync && latest.summarySyncEnabled !== guard.summarySyncEnabled) ||
+          latest.routePolicy !== guard.routePolicy || this.store.registry.getRevision(host.id) !== guard.bindingRevision ||
+          pendingOps.some((op) => op.localHostId === host.id && op.bindingRevision === guard.bindingRevision)) {
+        throw new Error("Uplink binding changed");
+      }
+    }
+    if (sync && !sync.current()) throw new Error("Host disconnected");
     const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeoutMs)]);
     signal.throwIfAborted();
     const child = await this.sshRunner.spawnStream(host, argv, {
+      signal,
       extraSshArgs: ["-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"],
     });
     return new Promise<string>((resolve, reject) => {
       const abort = () => { child.kill("SIGKILL"); reject(signal.reason ?? new Error("Oversized Uplink SSH reply")); };
       signal.addEventListener("abort", abort, { once: true });
       let stdout = "";
+      let received = 0;
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
+        received += Buffer.byteLength(chunk);
+        if (received > (sync?.maxBytes ?? maxLine)) return abort();
         stdout += chunk;
-        if (stdout.length > maxLine) abort();
       });
       let stderr = "";
       child.stderr.on("data", (chunk: Buffer) => {
@@ -739,19 +764,20 @@ class SshUplinkOnboarding implements UplinkOnboarding {
       child.once("error", reject);
       child.once("close", (code) => {
         signal.removeEventListener("abort", abort);
-        if (code === 0) resolve(stdout.trim());
+        if (code === 0) resolve(sync?.maxBytes ? stdout : stdout.trim());
         else if (argv.at(-1) === "init" && /registration failed: HTTP 401\b|join_token_expired/u.test(stderr)) {
           reject(new Error("JoinTokenExpired"));
         }
         else reject(new Error(`Uplink SSH command failed (${code})`));
       });
-      if (signal.aborted) abort();
+      if (signal.aborted || !this.available() || (sync && !sync.current()) ||
+          (guard && this.store.registry.getRevision(host.id) !== guard.bindingRevision)) abort();
       else child.stdin.end(input);
     });
   }
 
-  async inspect(host: HostRecord, space: UplinkSpaceConfig) {
-    const output = await this.remote(host, ["sh", "-c", inspectScript]);
+  async inspect(host: HostRecord, space: UplinkSpaceConfig, timeoutMs?: number, current?: () => boolean) {
+    const output = await this.remote(host, ["sh", "-c", inspectScript], "", timeoutMs, undefined, current && { current });
     const [system, ...lines] = output.split("\n");
     const parts = system.trim().split(/\s+/u).filter(Boolean);
     let os: "Linux" | "Darwin" = "Linux";
@@ -983,16 +1009,40 @@ exec "$bin" service status`;
     }
   }
 
-  private async bound(host: HostRecord, binding: HostBinding): Promise<Enrollment> {
+  private async bound(host: HostRecord, binding: HostBinding, timeoutMs?: number, current?: () => boolean) {
     const space = await this.store.getSpace();
     if (!space?.enabled || space.spaceId !== binding.spaceId || space.relayUrl !== binding.relayUrl) {
       throw new Error("Uplink Space mismatch");
     }
-    const inspection = await this.inspect(host, space);
+    const inspection = await this.inspect(host, space, timeoutMs, current);
     if (inspection.uplinkHostId !== binding.uplinkHostId || inspection.noisePubKey !== binding.noisePubKey ||
         inspection.spaceId !== binding.spaceId || inspection.relayUrl !== binding.relayUrl ||
         this.store.registry.getRevision(host.id) !== binding.bindingRevision) throw new Error("Uplink binding changed");
     return { host, space, inspection, operationId: randomUUID() };
+  }
+
+  async writeHostTasks(host: HostRecord, binding: HostBinding, json: string) {
+    await this.bound(host, binding, 6000);
+    await this.remote(host, ["sh", "-c", writeProjectionScript, "host-tasks", String(Buffer.byteLength(json))],
+      json, 6000, binding);
+  }
+
+  async syncRemote(host: HostRecord, binding: HostBinding, current: () => boolean) {
+    if (!current()) throw new Error("Host disconnected");
+    await this.bound(host, binding, 6000, current);
+    return {
+      run: (argv: string[], input?: string, maxBytes?: number) =>
+        this.remote(host, argv, input, 6000, binding, { current, maxBytes }),
+    };
+  }
+
+  async coreRemote(host: HostRecord, binding: HostBinding) {
+    const { inspection } = await this.bound(host, binding);
+    return {
+      host, binding, os: inspection.os, machine: inspection.machine,
+      run: (argv: string[], input?: string | Buffer, timeoutMs?: number) =>
+        this.remote(host, argv, input, timeoutMs, binding),
+    };
   }
 
   async anchorOwner(binding: HostBinding, anchor: { owner_pub: string; root_epoch: number }) {
@@ -1407,12 +1457,14 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
 
     override async saveBinding(binding: StoredHostBinding, expectedRevision?: number) {
       const saved = await super.saveBinding(binding, expectedRevision);
+      scheduleHostFiles(saved.localHostId);
       await helper.bindingsChanged();
       return saved;
     }
 
     override async saveOperation(operation: UplinkOnboardingOperation, binding?: HostBinding) {
       await super.saveOperation(operation, binding);
+      if (binding) scheduleHostFiles(binding.localHostId);
       if (binding) await helper.bindingsChanged();
     }
 
@@ -1434,6 +1486,40 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
   const client = new UplinkSpaceClient(profile, options.keychain);
   const onboarding: SshUplinkOnboarding = new SshUplinkOnboarding(options, helper, client, store, available,
     (host) => orchestrator.resolveTerminalRoute(host));
+  const projections = new HostTaskProjectionSync({
+    store, available, snapshot: () => options.getSnapshot?.(), isLocalHost: options.isLocalHost,
+    write: (host, binding, json) => onboarding.writeHostTasks(host, binding, json),
+  });
+  const transport: HostSyncTransport = {
+    store, available, snapshot: () => options.getSnapshot?.(), isLocalHost: options.isLocalHost,
+    connect: (host, binding, current) => onboarding.syncRemote(host, binding, current),
+  };
+  let summaryProvider: HostSummaryProviderSync | undefined;
+  let sessionMeta: HostSessionMetaSync | undefined;
+  function scheduleHostFiles(id?: string) {
+    projections.schedule(id);
+    summaryProvider?.schedule(id);
+    sessionMeta?.reconnect(id);
+  }
+  const online = new Map<string, string>();
+  let language: AppSnapshot["language"] | undefined;
+  function observeHostSessions(snapshot: AppSnapshot) {
+    if (!available()) return;
+    const live = new Set<string>();
+    for (const entry of snapshot.hosts) {
+      const id = entry.host.id;
+      if (!store.getCachedUplinkHostId(id) || entry.runtimeState !== "online") continue;
+      live.add(id);
+      const signature = JSON.stringify(entry.sessions.map((s) => [s.id, s.remoteSessionId, s.agentType]));
+      if (!online.has(id) || language !== snapshot.language) {
+        summaryProvider?.schedule(id);
+        sessionMeta?.reconnect(id);
+      } else if (signature !== online.get(id)) sessionMeta?.schedule(id);
+      online.set(id, signature);
+    }
+    for (const id of online.keys()) if (!live.has(id)) online.delete(id);
+    language = snapshot.language;
+  }
   const roster = new UplinkRosterManager({
     dataDirectory, profile, store, relay: client, keychain: options.keychain,
     getHost: options.getHost, saveHost: options.saveHost, removeLocalBinding, hostsChanged: options.hostsChanged,
@@ -1520,10 +1606,15 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
     },
   });
   const watcher = new UpWatcher(options, store, client, onboarding, orchestrator, roster, available);
+  function syncNames() {
+    if (available()) void roster.syncHostDisplayNames().catch(() => {});
+  }
   function resumeWork() {
     if (!available()) return;
     void watcher.resume().catch(() => {});
     void roster.resume().catch(() => {});
+    syncNames();
+    scheduleHostFiles();
     void orchestrator.onCredentialsAvailable().catch(() => {});
   }
   resumeWork();
@@ -1540,7 +1631,9 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
   }) : undefined;
 
   registerUplinkIpc<HostRecord>({
-    roster,
+    summarySyncStatus: (binding) => summaryProvider?.status(binding) ?? (binding.summarySyncEnabled ? "waiting" : "off"),
+    summarySyncChanged: (id) => summaryProvider?.schedule(id),
+    roster, appleKeychain: options.appleKeychain ?? new AppleICloudKeychain({ packaged: app.isPackaged && !testing }),
     ipcMain, store, isTrustedSender: options.isTrustedSender, getHost: options.getHost, isLocalHost: options.isLocalHost,
     async registerSpace(config, key) {
       const current = await store.getSpace();
@@ -1608,6 +1701,17 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
         return result;
       },
       upgradeHost: (host, binding) => onboarding.upgradeHost(host, binding),
+      deployRemoteCore: async (host, binding, input) => {
+        const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), "build", "runtime");
+        const deployer = new UplinkCoreDeployer({
+          connect: () => onboarding.coreRemote(host, binding),
+          artifactDirs: [join(resources, "core"), resources, join(app.getAppPath(), "out", "core")],
+          getSnapshot: options.getSnapshot, getProjects: options.getProjects,
+        });
+        const result = await deployer.deployRemoteCore(host.id, input);
+        if (result.socketReady) scheduleHostFiles(host.id);
+        return result;
+      },
       revokeThisDevice: (host, binding, key) => onboarding.revokeThisDevice(host, binding, key),
       decommissionHost: (host, binding) => onboarding.decommissionHost(host, binding),
       runPendingOp: (op) => orchestrator.runPendingOp(op),
@@ -1629,10 +1733,25 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
   };
   return {
     store, bindingRegistry, orchestrator, roster,
+    scheduleHostTasks: () => projections.schedule(),
+    connectActivity(services: SessionMetaServices, settings: SummaryProviderSettings) {
+      summaryProvider = new HostSummaryProviderSync(transport, settings);
+      sessionMeta = new HostSessionMetaSync(transport, services);
+      const snapshot = options.getSnapshot?.();
+      if (snapshot) observeHostSessions(snapshot);
+    },
+    observeHostSessions,
+    scheduleSummaryProvider: () => summaryProvider?.schedule(),
+    scheduleSessionMeta: (hostId?: string) => sessionMeta?.schedule(hostId),
+    prepareSessionMeta: async (sessionId: string, conversationId?: string, eventId?: string) => {
+      await sessionMeta?.prepare(sessionId, conversationId, eventId).catch(() => undefined);
+    },
     resolveRoute: route(orchestrator.resolveRoute),
     resolveTerminalRoute: route(orchestrator.resolveTerminalRoute),
-    onHostEdited: (previous: HostRecord, saved: HostRecord) =>
-      handleHostEditedForUplink(previous, saved, store, bindingRegistry, [options.invalidateHost]),
+    async onHostEdited(previous: HostRecord | undefined, saved: HostRecord) {
+      await handleHostEditedForUplink(previous, saved, store, bindingRegistry, [options.invalidateHost]);
+      syncNames();
+    },
     onHostRemoved: (host: HostRecord) => handleHostRemovedLocallyForUplink(host, store, bindingRegistry),
     async onSystemResume() {
       options.checkRemoteHealth?.();
@@ -1645,6 +1764,9 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
       clearInterval(heartbeat);
       stopNetworkObserver?.();
       watcher.stop();
+      projections.dispose();
+      sessionMeta?.dispose();
+      summaryProvider?.dispose();
       roster.dispose();
       orchestrator.dispose();
       onboarding.dispose();
