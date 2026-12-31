@@ -45,7 +45,7 @@ async function vitest(file, seed, runs) {
   const output = join(dir, "result.json");
   try {
     try {
-      await exec(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--configLoader", "runner",
+      await exec(process.execPath, ["node_modules/vitest/vitest.mjs", "run",
         "-c", configFor(file), "--reporter=json", "--outputFile=" + output, file],
       { ...limits, env: { ...process.env, FC_SEED: String(seed), FC_NUM_RUNS: String(runs) } });
     } catch (error) {

@@ -53,7 +53,7 @@ export async function buildBundledPlugins(given: string): Promise<void> {
           target: "node22",
           minify: false,
           sourcemap: false,
-          rollupOptions: { output: { format: "es", entryFileNames: basename(main), inlineDynamicImports: true } },
+          rolldownOptions: { output: { format: "es", entryFileNames: basename(main), codeSplitting: false } },
         },
         ssr: { noExternal: true, target: "node" },
       });

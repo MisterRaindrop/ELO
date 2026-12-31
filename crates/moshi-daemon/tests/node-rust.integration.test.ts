@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { build } from 'esbuild'
+import { build } from 'vite'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { DaemonClient } from '../../../src/main/daemon/daemon-client'
 import { DaemonManager, type DaemonEndpointSource } from '../../../src/main/daemon/daemon-manager'
@@ -53,7 +54,6 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
   let home: string
   let runtime: string
   let tempPrefix: string
-  let bundle: string
   let processes: ChildProcess[]
   let clients: DaemonClient[]
   let managers: DaemonManager[]
@@ -90,7 +90,6 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
     // Keep even the shortened socket directory inside the disposable sandbox.
     tempPrefix = join(root, 'tmp')
     runtime = join(root, 'runtime')
-    bundle = join(root, 'daemon-entry.mjs')
     processes = []
     clients = []
     managers = []
@@ -112,7 +111,7 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
 
   async function start(engine: 'node' | 'rust', version: string, extra: string[] = []): Promise<Instance> {
     const proc = spawn(engine === 'rust' ? rust : process.execPath, [
-      engine === 'rust' ? 'daemon' : bundle,
+      engine === 'rust' ? 'daemon' : join(root, 'daemon', 'daemon-entry.js'),
       '--runtime-dir', runtime, '--daemon-version', version, '--ready', 'stdout',
       '--launch-nonce', `wp12-${version.replace(/[^a-z0-9]/gi, '-')}`,
       '--history-flush-ms', '25', '--shell', '/bin/bash', ...extra
@@ -291,9 +290,8 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
 
   it('allows exactly one real Node or Rust daemon to start the restored PTY', async () => {
     await build({
-      entryPoints: [new URL('src/daemon/daemon-entry.ts', repo).pathname], outfile: bundle,
-      platform: 'node', format: 'esm', bundle: true, external: ['node-pty'],
-      banner: { js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);' }
+      configFile: fileURLToPath(new URL('vite.daemon.config.ts', repo)),
+      build: { outDir: join(root, 'daemon') }
     })
     // The two engines publish their own endpoints while the old owner is alive.
     // Neither can legitimately restore until both can be asked by the census.

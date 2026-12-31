@@ -21,7 +21,7 @@ it("forks the bundled Knowledge Worker, answers raw-only MCP and checkpoints bef
         outDir: join(root, "dist"),
         emptyOutDir: true,
         target: "node22",
-        rollupOptions: { output: { entryFileNames: "knowledge-worker.mjs", inlineDynamicImports: true } },
+        rolldownOptions: { output: { entryFileNames: "knowledge-worker.mjs", codeSplitting: false } },
       },
       ssr: { noExternal: true, target: "node" },
     });

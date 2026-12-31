@@ -18,13 +18,13 @@ function moshiPaneBuild(): Plugin {
         configFile: false,
         logLevel: "warn",
         build: {
-          ssr: resolve(__dirname, "src/daemon/moshi-pane-entry.ts"),
+          ssr: resolve(import.meta.dirname, "src/daemon/moshi-pane-entry.ts"),
           outDir,
           emptyOutDir: false,
           target: "node22",
           minify: false,
           sourcemap: false,
-          rollupOptions: { output: { format: "es", entryFileNames: "moshi-pane.js" } },
+          rolldownOptions: { output: { format: "es", entryFileNames: "moshi-pane.js", codeSplitting: false } },
         },
         ssr: { noExternal: true, target: "node" },
       });
@@ -43,20 +43,20 @@ export default defineConfig({
     alias: {
       // The CommonJS builds, as Node loads them in tests (src/daemon/emulation/xterm.ts takes
       // their default export). The headless package's "module" field names a missing file.
-      "@xterm/headless-daemon": resolve(__dirname, "node_modules/@xterm/headless-daemon/lib-headless/xterm-headless.js"),
-      "@xterm/addon-serialize-daemon": resolve(__dirname, "node_modules/@xterm/addon-serialize-daemon/lib/addon-serialize.js"),
+      "@xterm/headless-daemon": resolve(import.meta.dirname, "node_modules/@xterm/headless-daemon/lib-headless/xterm-headless.js"),
+      "@xterm/addon-serialize-daemon": resolve(import.meta.dirname, "node_modules/@xterm/addon-serialize-daemon/lib/addon-serialize.js"),
     },
   },
   build: {
-    ssr: resolve(__dirname, "src/daemon/daemon-entry.ts"),
-    outDir: resolve(__dirname, "out/daemon"),
+    ssr: resolve(import.meta.dirname, "src/daemon/daemon-entry.ts"),
+    outDir: resolve(import.meta.dirname, "out/daemon"),
     emptyOutDir: true,
     target: "node22",
     minify: false,
     sourcemap: false,
-    rollupOptions: {
+    rolldownOptions: {
       external: ["node-pty"],
-      output: { format: "es", entryFileNames: "daemon-entry.js" },
+      output: { format: "es", entryFileNames: "daemon-entry.js", codeSplitting: false },
     },
   },
   ssr: { noExternal: true, external: ["node-pty"], target: "node" },

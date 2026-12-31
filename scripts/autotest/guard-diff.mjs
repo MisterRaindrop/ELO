@@ -1,10 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { parseSync } from "vite";
 
-const require = createRequire(import.meta.url);
 const pathPattern = /^[a-z0-9_@.+/-]+$/i;
 const isTest = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 const forbidden = /^(?:\.github\/|package(?:-lock)?\.json$|vitest[^/]*\.config\.ts$|tests\/nightly\/severity\.yml$|scripts\/autotest\/|tests\/fixtures\/db\/)|(?:^|\/)__snapshots__(?:\/|$)/i;
@@ -76,17 +75,17 @@ export function parseDiff(diff) {
 }
 
 function isStandaloneTestBlock(text) {
-  // TypeScript is already a repository dependency. Parse the additions in isolation so
-  // they cannot close a surrounding scope or alter a neighboring statement.
-  const ts = require("typescript");
-  const source = ts.createSourceFile("addition.tsx", text, ts.ScriptTarget.Latest, true);
-  return !source.parseDiagnostics.length && source.statements.length > 0 && source.statements.every((statement) => {
-    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
-    const { expression, arguments: args } = statement.expression;
+  // Parse additions in isolation so they cannot close a surrounding scope or alter a neighboring statement.
+  const { program, errors } = parseSync("addition.tsx", text);
+  return !errors.length && program.body.length > 0 && program.body.every((statement) => {
+    if (statement.type !== "ExpressionStatement" || statement.expression.type !== "CallExpression") return false;
+    const { callee, arguments: args } = statement.expression;
+    if (callee.type !== "Identifier" || !["it", "test"].includes(callee.name) || args.length !== 2) return false;
     const [name, callback] = args;
-    return ts.isIdentifier(expression) && ["it", "test"].includes(expression.text) &&
-      args.length === 2 && ts.isStringLiteralLike(name) &&
-      (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && ts.isBlock(callback.body);
+    const literalName = (name.type === "Literal" && typeof name.value === "string") ||
+      (name.type === "TemplateLiteral" && name.expressions.length === 0);
+    return literalName && (callback.type === "ArrowFunctionExpression" || callback.type === "FunctionExpression") &&
+      callback.body.type === "BlockStatement";
   });
 }
 

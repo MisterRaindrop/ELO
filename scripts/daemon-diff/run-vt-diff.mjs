@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { build } from 'esbuild'
+import { build } from 'vite'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
@@ -510,8 +510,16 @@ try {
   })()
   const nodeFile = join(scratch, 'node-vt.cjs')
   await build({
-    entryPoints: [join(here, 'node-vt-adapter.ts')], outfile: nodeFile, bundle: true,
-    platform: 'node', packages: 'external', format: 'cjs'
+    configFile: false,
+    logLevel: 'warn',
+    ssr: { target: 'node', external: true },
+    build: {
+      ssr: join(here, 'node-vt-adapter.ts'),
+      target: 'node22',
+      outDir: scratch,
+      emptyOutDir: false,
+      rolldownOptions: { output: { format: 'cjs', entryFileNames: 'node-vt.cjs', codeSplitting: false } }
+    }
   })
   let observations = 0
   let requests = 0

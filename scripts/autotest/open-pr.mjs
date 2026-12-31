@@ -56,7 +56,7 @@ function prDraft(bundle, now) {
   const titlePattern = `^${failure.testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
   const vitestConfig = failure.file.startsWith("src/") ? "vitest.config.ts" : "vitest.nightly.config.ts";
   const command = [
-    `TZ=${shellQuote(source.timezone || "UTC")} npx vitest run --configLoader runner -c ${vitestConfig}`,
+    `TZ=${shellQuote(source.timezone || "UTC")} npx vitest run -c ${vitestConfig}`,
     `-t ${shellQuote(titlePattern)} -- ${shellQuote(failure.file)}`,
   ].join(" ");
   const clean = markdownText;

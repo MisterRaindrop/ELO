@@ -448,7 +448,7 @@ describe("local nightly runner", () => {
     ].join("\n"));
     const output = join(project, "report.json");
     const vitest = spawnSync(process.execPath, [join(repositoryRoot, "node_modules/vitest/vitest.mjs"), "run", "--root", project,
-      "--configLoader", "runner", ...vitestReporterArgs(output, join(scripts, "nightly-json-reporter.mjs"))], { cwd: project, encoding: "utf8", env: { ...process.env, CI: "true" } });
+      ...vitestReporterArgs(output, join(scripts, "nightly-json-reporter.mjs"))], { cwd: project, encoding: "utf8", env: { ...process.env, CI: "true" } });
     expect(vitest.status, vitest.stderr + vitest.stdout).toBe(0);
     const json = readFileSync(output, "utf8");
     expect(json).toContain("api_key=[REDACTED]");

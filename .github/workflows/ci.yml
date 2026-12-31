@@ -503,7 +503,7 @@ jobs:
             "typecheck" "npm run typecheck" \
             "test-models" "npm run test:models" \
             "test-e2e-scripts" "npm run test:e2e-scripts" \
-            "test-moshi-home" "npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts"
+            "test-moshi-home" "npx --no-install vitest run src/main/moshi-home.test.ts"
 
   test:
     needs: changes
@@ -550,7 +550,7 @@ jobs:
 
       - name: Test (${{ matrix.shard }})
         if: needs.changes.outputs.js == 'true'
-        run: xvfb-run -a npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
+        run: xvfb-run -a npx --no-install vitest run --shard=${{ matrix.shard }}
 
   e2e-flywheel-and-nightly-code:
     needs: changes

@@ -73,7 +73,7 @@ jobs:
           trap cleanup EXIT
           suites=(tests/nightly/L1-specs tests/nightly/infra tests/nightly/upgrade tests/nightly/L4-pipeline tests/nightly/regressions)
           run_suites() {
-            npx --no-install vitest run --configLoader runner -c vitest.nightly.config.ts \
+            npx --no-install vitest run -c vitest.nightly.config.ts \
               "${suites[@]}" --reporter=json --outputFile="$1" > "$1.log" 2>&1
           }
           status=0

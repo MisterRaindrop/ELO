@@ -1,8 +1,8 @@
-import { realpath, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { userInfo } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandRunner } from "../remote";
@@ -58,7 +58,11 @@ describe("RemoteFileService", () => {
     const service = new RemoteFileService({ run: vi.fn() }, "dev");
     const root = fileURLToPath(new URL("../../../", import.meta.url));
     await expect(service.read(local, join(root, "build/icon.ico"))).resolves.toMatchObject({ kind: "binary" });
-    await expect(service.read(local, join(root, "node_modules/typescript/lib/typescript.js")))
+    const dir = await mkdtemp(join(tmpdir(), "remote-file-preview-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const oversized = join(dir, "oversized.txt");
+    await writeFile(oversized, "x".repeat(REMOTE_TEXT_FILE_LIMIT_BYTES + 1));
+    await expect(service.read(local, oversized))
       .resolves.toMatchObject({ kind: "too-large", limitBytes: REMOTE_TEXT_FILE_LIMIT_BYTES });
   });
 
