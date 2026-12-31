@@ -217,6 +217,18 @@ export interface DailyChatPromptAnswer { optionIds?: readonly string[]; text?: s
 export interface DailyChatAnswerRequest { chatId: string; promptId: string; answer: DailyChatPromptAnswer }
 export type DailyChatAnswerResponse = void;
 
+// The shared V1 command parser projects answers onto optionIds and text.
+// Only parse explicitly framed V2 answers, never a user's free-form text.
+export const DAILY_CHAT_INTERACTION_FRAME = "elo:interaction:v2";
+export function frameDailyChatAnswer(value: unknown): unknown {
+  const request = value as DailyChatAnswerRequest;
+  if (request?.answer?.structured === undefined) return value;
+  return {
+    ...request,
+    answer: { optionIds: [DAILY_CHAT_INTERACTION_FRAME], text: JSON.stringify(request.answer) },
+  };
+}
+
 export interface DailyChatRenameRequest { chatId: string; title: string }
 export interface DailyChatPinRequest { chatId: string; pinned: boolean }
 /** Advance the read watermark through the last reply the renderer actually saw. */
@@ -366,8 +378,8 @@ export interface DailyChatAdapterTurn {
 }
 
 export type DailyChatAdapterUpdate =
-  | { kind: "events"; upsert: readonly ChatEvent[]; remove?: readonly string[] }
-  | { kind: "prompt"; prompt?: ChatPrompt }
+  | { kind: "events"; upsert: readonly ChatEvent[]; remove?: readonly string[]; plan?: ChatSnapshot["plan"]; turnDiff?: ChatSnapshot["turnDiff"] }
+  | { kind: "prompt"; prompt?: ChatPrompt; pendingPromptCount?: number }
   | { kind: "native-session"; nativeSessionId: string }
   | { kind: "model"; model: string };
 

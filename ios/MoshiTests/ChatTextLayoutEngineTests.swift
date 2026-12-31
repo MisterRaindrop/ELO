@@ -44,6 +44,17 @@ import XCTest
         let initialHeight = initialCell.frame.height
         XCTAssertTrue(initialCell.contentView.subviews.contains { $0 is UITextView })
 
+        // Settling a turn adds only the native cell's metadata footer.
+        let settled = makeFeed([.init(id: "reply", contentSignature: "A short reply.".hashValue,
+                                      proseText: "A short reply.",
+                                      accessory: .turnEnd(id: "reply", at: nil, language: .zhHans),
+                                      copyText: "A short reply.")]) { _ in Text("A short reply.") }
+        coordinator.apply(parent: settled, to: view)
+        try await settle(view) { initialCell.frame.height >= initialHeight + 32 }
+        XCTAssertTrue(view.cellForItem(at: reply) === initialCell)
+        coordinator.apply(parent: initial, to: view)
+        try await settle(view) { abs(initialCell.frame.height - initialHeight) < 1 }
+
         let longer = String(repeating: "The assistant is still streaming a reply. ", count: 28)
         coordinator.apply(parent: feed(longer), to: view)
         view.layoutIfNeeded()
@@ -187,6 +198,50 @@ import XCTest
             await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
             XCTAssertEqual(distanceFromBottom(), 0, accuracy: 1)
         }
+    }
+
+    func testLatestTurnInsetConsumesReplyGrowthAndTracksKeyboardOnlyWhenEnabled() async throws {
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 520))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let history = (0..<20).map { ChatFeedRowItem(id: String($0), contentSignature: $0) }
+        var feed = makeFeed(history, startAtBottom: true, followsBottom: true) { _ in Color.clear.frame(height: 60) }
+        let coordinator = feed.makeCoordinator()
+        let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
+        view.contentInsetAdjustmentBehavior = .never
+        host.view.addSubview(view)
+        coordinator.attach(to: view)
+        coordinator.apply(parent: feed, to: view)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.contentInset.bottom, 0)
+
+        feed.latestTurnAnchorID = "19"
+        feed.enableLatestTurnReserve = true
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom > 0 }
+        let path = IndexPath(item: 19, section: 0)
+        func userY() -> CGFloat {
+            (view.layoutAttributesForItem(at: path)?.frame.minY ?? -1) - view.contentOffset.y
+        }
+        let position = userY()
+        XCTAssertGreaterThan(position, 0)
+        XCTAssertLessThan(position, view.bounds.height / 2)
+        let originalInset = view.contentInset.bottom
+        feed.items.append(.init(id: "reply", contentSignature: 1))
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom < originalInset && abs(userY() - position) < 1 }
+        view.frame.size.height = 220
+        try await settle(view) { view.contentInset.bottom == 0 }
+        XCTAssertGreaterThanOrEqual(userY(), 0)
+        XCTAssertLessThan(userY(), view.bounds.height)
+
+        view.frame.size.height = 520
+        try await settle(view) { view.contentInset.bottom > 0 }
+        feed.enableLatestTurnReserve = false
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom == 0 }
     }
 
     func testShortEmptyFeedCentersAndLoadingFeedReturnsToTop() async throws {
@@ -421,7 +476,7 @@ extension ChatTextLayoutEngineTests {
         let text = "Chat · 中文消息"
         let model = "Development Agent · 长模型名称 · Mac Studio /数据库项目"
         let feed = makeFeed([.init(id: "reply", contentSignature: text.hashValue, proseText: text,
-                                   accessory: .dailyFooter(model))]) { _ in Text(text) }
+                                   accessory: .turnEnd(id: "reply", at: nil, language: .zhHans, model: model), copyText: text)]) { _ in Text(text) }
         let coordinator = feed.makeCoordinator()
         let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
         host.view.addSubview(view)

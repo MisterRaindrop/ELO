@@ -1,181 +1,14 @@
 import SwiftUI
 import MoshiCore
 
-/// Collapses runs of 3+ completed tool calls into a one-line summary from `AgentSessionModel`.
-struct CollapsibleToolGroupCard: View {
-    let entries: [AgentTranscriptEntry]
-    let summary: ChatToolGroupSummary?
-    let working: Bool
-    let openFile: (String) -> Void
-    var onAttachReview: ((ComposerContextAttachment) -> Void)? = nil
-    var onQuickPrompt: ((String) -> Void)? = nil
-    @Environment(\.moshiPalette) private var palette
-    @State private var expandedOverride: Bool?
-
-    private var isExpanded: Bool {
-        expandedOverride ?? (entries.count < 3 || summary?.isRunning == true)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if entries.count >= 3, let summary {
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        expandedOverride = !isExpanded
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if summary.isRunning {
-                            ProgressView().controlSize(.mini).tint(palette.working)
-                        } else {
-                            Image(systemName: summary.hasError ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(summary.hasError ? palette.bad : palette.secondary)
-                        }
-                        Text(summary.label)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text("\(entries.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.secondary)
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            if isExpanded || entries.count < 3 {
-                if entries.count >= 3 {
-                    Rectangle().fill(palette.line2).frame(height: 0.5)
-                }
-                ForEach(entries.indices, id: \.self) { index in
-                    let entry = entries[index]
-                    if index > 0 { Rectangle().fill(palette.line2).frame(height: 0.5) }
-                    ToolCallCard(
-                        entry: entry,
-                        running: entry.result == nil && working,
-                        previewFile: openFile,
-                        onAttachReview: onAttachReview,
-                        onQuickPrompt: onQuickPrompt
-                    )
-                }
-            }
-        }
-        .background(palette.card, in: .rect(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.line, lineWidth: 0.5))
-    }
-}
-
-/// A tool call read as what it did: the command, the file change with its
-/// line counts, or the path it read. Raw input stays one tap away.
-struct ToolCallCard: View {
-    let entry: AgentTranscriptEntry
-    let running: Bool
-    var previewFile: ((String) -> Void)? = nil
-    var onAttachReview: ((ComposerContextAttachment) -> Void)? = nil
-    var onQuickPrompt: ((String) -> Void)? = nil
-    @Environment(\.moshiPalette) private var palette
-    @State private var expanded = false
-    private var summary: AgentToolSummary { AgentToolSummary(name: entry.name, input: entry.text) }
-    private var title: String { entry.name.isEmpty ? "工具调用" : entry.name }
-    private var symbol: String {
-        switch summary.kind {
-        case .command: ">_"; case .edit: "✎"; case .read: "▤"; case .search: "⌕"; case .other: "◆"
-        }
-    }
-
-    var body: some View {
-        let summary = summary
-        VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(.snappy) { expanded.toggle() } } label: {
-                HStack(spacing: 8) {
-                    Group {
-                        if running { ProgressView().controlSize(.mini) }
-                        else if entry.failed { Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(palette.bad) }
-                        else { Text(symbol).foregroundStyle(palette.secondary) }
-                    }.frame(width: 20, alignment: .leading)
-                    Text(title).fontWeight(.bold).layoutPriority(1)
-                    if !summary.detail.isEmpty, summary.detail != entry.text || summary.kind == .command {
-                        Text(summary.detail).foregroundStyle(palette.secondary).lineLimit(1).truncationMode(.middle)
-                    }
-                    Spacer(minLength: 4)
-                    if summary.kind == .edit && summary.added + summary.removed > 0 {
-                        HStack(spacing: 4) {
-                            Text("+\(summary.added)").foregroundStyle(palette.ok)
-                            Text("−\(summary.removed)").foregroundStyle(palette.bad)
-                        }.fontWeight(.semibold)
-                    }
-                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(palette.faint)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }.font(.caption.monospaced()).contentShape(Rectangle())
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(title).accessibilityValue(summary.detail)
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 10)
-            if let previewFile {
-                ToolFilePreviewButton(entry: entry, open: previewFile)
-                    .padding(.leading, 40)
-            }
-            if expanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    switch summary.kind {
-                    case .command:
-                        Text("$ " + summary.detail).font(.caption.monospaced()).textSelection(.enabled)
-                    case .edit where !summary.diff.isEmpty:
-                        DiffBlock(
-                            lines: summary.diff,
-                            truncated: summary.diffTruncated,
-                            defaultFilePath: entry.previewFilePath ?? summary.detail,
-                            onAttachReview: onAttachReview,
-                            onQuickPrompt: onQuickPrompt
-                        )
-                        .id(summary.diff)
-                    default:
-                        Text(entry.text).font(.caption.monospaced()).textSelection(.enabled)
-                    }
-                    if let result = entry.result {
-                        Rectangle().fill(palette.line).frame(height: 0.5)
-                        Text(result).font(.caption.monospaced()).foregroundStyle(entry.failed ? palette.bad : palette.ink).textSelection(.enabled)
-                    }
-                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(palette.codeBackground)
-            }
-        }
-        .overlay(alignment: .leading) { if entry.failed { Rectangle().fill(palette.bad).frame(width: 2) } }
-    }
-}
-
-private struct ToolFilePreviewButton: View {
-    let entry: AgentTranscriptEntry
-    let open: (String) -> Void
-    @Environment(\.moshiPalette) private var palette
-
-    var body: some View {
-        if let path = entry.previewFilePath {
-            Button { open(path) } label: {
-                Label("预览文件", systemImage: "doc.text.magnifyingglass")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(palette.link)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(palette.link.opacity(0.12), in: Capsule())
-            }.buttonStyle(.plain).padding(.bottom, 6)
-                .accessibilityHint(Text(path))
-        }
-    }
-}
-
-private struct DiffBlock: View {
+struct DiffBlock: View {
     let lines: [AgentDiffLine]
     let truncated: Bool
     var defaultFilePath: String = ""
     var onAttachReview: ((ComposerContextAttachment) -> Void)? = nil
     var onQuickPrompt: ((String) -> Void)? = nil
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.chatRowWillResize) private var willResize
     @State private var selectionAnchor: Int?
     @State private var selectionRange: ClosedRange<Int>?
     @State private var showCommentSheet = false
@@ -255,6 +88,7 @@ private struct DiffBlock: View {
 
     private func toggleSelection(at index: Int) {
         guard let section = InlineDiffReviewHelper.fileSection(at: index, in: lines) else { return }
+        willResize()
         if selectionRange == index...index {
             selectionAnchor = nil
             selectionRange = nil
@@ -276,6 +110,7 @@ private struct DiffBlock: View {
                         .foregroundStyle(palette.link)
                     Spacer(minLength: 4)
                     Button("清除") {
+                        willResize()
                         selectionAnchor = nil
                         selectionRange = nil
                     }
@@ -367,6 +202,7 @@ private struct DiffBlock: View {
                 }
 
                 TextField("写下对这段改动的修改意见或追问…", text: $reviewComment, axis: .vertical)
+                    .accessibilityIdentifier("chat.diff.reviewComment")
                     .lineLimit(3...8)
                     .padding(10)
                     .background(palette.card, in: RoundedRectangle(cornerRadius: 12))
@@ -400,6 +236,7 @@ private struct DiffBlock: View {
                             path: filePath
                         )
                         onAttachReview?(chip)
+                        willResize()
                         selectionAnchor = nil
                         selectionRange = nil
                         showCommentSheet = false
@@ -414,30 +251,59 @@ private struct DiffBlock: View {
 }
 
 #if DEBUG
-/// Fixed Claude and Codex tool records for the isolated card UI test.
+/// Deterministic records for the process, file action and composer UI tests.
 struct ToolCardsTestHost: View {
     @State private var interrupts = 0
-    private let entries: [AgentTranscriptEntry] = ([
-        ["id": "1", "kind": "tool", "name": "Bash", "text": #"{"command":"swift test --package-path Packages/MoshiCore"}"#],
-        ["id": "2", "kind": "tool", "name": "shell", "text": #"{"command":["bash","-lc","git status --short"]}"#],
-        ["id": "3", "kind": "tool", "name": "Edit", "text": #"{"file_path":"/repo/App.swift","old_string":"let retries = 1","new_string":"let retries = 3\nlet backoff = 2"}"#],
-        ["id": "4", "kind": "tool", "name": "apply_patch", "text": "*** Begin Patch\n*** Update File: README.md\n@@\n 标题\n-旧说明\n+新说明\n*** End Patch"],
-        ["id": "5", "kind": "tool", "name": "Read", "text": #"{"file_path":"/repo/Package.swift"}"#],
-        ["id": "6", "kind": "tool", "name": "Bash", "text": #"{"command":"make lint"}"#, "failed": true]
-    ] as [JSONValue]).map { value in
-        var entry = AgentTranscriptEntry(value)
-        entry.result = entry.failed ? "lint failed: 2 errors" : "ok"
-        return entry
-    }
+    @State private var disclosures = ChatDisclosureStore()
+    @State private var draft = ""
+    @State private var action = ""
+    private let process = ChatRowsEngine.projectTurnProcess(id: "process:fixture", items: [
+        .thinking(.init(id: "thought", kind: "thinking", text: "Inspect the project before editing.")),
+        .tool(.init(event: .init(id: "1", kind: "tool",
+                                 text: #"{"command":"swift test --package-path Packages/MoshiCore"}"#, name: "Bash"),
+                    approvalReceipt: .init(title: "Build", answer: "Approved"))),
+        .tool(.init(event: .init(id: "2", kind: "tool", text: #"{"command":["bash","-lc","git status --short"]}"#, name: "exec"),
+                    result: .init(id: "status", kind: "result", text: "ok"))),
+        .tool(.init(event: .init(id: "3", kind: "tool",
+                                 text: #"{"file_path":"/repo/App.swift","old_string":"let retries = 1","new_string":"let retries = 3\nlet backoff = 2"}"#,
+                                 name: "Edit"))),
+        .tool(.init(event: .init(id: "4", kind: "tool",
+                                 text: "*** Begin Patch\n*** Update File: README.md\n@@\n 标题\n-旧说明\n+新说明\n*** End Patch",
+                                 name: "apply_patch"))),
+        .tool(.init(event: .init(id: "5", kind: "tool", text: #"{"file_path":"/repo/Package.swift"}"#, name: "Read"))),
+        .tool(.init(event: .init(id: "6", kind: "tool", text: #"{"command":"make lint"}"#, name: "Bash"),
+                    result: .init(id: "lint", kind: "result", text: "lint failed: 2 errors", failed: true)))
+    ])
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(spacing: 0) { ForEach(entries) { ToolCallCard(entry: $0, running: false) } }
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.gray.opacity(0.3)))
-                AgentWorkingRow { interrupts += 1 }
-                Text("已发送 Esc \(interrupts) 次").font(.caption).accessibilityIdentifier("toolCards.interrupts")
-                AgentWaitingBanner {}
-            }.padding()
+        VStack(spacing: 8) {
+            ChatFeedCollectionView(
+                items: [.init(id: process.id, contentSignature: process.hashValue),
+                        .init(id: "waiting", contentSignature: 1)],
+                dark: false, spacing: 10, horizontalInset: 14, verticalInset: 12,
+                leadingMargin: 0, trailingMargin: 0, startAtBottom: false,
+                accessibilityID: "toolCards.feed", scrollCommand: nil,
+                onVisibleIDsChanged: nil, onAtBottomChanged: nil, onUserScrollingChanged: nil,
+                followsBottom: { false }, onTapBackground: nil, onOpenURL: nil, onOpenFile: nil,
+                onCopyText: nil, onSpeakText: nil
+            ) { id in
+                if id == process.id {
+                    ChatProcessRowView(row: process, disclosures: disclosures, cwd: "/repo",
+                                       onOpenFile: { action = $0.absolutePath },
+                                       onAttachReview: { action = $0.title }, onQuickPrompt: { draft = $0 })
+                } else {
+                    ChatInteractionDockView(interaction: SessionInteraction.handoff(agent: "codex"),
+                                            onSubmit: { _ in }, onOpenTerminal: {})
+                }
+            }
+            Text(action).font(.caption).accessibilityIdentifier("toolCards.action")
+            Text("已发送 Esc \(interrupts) 次").font(.caption).accessibilityIdentifier("toolCards.interrupts")
+            MinimalCapsuleComposer(
+                text: $draft, placeholder: "继续发消息…", context: .work, models: [],
+                selectedModelID: .constant(""), effort: .constant(.auto), isWorking: true,
+                stopAccessibilityID: "sessionChat.interrupt",
+                onStop: { interrupts += 1 }, onSend: { draft = "" }
+            ).padding(.horizontal, 16)
         }
     }
 }

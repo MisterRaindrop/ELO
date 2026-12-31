@@ -6,6 +6,16 @@ import MoshiCore
 /// Pure black-white-gray surfaces in both light and dark modes; semantic colors reserved strictly
 /// for status dots and the Claude brand send button (`#D97757`).
 extension Palette {
+    var chatCanvas: Color { Color(hex: dark ? 0x08080A : 0xFFFFFF) }
+    var chatBubbleFill: Color { Color(hex: dark ? 0x131317 : 0xF4F4F6) }
+    var chatBubbleTopHighlight: Color { Color.white.opacity(dark ? 0.06 : 0.4) }
+    var chatBubbleRing: Color { dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055) }
+    var chatFloatFill: Color { Color(hex: dark ? 0x1D1D21 : 0xFFFFFF) }
+    var chatComposerFill: Color { Color(hex: dark ? 0x15151A : 0xFFFFFF) }
+    var chatComposerFrame: Color { Color(hex: dark ? 0x0D0D11 : 0xF7F7F9) }
+    var chatComposerOuterRing: Color { dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045) }
+    var chatAccentBlue: Color { Color(hex: 0x3E63D8) }
+
     var bgSoft: Color { Color(hex: dark ? 0x131317 : 0xF7F7F8) }
     var drawerBackground: Color { Color(hex: dark ? 0x111114 : 0xFBFBFC) }
     var settingsCard: Color { Color(hex: dark ? 0x16161B : 0xFFFFFF) }

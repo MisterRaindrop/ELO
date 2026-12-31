@@ -2,6 +2,18 @@ import MoshiCore
 import SwiftUI
 import UIKit
 
+extension EnvironmentValues {
+    /// Hosting cells call this before a local disclosure changes their intrinsic height.
+    @Entry var chatRowWillResize: @MainActor @Sendable () -> Void = {}
+}
+
+enum ChatLatestTurnLayout {
+    static func reserve(viewport: CGFloat, tail: CGFloat) -> CGFloat {
+        guard viewport.isFinite, tail.isFinite, viewport > 0, tail >= 0 else { return 0 }
+        return max(0, (viewport * 0.75 - 50).rounded() - tail)
+    }
+}
+
 /// Programmatic scroll command delivered to `ChatFeedCollectionView`.
 struct ChatFeedScrollCommand: Equatable {
     enum Target: Equatable {
@@ -12,6 +24,11 @@ struct ChatFeedScrollCommand: Equatable {
 
     let token: UUID
     let target: Target
+
+    var isBottom: Bool {
+        if case .bottom = target { return true }
+        return false
+    }
 
     static func bottom(animated: Bool = false) -> Self {
         Self(token: UUID(), target: .bottom(animated: animated))
@@ -35,7 +52,7 @@ struct ChatFeedRowItem: Identifiable {
     let proseText: String?
     enum Accessory: Equatable {
         case sender(String)
-        case dailyFooter(String)
+        case turnEnd(id: String, at: String?, language: ResolvedAppLanguage, model: String? = nil)
     }
     let accessory: Accessory?
     /// Text used by native copy / voice summary context menus on prose cells.
@@ -178,6 +195,8 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
     let trailingMargin: CGFloat
     let startAtBottom: Bool
     var centersShortContent = false
+    var latestTurnAnchorID: String?
+    var enableLatestTurnReserve = false
     let accessibilityID: String
     let scrollCommand: ChatFeedScrollCommand?
     let onVisibleIDsChanged: (([String]) -> Void)?
@@ -186,7 +205,10 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
     let followsBottom: () -> Bool
     var onApproachTop: (() -> Void)? = nil
     var onViewportChange: ((ChatTextLayoutEngine.Viewport) -> Void)? = nil
+    var onRowResize: ((Bool) -> Void)? = nil
     var remapAnchor: ((String) -> String?)? = nil
+    var onReadingRowChanged: ((String?) -> Void)? = nil
+    var onQuoteMessage: ((String) -> Void)? = nil
     let onTapBackground: (() -> Void)?
     let onOpenURL: ((URL) -> Void)?
     let onOpenFile: ((String) -> Void)?
@@ -258,10 +280,15 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         private var lastInsets = UIEdgeInsets.zero
         private var isUserScrolling = false
         private var isProgrammaticScroll = false
+        private var appliedReserve: CGFloat = 0
+        private var updatingReserve = false
+        private var glide: UIViewPropertyAnimator?
+        private var lastReadingID: String?
         private var lastPrefetchWindowSignature: Int = 0
         private var needsScrollMetrics = false
         private var needsGeometryUpdate = false
         private var applyingUpdate = false
+        private var resizingIDs = Set<String>()
         private var requestedAtTop = false
 
         init(parent: ChatFeedCollectionView) {
@@ -333,7 +360,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                     onOpenURL: self.parent.onOpenURL,
                     onOpenFile: self.parent.onOpenFile,
                     onCopyText: self.parent.onCopyText,
-                    onSpeakText: self.parent.onSpeakText
+                    onSpeakText: self.parent.onSpeakText, onQuoteMessage: self.parent.onQuoteMessage
                 )
             }
 
@@ -355,6 +382,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 cell.contentConfiguration = UIHostingConfiguration {
                     self.parent.makeRowView(itemID)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .environment(\.chatRowWillResize, { [weak self] in self?.prepareResize(itemID) })
                         .id(itemID)
                 }
                 .margins(.all, 0)
@@ -405,6 +433,44 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 for: text, width: currentContentWidth(in: collectionView), dark: parent.dark,
                 category: collectionView.traitCollection.preferredContentSizeCategory
             )
+        }
+
+        /// A disclosure is a local edit, even at the bottom of the feed.
+        /// Measure only the affected cells and keep the reader's top edge fixed.
+        private func prepareResize(_ id: String) {
+            guard let view = collectionView else { return }
+            let scheduled = !resizingIDs.isEmpty
+            resizingIDs.insert(id)
+            guard !scheduled else { return }
+            let atTop = abs(view.contentOffset.y + view.adjustedContentInset.top) <= 0.5
+            let anchor = atTop ? nil : viewportAnchor(for: nil, in: view)
+            let command = parent.scrollCommand?.token
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                defer { self.resizingIDs.removeAll(keepingCapacity: true) }
+                self.applyingUpdate = true
+                UIView.performWithoutAnimation {
+                    // SwiftUI already owns the local change. Keep the hosting
+                    // configuration and its accessibility elements in place.
+                    for id in self.resizingIDs {
+                        guard let path = self.indexPath(for: id) else { continue }
+                        view.cellForItem(at: path)?.invalidateIntrinsicContentSize()
+                    }
+                    view.layoutIfNeeded()
+                    self.updateReserve(in: view)
+                    guard !self.isUserScrolling, self.parent.scrollCommand?.token == command else { return }
+                    if atTop {
+                        self.setOffset(-view.adjustedContentInset.top, in: view, animated: false)
+                    } else if let anchor {
+                        self.restore(anchor, in: view)
+                    }
+                }
+                self.applyingUpdate = false
+                let bottom = self.isNearBottom(view, contentHeight: view.contentSize.height, height: view.bounds.height,
+                                               insets: view.adjustedContentInset)
+                self.parent.onRowResize?(bottom)
+                self.scheduleScrollMetrics()
+            }
         }
 
         private func scheduleRefresh(_ id: String) {
@@ -467,6 +533,14 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                         parent.items.withUnsafeBufferPointer { old.baseAddress == $0.baseAddress && old.count == $0.count }
                     }
             }
+            let anchorChanged = self.parent.latestTurnAnchorID != parent.latestTurnAnchorID
+                || self.parent.enableLatestTurnReserve != parent.enableLatestTurnReserve
+            if anchorChanged { cancelGlide(in: collectionView) }
+            let oldY = collectionView.contentOffset.y
+            let arrived = anchorChanged && parent.enableLatestTurnReserve && parent.latestTurnAnchorID != nil
+                && self.parent.latestTurnAnchorID != nil
+                && didInitialBottomAnchor && parent.followsBottom() && !isUserScrolling
+                && parent.latestTurnAnchorID.flatMap { indexPath(for: $0) } == nil
             self.parent = parent
             lastDark = parent.dark
             lastSpacing = parent.spacing
@@ -480,7 +554,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             let category = collectionView.traitCollection.preferredContentSizeCategory
             let sizingChanged = layoutMetricsChanged || widthChanged(width) || category != lastCategory
             let command = parent.scrollCommand.flatMap { $0.token == lastScrollCommandToken ? nil : $0 }
-            guard !sameBuffer || sizingChanged || darkChanged || command != nil else { return }
+            guard anchorChanged || !sameBuffer || sizingChanged || darkChanged || command != nil else { return }
             applyingUpdate = true
             defer { applyingUpdate = false }
             lastContentWidth = width
@@ -488,7 +562,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             if sizingChanged || darkChanged {
                 parent.onViewportChange?(.init(width: width, dark: parent.dark, category: category))
             }
-            if sameBuffer, !sizingChanged, !darkChanged, let command {
+            if sameBuffer, !anchorChanged, !sizingChanged, !darkChanged, let command {
                 let anchor = viewportAnchor(for: command, in: collectionView)
                 if collectionView.bounds.height > 0, execute(command, preserved: anchor, in: collectionView) {
                     lastScrollCommandToken = command.token
@@ -601,13 +675,20 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             // Invalidating the section here discards every other measured height.
             if sizingChanged { collectionView.collectionViewLayout.invalidateLayout() }
 
+            if anchorChanged || appliedReserve > 0 {
+                collectionView.layoutIfNeeded()
+                updateReserve(in: collectionView)
+            }
             if let command, collectionView.bounds.height > 0, execute(command, preserved: preserve, in: collectionView) {
                 lastScrollCommandToken = command.token
                 didInitialBottomAnchor = true
             } else if let preserve {
                 restore(preserve, in: collectionView)
-            } else if command == nil, snapshotChanged || sizingChanged {
+            } else if command == nil, anchorChanged || snapshotChanged || sizingChanged {
                 pinBottomIfNeeded(in: collectionView)
+            }
+            if arrived, command == nil || command?.isBottom == true {
+                startGlide(from: oldY, in: collectionView)
             }
             centerShortContent(in: collectionView)
             if orderChanged { lastReportedVisibleIDs = [] }
@@ -636,7 +717,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         }
 
         private func scheduleGeometryUpdate() {
-            guard let collectionView else { return }
+            guard let collectionView, !updatingReserve else { return }
             let size = collectionView.bounds.size
             let contentHeight = collectionView.contentSize.height
             let insets = collectionView.adjustedContentInset
@@ -654,6 +735,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             if !applyingUpdate, !pendingCommand, size.height > 0 {
                 // Self-sizing, keyboard and safe-area changes settle in this
                 // layout pass. Never enqueue a stale bottom correction.
+                updateReserve(in: collectionView)
                 if shouldPinBottom && wasPinned {
                     didInitialBottomAnchor = true
                     setOffset(.greatestFiniteMagnitude, in: collectionView, animated: false)
@@ -749,6 +831,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             // A newly visible estimated cell may self-size once during the move.
             for _ in 0..<2 {
                 view.layoutIfNeeded()
+                updateReserve(in: view)
                 guard let frame = view.layoutAttributesForItem(at: indexPath)?.frame else { return }
                 let y = frame.minY - view.adjustedContentInset.top - anchor.distanceFromTop
                 guard abs(view.contentOffset.y - y) > 0.5 else { return }
@@ -760,15 +843,23 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         private func execute(
             _ command: ChatFeedScrollCommand, preserved: ViewportAnchor?, in collectionView: UICollectionView
         ) -> Bool {
+            cancelGlide(in: collectionView)
             switch command.target {
             case .bottom(let animated):
                 guard !orderedIDs.isEmpty else { return false }
-                scrollToBottom(in: collectionView, animated: animated)
+                if parent.enableLatestTurnReserve {
+                    let y = collectionView.contentOffset.y
+                    scrollToBottom(in: collectionView, animated: false)
+                    if animated { startGlide(from: y, in: collectionView) }
+                } else {
+                    scrollToBottom(in: collectionView, animated: animated)
+                }
             case .item(let id, let position, let animated):
                 guard let indexPath = indexPath(for: id) else { return false }
                 collectionView.layoutIfNeeded()
                 isProgrammaticScroll = false
-                collectionView.scrollToItem(at: indexPath, at: position, animated: animated)
+                let reduceMotion = parent.enableLatestTurnReserve && UIAccessibility.isReduceMotionEnabled
+                collectionView.scrollToItem(at: indexPath, at: position, animated: animated && !reduceMotion)
             case .preserve(_, let id):
                 let anchor = preserved ?? ViewportAnchor(id: id, distanceFromTop: 0)
                 guard indexPath(for: anchor.id) != nil else { return false }
@@ -779,7 +870,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         }
 
         private var shouldPinBottom: Bool {
-            parent.startAtBottom && !orderedIDs.isEmpty && !isUserScrolling && !isProgrammaticScroll
+            resizingIDs.isEmpty && parent.startAtBottom && !orderedIDs.isEmpty && !isUserScrolling && !isProgrammaticScroll
                 && (!didInitialBottomAnchor || parent.followsBottom())
         }
 
@@ -797,7 +888,62 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 collectionView.scrollToItem(at: indexPath, at: .bottom, animated: false)
                 collectionView.layoutIfNeeded()
             }
+            updateReserve(in: collectionView)
             setOffset(.greatestFiniteMagnitude, in: collectionView, animated: animated)
+        }
+
+        /// Use the adjusted viewport, excluding our own inset. As rows self-size,
+        /// their measured growth consumes the reservation before the feed moves.
+        private func updateReserve(in view: UICollectionView) {
+            guard !updatingReserve, parent.enableLatestTurnReserve || appliedReserve > 0 else { return }
+            updatingReserve = true
+            defer { updatingReserve = false }
+            var next: CGFloat = 0
+            if parent.enableLatestTurnReserve, let id = parent.latestTurnAnchorID,
+               let path = indexPath(for: id), let frame = view.layoutAttributesForItem(at: path)?.frame {
+                let insets = view.adjustedContentInset
+                let available = view.bounds.height - insets.top - insets.bottom + appliedReserve
+                let tail = view.contentSize.height - frame.minY - parent.verticalInset - parent.bottomExtraInset
+                next = ChatLatestTurnLayout.reserve(viewport: available, tail: max(frame.height, tail))
+            }
+            guard abs(next - appliedReserve) > 0.5 || (next == 0 && appliedReserve > 0) else { return }
+            let delta = next - appliedReserve
+            appliedReserve = next
+            view.contentInset.bottom += delta
+            lastInsets = view.adjustedContentInset
+        }
+
+        private func cancelGlide(in view: UIScrollView) {
+            guard let animator = glide else { return }
+            let current = view.layer.presentation()?.bounds.origin
+            glide = nil
+            animator.stopAnimation(true)
+            isProgrammaticScroll = false
+            if let current { view.setContentOffset(current, animated: false) }
+        }
+
+        private func startGlide(from oldY: CGFloat, in view: UICollectionView) {
+            let destination = view.contentOffset
+            guard glide == nil, !UIAccessibility.isReduceMotionEnabled, !isUserScrolling,
+                  destination.y - oldY > 4, view.window != nil else { return }
+            // Resolve the final self-sized layout first, then invert the visual
+            // displacement for the glide. Never animate through screens of history.
+            let start = max(oldY, destination.y - view.bounds.height, -view.adjustedContentInset.top)
+            isProgrammaticScroll = true
+            view.setContentOffset(CGPoint(x: destination.x, y: start), animated: false)
+            let timing = UICubicTimingParameters(controlPoint1: CGPoint(x: 0.22, y: 1),
+                                                controlPoint2: CGPoint(x: 0.36, y: 1))
+            let animator = UIViewPropertyAnimator(duration: 0.4, timingParameters: timing)
+            glide = animator
+            animator.addAnimations { [weak view] in view?.contentOffset = destination }
+            animator.addCompletion { [weak self, weak view] _ in
+                guard let self, let view else { return }
+                self.glide = nil
+                self.isProgrammaticScroll = false
+                self.pinBottomIfNeeded(in: view)
+                self.scheduleScrollMetrics()
+            }
+            animator.startAnimation()
         }
 
         private func setOffset(_ y: CGFloat, in collectionView: UICollectionView, animated: Bool) {
@@ -850,11 +996,18 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         // MARK: UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            cancelGlide(in: scrollView)
             isProgrammaticScroll = false
             requestedAtTop = false
             if !isUserScrolling {
                 isUserScrolling = true
                 parent.onUserScrollingChanged?(true)
+                if parent.enableLatestTurnReserve {
+                    // A drag can take over a glide between two metric reports.
+                    // Recheck the visible position under user control.
+                    lastReportedAtBottom = nil
+                    scheduleScrollMetrics()
+                }
             }
         }
 
@@ -899,7 +1052,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 
         private func isNearBottom(_ view: UICollectionView, contentHeight: CGFloat, height: CGFloat, insets: UIEdgeInsets) -> Bool {
             let bottom = max(-insets.top, contentHeight + insets.bottom - height)
-            let tolerance: CGFloat = parent.onApproachTop == nil ? 65 : 2
+            let tolerance: CGFloat = !parent.enableLatestTurnReserve && parent.onApproachTop == nil ? 65 : 2
             return view.contentOffset.y >= bottom - tolerance
         }
 
@@ -919,6 +1072,15 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                lastReportedAtBottom == false {
                 requestedAtTop = true
                 parent.onApproachTop?()
+            }
+            if let report = parent.onReadingRowChanged {
+                let probe = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+                    + min(64, height * 0.14)
+                let visible = collectionView.indexPathsForVisibleItems.sorted()
+                let path = visible.last { (collectionView.layoutAttributesForItem(at: $0)?.frame.minY ?? .infinity) <= probe }
+                    ?? visible.first
+                let id = path.flatMap { itemIdentifier(for: $0) }
+                if lastReadingID != id { lastReadingID = id; report(id) }
             }
             if parent.onVisibleIDsChanged != nil {
                 let visibleIDs = collectionView.indexPathsForVisibleItems
@@ -1020,7 +1182,8 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         onOpenURL: ((URL) -> Void)?,
         onOpenFile: ((String) -> Void)?,
         onCopyText: ((String) -> Void)?,
-        onSpeakText: ((String) -> Void)?
+        onSpeakText: ((String) -> Void)?,
+        onQuoteMessage: ((String) -> Void)? = nil
     ) {
         metadataView?.removeFromSuperview()
         metadataView = nil
@@ -1034,11 +1197,13 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 Text(name).font(.caption.weight(.semibold)).foregroundStyle(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }.margins(.all, 0).makeContentView()
-        case .dailyFooter(let model):
-            footerHeight = max(32, ceil(UIFont.preferredFont(forTextStyle: .caption2, compatibleWith: traitCollection).lineHeight)) + 16
+        case .turnEnd(let id, let at, let language, let model):
+            let event = ChatRowEvent(id: id, kind: "assistant", text: copyText ?? "", at: at)
             metadataView = UIHostingConfiguration {
-                DailyChatAssistantFooter(text: copyText ?? "", model: model)
-                    .frame(maxWidth: .infinity, alignment: .leading).environment(\.moshiPalette, palette)
+                ChatMessageActionsView(event: event, onQuote: { onQuoteMessage?(event.id) },
+                                       onSpeak: { onSpeakText?(event.text) }, modelLabel: model)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.moshiPalette, palette).environment(\.eloLanguage, language)
             }.margins(.all, 0).makeContentView()
         case nil: break
         }

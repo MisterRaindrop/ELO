@@ -225,14 +225,15 @@ extension W03DailyBotOptTests {
         ]
         for events in pages {
             cache.update(events: events, running: true)
-            let expected = DailyChatFeedBlock.group(events)
-            XCTAssertEqual(cache.blocks, expected)
+            let input = events.map { ChatRowEvent($0) }
+            let expected = ChatRowsEngine.projectChatRows(events: input, status: "working")
+            XCTAssertEqual(cache.blocks, ChatRowsEngine.projectChatRows(events: input))
             XCTAssertEqual(cache.rows.map(\.id), expected.map(\.id))
             XCTAssertEqual(cache.rows.compactMap { cache.block(for: $0.id) }, expected)
-            if case .workGroup(let id, _)? = expected.last { XCTAssertEqual(cache.activeBlockID, id) }
+            if case .process(let row)? = expected.last { XCTAssertEqual(cache.activeBlockID, row.id) }
             else { XCTAssertNil(cache.activeBlockID) }
         }
-        XCTAssertNil(cache.block(for: "work-thought"))
+        XCTAssertNil(cache.block(for: "process:thought"))
         XCTAssertNil(cache.block(for: "r"))
     }
 
@@ -266,13 +267,19 @@ extension W03DailyBotOptTests {
         cache.update(events: events, running: true)
         XCTAssertEqual(cache.eventsRevision, 1)
         XCTAssertTrue(cache.prewarmSources(dark: false).isEmpty)
-        XCTAssertTrue(initial.withUnsafeBufferPointer { a in
+        // Starting a turn removes only the previously settled tail's actions.
+        XCTAssertEqual(cache.rows.dropLast().map(\.contentSignature), initial.dropLast().map(\.contentSignature))
+        XCTAssertNotNil(initial.last?.accessory)
+        XCTAssertNil(cache.rows.last?.accessory)
+        let streaming = cache.rows
+        cache.update(events: events, running: true)
+        XCTAssertTrue(streaming.withUnsafeBufferPointer { a in
             cache.rows.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
         })
         events.append(try event("tail", text: "new reply"))
         cache.update(events: events, running: false)
         XCTAssertEqual(cache.prewarmSources(dark: false), ["new reply"])
-        XCTAssertEqual(cache.rows.dropLast().map(\.contentSignature), initial.map(\.contentSignature))
+        XCTAssertEqual(cache.rows.dropLast().map(\.contentSignature), streaming.map(\.contentSignature))
         XCTAssertEqual(cache.prewarmSources(dark: true).count, 60)
         XCTAssertTrue(cache.prewarmSources(dark: false).isEmpty)
         cache.update(events: Array(events.prefix(60)), running: false)

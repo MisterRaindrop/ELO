@@ -543,6 +543,44 @@ describe("DailyChatService", () => {
     }
   });
 
+  it("publishes the active clock, V2 prompt, plan, diff and rich rows and clears live fields on completion", async () => {
+    let now = 10_000;
+    const f = fixture({ now: () => new Date(now) });
+    try {
+      const { chat, turnId } = await f.service.createAndSend(f.request(codex));
+      const adapter = await f.adapterFor(chat.id);
+      const at = new Date(now).toISOString();
+      const plan = [{ title: "Test", status: "in_progress" as const }];
+      const turnDiff = { turnId: "native", revision: 1, unifiedDiff: "+x", updatedAt: at };
+      const event: ChatEvent = {
+        id: "tool", kind: "tool", text: "{}", at, startedAt: 1, endedAt: 2, turnId: "native",
+        toolKind: "edit", toolStatus: "completed", approvalReceipt: { title: "Write", answer: "Yes" },
+        artifacts: [{ id: "a", revision: "2", title: "Report", kind: "text", mimeType: "text/plain" }],
+      };
+      adapter.update({ kind: "events", upsert: [event], plan, turnDiff });
+      const interaction = { id: "p", title: "Proceed?", revision: 1, kind: "permission" as const,
+        source: { agent: "codex", transport: "codex" as const }, decisions: [] };
+      const prompt = { id: "p", title: "Proceed?", kind: "permission" as const, options: [], interaction };
+      now += 200;
+      adapter.update({ kind: "prompt", prompt });
+      const read = async () => (await f.service.snapshot({ chatId: chat.id, includeImages: true })).snapshot;
+      expect(await read()).toMatchObject({
+        status: "waiting", pendingPromptCount: 1, plan, prompt, turnDiff, events: expect.arrayContaining([event]),
+        activeTurn: { id: "native", userEventId: `user:${turnId}`, startedAt: 10_000, waitingSince: now },
+      });
+      now += 500;
+      adapter.update({ kind: "prompt" });
+      expect((await read()).activeTurn).toEqual({ id: "native", userEventId: `user:${turnId}`, startedAt: 10_000, waitedMs: 500 });
+      adapter.resolve();
+      await status(f.service, chat.id, "idle");
+      const settled = await read();
+      expect(settled.activeTurn).toBeUndefined();
+      expect(settled.turnDiff).toBeUndefined();
+      expect(settled.lastTurn).toEqual({ status: "done", endedAt: new Date(now).toISOString() });
+      expect(settled.events).toContainEqual(event);
+    } finally { await f.service.closeAll(); }
+  });
+
   it("returns live rows and prompts with a matching version and refreshes recovery after dismiss", async () => {
     const f = fixture({ patchIntervalMs: 60_000 });
     try {
@@ -634,6 +672,24 @@ describe("DailyChatService", () => {
     expect((await f.service.markRead({ chatId: chat.id, readReplySeq: 1 })).chat).toMatchObject({
       lastReplySeq: 2, readReplySeq: 1, unread: true,
     });
+    await f.service.closeAll();
+  });
+
+  it("validates a framed V2 answer before delivering it to the current Daily Chat prompt", async () => {
+    const f = fixture();
+    const { chat } = await f.service.createAndSend(f.request(codex));
+    const adapter = await f.adapterFor(chat.id);
+    const prompt = { id: "p", title: "Approve?", kind: "permission" as const, options: [{ id: "allow", label: "Allow" }] };
+    adapter.update({ kind: "prompt", prompt });
+    const answer = (structured: unknown) => f.service.answer({
+      chatId: chat.id, promptId: prompt.id,
+      answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify({ structured }) },
+    });
+    await expect(answer({ kind: "permission" })).rejects.toThrow("无效");
+    expect(adapter.answerPrompt).not.toHaveBeenCalled();
+    const structured = { kind: "permission", decisionId: "allow" };
+    await answer(structured);
+    expect(adapter.answerPrompt).toHaveBeenCalledExactlyOnceWith(prompt.id, { structured });
     await f.service.closeAll();
   });
 

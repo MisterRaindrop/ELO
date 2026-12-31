@@ -70,7 +70,7 @@ struct DailyPendingBubble: View {
                     }
                 }
                 .padding(10)
-                .background(palette.bubble, in: .rect(cornerRadius: 16))
+                .chatGlassBubble()
                 HStack(spacing: 5) {
                     ProgressView().controlSize(.mini)
                     Text("发送中").font(.caption)
@@ -374,6 +374,11 @@ struct DailyChatConversationView: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.eloLanguage) private var lang
+    @State private var stopGuard = ComposerStopGuard()
+    @State private var answerError: String?
+    @State private var artifactRetry: (artifact: ChatArtifactModel, submission: DailyChatSubmission)?
+    @State private var chatHeight: CGFloat = 740
     @State private var createdID: String?
     @State private var timeline = DailyChatTimeline()
     @State private var retryMessage: DailyChatSubmission?
@@ -412,7 +417,10 @@ struct DailyChatConversationView: View {
     private var page: DailyChatPage? { timeline.page }
     private var title: String { summary?.title ?? (id == nil ? "新对话" : "日常 Chat") }
     private var status: String { page?.snapshot.status ?? summary?.status ?? "idle" }
-    private var running: Bool { status == "working" }
+    private var effectiveStatus: String {
+        page?.snapshot.prompt != nil || status == "waiting_permission" ? "waiting" : status
+    }
+    private var running: Bool { effectiveStatus == "working" || effectiveStatus == "waiting" }
     private var modelFallback: String? { page?.snapshot.model ?? summary?.binding["model"].string }
     private var selectedModel: DailyChatModelOption? {
         if let selectedModelID {
@@ -441,7 +449,7 @@ struct DailyChatConversationView: View {
     }
     private var modelSubtitle: String { [modelTitle, effortLabel, permissionLabel].compactMap { $0 }.joined(separator: " · ") }
 
-    var body: some View {
+    private var conversationWithToolbar: some View {
         conversation
             .task(id: draftScope) {
                 let target = draftScope
@@ -453,7 +461,7 @@ struct DailyChatConversationView: View {
                 consumeComposerIntent()
             }
             .onChange(of: coordinator.composerRequestID) { _, _ in consumeComposerIntent() }
-            .background(palette.background)
+            .background(palette.chatCanvas)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
@@ -461,12 +469,11 @@ struct DailyChatConversationView: View {
                 talkBar = VoiceSettings.shared.preferences.talkBar
                 syncPresentationAndPrewarm()
             }
-            .onChange(of: running) { _, _ in
-                presentationCache.updateMetadata(running: running, modelFallback: modelFallback)
-            }
-            .onChange(of: modelFallback) { _, _ in
-                presentationCache.updateMetadata(running: running, modelFallback: modelFallback)
-            }
+            .onChange(of: acting) { _, busy in presentationCache.busy = busy }
+            .onChange(of: effectiveStatus) { _, _ in syncPresentationAndPrewarm() }
+            .onChange(of: modelFallback) { _, _ in syncPresentationAndPrewarm() }
+            .onChange(of: lang) { _, _ in syncPresentationAndPrewarm() }
+            .onChange(of: page?.snapshot.prompt) { _, _ in answerError = nil }
             .onChange(of: palette.dark) { _, _ in
                 prewarm()
             }
@@ -512,6 +519,10 @@ struct DailyChatConversationView: View {
                     menu
                 }
             }
+    }
+
+    private var conversationWithSheets: some View {
+        conversationWithToolbar
             .photosPicker(
                 isPresented: $showPhotoPicker,
                 selection: $picked,
@@ -534,14 +545,18 @@ struct DailyChatConversationView: View {
             .alert("转入结果", isPresented: Binding(get: { promotingNotice != nil }, set: { if !$0 { promotingNotice = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: { Text(promotingNotice ?? "") }
+    }
+
+    var body: some View {
+        conversationWithSheets
             .task(id: store.macClient.map(ObjectIdentifier.init)) { await loadModels() }
             .task(id: PollKey(chatID: id, phase: phase, client: store.macClient.map(ObjectIdentifier.init), instance: store.remoteInstanceID)) {
                 guard phase == .active else { return }
                 while !Task.isCancelled, id != nil, DailyChatStore.supported(store) {
                     await refresh()
                     let intervalMs = store.isEventStreamConnected
-                        ? (running || status == "waiting" ? 3_000 : 20_000)
-                        : (running || status == "waiting" ? 900 : 4_000)
+                        ? (running ? 3_000 : 20_000)
+                        : (running ? 900 : 4_000)
                     try? await Task.sleep(for: .milliseconds(intervalMs))
                 }
             }
@@ -549,13 +564,10 @@ struct DailyChatConversationView: View {
                 guard phase == .active, id != nil, DailyChatStore.supported(store) else { return }
                 Task { await refresh() }
             }
-            .onChange(of: store.remoteInstanceID) { _, _ in
-                timeline = DailyChatTimeline()
-                presentationCache.update(events: [], running: false, images: [:], modelFallback: nil)
-                scrollHUD = DailyChatScrollHUDState()
-                scrollCommand = nil
-                visibleReplySeq = nil
-                consumedReplySeq = -1
+            .onChange(of: store.remoteInstanceID) { _, _ in resetConversation() }
+            .onChange(of: chatID) { _, _ in
+                createdID = nil
+                resetConversation()
             }
             .onChange(of: summary?.binding, initial: true) { _, binding in
                 if selectedModelID == nil {
@@ -587,49 +599,52 @@ struct DailyChatConversationView: View {
     }
 
     private var conversation: some View {
+        VStack(spacing: 0) {
+            messageList
+                .id(ObjectIdentifier(presentationCache))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .chatScrollFade()
+                .overlay {
+                    DailyChatJumpOverlay(cache: presentationCache, scrollHUD: scrollHUD) { command in
+                        scrollCommand = command
+                    }
+                }
+            if let pendingMessage, pendingMessage.matches(scope: draftScope, connection: store.connectionGeneration,
+                                                         instance: store.remoteInstanceID) {
+                DailyPendingBubble(message: pendingMessage).id(pendingMessage.id)
+            }
+            if let page, let id {
+                DailyChatDock(page: page, acting: acting, error: answerError, height: chatHeight,
+                              onRecover: { turn, action in Task { await recover(id, turn, action: action) } },
+                              onSubmit: { submission in Task { await answer(submission, chatID: id) } })
+            }
+            if continuousVoice.isActive || continuousVoice.state != .idle {
+                ContinuousVoiceBar(controller: continuousVoice) { continuousVoice.stop() }
+                    .padding(.horizontal, 12).padding(.bottom, 6)
+            }
+            composer.background(palette.chatCanvas)
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { chatHeight = $0 }
+    }
+
+    private var messageList: some View {
         DailyChatMessageList(
             configuration: .init(
                 chatID: id, hasPage: page != nil, hasEarlier: timeline.earlierCursor != nil,
                 fetchError: fetchError, provider: id == nil ? provider : "", modelTitle: id == nil ? modelTitle : "",
-                recoveryTurn: page?.recoveryTurnId, reason: page?.snapshot.reason,
-                prompt: page?.snapshot.prompt, acting: acting, command: scrollCommand
+                acting: acting, command: scrollCommand
             ),
             cache: presentationCache, scrollHUD: scrollHUD, loading: loading,
-            onEarlier: { Task { await earlier() } },
-            onRetry: { Task { await refresh() } },
+            onEarlier: { Task { await earlier() } }, onRetry: { Task { await refresh() } },
             onRead: { Task { await markVisibleRead() } },
             onPickModel: openModelPicker, onSelectPrompt: { draft.text = $0 },
-            onRecover: { chat, turn, action in Task { await recover(chat, turn, action: action) } },
-            onAnswer: { chat, prompt, answer in
-                Task { await run("answer", ["chatId": .string(chat), "promptId": .string(prompt), "answer": answer]) }
-            }
+            onQuote: { text in
+                guard draft.scope == draftScope else { return }
+                let quoted = text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
+                draft.text = quoted + "\n\n" + draft.text
+            },
+            onProceed: proceed
         )
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if let pendingMessage, pendingMessage.matches(scope: draftScope, connection: store.connectionGeneration,
-                                                             instance: store.remoteInstanceID) {
-                    DailyPendingBubble(message: pendingMessage).id(pendingMessage.id)
-                }
-                DailyChatFloatingOverlay(
-                    scrollHUD: scrollHUD,
-                    status: status,
-                    running: running,
-                    waiting: status == "waiting",
-                    onStop: stop
-                ) {
-                    scrollHUD.following = true
-                    scrollCommand = .bottom(animated: true)
-                }
-                if continuousVoice.isActive || continuousVoice.state != .idle {
-                    ContinuousVoiceBar(controller: continuousVoice) {
-                        continuousVoice.stop()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-                }
-                composer
-            }
-        }
     }
 
     @ViewBuilder private var menu: some View {
@@ -647,7 +662,7 @@ struct DailyChatConversationView: View {
                     options.pin(chat, store: store, chats: chats)
                 }
                 Button("转入工作区聊天或终端", systemImage: "arrow.up.right") { showPromote = true }
-                    .disabled(status == "working" || status == "waiting" || acting)
+                    .disabled(running || acting)
                 if let targets = chat.promotedTargets, !targets.isEmpty {
                     Menu("已转入的会话") {
                         ForEach(targets) { target in
@@ -831,6 +846,10 @@ struct DailyChatConversationView: View {
                     context: { voiceContext },
                     finished: voiceFinished
                 )
+                if running {
+                    ComposerStopButton(guardState: stopGuard, accessibilityID: "dailyChat.interrupt", onStop: stop)
+                        .disabled(acting)
+                }
                 if canSend && (!text.wrappedValue.isEmpty || !draft.images.isEmpty) {
                     Button {
                         Haptics.tap()
@@ -879,7 +898,10 @@ struct DailyChatConversationView: View {
             permissionLabel: permissionLabel,
             hasAttachments: !draft.images.isEmpty,
             canSend: canSend,
-            isSendingOrRunning: running || acting,
+            isLoadingModels: loadingModels,
+            onRefreshModels: { Task { await loadModels(refresh: true) } },
+            isSending: acting, isWorking: running,
+            stopAccessibilityID: "dailyChat.interrupt", stopGuard: stopGuard,
             onStop: stopAction,
             voice: MinimalCapsuleVoiceConfig(
                 canEdit: true,
@@ -902,7 +924,7 @@ struct DailyChatConversationView: View {
     private func openModelPicker() { showModels = true }
 
     private func stop() {
-        guard let id, running, !acting else { return }
+        guard let id, running, !acting, !stopGuard.stopGuarded else { return }
         var input: [String: JSONValue] = ["chatId": .string(id)]
         if let turn = page?.activeTurnId { input["turnId"] = .string(turn) }
         Task { await run("stop", .object(input)) }
@@ -910,7 +932,7 @@ struct DailyChatConversationView: View {
 
     private var canSend: Bool {
         let bound = id == nil || selectedModelID != nil
-        return draftScope == draft.scope && DailyChatStore.supported(store) && !acting && !importing && status != "waiting" && !running
+        return draftScope == draft.scope && DailyChatStore.supported(store) && !acting && !importing && !running
             && page?.snapshot.cannotSend == nil && (id == nil || page != nil)
             && (draft.hasContent || !draft.images.isEmpty)
             && (!bound || selectedModel?.isSelectable == true) && (draft.images.isEmpty || supportsImages)
@@ -926,13 +948,13 @@ struct DailyChatConversationView: View {
                         ForEach(["auto"] + model.capabilities.supportedEfforts.filter { $0 != "auto" }, id: \.self) {
                             Text(Self.effortName($0)).tag($0)
                         }
-                    }.disabled(acting || running || status == "waiting")
+                    }.disabled(acting || running)
                 }
                 if supportsPermissions {
                     Picker("权限", selection: Binding(get: { permission }, set: { permissionOverride = $0 })) {
                         Text("只读").tag("read-only")
                         Text("逐项批准").tag("approve-each")
-                    }.disabled(acting || running || status == "waiting")
+                    }.disabled(acting || running)
                 }
                 ForEach(Array(Set(models.map(\.providerLabel))).sorted(), id: \.self) { label in
                     Section(label) {
@@ -950,7 +972,7 @@ struct DailyChatConversationView: View {
                                     Text(model.statusLabel).font(.caption).foregroundStyle(model.status == "candidate" ? .orange : .secondary)
                                     if selectedModel?.id == model.id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
                                 }
-                            }.disabled(!model.isSelectable || acting || running || status == "waiting")
+                            }.disabled(!model.isSelectable || acting || running)
                         }
                     }
                 }
@@ -984,8 +1006,22 @@ struct DailyChatConversationView: View {
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
+    private func resetConversation() {
+        timeline = DailyChatTimeline()
+        presentationCache = DailyChatPresentationCache()
+        scrollHUD = DailyChatScrollHUDState()
+        answerError = nil
+        artifactRetry = nil
+        scrollCommand = nil
+        visibleReplySeq = nil
+        consumedReplySeq = -1
+    }
+
     private func syncPresentationAndPrewarm() {
-        presentationCache.update(events: timeline.events, running: running, images: timeline.images, modelFallback: modelFallback)
+        presentationCache.update(events: timeline.events, status: effectiveStatus, activeTurn: page?.snapshot.activeTurn,
+                                 lastTurn: page?.snapshot.lastTurn, cwd: page?.workingDirectory,
+                                 images: timeline.images, modelFallback: modelFallback, language: lang,
+                                 allowsProceed: page?.snapshot.cannotSend == nil && page?.snapshot.queuedMessages?.isEmpty != false)
         prewarm()
     }
 
@@ -1029,7 +1065,7 @@ struct DailyChatConversationView: View {
                     || timeline.history.contains(where: { $0.kind == "assistant" }) {
                     visibleReplySeq = latestReplySeq
                 }
-                if scrollHUD.atBottom, !presentationCache.blocks.isEmpty { await markVisibleRead() }
+                if scrollHUD.atBottom, !presentationCache.rows.isEmpty { await markVisibleRead() }
             case .updated(let updated):
                 guard updated.chatId == id, updated.snapshotVersion >= (page?.snapshotVersion ?? 0) else { return }
                 timeline.update(updated)
@@ -1051,10 +1087,10 @@ struct DailyChatConversationView: View {
 
     private func fetchEarlier(id: String, cursor: String, generation: UUID) async {
         let firstEventID = timeline.history.first?.id ?? page?.snapshot.events.first?.id
-        let previousAnchor = presentationCache.blocks.first?.id
+        let previousAnchor = presentationCache.rows.first?.id
         let instance = store.remoteInstanceID
         loading.paging = true
-        scrollHUD.following = false
+        scrollHUD.jump(follow: false)
         defer { loading.paging = false }
         var input: [String: JSONValue] = [
             "chatId": .string(id), "beforeCursor": .string(cursor), "limit": 60, "includeImages": true
@@ -1073,11 +1109,7 @@ struct DailyChatConversationView: View {
             syncPresentationAndPrewarm()
             fetchError = nil
             if let firstEventID, let previousAnchor {
-                // Prepending can extend a work group and change the ID used by its row.
-                let historyAnchor = presentationCache.blocks.first { block in
-                    if case .workGroup(_, let events) = block { return events.contains { $0.id == firstEventID } }
-                    return block.id == firstEventID
-                }?.id
+                let historyAnchor = presentationCache.eventToRowKey[firstEventID]
                 if let historyAnchor { scrollCommand = .preserve(previousID: previousAnchor, id: historyAnchor) }
             }
         } catch { if !Task.isCancelled, self.id == id, generation == store.connectionGeneration, instance == store.remoteInstanceID { fetchError = error.localizedDescription } }
@@ -1105,6 +1137,7 @@ struct DailyChatConversationView: View {
         if let expectedRevision, draft.revision != expectedRevision { return }
         let route = coordinator.chatPathID
         guard canSend else { return }
+        stopGuard.arm()
         let submittedDraft = draft.text
         let submittedImages = draft.images
         var input: [String: JSONValue] = ["text": .string(submittedDraft)]
@@ -1161,7 +1194,7 @@ struct DailyChatConversationView: View {
                 createdID = returnedChat.id
                 coordinator.createdDailyChat(returnedChat.id, replacing: route)
             }
-            scrollHUD.following = true
+            scrollHUD.jump(follow: true)
             selectedModelID = nil; permissionOverride = nil
             effort = models.first { $0.matches(returnedChat.binding) }?.variantEffort(for: returnedChat.binding["model"].string)
                 ?? returnedChat.binding["effort"].string ?? "auto"
@@ -1172,6 +1205,62 @@ struct DailyChatConversationView: View {
                                   instance: store.remoteInstanceID) else { return }
             self.error = DailyPendingMessage.failureMessage(error, dispatched: dispatched)
         }
+    }
+
+    private func answer(_ submission: ChatInteractionSubmission, chatID: String) async {
+        guard !acting, id == chatID, let snapshot = page?.snapshot, let prompt = snapshot.prompt,
+              let request = submission.dailyRequest(chatID: chatID, prompt: prompt, agent: snapshot.agent) else { return }
+        let scope = draftScope
+        let generation = store.connectionGeneration
+        let instance = store.remoteInstanceID
+        func isCurrent() -> Bool {
+            !Task.isCancelled && draftScope == scope && store.connectionGeneration == generation &&
+                store.remoteInstanceID == instance && page?.snapshot.prompt == prompt
+        }
+        acting = true
+        answerError = nil
+        defer { acting = false }
+        if request.needsApproval {
+            guard await BiometricSecurityManager.shared.authenticateForApproval(
+                reason: lang.t("Authenticate to approve this remote action", zh: "验证身份以批准远程操作")
+            ) else { return }
+        }
+        guard isCurrent() else { return }
+        do {
+            _ = try await store.command(request.command, input: request.input)
+            if isCurrent() { await refresh() }
+        } catch {
+            guard isCurrent() else { return }
+            answerError = submission.interaction.containsSecret
+                ? lang.t("Submission failed. Try again.", zh: "提交失败，请重试。") : error.localizedDescription
+        }
+    }
+
+    /// Artifact actions have their own idempotency key and never consume the composer draft.
+    private func proceed(_ artifact: ChatArtifactModel) async throws {
+        guard let id, !acting, !running, presentationCache.canProceed,
+              case .artifact(_, _, let current) = presentationCache.block(for: "artifact:" + artifact.id),
+              current == artifact else { throw MacError.invalidResponse }
+        let payload: [String: JSONValue] = [
+            "chatId": .string(id),
+            "text": .string(ChatArtifactCardView.proceedMessage(artifact, zh: lang.isChinese))
+        ]
+        let submission = DailyChatSubmission(scope: draftScope, revision: 0, payload: payload,
+                                             retry: artifactRetry?.artifact == artifact ? artifactRetry?.submission : nil)
+        let pending = DailyPendingMessage(submission, connection: store.connectionGeneration, instance: store.remoteInstanceID)
+        artifactRetry = (artifact, submission)
+        acting = true
+        stopGuard.arm()
+        defer { acting = false }
+        let result = try await store.command("daily-chat:send", input: submission.request, as: DailyChatStore.MutationPayload.self)
+        guard pending.matches(scope: draftScope, connection: store.connectionGeneration, instance: store.remoteInstanceID),
+              let chat = result.chat, pending.accepts(chatID: chat.id, echo: result.clientMessageId) else {
+            throw MacError.invalidResponse
+        }
+        artifactRetry = nil
+        chats.apply(result, store: store)
+        scrollHUD.jump(follow: true)
+        await refresh()
     }
 
     private func recover(_ id: String, _ turn: String, action: String) async {
@@ -1220,24 +1309,69 @@ struct DailyChatConversationView: View {
     }
 }
 
-private struct DailyChatFloatingOverlay: View {
+private struct DailyChatJumpOverlay: View {
+    let cache: DailyChatPresentationCache
     let scrollHUD: DailyChatScrollHUDState
-    let status: String
-    let running: Bool
-    let waiting: Bool
-    let onStop: () -> Void
-    let onScrollToBottom: () -> Void
+    let onJump: (ChatFeedScrollCommand) -> Void
 
     var body: some View {
-        DailyChatFloatingControls(
-            status: status,
-            running: running,
-            waiting: waiting,
-            showScrollToBottom: !scrollHUD.following,
-            onStop: onStop,
-            onScrollToBottom: onScrollToBottom
-        )
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        let current = scrollHUD.atBottom ? cache.turns.count - 1 : scrollHUD.readingRowID.flatMap { cache.turnByRow[$0] } ?? 0
+        ZStack(alignment: .bottom) {
+            ChatTurnRailView(turns: cache.turns, currentTurnIndex: current) { turn in
+                scrollHUD.jump(follow: false)
+                onJump(.item(turn.anchorRowKey, animated: !UIAccessibility.isReduceMotionEnabled))
+            }
+            if !scrollHUD.atBottom || !scrollHUD.following {
+                ChatJumpToLatestPill {
+                    scrollHUD.jump(follow: true)
+                    onJump(.bottom(animated: true))
+                }.accessibilityIdentifier("dailyChat.latest")
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+}
+
+private struct DailyChatDock: View {
+    let page: DailyChatPage
+    let acting: Bool
+    let error: String?
+    let height: CGFloat
+    let onRecover: (String, String) -> Void
+    let onSubmit: (ChatInteractionSubmission) -> Void
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let snapshot = page.snapshot
+        let plan = snapshot.plan ?? []
+        let queue = snapshot.queuedMessages ?? []
+        let compact = snapshot.prompt != nil
+        if compact || !plan.isEmpty || !queue.isEmpty || page.recoveryTurnId != nil ||
+            snapshot.turnDiff?.unifiedDiff.isEmpty == false {
+            ChatCappedScroll(limit: max(120, min(560, height - 152)), showsCardShadows: true) {
+                VStack(spacing: 6) {
+                    ChatTurnDiffPanelView(turnDiff: snapshot.turnDiff, compact: compact).equatable()
+                    if !plan.isEmpty { ChatPlanDockView(plan: plan, compact: compact) }
+                    if !queue.isEmpty {
+                        ChatQueueBarView(items: queue.map(ChatQueueBarView.Item.init),
+                                         paused: snapshot.queuePaused == true, pauseReason: snapshot.queuePauseReason)
+                    }
+                    if let turn = page.recoveryTurnId {
+                        DailyChatRecoveryCardV2(recovery: snapshot.recovery, reason: snapshot.reason, disabled: acting,
+                                                onRetry: { onRecover(turn, "retry") },
+                                                onDismiss: { onRecover(turn, "dismiss") })
+                    }
+                    if let prompt = snapshot.prompt {
+                        ChatInteractionDockView(
+                            interaction: ChatInteractionNormalizer.normalize(dailyPrompt: prompt, agent: snapshot.agent),
+                            pendingCount: snapshot.pendingPromptCount ?? 0, busy: acting, error: error,
+                            onSubmit: onSubmit,
+                            onOpenFile: { if let url = ChatLink.fileURL($0) { openURL(url) } }
+                        ).id(prompt.id)
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+        }
     }
 }
 

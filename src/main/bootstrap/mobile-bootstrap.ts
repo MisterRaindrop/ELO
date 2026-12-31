@@ -97,6 +97,7 @@ export function createMobileCommandRegistry({
   commandRegistry.set("mobile:autopilot-run-action", (value) => autopilotRuntime.mobile.runAction(value));
   commandRegistry.set("mobile:session-chat", (value) => sessionChat.read(value));
   commandRegistry.set("mobile:session-chat-send", (value) => sessionChat.send(value));
+  commandRegistry.set("mobile:session-chat-interrupt", (value) => sessionChat.chatInterrupt(value));
   commandRegistry.set("mobile:session-chat-prompt", (value) => sessionChat.mobilePrompt(value));
   commandRegistry.set("mobile:session-chat-answer", (value) => sessionChat.mobileAnswer(value));
   commandRegistry.set("mobile:session-approval", (value) => sessionChat.approval(value));

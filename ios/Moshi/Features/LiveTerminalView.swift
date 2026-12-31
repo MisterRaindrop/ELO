@@ -939,15 +939,14 @@ struct LiveTerminalScreen: View {
                                     answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
                                     dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
                                 )
-                            } else {
-                                AgentApprovalCard(
-                                    approval: approval, deciding: agent.deciding, error: agent.approvalError,
-                                    decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
-                                    selectOption: { id, label in Task { await agent.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
-                                    answerChoice: { ids in Task { await agent.answerChoice(ids, store: store, sessionID: sessionID) } },
-                                    answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
-                                    returnToTerminal: nil, overTerminal: true,
-                                    dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
+                            } else if let interaction = agent.displayInteraction(agent: agent.transcriptAgent) {
+                                SessionInteractionDock(
+                                    interaction: interaction, model: agent, sessionID: sessionID, overTerminal: true,
+                                    onOpenFile: { path in
+                                        guard let session = store.session(sessionID) else { return }
+                                        openedFile = .init(hostID: session.hostID, path: path, workingDirectory: session.directory)
+                                    },
+                                    onDismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
                                 )
                             }
                         }

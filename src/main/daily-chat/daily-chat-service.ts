@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { reasoningEfforts } from "../../shared/bot-contracts";
 import type { Language } from "../../shared/contracts";
 import {
-  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS,
+  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_INTERACTION_FRAME, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS,
   isDailyChatPermission, isNativeDailyChatDriver, isValidDailyChatId,
   type DailyChatAdapterContract, type DailyChatAdapterOutcome, type DailyChatAdapterUpdate,
   type DailyChatCreateAndSendResponse, type DailyChatDriver, type DailyChatInvokeContract,
@@ -82,6 +82,9 @@ interface ActiveTurn {
   binding: DailyChatTargetBinding;
   attempt: number;
   rows: Map<string, ChatEvent>;
+  timing: NonNullable<ChatSnapshot["activeTurn"]>;
+  turnDiff?: ChatSnapshot["turnDiff"];
+  pendingPromptCount?: number;
   started: boolean;
   cancel?: "stopped" | "interrupted";
   nativeSessionId?: string;
@@ -109,6 +112,7 @@ interface Runtime {
   status: DailyChatStatus;
   prompt?: ChatPrompt;
   plan?: ChatSnapshot["plan"];
+  lastTurn?: ChatSnapshot["lastTurn"];
   model?: string;
   turn?: ActiveTurn;
   adapter?: AdapterSlot;
@@ -551,8 +555,8 @@ export class DailyChatService implements DailyChatOperations {
         throw new Error("这个问题已结束。");
       }
       let answer = req.answer;
-      // Decode only the explicit preload frame. Direct service clients use the typed request.
-      if (!answer.structured && answer.optionIds?.length === 1 && answer.optionIds[0] === "elo:interaction:v2") {
+      // Both mobile and preload use the same V1 parser. Direct service clients use the typed request.
+      if (!answer.structured && answer.optionIds?.length === 1 && answer.optionIds[0] === DAILY_CHAT_INTERACTION_FRAME) {
         if (typeof answer.text !== "string" || answer.text.length > 100_000) throw new Error("这个回答无效。");
         try {
           answer = JSON.parse(answer.text);
@@ -763,8 +767,10 @@ export class DailyChatService implements DailyChatOperations {
     const turn: ActiveTurn = {
       user, binding: structuredClone(chat.record.binding), attempt, rows: new Map(), started: false,
       language: this.deps.getLanguage?.(),
+      timing: { id: user.turnId, userEventId: `user:${user.turnId}`, startedAt: Date.parse(this.now()), waitedMs: 0 },
     };
     chat.turn = turn;
+    chat.lastTurn = undefined;
     const titleJob = this.activeAutoTitleJob;
     if (titleJob && (conflictsWithTarget(turn.binding, titleJob.target) ||
         (titleJob.target.kind === "cli" && isNativeDailyChatDriver(chat.record.driver) && this.nativeProcessBudgetFull()))) {
@@ -865,6 +871,10 @@ export class DailyChatService implements DailyChatOperations {
         chat.recovery = { turnId: turn.user.turnId, view: { kind: "failed", text: "本机未能保存这一轮。", action: "retry" } };
         outcome = { state: "failed", error: chat.recovery.view.text };
       }
+      chat.lastTurn = {
+        status: outcome.state === "completed" ? "done" : outcome.state === "failed" ? "failed" : "interrupted",
+        endedAt: entries.at(-1)!.at,
+      };
       chat.turn = undefined;
       chat.prompt = undefined;
       chat.plan = undefined;
@@ -964,11 +974,12 @@ export class DailyChatService implements DailyChatOperations {
     ];
   }
 
-  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate & { plan?: ChatSnapshot["plan"] }): void {
+  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate): void {
     if (!this.isCurrent(chat, turn)) return;
     switch (update.kind) {
       case "events":
         if (update.plan) chat.plan = update.plan;
+        if ("turnDiff" in update) turn.turnDiff = update.turnDiff;
         for (const id of update.remove ?? []) {
           if (turn.rows.delete(id)) {
             chat.dirty.delete(id);
@@ -976,13 +987,16 @@ export class DailyChatService implements DailyChatOperations {
           }
         }
         for (const event of update.upsert) {
+          // Native events use the provider's turn ID. The user anchor and
+          // outer activeTurnId retain the durable Daily Chat turn ID.
+          if (event.turnId && turn.timing.id === turn.user.turnId) turn.timing = { ...turn.timing, id: event.turnId };
           turn.rows.set(event.id, event);
           this.putEvent(chat, event);
         }
         this.schedulePatch(chat);
         break;
       case "prompt":
-        if (!turn.cancel) this.setPrompt(chat, update.prompt);
+        if (!turn.cancel) this.setPrompt(chat, update.prompt, update.pendingPromptCount);
         break;
       case "native-session":
         if (!isNativeDailyChatDriver(chat.record.driver) || !/^[a-zA-Z0-9_-]{1,160}$/u.test(update.nativeSessionId) ||
@@ -1002,9 +1016,17 @@ export class DailyChatService implements DailyChatOperations {
     }
   }
 
-  private setPrompt(chat: Runtime, prompt: ChatPrompt | undefined): void {
-    if (chat.prompt?.id === prompt?.id) return;
+  private setPrompt(chat: Runtime, prompt: ChatPrompt | undefined, count = 1): void {
     const hadPrompt = !!chat.prompt;
+    const turn = chat.turn;
+    if (turn) {
+      turn.pendingPromptCount = prompt ? count : undefined;
+      const { waitingSince, ...timing } = turn.timing;
+      if (prompt && waitingSince === undefined) turn.timing = { ...timing, waitingSince: Date.parse(this.now()) };
+      if (!prompt && waitingSince !== undefined) {
+        turn.timing = { ...timing, waitedMs: (timing.waitedMs ?? 0) + Math.max(0, Date.parse(this.now()) - waitingSince) };
+      }
+    }
     chat.prompt = prompt;
     chat.status = prompt ? "waiting" : "working";
     if (hadPrompt !== !!prompt) this.publishSummary(chat);
@@ -1049,6 +1071,10 @@ export class DailyChatService implements DailyChatOperations {
       agent: chat.record.binding.provider, model: model ?? chat.model ?? chat.record.binding.model, status,
       ...(status === "stopped" ? { resumable: true } : {}), prompt: chat.prompt,
       ...(chat.plan?.length ? { plan: chat.plan } : {}),
+      ...(chat.turn ? { activeTurn: chat.turn.timing } : {}),
+      ...(chat.turn?.turnDiff ? { turnDiff: chat.turn.turnDiff } : {}),
+      ...(chat.turn?.pendingPromptCount ? { pendingPromptCount: chat.turn.pendingPromptCount } : {}),
+      ...(chat.lastTurn ? { lastTurn: chat.lastTurn } : {}),
       ...(recovery ? { recovery: recovery.view, reason: recovery.view.text } : {}),
     };
   }

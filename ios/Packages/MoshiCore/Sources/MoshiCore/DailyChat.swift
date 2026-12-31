@@ -122,7 +122,7 @@ public struct DailyChatModelOption: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-public struct DailyChatEvent: Codable, Identifiable, Hashable, Sendable {
+public struct DailyChatEvent: Codable, Hashable, Sendable, Identifiable {
     public let id: String
     public let kind: String
     public let text: String
@@ -131,6 +131,41 @@ public struct DailyChatEvent: Codable, Identifiable, Hashable, Sendable {
     public let model: String?
     public let failed: Bool?
     public let turnActivity: JSONValue?
+    public let at: String?
+    public let startedAt: Double?
+    public let endedAt: Double?
+    public let toolKind: String?
+    public let toolStatus: String?
+    public let turnId: String?
+    public let artifacts: [ChatArtifactModel]?
+    public let approvalReceipt: ChatApprovalReceiptModel?
+    public let pending: Bool?
+
+    public init(
+        id: String, kind: String, text: String, name: String? = nil, callID: String? = nil, model: String? = nil,
+        failed: Bool? = nil, turnActivity: JSONValue? = nil, at: String? = nil, startedAt: Double? = nil,
+        endedAt: Double? = nil, toolKind: String? = nil, toolStatus: String? = nil, turnId: String? = nil,
+        artifacts: [ChatArtifactModel]? = nil, approvalReceipt: ChatApprovalReceiptModel? = nil,
+        pending: Bool? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.name = name
+        self.callID = callID
+        self.model = model
+        self.failed = failed
+        self.turnActivity = turnActivity
+        self.at = at
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.toolKind = toolKind
+        self.toolStatus = toolStatus
+        self.turnId = turnId
+        self.artifacts = artifacts
+        self.approvalReceipt = approvalReceipt
+        self.pending = pending
+    }
 }
 
 public enum DailyChatFeedBlock: Identifiable, Hashable, Sendable {
@@ -176,13 +211,8 @@ public enum DailyChatFeedBlock: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct DailyChatPrompt: Codable, Identifiable, Hashable, Sendable {
-    public struct Option: Codable, Identifiable, Hashable, Sendable {
-        public let id: String
-        public let label: String
-        public let description: String?
-        public let recommended: Bool?
-    }
+public struct DailyChatPrompt: Codable, Hashable, Sendable, Identifiable {
+    public typealias Option = ChatOptionModel
 
     public let id: String
     public let kind: String
@@ -191,6 +221,24 @@ public struct DailyChatPrompt: Codable, Identifiable, Hashable, Sendable {
     public let options: [Option]
     public let multiSelect: Bool?
     public let allowsText: Bool?
+    public let toolCallId: String?
+    public let interaction: ChatInteractionModel?
+
+    public init(
+        id: String, kind: String, title: String, detail: String? = nil, options: [Option] = [],
+        multiSelect: Bool? = nil, allowsText: Bool? = nil, toolCallId: String? = nil,
+        interaction: ChatInteractionModel? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.options = options
+        self.multiSelect = multiSelect
+        self.allowsText = allowsText
+        self.toolCallId = toolCallId
+        self.interaction = interaction
+    }
 }
 
 public struct DailyChatPage: Codable, Equatable, Sendable {
@@ -202,6 +250,43 @@ public struct DailyChatPage: Codable, Equatable, Sendable {
         public let cannotSend: String?
         public let events: [DailyChatEvent]
         public let prompt: DailyChatPrompt?
+        public let plan: [ChatPlanStepModel]?
+        public let activeTurn: ChatActiveTurnModel?
+        public let lastTurn: ChatTurnResultModel?
+        public let turnDiff: ChatTurnDiffModel?
+        public let recovery: ChatRecoveryModel?
+        public let pendingPromptCount: Int?
+        public let queuedMessages: [ChatQueuedMessageModel]?
+        public let queuePaused: Bool?
+        public let queuePauseReason: String?
+        public let supportsSteer: Bool?
+
+        public init(
+            agent: String, model: String? = nil, status: String, reason: String? = nil, cannotSend: String? = nil,
+            events: [DailyChatEvent], prompt: DailyChatPrompt? = nil, plan: [ChatPlanStepModel]? = nil,
+            activeTurn: ChatActiveTurnModel? = nil, lastTurn: ChatTurnResultModel? = nil,
+            turnDiff: ChatTurnDiffModel? = nil, recovery: ChatRecoveryModel? = nil, pendingPromptCount: Int? = nil,
+            queuedMessages: [ChatQueuedMessageModel]? = nil, queuePaused: Bool? = nil, queuePauseReason: String? = nil,
+            supportsSteer: Bool? = nil
+        ) {
+            self.agent = agent
+            self.model = model
+            self.status = status
+            self.reason = reason
+            self.cannotSend = cannotSend
+            self.events = events
+            self.prompt = prompt
+            self.plan = plan
+            self.activeTurn = activeTurn
+            self.lastTurn = lastTurn
+            self.turnDiff = turnDiff
+            self.recovery = recovery
+            self.pendingPromptCount = pendingPromptCount
+            self.queuedMessages = queuedMessages
+            self.queuePaused = queuePaused
+            self.queuePauseReason = queuePauseReason
+            self.supportsSteer = supportsSteer
+        }
     }
 
     public let chatId: String

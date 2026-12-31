@@ -326,6 +326,7 @@ mobile_commands! {
         "mobile:agent-history" => true,
         "mobile:session-chat" => true,
         "mobile:session-chat-send" => false,
+        "mobile:session-chat-interrupt" => false,
         "mobile:session-fork" => false,
         "mobile:session-image-thumb" => true,
         "mobile:session-resume" => false,

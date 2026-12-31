@@ -23,7 +23,7 @@ import {
   cloudAgentForProvider, cloudChannels, isValidCloudProjectId, parseCloudExecutionTarget, sessionCapabilities,
   type CloudExecutionTarget, type CloudProviderOrUnknown, type SessionCapabilities,
 } from "../../shared/cloud-sessions";
-import { dailyChatChannels } from "../../shared/daily-chat";
+import { dailyChatChannels, frameDailyChatAnswer } from "../../shared/daily-chat";
 import { coreHostId } from "../../shared/execution-contracts";
 import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
 import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
@@ -1756,7 +1756,8 @@ export class MobileServer {
         if (!run) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
         // Also cover pre-registered commands that don't use the built-in mobile launcher.
         const commandInput = command === ipcChannels.sessionCreate || command === "mobile:session-start"
-          ? mobileCreationInput(scopedInput, command) : scopedInput;
+          ? mobileCreationInput(scopedInput, command)
+          : command === dailyChatChannels.answer ? frameDailyChatAnswer(scopedInput) : scopedInput;
         if (command === "mobile:session-upload-directory") {
           const { hostId, sessionId } = object(commandInput);
           if (typeof hostId === "string" && typeof sessionId === "string") {
