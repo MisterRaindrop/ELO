@@ -16,6 +16,7 @@ export const uplinkChannels = {
   hostRevokeThisDevice: "uplink:host:revoke-this-device",
   hostDecommission: "uplink:host:decommission",
   hostUpgrade: "uplink:host:upgrade",
+  hostDeployCore: "uplink:host:deploy-core",
   upCreateCommand: "uplink:up:create-command",
   upListTickets: "uplink:up:list-tickets",
   upPollTicket: "uplink:up:poll-ticket",

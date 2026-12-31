@@ -141,6 +141,25 @@ export interface UplinkSpaceConfig {
   enrolledAt?: string;
 }
 
+export interface UplinkDeployCoreOptions {
+  enableHooks?: boolean;
+  /** When specified, use only these remote directories, without automatic defaults. */
+  roots?: string[];
+}
+
+export interface UplinkDeployCoreInput extends UplinkDeployCoreOptions {
+  hostId: string;
+}
+
+export interface UplinkDeployCoreResult {
+  ok: boolean;
+  coreVersion: string;
+  socketReady: boolean;
+  roots: string[];
+  hooksInstalled: boolean;
+  error?: string;
+}
+
 export interface HostUplinkRuntimeState {
   localHostId: string;
   routeStatus: HostRouteStatus;

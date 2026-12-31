@@ -820,6 +820,26 @@
   gap: 10px;
 }
 
+.host-uplink__core {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+  padding-top: 10px;
+  overflow-wrap: anywhere;
+}
+
+.host-uplink__core-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.host-uplink__core summary {
+  cursor: pointer;
+  color: var(--mac-accent-text);
+}
+
 .host-uplink__attach-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 88px auto;

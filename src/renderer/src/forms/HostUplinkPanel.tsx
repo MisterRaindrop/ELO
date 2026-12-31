@@ -6,6 +6,8 @@ import {
   type HostBinding,
   type HostRoutePolicy,
   type HostUplinkRuntimeState,
+  type UplinkDeployCoreInput,
+  type UplinkDeployCoreResult,
   type UplinkCapabilityReport,
   type UplinkOnboardingOperation,
   type UplinkOnboardingStage,
@@ -103,7 +105,9 @@ export function HostUplinkPanel({
 }): React.JSX.Element {
   const en = activeLanguage(language) === "en";
   const [data, setData] = useState<HostUplinkStatusResponse>();
-  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | undefined>("loading");
+  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | "core" | undefined>("loading");
+  const [enableHooks, setEnableHooks] = useState(true);
+  const [core, setCore] = useState<UplinkDeployCoreResult>();
   const [directAddress, setDirectAddress] = useState("");
   const [directPort, setDirectPort] = useState("");
   const [error, setError] = useState<string>();
@@ -127,8 +131,27 @@ export function HostUplinkPanel({
 
   useEffect(() => {
     setData(undefined);
+    setCore(undefined);
+    setEnableHooks(true);
     void load();
+    return () => { request.current++; };
   }, [load]);
+
+  const deployCore = async () => {
+    const id = ++request.current;
+    setBusy("core");
+    setCore(undefined);
+    setError(undefined);
+    try {
+      const input: UplinkDeployCoreInput = { hostId, enableHooks };
+      const result = await invoke<UplinkDeployCoreResult>(uplinkChannels.hostDeployCore, input);
+      if (id === request.current) setCore(result);
+    } catch (caught) {
+      if (id === request.current) setError(errorText(caught));
+    } finally {
+      if (id === request.current) setBusy(undefined);
+    }
+  };
 
   const runAction = async (
     kind: "enable" | "policy" | "revoke" | "decommission" | "attach",
@@ -307,6 +330,46 @@ export function HostUplinkPanel({
       {caps?.warnings.map((warning) => <p key={warning} className="uplink-callout--warn">{warning}</p>)}
       {runtime?.lastError ? <p className="dialog-error" role="alert">{runtime.lastError}</p> : null}
       {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+
+      {binding && data?.spaceConfigured && !runtime?.identityConflict && !targetChanged(data) ? (
+        <div className="host-uplink__core">
+          <div className="host-uplink__core-row">
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={Boolean(busy)}
+              onClick={() => void deployCore()}
+            >
+              {busy === "core"
+                ? (en ? "Deploying Core…" : "正在部署 Core…")
+                : (en ? "Deploy / upgrade mobile Core" : "一键部署 / 升级手机直连 Core")}
+            </button>
+            <label className="uplink-checkbox">
+              <input type="checkbox" checked={enableHooks} disabled={Boolean(busy)}
+                onChange={(event) => setEnableHooks(event.target.checked)} />
+              {en ? "Install Claude / Codex wake hooks" : "安装 Claude / Codex 唤醒钩子"}
+            </label>
+          </div>
+          <p className="host-hooks__hint">
+            {en
+              ? "Shares this host’s projects, home, /workspace and /data with authorized phones. Relay may briefly reconnect."
+              : "已授权的手机可访问本机项目、主目录、/workspace 和 /data。部署期间中继可能短暂重连。"}
+          </p>
+          <div role="status" aria-live="polite" className="host-hooks__hint">
+            {busy === "core" && (en ? "Checking the host, installing Core and verifying the mobile socket…" : "正在检查主机、安装 Core 并验证手机直连套接字…")}
+            {core?.socketReady && (
+              <details>
+                <summary>
+                  {en ? `Core ${core.coreVersion} · Socket ready · ${core.roots.length} roots` : `Core ${core.coreVersion} · 套接字就绪 · ${core.roots.length} 个根目录`}
+                  {core.hooksInstalled && (en ? " · Hooks installed" : " · 钩子已安装")}
+                </summary>
+                {core.roots.map((dir) => <div key={dir}>{dir}</div>)}
+              </details>
+            )}
+          </div>
+          {core && !core.ok && <p role="alert" className="dialog-error">{core.error || (en ? "Core deployment failed" : "Core 部署失败")}</p>}
+        </div>
+      ) : null}
 
       <div className="host-hooks__actions">
         {data?.spaceConfigured && !synthetic ? (

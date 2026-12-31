@@ -110,6 +110,42 @@ describe("HostUplinkPanel", () => {
     expect(container.querySelector(".uplink-callout--warn")).toBeNull();
   });
 
+  it("deploys Core with the selected hook setting and announces socket status and remote roots", async () => {
+    let finish!: (result: unknown) => void;
+    const invoke = vi.fn(async (channel: string) => channel === uplinkChannels.hostDeployCore
+      ? new Promise((resolve) => { finish = resolve; }) : activeHost("systemd-linger"));
+    render(<HostUplinkPanel hostId="h1" language="zh-CN" invoke={invoke as never} />);
+    const deploy = await screen.findByRole("button", { name: "一键部署 / 升级手机直连 Core" });
+    const toggle = screen.getByRole("checkbox", { name: /Claude \/ Codex/ }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    fireEvent.click(deploy);
+    expect(invoke).toHaveBeenLastCalledWith(uplinkChannels.hostDeployCore, { hostId: "h1", enableHooks: false });
+    expect((deploy as HTMLButtonElement).disabled).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("验证");
+    finish({ ok: true, socketReady: true, hooksInstalled: false, coreVersion: "0.2.0", roots: ["/repo"] });
+    expect(await screen.findByText("Core 0.2.0 · 套接字就绪 · 1 个根目录")).toBeTruthy();
+    expect(screen.getByText("/repo")).toBeTruthy();
+    expect(toggle.disabled).toBe(false);
+  });
+
+  it("shows a partial hook failure and clears it on host change", async () => {
+    const invoke = vi.fn(async (channel: string, input: { hostId: string }) => {
+      if (channel === uplinkChannels.hostDeployCore) {
+        return { ok: false, coreVersion: "0.2.0", hooksInstalled: false, socketReady: true, roots: ["/repo"], error: "Bad settings" };
+      }
+      return input.hostId === "h1" ? activeHost("launchd") : { spaceConfigured: true };
+    });
+    const { rerender } = render(<HostUplinkPanel hostId="h1" language="en" invoke={invoke as never} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deploy / upgrade mobile Core" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Bad settings");
+    expect(screen.getByText(/Socket ready/)).toBeTruthy();
+    rerender(<HostUplinkPanel hostId="h2" language="en" invoke={invoke as never} />);
+    await screen.findByText("Not enabled");
+    expect(screen.queryByText(/Socket ready|Bad settings|Deploy \/ upgrade mobile Core/u)).toBeNull();
+  });
+
   it.each([
     ["zh-CN", /未检测到用户态 systemd 或 launchd 会话/],
     ["en", /No user systemd or launchd session detected/],

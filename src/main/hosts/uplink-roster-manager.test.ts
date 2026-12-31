@@ -1,5 +1,5 @@
 import { x25519 } from "@noble/curves/ed25519.js";
-import { createHash, createHmac, createPrivateKey, createPublicKey, hkdfSync, randomBytes, verify } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, hkdfSync, randomBytes, sign, verify } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { HostBindingRegistry } from "./host-binding";
 import { HostStore } from "./host-store";
 import { desktopId, HostUplinkStore, type StoredHostBinding } from "./host-uplink-store";
 import { syntheticAddress } from "./known-hosts-writer";
+import { deriveOwner } from "./uplink-owner-key";
 import { UplinkRosterManager, type UplinkRosterOptions } from "./uplink-roster-manager";
 
 // Keep the signing and recovery tests running on Windows without Unix file
@@ -184,6 +185,56 @@ async function pair() {
 afterEach(() => { vi.useRealTimers(); });
 
 describe("Uplink owner and signed roster", () => {
+  it("uses desktop names in migration and discovery, and persists one signed edit for missing and renamed hosts", async () => {
+    const relay = new Relay();
+    const { manager, store, hosts, secrets, read, file, open } = await mac(relay);
+    const saved = await store.saveBinding(binding);
+    const host = await hosts.save({
+      ...binding.boundTarget, id: binding.localHostId, displayName: "  北京 GPU  ", authKind: "ssh-agent",
+      preferredTransport: "ssh", createdAt: "now", updatedAt: "now",
+    });
+    await manager.initSpaceOwner();
+    expect(relay.signed.roster.hosts[0].hostname).toBe("北京 GPU");
+    const other = await store.saveBinding({
+      ...binding, bindingId: "other", localHostId: "two", uplinkHostId: "host_1234567890abcdef",
+      boundTarget: { ...binding.boundTarget, address: "other.test" },
+    });
+    await hosts.save({ ...host, id: other.localHostId, ...other.boundTarget, displayName: "a".repeat(150) });
+    await manager.publishDiscoveredHost(primary, other, "uname");
+    expect(relay.signed.roster.hosts[1].hostname).toBe("a".repeat(128));
+    await manager.publishDiscoveredHost(primary, saved, "uname");
+    expect(relay.signed.roster.version).toBe(2);
+
+    // Simulate a valid pre-upgrade cache with no name on the second host.
+    delete relay.signed.roster.hosts[1].hostname;
+    const owner = deriveOwner(Buffer.from(secrets.get(seedRef)!, "base64"), primary.spaceId, 1);
+    relay.signed.signature = sign(null, buildDeviceRosterSigningInput(relay.signed.roster), owner.privateKey).toString("base64");
+    await writeFile(file(stateFile), JSON.stringify({ ...JSON.parse(await read(stateFile)), lastSignedRoster: relay.signed }));
+    await hosts.save({ ...host, displayName: "GPU 2" });
+    relay.request.mockClear();
+    expect(await Promise.all([manager.syncHostDisplayNames(), manager.syncHostDisplayNames()])).toEqual([true, false]);
+    expect(relay.request.mock.calls.filter(([, , method]) => method === "PUT")).toHaveLength(1);
+    expect(relay.signed.roster.version).toBe(3);
+    expect(relay.signed.roster.hosts.map((h) => h.hostname)).toEqual(["GPU 2", "a".repeat(128)]);
+    expect(relay.signed.roster.hosts[0]).toMatchObject({ host_key_revision: 1, ssh_host_keys: [remoteKey] });
+    expect(JSON.parse(await read(stateFile)).lastSignedRoster).toEqual(relay.signed);
+    relay.request.mockClear();
+    secrets.clear();
+    expect(await open().syncHostDisplayNames()).toBe(false);
+    expect(relay.request).not.toHaveBeenCalled();
+  });
+
+  it("leaves secondary and uninitialized Macs offline during name synchronization", async () => {
+    const { second, relay } = await pair();
+    const empty = await mac(relay, "empty");
+    expect(relay.signed.roster.hosts[0].hostname).toBe(binding.boundTarget.address);
+    await second.hosts.save({ ...(await second.hosts.list())[0], displayName: "Local only" });
+    relay.request.mockClear();
+    expect(await second.manager.syncHostDisplayNames()).toBe(false);
+    expect(await empty.manager.syncHostDisplayNames()).toBe(false);
+    expect(relay.request).not.toHaveBeenCalled();
+  });
+
   it("serializes owner export after initialization, including after acknowledgement and restart", async () => {
     const relay = new Relay();
     const first = await mac(relay);

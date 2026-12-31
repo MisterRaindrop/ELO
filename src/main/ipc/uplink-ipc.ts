@@ -13,6 +13,8 @@ import {
   type UplinkAttachDirectAddressInput,
   type UplinkCreateUpCommandInput,
   type UplinkCreateUpCommandResult,
+  type UplinkDeployCoreOptions,
+  type UplinkDeployCoreResult,
   type UplinkUpTicketSummary,
   type UplinkSpaceConfig,
   type UplinkSaveRecoveryKitResult,
@@ -22,6 +24,7 @@ import { type HostBindingRegistry, type HostTarget, targetSignature } from "../h
 import { HostStore } from "../hosts/host-store";
 import type { HostUplinkStore } from "../hosts/host-uplink-store";
 import { isDirectAddress } from "../hosts/known-hosts-writer";
+import { validCoreRoot } from "../hosts/uplink-core-deployer";
 import type { UplinkRosterManager } from "../hosts/uplink-roster-manager";
 import { discoverTailscalePeers } from "../hosts/tailscale-discovery";
 
@@ -54,6 +57,7 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
     attachDirectAddress(input: UplinkAttachDirectAddressInput): Promise<HostBinding>;
     enableHost(host: Host): Promise<unknown>;
     upgradeHost(host: Host, binding: HostBinding): Promise<unknown>;
+    deployRemoteCore(host: Host, binding: HostBinding, options: UplinkDeployCoreOptions): Promise<UplinkDeployCoreResult>;
     /** SSH revoke only this profile's public key. */
     revokeThisDevice(host: Host, binding: HostBinding, clientPubKey: string): Promise<void>;
     /** Stop and uninstall the service, then delete this binding's platform host. */
@@ -63,6 +67,10 @@ export interface UplinkIpcDeps<Host extends HostTarget = HostTarget> {
 }
 
 const hostRequest = z.strictObject({ hostId: z.string().min(1).max(256).regex(/^[^\s\0]+$/u) });
+const deployCoreRequest = hostRequest.extend({
+  enableHooks: z.boolean().optional(),
+  roots: z.array(z.string().refine(validCoreRoot)).min(1).max(64).optional(),
+});
 const policyRequest = hostRequest.extend({ routePolicy: z.enum(["auto", "ssh-only", "uplink-only"]) });
 const ticketRequest = z.strictObject({ ticketId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u) });
 const createRequest = z.strictObject({
@@ -302,13 +310,13 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
   });
 
   const busy = new Set<string>();
-  async function withRemoteHost(hostId: string, action: (host: Host) => Promise<void>): Promise<void> {
+  async function withRemoteHost<T>(hostId: string, action: (host: Host) => Promise<T>): Promise<T> {
     if (busy.has(hostId)) throw new Error("Uplink host operation already in progress");
     busy.add(hostId);
     try {
       const host = await getHost(hostId);
       if (deps.isLocalHost(host)) throw new Error("Uplink requires a remote host");
-      await action(host);
+      return await action(host);
     } finally {
       busy.delete(hostId);
     }
@@ -353,6 +361,17 @@ export function registerUplinkIpc<Host extends HostTarget>(deps: UplinkIpcDeps<H
   handle(uplinkChannels.hostUpgrade, async (payload) => {
     await withRemoteHost(hostRequest.parse(payload).hostId, async (host) => {
       await orchestrator.upgradeHost(host, await requireBinding(host));
+    });
+  });
+  handle(uplinkChannels.hostDeployCore, async (payload) => {
+    const input = deployCoreRequest.safeParse(payload);
+    if (!input.success) throw new Error("Invalid Core deployment request");
+    const { hostId, ...options } = input.data;
+    return withRemoteHost(hostId, async (host) => {
+      const binding = await requireBinding(host);
+      const space = await getSpace();
+      if (!space?.enabled || !sameSpace(space, binding)) throw new Error("Uplink Space mismatch");
+      return orchestrator.deployRemoteCore(host, binding, options);
     });
   });
 

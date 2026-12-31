@@ -49,6 +49,9 @@ async function setup() {
     attachDirectAddress: vi.fn(),
     enableHost: vi.fn(async () => undefined),
     upgradeHost: vi.fn(async () => undefined),
+    deployRemoteCore: vi.fn(async () => ({
+      ok: true, coreVersion: "0.1.0", socketReady: true, roots: ["/work"], hooksInstalled: false,
+    })),
     revokeThisDevice: vi.fn(async () => {}),
     decommissionHost: vi.fn(async () => {}),
   };
@@ -345,9 +348,31 @@ describe("host status and controls", () => {
     deps.getHost.mockReturnValue(moved);
     await expect(invoke(ch.hostStatus, request)).resolves.toMatchObject({ binding: undefined, operation: undefined });
     expect(deps.getRuntimeState).toHaveBeenLastCalledWith(moved, undefined);
-    for (const channel of [ch.hostUpgrade, ch.hostRevokeThisDevice, ch.hostDecommission]) {
+    for (const channel of [ch.hostUpgrade, ch.hostDeployCore, ch.hostRevokeThisDevice, ch.hostDecommission]) {
       await expect(invoke(channel, request)).rejects.toThrow("No valid Uplink binding");
     }
+  });
+
+  it("deploys Core only on a trusted, bound remote in the active Space with validated options", async () => {
+    const { invoke, bind, store, orchestrator, event, deps } = await setup();
+    const input = { ...request, roots: ["/work"], enableHooks: false };
+    await expect(invoke(ch.hostDeployCore, input, { ...event })).rejects.toThrow(/Untrusted/);
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/binding/);
+    const saved = await bind();
+    for (const fields of [{ roots: ["/"] }, { roots: ["~/../etc"] }, { roots: ["a"] }, { roots: ["/abc\n"] },
+      { roots: [] }, { roots: Array(65).fill("/a") }, { enableHooks: 1 }, { command: "bad" }, { token: "secret" }]) {
+      await expect(invoke(ch.hostDeployCore, { ...request, ...fields })).rejects.toThrow("Invalid Core deployment request");
+    }
+    deps.isLocalHost.mockReturnValueOnce(true);
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/remote host/);
+    await store.saveSpace({ ...space, spaceId: "other" });
+    await expect(invoke(ch.hostDeployCore, input)).rejects.toThrow(/Space mismatch/);
+    expect(orchestrator.deployRemoteCore).not.toHaveBeenCalled();
+    await store.saveSpace(space);
+    const deploy = invoke(ch.hostDeployCore, input);
+    await expect(invoke(ch.hostUpgrade, request)).rejects.toThrow(/in progress/);
+    await expect(deploy).resolves.toMatchObject({ ok: true, hooksInstalled: false, socketReady: true });
+    expect(orchestrator.deployRemoteCore).toHaveBeenCalledExactlyOnceWith(host, saved, { roots: ["/work"], enableHooks: false });
   });
 
   it("enables only a known remote host with an enabled Space and upgrades only a verified binding", async () => {

@@ -204,7 +204,7 @@ export interface IpcDependencies {
   onHostIdentityChanged?: (host: HostRecord) => void;
   onHostRemoved?: (hostId: string) => void;
   uplink?: {
-    onHostEdited(previous: HostRecord, saved: HostRecord): Promise<void>;
+    onHostEdited(previous: HostRecord | undefined, saved: HostRecord): Promise<void>;
     onHostRemoved(host: HostRecord): Promise<void>;
   };
   /** The OS user this Mac's host record names (`isLocalHost`); defaults to the user Moshi runs as. */
@@ -840,10 +840,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         await sshRunner.closeHost(existing);
       }
       savedHost = await hostStore.save(host);
-      if (existing && (existing.address !== savedHost.address || existing.sshPort !== savedHost.sshPort ||
-          existing.username !== savedHost.username)) {
-        await dependencies.uplink?.onHostEdited(existing, savedHost);
-      }
+      await dependencies.uplink?.onHostEdited(existing, savedHost);
       if (existing && !sameSshIdentity) {
         dependencies.worktreeOverview?.forget(savedHost.id);
         dependencies.onHostIdentityChanged?.(savedHost);

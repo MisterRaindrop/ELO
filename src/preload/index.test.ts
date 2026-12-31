@@ -135,7 +135,7 @@ describe("preload bridge", () => {
       on(channel: string, listener: () => void): void;
     };
     const channels = [tailscaleChannels.discover, ...Object.values(uplinkChannels)];
-    expect(new Set(channels).size).toBe(30);
+    expect(new Set(channels).size).toBe(31);
     expect(channels).toEqual(expect.arrayContaining([
       "uplink:roster:get-status", "uplink:roster:init-owner", "uplink:roster:ack-recovery-kit",
       "uplink:roster:export-recovery-kit",
@@ -145,7 +145,7 @@ describe("preload bridge", () => {
       "uplink:roster:delete-recovery-kit-from-apple-keychain",
       "uplink:roster:sync", "uplink:roster:revoke-device", "uplink:roster:recover-owner",
       "uplink:pair:create-session", "uplink:pair:poll-session", "uplink:pair:cancel-session",
-      "uplink:pair:accept-uri", "uplink:host:attach-direct-address",
+      "uplink:pair:accept-uri", "uplink:host:attach-direct-address", "uplink:host:deploy-core",
     ]));
     expect(channels.filter((channel) => channel.startsWith("uplink:up:"))).toEqual([
       "uplink:up:create-command", "uplink:up:list-tickets", "uplink:up:poll-ticket", "uplink:up:cancel-ticket",

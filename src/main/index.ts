@@ -544,6 +544,8 @@ app.whenReady().then(async () => {
   const scheduleStore = new BotScheduleStore(coreDatabase);
   const taskStore = new TaskStore({ dataDirectory });
   const boardStageStore = new BoardStageStore({ dataDirectory });
+  // IPC, remote Core deployment and worktree cleanup share the sidebar's project list.
+  const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const hostStore = new UplinkHostStore(join(dataDirectory, "hosts.json"));
   let coordinatorRef: SnapshotCoordinator | undefined;
   const keychain = new KeychainService(testRoot ? createTestKeychainRunner() : undefined, runtimeProfile.keychainService);
@@ -566,6 +568,8 @@ app.whenReady().then(async () => {
     dataDirectory, runtimeProfile, testRoot, ipcMain, keychain, askpass, sshPath,
     isTrustedSender: trustedMainWindowSender,
     getHost: (id) => hostStore.get(id),
+    getSnapshot: () => coordinatorRef?.getSnapshot(),
+    getProjects: () => sidebarProjects.get(),
     saveHost: (host) => hostStore.saveVerifiedHost(host),
     removeHost: (id) => hostStore.remove(id),
     hostsChanged: async () => { await coordinatorRef?.reloadHosts(); },
@@ -837,6 +841,7 @@ app.whenReady().then(async () => {
   coordinatorRef = coordinator;
   const previousOnlineRemoteHosts = new Set<string>();
   unsubscribeAgentHubHosts = coordinator.subscribe((snapshot) => {
+    uplink.scheduleHostTasks();
     daemonBackend.retainHosts(new Set(snapshot.hosts.map((entry) => entry.host.id)));
     hostsWithDaemonSessions.clear();
     const currentOnlineRemoteHosts = new Set<string>();
@@ -2152,7 +2157,7 @@ app.whenReady().then(async () => {
     completeTask: async (taskId) => {
       if (!(await taskStore.list()).some((task) => task.id === taskId)) return;
       await taskStore.update(taskId, { completed: true });
-      await coordinator.publish();
+      await coordinator.reloadTasks();
     },
     notify: (event) => {
       if (!testRoot && Notification.isSupported()) {
@@ -2359,8 +2364,6 @@ app.whenReady().then(async () => {
     mobileBots, botSharing, botComputers, botCore, handlers, supervisor, scheduleStore, getBotScheduler: () => botScheduler,
   });
 
-  // One store for the sidebar's projects: the IPC saves it, worktree cleanup reads its directories.
-  const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const localCleanupHost = await resolveLocalCliHost({ list: async () => [] }, localUser);
   const cleanupSnapshot = () => {
     const snapshot = coordinator.getSnapshot();

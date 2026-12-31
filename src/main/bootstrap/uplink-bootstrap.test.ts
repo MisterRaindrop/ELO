@@ -8,7 +8,7 @@ import { duplexPair, PassThrough } from "node:stream";
 import { TLSSocket } from "node:tls";
 import type { IpcMainInvokeEvent } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ipcChannels, type HostRecord } from "../../shared/contracts";
+import { ipcChannels, type AppSnapshot, type HostRecord } from "../../shared/contracts";
 import { tailscaleChannels, uplinkChannels as ch } from "../../shared/uplink/channels";
 import type { HostBinding, UplinkCreateUpCommandResult, UplinkSpaceConfig, UplinkUpTicketSummary } from "../../shared/uplink/contracts";
 import type {
@@ -21,6 +21,7 @@ import { HostBindingRegistry } from "../hosts/host-binding";
 import { HostStore } from "../hosts/host-store";
 import { HostUplinkStore } from "../hosts/host-uplink-store";
 import { reserveTerminalConnection } from "../hosts/uplink-orchestrator";
+import { UplinkRosterManager } from "../hosts/uplink-roster-manager";
 import { registerIpcHandlers, type IpcDependencies } from "../ipc/register-ipc";
 import { testCertificate } from "../mobile/relay/network-test-support";
 import { KeychainSshRunner } from "../remote";
@@ -157,8 +158,8 @@ afterEach(async () => {
   clean.clear();
 });
 
-async function install({ missing = false, testRoot, appleKeychain }: {
-  missing?: boolean; testRoot?: string; appleKeychain?: AppleICloudKeychain;
+async function install({ missing = false, testRoot, appleKeychain, snapshot }: {
+  missing?: boolean; testRoot?: string; appleKeychain?: AppleICloudKeychain; snapshot?: AppSnapshot;
 } = {}) {
   if (!missing) {
     await mkdir(dirname(binary), { recursive: true });
@@ -170,6 +171,7 @@ async function install({ missing = false, testRoot, appleKeychain }: {
     dataDirectory: directory, testRoot, appleKeychain, runtimeProfile: { userDataDirectoryName: profile },
     ipcMain: mock.ipcMain, isTrustedSender: (source) => source === event, keychain, askpass, sshPath: "/test/ssh",
     getHost: async (id) => id === host.id ? host : hosts.get(id), isLocalHost: (h) => h.id === "local",
+    getSnapshot: () => snapshot,
     saveHost: (h) => hosts.save(h), removeHost: (id) => hosts.remove(id), hostsChanged: vi.fn(),
     knownHostsPath: join(directory, "known_hosts"),
     invalidateHost, closeDirectMaster: vi.fn(), checkRemoteHealth: mock.checkRemoteHealth,
@@ -225,6 +227,7 @@ describe("Uplink main lifecycle", () => {
 
   it("runs the actual save and remove IPC callbacks without remote side effects", async () => {
     const uplink = await install({ testRoot: directory });
+    const edited = vi.spyOn(uplink, "onHostEdited");
     await uplink.store.saveSpace(space);
     await uplink.store.saveBinding(binding);
     const old = uplink.bindingRegistry.createHandle(host.id, "editor");
@@ -242,6 +245,7 @@ describe("Uplink main lifecycle", () => {
     } as unknown as IpcDependencies);
     try {
       await invoke(ipcChannels.hostSave, { ...host, hostId: host.id, displayName: "New" });
+      expect(edited).toHaveBeenCalledWith(host, expect.objectContaining({ displayName: "New" }));
       expect(uplink.bindingRegistry.isHandleCurrent(old)).toBe(true);
       expect(invalidateHost).not.toHaveBeenCalled();
       await invoke(ipcChannels.hostSave, { ...host, hostId: host.id, sshPort: 2222 });
@@ -273,6 +277,19 @@ describe("Uplink main lifecycle", () => {
 });
 
 describe.skipIf(process.platform !== "darwin")("macOS Uplink adapters", () => {
+  it("schedules name repair on startup, space activation and rename without waiting on the relay", async () => {
+    const persisted = new HostUplinkStore(directory, new HostBindingRegistry());
+    await persisted.saveSpace(space);
+    const names = vi.spyOn(UplinkRosterManager.prototype, "syncHostDisplayNames").mockRejectedValue(new Error("offline"));
+    const subsystem = await install();
+    expect(names).toHaveBeenCalledOnce();
+    await subsystem.store.saveSpace({ ...space, enabled: false });
+    expect(names).toHaveBeenCalledOnce();
+    await subsystem.store.saveSpace(space);
+    await subsystem.onHostEdited(host, { ...host, displayName: "New" });
+    expect(names).toHaveBeenCalledTimes(3);
+  });
+
   it("wires VPN changes to route invalidation and immediate daemon health checks until dispose", async () => {
     const persisted = new HostUplinkStore(directory, new HostBindingRegistry());
     await persisted.saveSpace(space);
@@ -441,6 +458,12 @@ async function mockSshHost(arch: "x64" | "arm64", {
         output = JSON.stringify({ running: true, persistence });
       } else if (args.includes("stage")) {
         output = uploadedHash;
+      } else if (args.includes("core-roots")) {
+        output = "/home/dev\0/home/dev\0";
+      } else if (args.includes("install-core")) {
+        output = "0.1.0";
+      } else if (args.includes("verify-core")) {
+        output = "ready";
       } else if (args.includes("anchor-owner")) {
         output = JSON.stringify({ ok: true, ...JSON.parse(input) });
       } else if (args.includes("service") && args.includes("status")) {
@@ -496,6 +519,48 @@ async function remoteShell(...tools: string[]) {
 }
 
 describe.skipIf(process.platform !== "darwin")("SSH enrollment", () => {
+  it("checks the bound SSH identity before projection or Core deployment and keeps task JSON on stdin", async () => {
+    vi.useFakeTimers();
+    const snapshot: AppSnapshot = {
+      language: "en", stages: [], hosts: [{ host, runtimeState: "online",
+        sessions: [{ id: "s", hostId: host.id, provider: "tmux", runtimeState: "ready", remoteSessionId: "app" }] }],
+      tasks: [{ id: "t", title: "Task for dev", sessionId: "s", stage: "plan", updatedAt: "2026-01-01T00:00:00Z",
+        createdAt: "2026-01-01T00:00:00Z", checklist: [], priority: "medium" }],
+    };
+    const subsystem = await install({ snapshot });
+    const { calls, inspection } = await mockSshHost("x64", { system: "Linux x86_64 22" });
+    await subsystem.store.saveSpace(space);
+    await subsystem.store.saveBinding(binding);
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    const input = { hostId: host.id, enableHooks: false };
+    await expect(invoke(ch.hostDeployCore, input)).resolves.toMatchObject({ ok: false, socketReady: false });
+    expect(calls.every(({ args }) => args[2].includes("uname -s"))).toBe(true);
+    Object.assign(inspection, {
+      host_id: binding.uplinkHostId, noise_pub_key: key, space_id: space.spaceId, relay_url: space.relayUrl, ssh_loopback_port: 22,
+    });
+    subsystem.scheduleHostTasks();
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => expect(calls.some(({ args }) => args.includes("host-tasks"))).toBe(true));
+    const write = calls.find(({ args }) => args.includes("host-tasks"))!;
+    expect(write.args.join(" ")).not.toContain("Task for dev");
+    expect(JSON.parse(write.input)).toMatchObject({ hostId: binding.uplinkHostId, tasks: [{ title: "Task for dev" }] });
+    const dir = join(mock.root, "out", "core");
+    await mkdir(dir, { recursive: true });
+    const file = "elo-core-linux-x64.tar.gz";
+    await writeFile(join(dir, file), "core archive");
+    await writeFile(join(dir, "core-manifest.json"), JSON.stringify({
+      protocolVersion: 1, version: "0.1.0", artifacts: [{
+        file, arch: "x64", platform: "linux", binarySha256: digest("binary"), archiveSha256: digest("core archive"),
+      }],
+    }));
+    await expect(invoke(ch.hostDeployCore, input)).resolves.toEqual({
+      ok: true, socketReady: true, coreVersion: "0.1.0", hooksInstalled: false, roots: ["/home/dev"],
+    });
+    expect(calls.find(({ args }) => args.includes("install-core"))?.input).toBe("core archive");
+    expect(calls.find(({ args }) => args.includes("core-service"))?.input).toContain('"--display-name" "Dev"');
+  });
+
   it("requires a matching macOS archive even when the Linux architecture matches", async () => {
     const { store } = await install();
     await store.saveSpace(space);
