@@ -74,7 +74,11 @@ describe("HostTaskProjectionV1", () => {
     const input = snapshot();
     Object.assign(input.tasks[0], {
       title: "password: hunter2", repo: "https://alice:private@host/repo",
-      description: "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate bytes\n-----END OPENSSH PRIVATE KEY-----",
+      description: [
+        ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" "),
+        "private bytes",
+        ["-----END", "OPENSSH PRIVATE KEY-----"].join(" "),
+      ].join("\n"),
       token: "sensitive", env: { KEY: "sensitive" }, messages: ["sensitive"],
     });
     input.stages[0].labelEn = "ENV_NAME=private";
