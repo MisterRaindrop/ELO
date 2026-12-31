@@ -10,8 +10,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const vitestArgs = ["vitest", "run", "--configLoader", "runner", "-c", "vitest.nightly.config.ts"];
-const vitestGuiArgs = ["vitest", "run", "--configLoader", "runner", "-c", "vitest.gui.config.ts"];
+const vitestArgs = ["vitest", "run", "-c", "vitest.nightly.config.ts"];
+const vitestGuiArgs = ["vitest", "run", "-c", "vitest.gui.config.ts"];
 const suites = {
   all: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "bundle-metrics"],
   full: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "L3-gui", "bundle-metrics"],

@@ -36,7 +36,7 @@ const FIXED_SEED = readPositiveIntEnv('SERIALIZE_FUZZ_SEED')
 const ITERATIONS = FIXED_SEED !== null ? 1 : (readPositiveIntEnv('SERIALIZE_FUZZ_ITERATIONS') ?? 40)
 const OLD_ADDON_PATH = process.env.ORCA_OLD_SERIALIZE_ADDON
 const REPORT = process.env.SERIALIZE_FUZZ_REPORT === '1'
-const REPLAY_COMMAND = 'npx vitest run --configLoader runner -c vitest.config.ts src/daemon/emulation/testing/serialize-grid.differential.fuzz.test.ts'
+const REPLAY_COMMAND = 'npx vitest run -c vitest.config.ts src/daemon/emulation/testing/serialize-grid.differential.fuzz.test.ts'
 
 function readPositiveIntEnv(name: string): number | null {
   const raw = Number(process.env[name])

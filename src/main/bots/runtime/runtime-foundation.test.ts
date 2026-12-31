@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { build } from "esbuild";
+import { build, normalizePath } from "vite";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CoreDatabase } from "../../core/database";
 import { BotRuntimeLogger, exportBotRuntimeDiagnostics } from "./runtime-logger";
@@ -253,63 +253,79 @@ describe("headless runtime", () => {
 
   it("bundles all runtime dependencies, runs in plain Node and recovers a dead process's lock", async () => {
     const imports = files.filter((file) => !file.endsWith(".test.ts")).map((file) => `import "./${file}";`).join("\n");
+    const entry = normalizePath(join(import.meta.dirname, "headless-probe.mjs"));
+    const source = `
+      ${imports}
+      import assert from "node:assert/strict";
+      import { existsSync } from "node:fs";
+      import { CoreDatabase } from "../../core/database";
+      import { RuntimeOwnerCoordinator } from "./runtime-owner";
+      import { BotRuntimeSwitches, BotRuntimeSwitchKey } from "./runtime-switches";
+      import { BotRuntimeLogger, exportBotRuntimeDiagnostics } from "./runtime-logger";
+
+      assert.equal(process.versions.electron, undefined);
+      const core = new CoreDatabase("core.sqlite");
+      const owner = new RuntimeOwnerCoordinator(core, { engine: "ts-headless", lockPath: "owner.lock" });
+      const { ownerEpoch } = await owner.acquire("main");
+      owner.assertOwner(ownerEpoch);
+      if (process.env.CRASH) process.exit(0); // Deliberately skip release and close.
+      const flags = new BotRuntimeSwitches(core);
+      flags.set(BotRuntimeSwitchKey.Leases, true);
+      assert.equal(flags.isEnabled(BotRuntimeSwitchKey.Leases), true);
+      const logger = new BotRuntimeLogger();
+      logger.info("owner", "acquired", { ownerEpoch });
+      const report = exportBotRuntimeDiagnostics(core, logger);
+      assert.equal(report.runtimeOwners[0].owner_epoch, ownerEpoch);
+      assert.equal(report.recentLogs[0].context.ownerEpoch, ownerEpoch);
+      await owner.release();
+      core.close();
+      assert.equal(core.db.isOpen, false);
+      assert.equal(existsSync("owner.lock"), false);
+    `;
+    // Guard computed imports at runtime too, even when the caller catches the resolution error.
+    const banner = `
+      import { registerHooks } from "node:module";
+      registerHooks({ resolve(name, context, next) {
+        if (name === "electron" || name.startsWith("electron/")) {
+          process.exitCode = 1;
+          throw new Error("Unexpected Electron dependency in " + context.parentURL);
+        }
+        return next(name, context);
+      } });
+    `;
     const bundle = await build({
-      bundle: true, platform: "node", format: "esm", target: "node24", write: false, treeShaking: false,
-      // Guard computed imports at runtime too, even when the caller catches the resolution error.
-      banner: { js: `
-        import { registerHooks } from "node:module";
-        registerHooks({ resolve(name, context, next) {
-          if (name === "electron" || name.startsWith("electron/")) {
-            process.exitCode = 1;
-            throw new Error("Unexpected Electron dependency in " + context.parentURL);
-          }
-          return next(name, context);
-        } });
-      ` },
+      configFile: false,
+      logLevel: "warn",
       plugins: [{
         name: "no-electron",
-        setup(builder) {
-          builder.onResolve({ filter: /^electron(\/|$)/ }, ({ importer }) => {
-            throw new Error(`Unexpected Electron dependency in ${importer}`);
-          });
+        enforce: "pre",
+        resolveId(id, importer) {
+          if (/^electron(?:\/|$)/u.test(id)) throw new Error(`Unexpected Electron dependency in ${importer}`);
+          // Give the virtual entry a directory for the runtime's relative imports.
+          if (id === "virtual:headless-probe") return entry;
+        },
+        load(id) {
+          if (id === entry) return source;
         },
       }],
-      stdin: {
-        resolveDir: import.meta.dirname,
-        contents: `
-          ${imports}
-          import assert from "node:assert/strict";
-          import { existsSync } from "node:fs";
-          import { CoreDatabase } from "../../core/database";
-          import { RuntimeOwnerCoordinator } from "./runtime-owner";
-          import { BotRuntimeSwitches, BotRuntimeSwitchKey } from "./runtime-switches";
-          import { BotRuntimeLogger, exportBotRuntimeDiagnostics } from "./runtime-logger";
-
-          assert.equal(process.versions.electron, undefined);
-          const core = new CoreDatabase("core.sqlite");
-          const owner = new RuntimeOwnerCoordinator(core, { engine: "ts-headless", lockPath: "owner.lock" });
-          const { ownerEpoch } = await owner.acquire("main");
-          owner.assertOwner(ownerEpoch);
-          if (process.env.CRASH) process.exit(0); // Deliberately skip release and close.
-          const flags = new BotRuntimeSwitches(core);
-          flags.set(BotRuntimeSwitchKey.Leases, true);
-          assert.equal(flags.isEnabled(BotRuntimeSwitchKey.Leases), true);
-          const logger = new BotRuntimeLogger();
-          logger.info("owner", "acquired", { ownerEpoch });
-          const report = exportBotRuntimeDiagnostics(core, logger);
-          assert.equal(report.runtimeOwners[0].owner_epoch, ownerEpoch);
-          assert.equal(report.recentLogs[0].context.ownerEpoch, ownerEpoch);
-          await owner.release();
-          core.close();
-          assert.equal(core.db.isOpen, false);
-          assert.equal(existsSync("owner.lock"), false);
-        `,
+      ssr: { target: "node", noExternal: true },
+      build: {
+        ssr: true,
+        target: "node24",
+        write: false,
+        rolldownOptions: {
+          input: "virtual:headless-probe",
+          treeshake: false,
+          output: { format: "es", codeSplitting: false, banner },
+        },
       },
     });
+    if (!("output" in bundle)) throw new Error("Expected one headless runtime bundle");
+    expect(bundle.output).toHaveLength(1);
     const cwd = tempDirectory();
     const run = (env: NodeJS.ProcessEnv) => {
       const child = spawnSync(process.execPath, ["--input-type=module", "-"], {
-        cwd, env, input: bundle.outputFiles[0].text, encoding: "utf8", timeout: 5000,
+        cwd, env, input: bundle.output[0].code, encoding: "utf8", timeout: 5000,
       });
       expect(child.status, child.error?.message ?? child.stderr).toBe(0);
       return child.pid;

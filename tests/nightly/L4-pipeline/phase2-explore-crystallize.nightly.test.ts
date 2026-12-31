@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import ts from "typescript";
+import { parseSync, transformWithOxc } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error Standalone Node ESM does not ship TypeScript declarations.
 import { buildCharter, parseChangedFiles, readRunLedger, seedForUtcDate, validateStrategies } from "../../../scripts/autotest/plan-from-diff.mjs";
@@ -376,8 +376,10 @@ describe("failure crystallization", () => {
     expect(existsSync(draft.path)).toBe(false);
     const emitted = emitRegressionTest({ ...options, confirmed: true, dryRun: false });
     const source = readFileSync(emitted.path, "utf8");
-    const parsed = ts.transpileModule(source, { fileName: emitted.path, reportDiagnostics: true, compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
-    expect(parsed.diagnostics).toEqual([]);
+    expect(parseSync(emitted.path, source).errors).toEqual([]);
+    const { code, warnings } = await transformWithOxc(source, emitted.path, { target: "es2022" });
+    expect(warnings).toEqual([]);
+    expect(parseSync("regression.js", code).errors).toEqual([]);
     expect(source).toBe(draft.source);
     expect(source).toContain(`"fingerprint": "${fingerprint}"`);
     for (const value of [gitRef, "charter-l4", '"seed": 42', "board-persistence", "l4-test", "no-duplicate-card", "board-consistent", "3/3"]) {
@@ -421,7 +423,7 @@ describe("failure crystallization", () => {
 
     symlinkSync(join(root, "node_modules"), join(temp, "node_modules"), "dir");
     const runRegression = () => spawnSync(process.execPath, [
-      join(root, "node_modules/vitest/vitest.mjs"), "run", "--root", temp, "--configLoader", "runner",
+      join(root, "node_modules/vitest/vitest.mjs"), "run", "--root", temp,
     ], { cwd: temp, encoding: "utf8", timeout: 10_000 });
     const before = runRegression();
     expect(before.status, before.stderr).toBe(1);

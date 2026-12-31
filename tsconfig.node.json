@@ -7,7 +7,7 @@
     "types": ["node", "electron-vite/node"],
     "strict": true,
     "skipLibCheck": true,
-    "allowImportingTsExtensions": false,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "incremental": true,
     "tsBuildInfoFile": "./.vite-cache/tsbuildinfo/node.tsbuildinfo",

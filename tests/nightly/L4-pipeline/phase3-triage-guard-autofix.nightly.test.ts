@@ -157,6 +157,20 @@ describe("diff guard", () => {
     expect(guardDiff(patch(testPath, [], ["return;"])).passed).toBe(false);
   });
 
+  it("accepts only standalone tests with literal names and block callbacks in existing files", () => {
+    expect(guardDiff(patch(testPath, [], [
+      'it("renders", () => { const view: JSX.Element = <Panel />; });',
+      "test(`loads`, async function () { await load(); });",
+    ])).passed).toBe(true);
+    for (const addition of [
+      "it(1, () => {});", "it(`case ${id}`, () => {});", 'it("name", () => run());',
+      'test("name", {}, () => {});', 'suite.it("name", () => {});', 'it("name", () => {',
+      'it("name", () => {}); reset();', "// no test",
+    ]) {
+      expect(guardDiff(patch(testPath, [], [addition])).passed, addition).toBe(false);
+    }
+  });
+
   it("fails closed on diff paths and malformed hunks", () => {
     expect(guardDiff(businessPatch.replace("+++ b/src/", "+++ b/.github/")).passed).toBe(false);
     expect(guardDiff(businessPatch.replace("+1,1", "+1,2")).passed).toBe(false);

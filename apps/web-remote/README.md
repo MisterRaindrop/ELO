@@ -81,5 +81,5 @@ cargo run -p elo-core -- serve \
 
 ```bash
 npx tsc --noEmit -p apps/web-remote/tsconfig.json
-npx vitest run --configLoader runner apps/web-remote/src/
+npx vitest run apps/web-remote/src/
 ```
