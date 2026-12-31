@@ -4,7 +4,7 @@ import MoshiCore
 
 struct LiveTerminalScreen: View {
     private enum WorkspaceTool: String, Identifiable {
-        case git, files, history, web, simulator, settings, worktrees, mcp, timeline
+        case git, files, simulator, web
         var id: Self { self }
     }
 
@@ -28,7 +28,6 @@ struct LiveTerminalScreen: View {
         let text: String
         let target: LiveTerminalModel.DraftTarget
     }
-    @State private var selectedProjectCommand: ProjectCommand?
     @State private var replacementProjectCommand: ProjectCommand?
     @State private var confirmReplaceTerminalDraft = false
     @State private var showKeys = false
@@ -59,8 +58,6 @@ struct LiveTerminalScreen: View {
     private var chatDraft: String { model.scratch.chatDraft }
     private var chatAttachments: [SessionPendingAttachment] { model.scratch.chatAttachments }
     private var scratchBinding: Bindable<SessionScratch> { Bindable(model.scratch) }
-    @State private var continuousVoiceToggleSignal = 0
-    @State private var handledContinuousVoiceSignal = 0
     @State private var chatComposerHeight: CGFloat = 84
     @State private var terminalComposerHeight: CGFloat = 84
     private var session: TerminalSession? { store.session(sessionID) }
@@ -73,14 +70,10 @@ struct LiveTerminalScreen: View {
     private var simulatorExpanded: Bool { simulator.layout == .expanded }
     @State private var showAttachments = false
     @State private var showImages = false
-    @State private var showQuickCommands = false
-    @State private var showCopyLines = false
-    @State private var showCheckpoints = false
-    @State private var showGuestShare = false
-    @StateObject private var guestLinksStore = GuestLinksStore(threadId: "")
     @State private var showHandoff = false
-    @State private var showProjectScripts = false
-    @State private var showArtifacts = false
+    @State private var forkingSession = false
+    @State private var forkError: String?
+    @State private var showCheckpoints = false
     @State private var splitRightPaneVisible = SplitWorkspaceLayoutPrefs.loadRightPaneVisible()
     @State private var splitSelectedPane = SplitWorkspaceLayoutPrefs.loadSelectedPane()
     @State private var splitRatio = SplitWorkspaceLayoutPrefs.loadRatio()
@@ -110,9 +103,6 @@ struct LiveTerminalScreen: View {
     }
     @State private var openedFile: RemoteFilePreview.Request?
     @State private var openedPreviewURL: URL?
-    @State private var showScreenLinks = false
-    @State private var screenLinks: [TerminalLinkTarget] = []
-    @State private var selectedScreenLink: TerminalLinkTarget?
     private var canUpload: Bool { store.capabilities.contains("mobile:session-upload-directory") }
     /// The usable terminal height before the keyboard appeared.
     @State private var keyboardHold: CGFloat?
@@ -278,7 +268,6 @@ struct LiveTerminalScreen: View {
                     }
                 }
             }
-            .sheet(isPresented: $showScreenLinks, onDismiss: openSelectedScreenLink) { screenLinksSheet }
             .sheet(isPresented: $showCheckpoints) {
                 if let session {
                     SessionCheckpointSheet(sessionID: session.id, hostID: session.hostID, directory: session.directory)
@@ -286,34 +275,11 @@ struct LiveTerminalScreen: View {
                         .tint(palette.link)
                 }
             }
-            .sheet(isPresented: $showGuestShare) {
-                GuestShareSheet(
-                    store: guestLinksStore,
-                    threadTitle: session?.name ?? "会话"
-                )
-                .environment(\.moshiPalette, palette)
-                .tint(palette.link)
-                .presentationDragIndicator(.visible)
-            }
             .sheet(isPresented: $showHandoff) {
                 if let session {
                     SessionHandoffSheet(sessionID: session.id)
                         .environment(\.moshiPalette, palette)
                         .tint(palette.link)
-                }
-            }
-            .sheet(isPresented: $showProjectScripts, onDismiss: stageSelectedProjectCommand) { projectScriptsSheet }
-            .sheet(isPresented: $showArtifacts) {
-                if let session {
-                    ArtifactsAndNotesSheet(
-                        sessionID: session.id,
-                        hostID: session.hostID,
-                        projectPath: session.directory,
-                        transcriptEntries: agent.transcript.entries,
-                        onJumpToMessage: jumpToArtifactMessage
-                    )
-                    .environment(\.moshiPalette, palette)
-                    .tint(palette.link)
                 }
             }
             .sheet(isPresented: $showKeys) {
@@ -334,55 +300,11 @@ struct LiveTerminalScreen: View {
         }
     }
 
-    private var screenLinksSheet: some View {
-        NavigationStack {
-            Group {
-                if screenLinks.isEmpty {
-                    ContentUnavailableView("当前屏幕没有文档或链接", systemImage: "link")
-                } else {
-                    List(screenLinks, id: \.self) { link in
-                        Button {
-                            selectedScreenLink = link
-                            showScreenLinks = false
-                        } label: {
-                            switch link {
-                            case .file(let path, let line):
-                                Label(path + (line.map { ":\($0)" } ?? ""), systemImage: "doc.text")
-                            case .url(let url):
-                                Label(url.absoluteString, systemImage: "globe")
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("屏幕文档与链接")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showScreenLinks = false } } }
-        }
-    }
-
-    private func openSelectedScreenLink() {
-        if let selectedScreenLink { model.openLink(selectedScreenLink) }
-        selectedScreenLink = nil
-    }
-
-    @ViewBuilder private var projectScriptsSheet: some View {
-        if let session {
-            ProjectScriptsSheet(
-                hostID: session.hostID,
-                directory: session.directory,
-                sessionName: session.name,
-                lastError: agent.error ?? "",
-                onRunInTerminal: { selectedProjectCommand = projectCommand($0) },
-                onInsertPrompt: chatAvailable ? { insertWorkflowPrompt($0) } : nil
-            )
-            .environment(\.moshiPalette, palette)
-            .tint(palette.link)
-        }
-    }
-
     var body: some View {
         terminalWithSheets
+            .alert("分叉会话失败", isPresented: Binding(get: { forkError != nil }, set: { if !$0 { forkError = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(forkError ?? "") }
             .confirmationDialog("替换未发送的终端草稿？", isPresented: $confirmReplaceTerminalDraft, titleVisibility: .visible) {
                 Button("替换草稿") {
                     if let command = replacementProjectCommand { fillTerminalDraft(command) }
@@ -499,8 +421,7 @@ struct LiveTerminalScreen: View {
                         sessionID: sessionID, embedded: true,
                         interrupt: model.connected ? { model.sendKey(.escape) } : nil,
                         visible: chatRenderingVisible, agent: agent, simulator: simulator, embeddedScratch: model.scratch,
-                        attachmentBinding: scratchBinding.chatAttachments, continuousVoiceToggleSignal: continuousVoiceToggleSignal,
-                        handledContinuousVoiceSignal: $handledContinuousVoiceSignal,
+                        attachmentBinding: scratchBinding.chatAttachments,
                         composerHeightChanged: { chatComposerHeight = $0 }, initialMessageID: messageID,
                         externalMessageID: $artifactMessageID, returnToTerminal: returnToTerminal
                     ).id(conversationScope)
@@ -529,22 +450,6 @@ struct LiveTerminalScreen: View {
         artifactMessageID = id
     }
 
-    private func insertWorkflowPrompt(_ prompt: String) {
-        let scratch = model.scratch
-        let generation = store.connectionGeneration
-        guard let scope = conversationScope, scratch.matches(scope), scope.isAgent, !agent.showingCachedPreview else {
-            model.draftError = "请等待会话身份确认后再插入工作流。"
-            return
-        }
-        Task {
-            let loaded = await scratch.restoreChat()
-            guard generation == store.connectionGeneration, scope == conversationScope, scratch === model.scratch else { return }
-            guard loaded else { model.draftError = "无法读取聊天草稿，请稍后重试。"; return }
-            scratch.appendChat(prompt)
-            withAnimation(.snappy) { showChatOverride = true }
-        }
-    }
-
     private func openLaunchedThread(id: String, error: String?) {
         launchedThread = (id, error)
         presentedTool = nil
@@ -554,12 +459,6 @@ struct LiveTerminalScreen: View {
         guard let launchedThread else { return }
         self.launchedThread = nil
         MoshiDeepLinkRouter.shared.enqueueLaunchedSession(id: launchedThread.id, launchError: launchedThread.error)
-    }
-
-    private func stageSelectedProjectCommand() {
-        guard let command = selectedProjectCommand else { return }
-        selectedProjectCommand = nil
-        stageProjectCommand(command)
     }
 
     private func projectCommand(_ text: String) -> ProjectCommand {
@@ -616,96 +515,77 @@ struct LiveTerminalScreen: View {
         )
     }
 
-    /// Everything that used to be a sheet of tools, one tap away.
     @ViewBuilder private var sessionMenu: some View {
         let previewEnabled = store.capabilities.contains("mobile:preview")
         let liveScreenEnabled = previewEnabled || store.capabilities.contains("mobile:simulator-direct")
+        let canHandoff = SessionHandoffClient.supportsHandoff(store)
+        let canFork = RemoteGitActionsClient.canFork(store: store)
+        let canCheckpoint = SessionCheckpointClient.isSupported(store)
+
         Section {
             Button("Git 变更与 PR", systemImage: "arrow.triangle.branch") { openTool(.git) }
             Button("文件", systemImage: "folder") { openTool(.files) }
-            Button("查看屏幕文档与链接", systemImage: "link") {
-                model.view?.resignFirstResponder()
-                screenLinks = model.view?.viewportLinks() ?? []
-                showScreenLinks = true
-            }
-            .disabled(!terminalPaneVisible)
-            if chatAvailable, !simulatorExpanded {
-                Button("免提连续语音（蓝牙耳机）", systemImage: "airpodspro") {
-                    if !showChat {
-                        withAnimation(.snappy) { showChatOverride = true }
+            Button("实时画面", systemImage: "macwindow.on.rectangle") { openTool(.simulator) }
+                .disabled(!liveScreenEnabled)
+            Button("网页预览", systemImage: "globe") { openTool(.web) }
+                .disabled(!previewEnabled)
+        }
+        if canHandoff || canFork || canCheckpoint {
+            Section {
+                Menu("会话操作", systemImage: "ellipsis.circle") {
+                    if canHandoff {
+                        Button("压缩交接新会话", systemImage: "arrow.right.circle") {
+                            dismissSessionKeyboard()
+                            showHandoff = true
+                        }
                     }
-                    continuousVoiceToggleSignal &+= 1
-                }
-            }
-            if store.capabilities.contains("remote-git:worktrees") {
-                Button("Worktree 管理", systemImage: "folder.badge.plus") { openTool(.worktrees) }
-            }
-            if store.capabilities.contains("remote-mcp:list") {
-                Button("MCP 服务", systemImage: "puzzlepiece.extension") { openTool(.mcp) }
-            }
-            Button("会话时间线", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") { openTool(.timeline) }
-            if SessionCheckpointClient.isSupported(store) {
-                Button("快照与回滚", systemImage: "clock.arrow.circlepath") {
-                    model.view?.resignFirstResponder()
-                    showCheckpoints = true
-                }
-            }
-            if store.isRemote {
-                Button("访客分享链接", systemImage: "person.2.badge.plus") {
-                    model.view?.resignFirstResponder()
-                    guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
-                    showGuestShare = true
-                }
-            }
-            Button(chatAvailable ? "工作流与项目脚本" : "项目脚本", systemImage: "bolt.badge.clock") {
-                model.view?.resignFirstResponder()
-                showProjectScripts = true
-            }
-            Button("产出物与笔记", systemImage: "doc.richtext") {
-                model.view?.resignFirstResponder()
-                showArtifacts = true
-            }
-            if SessionHandoffClient.supportsHandoff(store) {
-                Button("压缩交接新会话", systemImage: "arrow.right.circle") {
-                    model.view?.resignFirstResponder()
-                    showHandoff = true
-                }
-            }
-            if RemoteGitActionsClient.canBrowseHistory(store: store) {
-                Button("历史会话 (Resume / Fork)", systemImage: "clock.arrow.circlepath") { openTool(.history) }
-            }
-            if RemoteGitActionsClient.canFork(store: store) {
-                Button("分叉当前会话", systemImage: "arrow.branch") {
-                    Task {
-                        if let res = try? await RemoteGitActionsClient.forkSession(store: store, sessionID: sessionID),
-                           !res.sessionID.isEmpty {
-                            await store.refreshRemote()
-                            MoshiDeepLinkRouter.shared.enqueue(.session(id: res.sessionID))
+                    if canFork {
+                        Button("分叉当前会话", systemImage: "arrow.branch", action: forkCurrentSession)
+                            .disabled(forkingSession)
+                    }
+                    if canCheckpoint {
+                        Button("快照与回滚", systemImage: "clock.arrow.circlepath") {
+                            dismissSessionKeyboard()
+                            showCheckpoints = true
                         }
                     }
                 }
             }
-            Button("网页预览", systemImage: "globe") { openTool(.web) }.disabled(!previewEnabled)
-            Button("实时画面", systemImage: "macwindow.on.rectangle") { openTool(.simulator) }.disabled(!liveScreenEnabled)
         }
-        Section {
-            Button(showQuickCommands ? "隐藏终端快捷命令" : "显示终端快捷命令", systemImage: "bolt.horizontal") {
-                withAnimation(.snappy) { showQuickCommands.toggle() }
-            }
-            Button("单行快速复制输出", systemImage: "doc.on.doc") { showCopyLines = true }
-            Button("回到最新输出", systemImage: "arrow.down.to.line") { model.prepareForInput() }
-            Button("重新连接", systemImage: "arrow.clockwise") { reconnectSession() }
-            if chatAvailable, showChatOverride == false, store.preferences.resolvedDefaultSessionView == .chat {
-                Button("返回聊天模式", systemImage: "bubble.left") {
-                    withAnimation(.snappy) { showChatOverride = nil }
+    }
+
+    private func dismissSessionKeyboard() {
+        model.draftFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func forkCurrentSession() {
+        guard !forkingSession else { return }
+        forkingSession = true
+        Task { @MainActor in
+            defer { forkingSession = false }
+            do {
+                let generation = store.connectionGeneration
+                let result = try await RemoteGitActionsClient.forkSession(store: store, sessionID: sessionID)
+                let reason = result.launchError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !result.sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    forkError = reason.isEmpty ? "Mac 未返回新会话 ID，请先检查会话列表。" : reason
+                    return
                 }
+                await store.refreshRemote()
+                guard generation == store.connectionGeneration else {
+                    forkError = "Mac 连接已变化，请在原 Mac 的会话列表中查看分叉结果。"
+                    return
+                }
+                // The Mac can keep the new terminal even if the agent failed to start.
+                let fallback = result.ok ? nil : "终端已创建，但未能启动分叉会话。"
+                MoshiDeepLinkRouter.shared.enqueueLaunchedSession(
+                    id: result.sessionID, launchError: reason.isEmpty ? fallback : reason
+                )
+            } catch {
+                let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                forkError = message.isEmpty ? "Mac 未提供失败原因，请先检查会话列表再重试。" : message
             }
-        }
-        Section {
-            if let openLocation = switcher?.openLocation {
-                Button(switcher?.locationTitle ?? "所在 Worktree", systemImage: "arrow.triangle.branch", action: openLocation)
-            }
-            Button("会话与终端设置", systemImage: "textformat.size") { openTool(.settings) }
         }
     }
 
@@ -728,10 +608,6 @@ struct LiveTerminalScreen: View {
                     DiffReviewBridge.shared.bindSession(id: session.id, hostID: session.hostID, directory: session.directory)
                 }
         case .files: RemoteFilesView(hostID: session.hostID, initialPath: session.directory, onOpenThread: openLaunchedThread)
-        case .history:
-            AgentHistoryView(hostID: session.hostID, directory: session.directory) { newSessionID in
-                MoshiDeepLinkRouter.shared.enqueue(.session(id: newSessionID))
-            }
         case .web:
             HostPreviewView(
                 initialHostID: session.hostID,
@@ -740,31 +616,6 @@ struct LiveTerminalScreen: View {
                 await uploadPreviewScreenshot(pngData, pageURL: pageURL)
             }
         case .simulator: EmptyView()
-        case .settings: SessionModeSettingsView()
-        case .worktrees:
-            WorktreeManagerSheet(hostID: session.hostID, repoPath: session.directory) { newPath, _, _, launchedSessionID in
-                if let launchedSessionID {
-                    presentedTool = nil
-                    MoshiDeepLinkRouter.shared.enqueue(.session(id: launchedSessionID))
-                } else {
-                    MoshiDeepLinkRouter.shared.enqueue(.newTask(hostID: session.hostID, worktreePath: newPath, prompt: nil))
-                }
-            }
-        case .mcp:
-            let local = store.snapshot.hosts.first { $0.id == session.hostID }?.isLocal == true
-            MCPServersView(projectPath: local ? session.directory : nil)
-        case .timeline:
-            SessionTimelineSheet(
-                transcript: agent.transcript,
-                hostID: session.hostID,
-                sessionDirectory: session.directory,
-                onJumpToMessage: { _ in
-                    if chatAvailable { showChatOverride = true }
-                },
-                onOpenFile: { path in
-                    openedFile = .init(hostID: session.hostID, path: path, workingDirectory: session.directory)
-                }
-            )
         }
     }
 
@@ -976,31 +827,6 @@ struct LiveTerminalScreen: View {
                     Button("知道了") { model.inputNotice = nil }.font(.caption)
                 }.padding(.horizontal, 12).padding(.vertical, 4)
             }
-            if showQuickCommands {
-                TerminalQuickCommandsBar(
-                    onRunCommand: { [model] cmd in
-                        let text = cmd.appendNewline ? cmd.command + "\r" : cmd.command
-                        if let write = model.send(text) {
-                            let delivered = await write.value
-                            if !delivered {
-                                model.inputNotice = "“\(cmd.label)”未确认送达。请检查终端内容后再决定是否重发。"
-                            }
-                            return delivered
-                        }
-                        // Never queue control sequences, append a return, or overwrite a draft.
-                        if model.draft.isEmpty, model.images.isEmpty, !model.isSendingDraft,
-                           !cmd.command.isEmpty, cmd.command.rangeOfCharacter(from: .controlCharacters) == nil {
-                            model.draft = cmd.command
-                            directInput = false
-                            model.inputNotice = "终端未连接，快捷命令已放入草稿。请在重连后确认发送。"
-                        } else {
-                            model.inputNotice = "终端未连接，“\(cmd.label)”未发送。请在重连后手动重试。"
-                        }
-                        return false
-                    },
-                    onOpenCopyMode: { showCopyLines = true }
-                )
-            }
             if let scope = conversationScope, model.scratch.matches(scope), let client = store.macClient {
                 LegacyDraftRecovery(keys: [.scoped(.terminal, scope.session),
                                            .sessionTerminal(sessionID: "\(client.credentials.fingerprint)|\(sessionID)"),
@@ -1028,11 +854,6 @@ struct LiveTerminalScreen: View {
                     RecentPhotoSheet(photos: photos, pick: { asset in photos.markUsed(asset); attachImage { try await RecentPhotos.file(for: asset) } },
                                      pickFile: { file in attachImage { file } })
                 }.presentationDetents([.medium, .large])
-            }
-            .sheet(isPresented: $showCopyLines) {
-                TerminalCopyLinesSheet(rawOutput: model.recentOutput)
-                    .environment(\.moshiPalette, palette)
-                    .tint(palette.link)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {

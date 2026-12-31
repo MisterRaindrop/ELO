@@ -1182,6 +1182,317 @@ import XCTest
 
     // MARK: - Host directory browser
 
+    private final class DirectoryHost: Sendable {
+        private let requests = Mutex<[JSONValue]>([])
+        var inputs: [JSONValue] { requests.withLock { $0 } }
+        let home: String
+        let children: [String: [String]]
+        let workspace: JSONValue
+
+        init(home: String, children: [String: [String]], snapshot: WorkspaceSnapshot) throws {
+            self.home = home
+            self.children = children
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            workspace = try JSONDecoder().decode(JSONValue.self, from: encoder.encode(snapshot))
+        }
+
+        func reply(_ request: Data) -> Data {
+            let missing = Data(#"{"error":"ENOENT: no such file or directory"}"#.utf8)
+            func response(_ status: Int, _ body: Data) -> Data {
+                Data("HTTP/1.1 \(status) Response\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body
+            }
+            guard let end = request.range(of: Data("\r\n\r\n".utf8)),
+                  let body = try? JSONDecoder().decode(JSONValue.self, from: request[end.upperBound...]),
+                  body["command"].string == "remote-directory:list" else { return response(400, missing) }
+            let input = body["input"]
+            requests.withLock { $0.append(input) }
+            let path = input["path"].string ?? home
+            if path == "/private" {
+                return response(403, Data(#"{"error":"EACCES: permission denied"}"#.utf8))
+            }
+            guard let names = children[path] ?? (path == home ? [] : nil) else { return response(404, missing) }
+            let entries: [JSONValue] = names.map { name in
+                ["name": .string(name), "path": .string(path == "/" ? "/" + name : path + "/" + name), "kind": "directory"]
+            }
+            let payload: JSONValue = ["workspace": workspace, "result": ["path": .string(path), "entries": .array(entries)]]
+            return response(200, (try? JSONEncoder().encode(payload)) ?? Data())
+        }
+    }
+
+    private func connectDirectoryHost(_ store: WorkspaceStore, home: String, children: [String: [String]]) async throws -> DirectoryHost {
+        let snapshot = makeStore().snapshot
+        let host = try DirectoryHost(home: home, children: children, snapshot: snapshot)
+        let url = try XCTUnwrap(URL(string: "https://127.0.0.1:1"))
+        let pin = String(repeating: "a", count: 64)
+        let credentials = PairedMac(baseURL: url, fingerprint: pin, token: "fixture", name: "Fixture", deviceID: "phone")
+        let transport = PinnedHTTPTransport(origin: url, fingerprint: pin, pool: PinnedConnectionPool()) { _, _, _ in
+            FixtureConnection(reply: host.reply)
+        }
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let persistence = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: snapshot, name: "Fixture", version: "test", protocol: 1,
+                                capabilities: ["remote-directory:list"])
+        })
+        return host
+    }
+
+    func testDirectoryPathCleanupPreservesHostRootsAndPastedNames() {
+        for (input, expected) in [
+            ("  \"/opt//work/./a/..\" \n", "/opt/work"),
+            ("\t'~/github//ELO/' ", "~/github/ELO"),
+            ("/Users/a/b/..", "/Users/a"), ("~/a/../b", "~/b"),
+            ("/../.././", "/"), ("~/../other", "~/../other"),
+            ("  ' /opt/O'Brien/Code Space '  ", "/opt/O'Brien/Code Space"),
+            (" /tmp/test\" ", "/tmp/test\""), ("\"\"", ""), (".", ".")
+        ] {
+            XCTAssertEqual(DirectoryPathHelpers.normalized(DirectoryPathHelpers.cleaned(input)), expected, input)
+        }
+        XCTAssertEqual(DirectoryPathHelpers.normalized("~/../other", home: "/srv/me"), "/srv/other")
+        XCTAssertEqual(DirectoryPathHelpers.normalized("~/a/../../../..", home: "/srv/me"), "/")
+    }
+
+    func testDirectoryCompletionSplitsTheUnfinishedComponentBeforeNormalizing() throws {
+        for (input, parent, query) in [
+            ("/", "/", ""), ("~", "~", ""), ("~/", "~", ""),
+            ("~/github/ag", "~/github", "ag"), ("/opt/w", "/opt", "w"), ("/wo", "/", "wo"),
+            (" '/opt/a/..//work/' ", "/opt/work", ""), ("~/github//./.c", "~/github", ".c"),
+            ("/srv/.", "/srv", "."), ("~/a/../b/", "~/b", "")
+        ] {
+            let parts = try XCTUnwrap(DirectoryPathHelpers.splitPath(input), input)
+            XCTAssertEqual(parts.parentDir, parent, input)
+            XCTAssertEqual(parts.query, query, input)
+        }
+        XCTAssertNil(DirectoryPathHelpers.splitPath(".c"))
+        XCTAssertNil(DirectoryPathHelpers.splitPath("agent"))
+    }
+
+    func testDirectoryLocalAbsoluteStartDiscoversHomeAndReusesLoadedChildren() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/srv/person", children: [
+            "/srv/person/worktrees/ELO": ["alpha", "zulu", "Agent", "a-agent", ".config", ".git", ".cache"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "/srv/person/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.currentPath, "/srv/person/worktrees/ELO")
+        XCTAssertEqual(browser.currentDisplayPath, "~/worktrees/ELO")
+        XCTAssertEqual(browser.pathInput, browser.currentDisplayPath)
+        XCTAssertEqual(browser.displayPath(for: "/srv/person"), "~")
+        XCTAssertEqual(browser.displayPath(for: "/srv/person2/ELO"), "/srv/person2/ELO")
+        XCTAssertEqual(browser.displayPath(for: "/opt/work"), "/opt/work")
+        XCTAssertEqual(browser.inputMode, .browse)
+        XCTAssertTrue(browser.canConfirm(in: store))
+        XCTAssertEqual(host.inputs.count, 2)
+        XCTAssertTrue(host.inputs.contains(["hostId": "local"]))
+        XCTAssertEqual(browser.matchingDirectories.map(\.name).sorted(), ["Agent", "a-agent", "alpha", "zulu"])
+        XCTAssertEqual(browser.directories.first { $0.name == "alpha" }?.gitBranch, "feat/alpha")
+
+        browser.pathInput = "  \"~/worktrees//ELO/./\" "
+        XCTAssertEqual(browser.inputMode, .browse)
+        browser.pathInput = "~/worktrees/ELO/ag"
+        XCTAssertNil(browser.completionParent)
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["Agent", "a-agent"])
+        browser.pathInput = "/srv/person/worktrees/ELO/.C"
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), [".cache", ".config"])
+        browser.pathInput = "config"
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        browser.pathInput = "."
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), [".cache", ".config", ".git"])
+        XCTAssertEqual(host.inputs.count, 2)
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/srv/person/worktrees/ELO")
+    }
+
+    func testDirectorySearchDeduplicatesAbsoluteChildrenAgainstHomeRelativeBookmarks() async throws {
+        let store = makeStore()
+        _ = try await connectDirectoryHost(store, home: "/srv/home", children: [
+            "/srv/home/worktrees/ELO": ["alpha", "another-alpha"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "/srv/home/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = ""
+        XCTAssertEqual(browser.inputMode, .bookmarks)
+        XCTAssertEqual(browser.matchingBookmarks(excluding: []).map(\.path), browser.bookmarks.map(\.path))
+        browser.pathInput = "AlPhA"
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["alpha", "another-alpha"])
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+        browser.pathInput = "eLo"
+        XCTAssertEqual(browser.matchingBookmarks(excluding: browser.matchingDirectories).map(\.path),
+                       ["~/worktrees/ELO/alpha", "~/worktrees/ELO/zulu"])
+        browser.pathInput = "e"
+        XCTAssertEqual(browser.matchingBookmarks(excluding: browser.matchingDirectories).map(\.path),
+                       ["~/worktrees/ELO/alpha", "~/worktrees/ELO/zulu", "~/worktrees/Docs/manual"])
+        browser.pathInput = "~/worktrees/ELO/a"
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/worktrees/ELO")
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+    }
+
+    func testDirectoryCompletionDoesNotNavigateOrLeakFailureIntoTheField() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/home/dev", children: [
+            "/srv": ["Notes"], "/opt": ["work", ".config", "my-work"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/srv")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = "/opt/w"
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.path), ["/opt/work", "/opt/my-work"])
+        browser.pathInput = "/opt/.c"
+        XCTAssertEqual(browser.matchingDirectories.map(\.path), ["/opt/.config"])
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/srv", "/opt"])
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertEqual(browser.directories.map(\.name), ["Notes"])
+        XCTAssertFalse(browser.canConfirm(in: store))
+
+        browser.pathInput = "/absent/"
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        await browser.loadCompletions(store: store)
+        XCTAssertNil(browser.errorMessage)
+        XCTAssertFalse(browser.isCompleting)
+        let success = await browser.submit(store: store)
+        XCTAssertFalse(success)
+        XCTAssertEqual(browser.pathInput, "/absent/")
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertEqual(browser.directories.map(\.name), ["Notes"])
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertTrue(browser.errorMessage?.contains("未找到") == true)
+        browser.pathInput = "Not"
+        XCTAssertNil(browser.errorMessage)
+        let partial = await browser.submit(store: store)
+        XCTAssertFalse(partial)
+        XCTAssertEqual(browser.errorMessage, "请输入以 / 或 ~ 开头的完整路径")
+        XCTAssertEqual(browser.currentPath, "/srv")
+        browser.cancelEditing()
+        XCTAssertNil(browser.errorMessage)
+        XCTAssertEqual(browser.pathInput, "/srv")
+        XCTAssertTrue(browser.canConfirm(in: store))
+    }
+
+    func testDirectoryCompletionDropsChangedParentAndPreviousConnectionDuringDebounce() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/home/first", children: [
+            "/srv": [], "/old": ["old"], "/next": ["apple"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/srv")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = "/old/o"
+        let edit = Task { @MainActor in
+            XCTAssertTrue(browser.isCompleting)
+            browser.pathInput = "/next/a"
+        }
+        await browser.loadCompletions(store: store)
+        await edit.value
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+
+        let reconnect = Task { @MainActor in
+            try await self.connectDirectoryHost(store, home: "/home/second", children: ["/next": ["apricot"]])
+        }
+        await browser.loadCompletions(store: store)
+        let second = try await reconnect.value
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/srv"])
+        XCTAssertTrue(second.inputs.isEmpty)
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        XCTAssertFalse(browser.isCompleting)
+        XCTAssertFalse(browser.canConfirm(in: store))
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["apricot"])
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertNil(browser.errorMessage)
+    }
+
+    func testDirectorySSHCompletionReusesCurrentDirectoryAfterDiscoveringHome() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/mnt/me", children: [
+            "/mnt/me/repos": ["ELO", ".env"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/mnt/me/repos")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.currentDisplayPath, "/mnt/me/repos")
+        browser.pathInput = "~/repos/e"
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/mnt/me/repos", nil])
+        XCTAssertNil(browser.completionParent)
+        XCTAssertEqual(browser.currentPath, "/mnt/me/repos")
+        XCTAssertEqual(browser.currentDisplayPath, "~/repos")
+        XCTAssertEqual(browser.pathInput, "~/repos/e")
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["ELO"])
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/repos")
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/mnt/me/repos")
+    }
+
+    func testDirectoryFailedInitialLoadCannotBeConfirmedAndCanRecover() async throws {
+        let store = makeStore()
+        _ = try await connectDirectoryHost(store, home: "/home/dev", children: ["/work": []])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/private")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.errorMessage, "无权访问该目录，请检查权限")
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertEqual(browser.pathInput, "/private")
+        browser.pathInput = "  '/work/.'  "
+        XCTAssertNil(browser.errorMessage)
+        let success = await browser.submit(store: store)
+        XCTAssertTrue(success)
+        XCTAssertEqual(browser.pathInput, "/work")
+        XCTAssertTrue(browser.canConfirm(in: store))
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+    }
+
+    func testDirectoryPreviewRejectsUnknownPathAndPreservesTheOriginalDraft() async {
+        let store = makeStore()
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "~/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        let input = "  \"/not/a/known/directory\"  "
+        browser.pathInput = input
+        let success = await browser.submit(store: store)
+        XCTAssertFalse(success)
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertEqual(browser.currentPath, "~/worktrees/ELO")
+        XCTAssertEqual(browser.pathInput, input)
+        XCTAssertNotNil(browser.errorMessage)
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/worktrees/ELO")
+        XCTAssertTrue(browser.canConfirm(in: store))
+    }
+
+    func testDirectorySSHHomeSubmissionExactHiddenChildAndNewConnection() async throws {
+        let store = makeStore()
+        let first = try await connectDirectoryHost(store, home: "/mnt/users/alice", children: [
+            "/": ["mnt"], "/mnt/users/alice/github": [".config"], "/mnt/users/alice/github/.config": [],
+            "/mnt/users/shared": []
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: nil)
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.bookmarks.first?.path, "/")
+        browser.pathInput = "  '~/github/./temp/..' "
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.pathInput, "~/github")
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/mnt/users/alice/github")
+        browser.pathInput = ".CONFIG"
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.currentPath, "~/github/.config")
+        XCTAssertEqual(browser.inputMode, .browse)
+        browser.pathInput = "~/../shared"
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.currentPath, "/mnt/users/shared")
+        XCTAssertEqual(first.inputs.map { $0["path"].string },
+                       ["/", nil, "/mnt/users/alice/github", "/mnt/users/alice/github/.config", "/mnt/users/shared"])
+        XCTAssertTrue(first.inputs.allSatisfy { $0["hostId"].string == "ssh" })
+
+        let second = try await connectDirectoryHost(store, home: "/data/bob", children: ["/data/bob/github": []])
+        XCTAssertFalse(browser.canConfirm(in: store))
+        await browser.load(path: "~/github", store: store)
+        XCTAssertEqual(second.inputs.map { $0["path"].string }, [nil, "/data/bob/github"])
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/data/bob/github")
+        XCTAssertEqual(browser.displayPath(for: "/mnt/users/alice/github"), "/mnt/users/alice/github")
+    }
+
     func testBreadcrumbsAndParentPathsRespectBothRemoteRoots() {
         for (path, labels, paths) in [
             ("~/code//ELO/", ["~", "code", "ELO"], ["~", "~/code", "~/code/ELO"]),
