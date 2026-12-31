@@ -105,7 +105,7 @@ function observeFonts(fonts: FontFaceSet): FontObserver {
         refreshGpuFontMetrics();
       }
       for (const entry of changed) {
-        if (isDisposed(entry.terminal)) continue;
+        if (!entries.has(entry) || isDisposed(entry.terminal)) continue;
         attempt(() => entry.fit());
         if (entries.has(entry) && !isDisposed(entry.terminal)) {
           repaint(entry.terminal);

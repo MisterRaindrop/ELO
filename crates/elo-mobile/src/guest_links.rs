@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::TryRngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
@@ -224,7 +224,7 @@ impl GuestLinkStore {
     pub fn create(&self, thread_id: &str) -> Result<CreatedGuestLink, GuestLinkError> {
         validate_thread_id(thread_id)?;
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng
+        rand::rngs::SysRng
             .try_fill_bytes(&mut bytes)
             .map_err(|_| GuestLinkError::Unavailable)?;
         let token = URL_SAFE_NO_PAD.encode(bytes);

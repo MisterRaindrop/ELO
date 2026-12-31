@@ -42,7 +42,7 @@ hex = "0.4"
 hmac = "0.12"
 libc = "0.2"
 percent-encoding = "2"
-rand = "0.9"
+rand = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "gzip", "http2"] }
 rusqlite = { version = "0.37", features = ["bundled", "vtab", "functions", "backup", "unlock_notify"] }
@@ -59,11 +59,11 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ts-rs = { version = "11", features = ["serde-compat"] }
+ts-rs = { version = "12", features = ["serde-compat"] }
 unicode-width = "0.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "2"
+walkdir = "3"
 
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http-body-util = "0.1"

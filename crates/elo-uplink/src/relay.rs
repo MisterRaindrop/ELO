@@ -6,7 +6,6 @@ use hyper::{
     header::{AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER},
 };
 use hyper_util::rt::TokioIo;
-use rand::Rng;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
 use std::{
@@ -275,7 +274,7 @@ impl Backoff {
     pub fn delay(&mut self, err: &Error) -> Duration {
         let max = (500u64 << self.0.min(6)).min(30_000);
         self.0 = self.0.saturating_add(1);
-        let jitter = Duration::from_millis(rand::rng().random_range(0..=max));
+        let jitter = Duration::from_millis(rand::random_range(0..=max));
         let floor = err
             .downcast_ref::<RetryAfter>()
             .map(|d| d.0)

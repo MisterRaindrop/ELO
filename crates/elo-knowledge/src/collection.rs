@@ -1,9 +1,11 @@
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use elo_protocol::traits::{RemoteCommandRunnerApi, RemoteEntry, RemoteReadResult};
@@ -11,6 +13,8 @@ use rusqlite::{OptionalExtension, named_params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use walkdir::WalkDir;
+#[cfg(unix)]
+use walkdir::os::unix::MetadataExt as _;
 
 use crate::{
     Error, KnowledgeModule, Result,
@@ -1359,7 +1363,7 @@ fn list_local(root: &Path, since: Option<i64>) -> Result<(Vec<RemoteEntry>, bool
             continue;
         }
         let meta = item.metadata().map_err(std::io::Error::other)?;
-        let mtime_ms = mtime(&meta);
+        let mtime_ms = mtime(meta.modified());
         if since.is_some_and(|since| mtime_ms < since) {
             continue;
         }
@@ -1367,7 +1371,10 @@ fn list_local(root: &Path, since: Option<i64>) -> Result<(Vec<RemoteEntry>, bool
             path: item.path().to_string_lossy().into_owned(),
             size: meta.len(),
             mtime_ms,
-            inode: inode(&meta),
+            #[cfg(unix)]
+            inode: safe_inode(Some(meta.ino())),
+            #[cfg(not(unix))]
+            inode: None,
             is_dir: false,
         });
         if entries.len() >= 20_000 {
@@ -1401,29 +1408,21 @@ fn read_local(path: &Path, offset: u64, max: usize) -> Result<RemoteReadResult> 
         data,
         bytes_read,
         size: meta.len(),
-        mtime_ms: mtime(&meta),
-        inode: inode(&meta),
+        mtime_ms: mtime(meta.modified()),
+        #[cfg(unix)]
+        inode: safe_inode(Some(meta.ino())),
+        #[cfg(not(unix))]
+        inode: None,
         eof: offset.saturating_add(bytes_read) >= meta.len(),
     })
 }
 
-fn mtime(meta: &fs::Metadata) -> i64 {
-    meta.modified()
+fn mtime(modified: std::io::Result<SystemTime>) -> i64 {
+    modified
         .ok()
         .and_then(|stamp| stamp.duration_since(UNIX_EPOCH).ok())
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
-}
-
-#[cfg(unix)]
-fn inode(meta: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    safe_inode(Some(meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn inode(_: &fs::Metadata) -> Option<u64> {
-    None
 }
 
 // Compatibility identifier for legacy record fingerprints and collected document IDs.
@@ -1487,6 +1486,19 @@ fn sha1_block(state: &mut [u32; 5], bytes: &[u8; 64]) {
 mod tests {
     use super::*;
     use crate::store::RawStore;
+
+    #[test]
+    fn transcript_listing_and_read_agree_on_file_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        let chunk = read_local(&path, 0, 3).unwrap();
+        let (entries, _) = list_local(dir.path(), Some(chunk.mtime_ms)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].size, chunk.size);
+        assert_eq!(entries[0].mtime_ms, chunk.mtime_ms);
+        assert_eq!(entries[0].inode, chunk.inode);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn collection_yields_while_another_storage_job_holds_the_engine() {

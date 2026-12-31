@@ -152,6 +152,14 @@ async fn local_listing_is_sorted_filtered_limited_and_does_not_follow_links() {
     assert_eq!(all.len(), 3);
     assert!(all[2].path.ends_with("child"));
     assert_eq!(all[2].size, 6);
+    let chunk = runner
+        .read_file_chunk(LOCAL_HOST_ID, &all[2].path, 0, 6)
+        .await
+        .unwrap();
+    assert_eq!(all[2].size, chunk.size);
+    assert_eq!(all[2].mtime_ms, chunk.mtime_ms);
+    assert_eq!(all[2].inode, chunk.inode);
+    assert_eq!(chunk.inode.is_some(), cfg!(unix));
 }
 
 #[tokio::test]
