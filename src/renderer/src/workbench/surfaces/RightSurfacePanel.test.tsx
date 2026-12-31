@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+import "../../testing/codemirror-dom";
 import "@testing-library/jest-dom/vitest";
+import { EditorView } from "@codemirror/view";
+import type { MarkdownPopoutOpen, MarkdownRestore } from "../../../../shared/markdown-popout";
 import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { ipcChannels } from "../../../../shared/contracts";
 import { surfaceWorkbenchChannels as ch, type SurfaceTunnelResolveResult, type SurfaceWorkbenchEvent } from "../../../../shared/surface-workbench";
 import { RightSurfacePanel, type RightSurfacePanelProps } from "./RightSurfacePanel";
 import { HoverTooltip } from "../../components/HoverTooltip";
@@ -62,12 +64,12 @@ function animationFrames() {
   return { pending, flush };
 }
 
-function dragFixture(dockMode: RightSurfacePanelProps["dockMode"]) {
+function dragFixture(dockMode: RightSurfacePanelProps["dockMode"], dockingEnabled = true) {
   const bridge = mockCodePopout();
   vi.stubGlobal("innerWidth", 420);
   vi.stubGlobal("innerHeight", 360);
   const panelProps: RightSurfacePanelProps = {
-    ...props, scopeKey: "session:a", dockMode: "left", onDockModeChange: vi.fn(),
+    ...props, scopeKey: "session:a", dockMode: "left", dockingEnabled, onDockModeChange: vi.fn(),
     intent: { nonce: 1, kind: "code" },
   };
   const panel = (overrides?: Partial<RightSurfacePanelProps>) => (
@@ -100,6 +102,174 @@ it("loads the editor when Code opens and keeps it mounted during tab switches", 
   expect(editor).not.toBeVisible();
 });
 
+it.each(["left", "top", "bottom", "floating"] as const)("ignores %s and only offers tab-specific actions until opted in", (dockMode) => {
+  const { emit } = mockCodePopout();
+  const onDockModeChange = vi.fn();
+  const panel = (dockingEnabled?: boolean) => (
+    <RightSurfacePanel {...props} dockMode={dockMode} dockingEnabled={dockingEnabled} onDockModeChange={onDockModeChange} />
+  );
+  const view = render(panel());
+  const launcher = screen.getByRole("tab");
+  expect(launcher).toHaveAttribute("data-tab-id", "launcher-init");
+  expect(screen.getByRole("complementary")).toHaveClass("right-surface-panel--dock-right");
+  expect(screen.getByRole("separator")).toHaveAttribute("aria-orientation", "vertical");
+  fireEvent.contextMenu(launcher);
+  expect(screen.queryByRole("menu")).toBeNull();
+  pointer(launcher, "pointerdown", 100);
+  pointer(window, "pointermove", 5, 5);
+  pointer(window, "pointerup", 5, 5);
+  emit({ type: "code-popout-snap-preview", edge: "left" });
+  expect(document.querySelector(".right-surface-dropzone")).toBeNull();
+  expect(onDockModeChange).not.toHaveBeenCalled();
+  emit({ type: "code-popout-snap-preview", edge: null });
+  view.rerender(panel(true));
+  expect(screen.getByRole("complementary")).toHaveClass(`right-surface-panel--dock-${dockMode}`);
+  fireEvent.contextMenu(launcher);
+  expect(screen.getAllByRole("menuitemradio")).toHaveLength(4);
+  fireEvent.click(screen.getByRole("menuitem", { name: dockMode === "floating" ? "Dock back to sidebar" : "Pop out into floating window" }));
+  expect(onDockModeChange).toHaveBeenCalledWith(dockMode === "floating" ? "right" : "floating");
+  view.rerender(panel(false));
+  expect(screen.getByRole("complementary")).toHaveClass("right-surface-panel--dock-right");
+});
+
+it("detaches Code only after leaving the tab bar, cancels on return or Escape, and never moves the panel", async () => {
+  const { tab, invoke, capture, onDockModeChange, openPopout } = dragFixture("floating", false);
+  const panel = screen.getByRole("complementary");
+  const tabbar = tab.closest(".right-surface-tabbar")!;
+  vi.spyOn(tabbar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 420, 46));
+  expect(tab.dataset.tabId).toMatch(/^code-/);
+  pointer(tab, "pointerdown", 200);
+  pointer(window, "pointermove", 415, 160);
+  expect(document.querySelector(".right-surface-detach-hint")).toBeNull();
+  pointer(window, "pointermove", 415, 161);
+  expect(screen.getByText("Release to open in a separate window")).toBeVisible();
+  expect(panel).toHaveClass("right-surface-panel--dock-right");
+  expect(panel).not.toHaveClass("right-surface-panel--dragging");
+  expect(document.querySelector(".right-surface-dropzone")).toBeNull();
+  pointer(window, "pointermove", 400, 120);
+  expect(document.querySelector(".right-surface-detach-hint")).toBeNull();
+  pointer(window, "pointerup", 400, 120);
+  pointer(tab, "pointerdown", 200);
+  pointer(window, "pointermove", 430);
+  expect(document.querySelector(".right-surface-detach-hint")).toBeVisible();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(document.querySelector(".right-surface-detach-hint")).toBeNull();
+  pointer(window, "pointerup", 430);
+  expect(capture.releasePointerCapture).toHaveBeenCalledTimes(2);
+  pointer(tab, "pointerdown", 4);
+  pointer(window, "pointerup", -2);
+  expect(openPopout).not.toHaveBeenCalled();
+  pointer(tab, "pointerdown", 200);
+  await act(async () => pointer(window, "pointerup", 200, 180, -740));
+  expect(invoke).toHaveBeenCalledWith(ch.codePopoutOpen, expect.objectContaining({
+    ownerScopeKey: "session:a", screenX: -740, screenY: 180, snapDockingEnabled: false,
+  }));
+  expect(invoke.mock.calls.find(([channel]) => channel === ch.codePopoutOpen)?.[1]).not.toHaveProperty("dockEdge");
+  expect(onDockModeChange).not.toHaveBeenCalled();
+});
+
+it("uses the screen coordinates of a fast horizontal exit and leaves Code active on failure", async () => {
+  const { tab, invoke, openPopout, onDockModeChange } = dragFixture("top", false);
+  openPopout.mockResolvedValueOnce({ open: false });
+  pointer(tab, "pointerdown", 205);
+  await act(async () => pointer(window, "pointerup", 421, 120, 1560));
+  expect(invoke).toHaveBeenCalledWith(ch.codePopoutOpen, expect.objectContaining({
+    screenX: 1560, screenY: 120, snapDockingEnabled: false,
+  }));
+  expect(onDockModeChange).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("Your edits are still here");
+  expect(tab).toHaveAttribute("aria-selected", "true");
+  expect(await screen.findByTestId("editor-a")).toBeVisible();
+});
+
+it("allows a non-Code tab to float and snap only in legacy mode", () => {
+  mockCodePopout();
+  const onDockModeChange = vi.fn();
+  const view = render(<div className="workspace__workbench">
+    <RightSurfacePanel {...props} dockingEnabled dockMode="right" onDockModeChange={onDockModeChange} />
+  </div>);
+  vi.spyOn(view.container.firstElementChild!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, 600));
+  pointer(screen.getByRole("tab"), "pointerdown", 300);
+  pointer(window, "pointermove", 300, 10);
+  expect(onDockModeChange).toHaveBeenCalledWith("floating");
+  expect(screen.getByText("Release to dock to Top")).toBeVisible();
+  pointer(window, "pointerup", 300, 10);
+  expect(onDockModeChange).toHaveBeenLastCalledWith("top");
+});
+
+it("collapses the only Code tab on confirmation, focuses its window from the launcher and ignores a plain close", async () => {
+  const { invoke, emit, openPopout } = mockCodePopout();
+  const onOpenChange = vi.fn();
+  const ownerScopeKey = "session:a";
+  const panel = (open: boolean, nonce = 1) => <RightSurfacePanel {...props} open={open} scopeKey={ownerScopeKey}
+    onOpenChange={onOpenChange} intent={{ nonce, kind: "code" }} />;
+  const view = render(panel(true));
+  const tab = screen.getByRole("tab", { name: /^Code/ });
+  fireEvent.contextMenu(tab);
+  expect(screen.queryByRole("menuitemradio")).toBeNull();
+  expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+  onOpenChange.mockClear();
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Open in Separate Window" })));
+  expect(invoke).toHaveBeenCalledWith(ch.codePopoutOpen, expect.objectContaining({ snapDockingEnabled: false }));
+  expect(onOpenChange).not.toHaveBeenCalled();
+  emit({ type: "code-popout-changed", open: true, ownerScopeKey });
+  expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  view.rerender(panel(false));
+  expect(document.querySelector(".right-surface-edge-handle--popped")).toBeNull();
+  expect(screen.queryByTestId("editor-a")).toBeNull();
+  view.rerender(panel(true));
+  fireEvent.click(screen.getByRole("button", { name: /^Code / }));
+  expect(openPopout).toHaveBeenCalledTimes(2);
+  view.rerender(panel(true, 2));
+  expect(openPopout).toHaveBeenCalledTimes(3);
+  expect(screen.queryByTestId("editor-a")).toBeNull();
+  onOpenChange.mockClear();
+  emit({ type: "code-popout-changed", open: false, ownerScopeKey, reason: "closed" });
+  expect(onOpenChange).not.toHaveBeenCalled();
+  expect(screen.getByRole("tab", { name: "Workbench" })).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(screen.getByRole("button", { name: /^Code / }));
+  expect(await screen.findByTestId("editor-a")).toBeVisible();
+  expect(openPopout).toHaveBeenCalledTimes(3);
+});
+
+it.each(["return", "legacy edge"] as const)("keeps a neighbor active until an explicit Code return via %s", async (reason) => {
+  const { emit, invoke, openPopout } = mockCodePopout();
+  const onOpenChange = vi.fn();
+  const onDockModeChange = vi.fn();
+  const ownerScopeKey = "session:a";
+  render(<RightSurfacePanel {...props} scopeKey={ownerScopeKey} onOpenChange={onOpenChange} onDockModeChange={onDockModeChange} />);
+  fireEvent.click(screen.getByRole("button", { name: /^Global Search/ }));
+  const search = screen.getByRole("tab", { name: /^Global Search/ });
+  fireEvent.click(screen.getByRole("button", { name: "Open a surface" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Code / }));
+  const code = screen.getByRole("tab", { name: /^Code/ });
+  fireEvent.contextMenu(search);
+  expect(screen.queryByRole("menu")).toBeNull();
+  onOpenChange.mockClear();
+  emit({ type: "code-popout-changed", open: true, ownerScopeKey });
+  expect(search).toHaveAttribute("aria-selected", "true");
+  expect(onOpenChange).not.toHaveBeenCalled();
+  fireEvent.click(code);
+  expect(openPopout).toHaveBeenCalledOnce();
+  expect(search).toHaveAttribute("aria-selected", "true");
+  fireEvent.contextMenu(code);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Return to Sidebar" }));
+  expect(invoke).toHaveBeenCalledWith(ch.codePopoutDock, {});
+  const transfer = { id: "back", time: Date.now(), drafts: [], tabs: [], hostId: "a", activeTabId: null };
+  emit({ type: "code-popout-restore", ownerScopeKey, transfer });
+  const editor = await screen.findByTestId("editor-a");
+  expect(editor).not.toBeVisible();
+  expect(onOpenChange).not.toHaveBeenCalled();
+  emit({ type: "code-popout-changed", ownerScopeKey, open: false, activeFilePath: "/repo/file.ts", activeLine: 42,
+    ...(reason === "return" ? { reason } : { dockEdge: "bottom" as const }) });
+  expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(true);
+  expect(onDockModeChange).not.toHaveBeenCalled();
+  expect(code).toHaveAttribute("aria-selected", "true");
+  expect(editor).toBeVisible();
+  expect(editor).toHaveAttribute("data-path", "/repo/file.ts");
+  expect(editor).toHaveAttribute("data-line", "42");
+});
+
 it.each(["left", "floating"] as const)("pops out %s Code when release crosses a snap edge", async (dockMode) => {
   const { tab, capture, invoke, openPopout, onDockModeChange } = dragFixture(dockMode);
   let finish!: (response: { open: boolean }) => void;
@@ -116,7 +286,7 @@ it.each(["left", "floating"] as const)("pops out %s Code when release crosses a 
   expect(screen.getByText("Release to dock to Right")).toBeVisible();
   await act(async () => pointer(window, "pointerup", 421, 120, 1045));
   expect(invoke).toHaveBeenCalledWith(ch.codePopoutOpen, expect.objectContaining({
-    ownerScopeKey: "session:a", dockEdge: "left", screenX: 1045, screenY: 120,
+    ownerScopeKey: "session:a", dockEdge: "left", snapDockingEnabled: true, screenX: 1045, screenY: 120,
   }));
   expect(onDockModeChange).not.toHaveBeenCalled();
   expect(capture.releasePointerCapture).toHaveBeenCalledWith(1);
@@ -193,7 +363,7 @@ it.each(["event", "initial query"])("isolates the owning Code scope on %s and do
   const openA = vi.fn();
   const openB = vi.fn();
   const scope = (hostId: string, intent?: RightSurfacePanelProps["intent"]) => (
-    <RightSurfacePanel {...props} scopeKey={`session:${hostId}`} hostId={hostId}
+    <RightSurfacePanel {...props} dockingEnabled scopeKey={`session:${hostId}`} hostId={hostId}
       intent={intent} onOpenChange={hostId === "a" ? openA : openB} />
   );
   const view = render(scope("b", { nonce: 1, kind: "code" }));
@@ -234,7 +404,7 @@ it.each(["event", "initial query"])("isolates the owning Code scope on %s and do
 it("discards a cancelled dock and reveals the same restored editor only on commit", async () => {
   const ownerScopeKey = "session:a";
   const bridge = mockCodePopout({ open: true, payload: { ownerScopeKey } });
-  render(<RightSurfacePanel {...props} scopeKey={ownerScopeKey} intent={{ nonce: 1, kind: "code" }} />);
+  render(<RightSurfacePanel {...props} dockingEnabled scopeKey={ownerScopeKey} intent={{ nonce: 1, kind: "code" }} />);
   await screen.findByRole("button", { name: /Code open in standalone window/ });
   const transfer = { id: "dock", time: Date.now(), drafts: [], tabs: [], hostId: "a", activeTabId: null };
   bridge.emit({ type: "code-popout-restore", ownerScopeKey, transfer: { ...transfer, hostId: "b" } });
@@ -342,22 +512,23 @@ it("ignores out-of-order browser navigation replies and releases their tunnels",
 it("keeps same-path Markdown tabs and late reads isolated by host, including Refresh", async () => {
   const pending = new Map<string, (value: unknown) => void>();
   const invoke = vi.fn(async (channel: string, req?: { hostId: string }) => {
-    if (channel === ipcChannels.remoteFileRead) return new Promise(resolve => { pending.set(req!.hostId, resolve); });
+    if (channel === ch.markdownDocumentRead) return new Promise(resolve => { pending.set(req!.hostId, resolve); });
     if (channel === ch.codePopoutState) return { open: false };
   });
   vi.stubGlobal("moshi", { invoke });
   const view = render(<RightSurfacePanel {...props} intent={{ nonce: 1, kind: "markdown", filePath: "/repo/README.md" }} />);
   view.rerender(<RightSurfacePanel {...props} hostId="b" intent={{ nonce: 2, kind: "markdown", filePath: "/repo/README.md" }} />);
-  await act(async () => { pending.get("b")!({ kind: "text", content: "Host B contents" }); });
+  await waitFor(() => expect(pending.size).toBe(2), { timeout: 5000 });
+  await act(async () => { pending.get("b")!({ kind: "text", diskVersion: "b", content: "Host B contents" }); });
   expect(await screen.findByText("Host B contents")).toBeVisible();
-  await act(async () => { pending.get("a")!({ kind: "text", content: "Host A contents" }); });
+  await act(async () => { pending.get("a")!({ kind: "text", diskVersion: "a", content: "Host A contents" }); });
   expect(screen.getByText("Host B contents")).toBeVisible();
   const tabs = screen.getAllByRole("tab");
   expect(tabs).toHaveLength(2);
   fireEvent.click(tabs[0]);
   expect(screen.getByText("Host A contents")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Reload" }));
-  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(ipcChannels.remoteFileRead, { hostId: "a", path: "/repo/README.md" }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(ch.markdownDocumentRead, { hostId: "a", filePath: "/repo/README.md" }));
 });
 
 it.each([
@@ -471,7 +642,7 @@ it("isolates scope tabs and address drafts, restores native IDs, and disposes re
 it("clears the shared host once per visible-to-hidden transition even when the panel was already empty", async () => {
   const { invoke } = mockCodePopout();
   const panel = (visible: boolean, dockMode: "right" | "left" = "right") =>
-    <RightSurfacePanel {...props} scopeKey="session:a" visible={visible} dockMode={dockMode} />;
+    <RightSurfacePanel {...props} dockingEnabled scopeKey="session:a" visible={visible} dockMode={dockMode} />;
   const view = render(panel(true));
   const syncs = () => invoke.mock.calls.filter(([channel]) => channel === ch.webSync).map(([, payload]) => payload);
   expect(syncs()).toEqual([[]]);
@@ -498,7 +669,7 @@ it("clears the host once when the cached composer takes over from an empty sessi
   invoke.mockClear();
 
   view.rerender(composer);
-  view.rerender(<RightSurfacePanel {...props} open={false} visible={false} dockMode="left" />);
+  view.rerender(<RightSurfacePanel {...props} dockingEnabled open={false} visible={false} dockMode="left" />);
   view.unmount();
   await act(async () => {});
   expect(invoke.mock.calls.filter(([channel]) => channel === ch.webSync)).toEqual([[ch.webSync, []]]);
@@ -688,7 +859,7 @@ it.each(["pointerup", "pointercancel", "lostpointercapture"])("coalesces splitte
 it("flushes dock height and floating corner changes and cancels outstanding frames when hidden", async () => {
   mockCodePopout();
   const { pending, flush } = animationFrames();
-  const view = render(<RightSurfacePanel {...props} dockMode="bottom" />);
+  const view = render(<RightSurfacePanel {...props} dockingEnabled dockMode="bottom" />);
   const separator = screen.getByRole("separator");
   const panel = screen.getByRole("complementary");
   pointer(separator, "pointerdown", 0, 200);
@@ -696,7 +867,7 @@ it("flushes dock height and floating corner changes and cancels outstanding fram
   expect(panel.style.height).toBe("340px");
   pointer(separator, "pointerup", 0, 150);
   expect(panel.style.height).toBe("390px");
-  view.rerender(<RightSurfacePanel {...props} dockMode="floating" />);
+  view.rerender(<RightSurfacePanel {...props} dockingEnabled dockMode="floating" />);
   const corner = panel.querySelector<HTMLElement>(".right-surface-float-resize--corner")!;
   const width = parseInt(panel.style.width, 10);
   const height = parseInt(panel.style.height, 10);
@@ -713,7 +884,7 @@ it("flushes dock height and floating corner changes and cancels outstanding fram
   expect(panel.style.height).toBe(`${height - 70}px`);
   pointer(corner, "pointerdown", 100);
   pointer(corner, "pointermove", 95);
-  view.rerender(<RightSurfacePanel {...props} dockMode="floating" visible={false} />);
+  view.rerender(<RightSurfacePanel {...props} dockingEnabled dockMode="floating" visible={false} />);
   expect(pending.size).toBe(0);
   await act(async () => {});
 });
@@ -775,7 +946,7 @@ it.each(["right", "left"] as const)("clamps the %s dock to the actual workbench 
   const view = render(<div className="workspace__workbench" />);
   const workbench = view.container.firstElementChild!;
   vi.spyOn(workbench, "getBoundingClientRect").mockImplementation(() => new DOMRect(260, 46, available, 574));
-  view.rerender(<div className="workspace__workbench"><RightSurfacePanel {...props} dockMode={dockMode} /></div>);
+  view.rerender(<div className="workspace__workbench"><RightSurfacePanel {...props} dockingEnabled={dockMode === "left"} dockMode={dockMode} /></div>);
   const panel = screen.getByRole("complementary");
   const separator = screen.getByRole("separator");
   expect(panel.style.width).toBe("300px");
@@ -791,6 +962,26 @@ it.each(["right", "left"] as const)("clamps the %s dock to the actual workbench 
   act(() => observers.get(workbench)!());
   expect(panel.style.width).toBe("560px");
   await act(async () => {});
+});
+
+it("resizes the fixed panel from its left edge and commits outward width on release", () => {
+  mockCodePopout();
+  const { flush } = animationFrames();
+  vi.stubGlobal("innerWidth", 1400);
+  const onOutwardStateChange = vi.fn();
+  render(<RightSurfacePanel {...props} dockMode="bottom" onOutwardStateChange={onOutwardStateChange} />);
+  const resizer = screen.getByRole("separator");
+  pointer(resizer, "pointerdown", 750);
+  pointer(resizer, "pointermove", 690);
+  flush();
+  expect(screen.getByRole("complementary").style.width).toBe("620px");
+  expect(onOutwardStateChange).toHaveBeenCalledExactlyOnceWith({ expanded: true, panelWidth: 560 });
+  pointer(resizer, "pointerup", 690);
+  expect(onOutwardStateChange).toHaveBeenLastCalledWith({ expanded: true, panelWidth: 620 });
+  fireEvent.click(screen.getByRole("button", { name: "Maximize" }));
+  expect(screen.queryByRole("separator")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+  expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "620");
 });
 
 it("keeps strictly 2 top-right icons, omits collapsed edge handle, and reports right-dock outward state", async () => {
@@ -834,10 +1025,253 @@ it("keeps strictly 2 top-right icons, omits collapsed edge handle, and reports r
     <RightSurfacePanel
       {...props}
       open
+      dockingEnabled
       dockMode="left"
       onOpenChange={onOpenChange}
       onOutwardStateChange={onOutwardStateChange}
     />,
   );
   expect(onOutwardStateChange).toHaveBeenLastCalledWith({ expanded: false, panelWidth: 560 });
+});
+
+it("reveals terminal and global search lines in the same Markdown tab without a second read", async () => {
+  const filePath = "/repo/guide.md";
+  const invoke = vi.fn(async (channel: string) => {
+    if (channel === ch.markdownDocumentRead) return { kind: "text", content: "# Start\none\ntwo\nthree", diskVersion: "v1" };
+    if (channel === ch.markdownWatchStart) return { diskVersion: "v1" };
+    if (channel === ch.searchRun) return {
+      engine: "rg", durationMs: 2, totalMatches: 1,
+      groups: [{ path: filePath, relativePath: "guide.md", matches: [{ line: 4, text: "three" }] }],
+    };
+    if (channel === ch.codePopoutState) return { open: false };
+  });
+  vi.stubGlobal("moshi", { invoke });
+  const session = { ...props, workspacePath: "/repo" };
+  const view = render(<RightSurfacePanel {...session} intent={{ nonce: 10, kind: "markdown", filePath, line: 2 }} />);
+  const target = () => view.container.querySelector(".md-target")?.getAttribute("data-line");
+  await waitFor(() => expect(target()).toBe("2"), { timeout: 5000 });
+  const cm = view.container.querySelector(".cm-editor");
+  view.rerender(<RightSurfacePanel {...session} intent={{ nonce: 11, kind: "search", query: "three" }} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Search" }));
+  fireEvent.click(await screen.findByRole("button", { name: /:4.*three/u }));
+  await waitFor(() => expect(target()).toBe("4"));
+  expect(view.container.querySelector(".cm-editor")).toBe(cm);
+  expect(invoke.mock.calls.filter(([channel]) => channel === ch.markdownDocumentRead)).toHaveLength(1);
+  expect(screen.getAllByRole("tab", { name: /guide\.md/u })).toHaveLength(1);
+});
+
+function markdownBridge() {
+  const listeners = new Set<(event: SurfaceWorkbenchEvent) => void>();
+  const open = vi.fn<(request: MarkdownPopoutOpen) => Promise<{ open: boolean; reused?: boolean }>>().mockResolvedValue({ open: true });
+  const restored = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+  const invoke = vi.fn(async (channel: string, request?: unknown) => {
+    if (channel === ch.codePopoutState) return { open: false };
+    if (channel === ch.markdownDocumentRead) return {
+      kind: "text", diskVersion: "v1", content: "# " + (request as { filePath: string }).filePath + "\n\nbody",
+    };
+    if (channel === ch.markdownWatchStart) return { diskVersion: "v1" };
+    if (channel === ch.markdownPopoutOpen) return open(request as MarkdownPopoutOpen);
+    if (channel === ch.markdownPopoutFocus) return true;
+    if (channel === ch.markdownPopoutRestored) return restored();
+  });
+  vi.stubGlobal("moshi", { invoke, onSurfaceWorkbench: (listener: (event: SurfaceWorkbenchEvent) => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  } });
+  const emit = (event: SurfaceWorkbenchEvent) => act(() => { for (const listener of listeners) listener(event); });
+  const session = { ...props, workspacePath: "/repo", scopeKey: "session:a", onOpenChange: vi.fn() };
+  const intent = (filePath: string, nonce: number) => ({ kind: "markdown" as const, filePath, nonce });
+  return { session, emit, invoke, open, restored, intent };
+}
+
+const returnRequest: MarkdownRestore = {
+  type: "markdown-popout-restore", windowId: "w1", requestId: "r1", filePath: "/repo/notes.md", hostId: "a",
+  ownerTabId: "md-original", ownerScopeKey: "session:a", workspaceRoot: "/repo",
+  transfer: { draft: "my unsaved draft", dirty: true, diskVersion: "v1", mode: "source",
+    topSourceLine: 1, scrollTop: 0, outlineVisible: true, cursor: { anchor: 3, head: 5 } },
+};
+
+it.each([false, true])("detaches the grabbed inactive Markdown tab with its own draft, docking enabled=%s", async dockingEnabled => {
+  const { open, session, intent } = markdownBridge();
+  const options = { ...session, dockingEnabled, onDockModeChange: vi.fn() };
+  const view = render(<RightSurfacePanel {...options} intent={intent("/repo/a.md", 1)} />);
+  const cm = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "Markdown editor" }))!;
+  act(() => cm.dispatch({ changes: { from: 0, insert: "local " }, selection: { anchor: 2, head: 5 } }));
+  view.rerender(<RightSurfacePanel {...options} intent={intent("/repo/b.md", 2)} />);
+  const tab = screen.getByRole("tab", { name: /^a\.md/u, selected: false });
+  await screen.findByRole("textbox", { name: "Markdown editor" });
+  const bar = tab.closest(".right-surface-tabbar")!;
+  vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 420, 46));
+  vi.spyOn(tab, "getBoundingClientRect").mockReturnValue(new DOMRect(30, 100, 110, 36));
+  expect(bar.querySelectorAll(".right-surface-actions button")).toHaveLength(2);
+  pointer(tab, "pointerdown", 70);
+  pointer(window, "pointermove", 70, 160);
+  expect(document.querySelector(".right-surface-detach-hint")).toBeNull();
+  pointer(window, "pointermove", 70, 161);
+  expect(document.querySelector(".right-surface-detach-hint")).toHaveTextContent("a.md");
+  expect(document.querySelector(".right-surface-dropzone")).toBeNull();
+  pointer(window, "pointerup", 70, 120);
+  pointer(tab, "pointerdown", 70);
+  pointer(window, "pointermove", 70, 210);
+  fireEvent.keyDown(window, { key: "Escape" });
+  pointer(window, "pointerup", 70, 210);
+  expect(open).not.toHaveBeenCalled();
+  pointer(tab, "pointerdown", 70);
+  await act(async () => pointer(window, "pointerup", 90, 180, -712));
+  expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    ownerTabId: tab.dataset.tabId, ownerScopeKey: "session:a", workspaceRoot: "/repo", filePath: "/repo/a.md", hostId: "a",
+    drop: { screenX: -712, screenY: 180, grabOffsetX: 40, grabOffsetY: 20 },
+    transfer: expect.objectContaining({ dirty: true, draft: "local # /repo/a.md\n\nbody", cursor: { anchor: 2, head: 5 } }),
+  }));
+  expect(tab).not.toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: /^b\.md/u, selected: true })).toBeVisible();
+  expect(options.onDockModeChange).not.toHaveBeenCalled();
+  expect(session.onOpenChange).not.toHaveBeenCalledWith(false);
+});
+
+it.each(["menu", "toolbar", "shortcut"])("retains the only Markdown tab until %s handoff commits and refocuses it from a new intent", async entry => {
+  const { session, intent, open, emit, invoke } = markdownBridge();
+  let finish!: (value: { open: boolean }) => void;
+  open.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const request = intent("/repo/notes.md", 10);
+  const view = render(<RightSurfacePanel {...session} intent={request} />);
+  const editor = await screen.findByRole("textbox", { name: "Markdown editor" });
+  const tab = screen.getByRole("tab", { name: /^notes\.md/u });
+  if (entry === "menu") {
+    fireEvent.contextMenu(tab);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in Separate Window" }));
+  } else if (entry === "toolbar") fireEvent.click(screen.getByRole("button", { name: "Open in window" }));
+  else fireEvent.keyDown(editor, { key: "ø", code: "KeyO", altKey: true, metaKey: true });
+  expect(open).toHaveBeenCalledOnce();
+  expect(tab).toBeInTheDocument();
+  expect(editor.closest(".md-document")).toHaveAttribute("inert");
+  emit({ type: "markdown-popout-changed", open: true, windowId: "w1", ownerTabId: tab.dataset.tabId!,
+    ownerScopeKey: session.scopeKey, hostId: "a", filePath: request.filePath });
+  await act(async () => finish({ open: true }));
+  expect(tab).not.toBeInTheDocument();
+  expect(session.onOpenChange).toHaveBeenLastCalledWith(false);
+  session.onOpenChange.mockClear();
+  view.rerender(<RightSurfacePanel {...session} open={false} intent={{ ...request, nonce: 11, line: 42 }} />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.markdownPopoutFocus, { hostId: "a", filePath: request.filePath, line: 42 }));
+  expect(session.onOpenChange).not.toHaveBeenCalled();
+  expect(invoke.mock.calls.filter(([channel]) => channel === ch.markdownDocumentRead)).toHaveLength(1);
+});
+
+it("does not move placeholders and rolls back failed handoffs without discarding edits", async () => {
+  const { session, intent, open } = markdownBridge();
+  const view = render(<RightSurfacePanel {...session} intent={{ kind: "markdown", nonce: 1 }} />);
+  const placeholder = screen.getByRole("tab", { name: /^Markdown/u });
+  pointer(placeholder, "pointerdown", 101);
+  pointer(window, "pointerup", -1);
+  fireEvent.contextMenu(placeholder);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(open).not.toHaveBeenCalled();
+  view.rerender(<RightSurfacePanel {...session} intent={intent("/repo/a.md", 2)} />);
+  const cm = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "Markdown editor" }))!;
+  act(() => cm.dispatch({ changes: { from: 0, insert: "keep " } }));
+  for (const outcome of [{ open: false }, { open: true, reused: true }]) {
+    open.mockResolvedValueOnce(outcome);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open in window" })));
+    expect(cm.dom.closest(".md-document")).not.toHaveAttribute("inert");
+    expect(cm.state.doc.toString()).toMatch(/^keep /u);
+  }
+});
+
+it("restores a draft to a recreated LRU scope and acknowledges the actual editor only once", async () => {
+  const { session, emit, invoke, restored } = markdownBridge();
+  const route = vi.fn((scope: string) => scope);
+  const view = render(<RightSurfacePanel {...session} onRouteMarkdownReturn={route} />);
+  for (const key of ["b", "c", "d", "e"]) view.rerender(
+    <RightSurfacePanel {...session} scopeKey={"session:" + key} onRouteMarkdownReturn={route} />);
+  emit(returnRequest);
+  expect(route).toHaveBeenCalledExactlyOnceWith("session:a");
+  expect(restored).not.toHaveBeenCalled();
+  view.rerender(<RightSurfacePanel {...session} onRouteMarkdownReturn={route} />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.markdownPopoutRestored, {
+    windowId: "w1", requestId: "r1", restored: true,
+  }));
+  const editor = await screen.findByRole("textbox", { name: "Markdown editor" });
+  const cm = EditorView.findFromDOM(editor)!;
+  expect(cm.state.doc.toString()).toBe(returnRequest.transfer.draft);
+  expect(cm.state.selection.main).toMatchObject(returnRequest.transfer.cursor);
+  expect(editor.closest(".md-document")).not.toHaveAttribute("inert");
+  expect(screen.getByRole("tab", { selected: true })).toHaveAttribute("data-tab-id", "md-original");
+  expect(restored).toHaveBeenCalledOnce();
+  expect(invoke.mock.calls.some(([channel]) => channel === ch.markdownDocumentRead)).toBe(false);
+});
+
+it("removes a provisional tab if the return is cancelled before the ACK resolves", async () => {
+  const { session, emit, restored } = markdownBridge();
+  restored.mockReturnValueOnce(new Promise(() => {}));
+  render(<RightSurfacePanel {...session} />);
+  emit(returnRequest);
+  await waitFor(() => expect(restored).toHaveBeenCalledOnce());
+  emit({ type: "markdown-popout-cancel", requestId: "r1", windowId: "w1" });
+  await waitFor(() => expect(screen.queryByRole("tab", { name: /^notes\.md/u })).toBeNull());
+});
+
+it("focuses a document detached from a sibling scope when its retained tab is clicked", async () => {
+  const { session, intent, emit, invoke } = markdownBridge();
+  const view = render(<RightSurfacePanel {...session} intent={intent("/repo/notes.md", 1)} />);
+  await screen.findByRole("textbox", { name: "Markdown editor" });
+  view.rerender(<RightSurfacePanel {...session} intent={intent("/repo/other.md", 2)} />);
+  await screen.findByRole("textbox", { name: "Markdown editor" });
+  const owner = { hostId: "a", filePath: "/repo/notes.md", windowId: "w", ownerScopeKey: "session:b", ownerTabId: "another" };
+  emit({ type: "markdown-popout-changed", open: true, ...owner });
+  const retained = screen.getByRole("tab", { name: /^notes\.md/u });
+  fireEvent.click(retained);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.markdownPopoutFocus, expect.objectContaining({
+    hostId: "a", filePath: "/repo/notes.md",
+  })));
+  expect(retained).toHaveAttribute("aria-selected", "false");
+  emit({ type: "markdown-popout-changed", open: false, reason: "closed", ...owner });
+  fireEvent.click(retained);
+  expect(retained).toHaveAttribute("aria-selected", "true");
+  expect(invoke.mock.calls.filter(([channel]) => channel === ch.markdownDocumentRead)).toHaveLength(2);
+});
+
+it("serializes return requests without merging their owners, drafts or ACKs", async () => {
+  const { session, restored, invoke, emit } = markdownBridge();
+  const route = vi.fn((scope: string) => scope);
+  const view = render(<RightSurfacePanel {...session} onRouteMarkdownReturn={route} />);
+  let finish!: (ok: boolean) => void;
+  restored.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  emit(returnRequest);
+  emit({ ...returnRequest, requestId: "r2", windowId: "w2", ownerTabId: "tab-2",
+    ownerScopeKey: "chat:b", filePath: "/repo/second.md", transfer: { ...returnRequest.transfer, draft: "another draft" } });
+  await waitFor(() => expect(restored).toHaveBeenCalledTimes(1));
+  expect(route).toHaveBeenCalledExactlyOnceWith("session:a");
+  await act(async () => finish(true));
+  expect(route).toHaveBeenLastCalledWith("chat:b");
+  view.rerender(<RightSurfacePanel {...session} scopeKey="chat:b" onRouteMarkdownReturn={route} />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.markdownPopoutRestored, { windowId: "w2", requestId: "r2", restored: true }));
+  expect(screen.getByRole("textbox", { name: "Markdown editor" })).toHaveTextContent("another draft");
+  view.rerender(<RightSurfacePanel {...session} onRouteMarkdownReturn={route} />);
+  expect(screen.getByRole("textbox", { name: "Markdown editor" })).toHaveTextContent(returnRequest.transfer.draft);
+  expect(restored).toHaveBeenCalledTimes(2);
+});
+
+it("follows a relative Markdown link on the tab's host and reveals its section without replacing the draft", async () => {
+  const { session, invoke, intent } = markdownBridge();
+  const prior = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (channel, req) => {
+    if (channel === ch.markdownDocumentRead) {
+      const content = (req as { filePath: string }).filePath === "/repo/docs/start.md"
+        ? "[guide](../guide.md#next-step) [web](https://example.com/test)" : "# Guide\n\n## Next step";
+      return { kind: "text", diskVersion: "v1", content };
+    }
+    return prior(channel, req);
+  });
+  const external = vi.fn();
+  render(<RightSurfacePanel {...session} onOpenInExternalBrowser={external} intent={intent("/repo/docs/start.md", 1)} />);
+  const view = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "Markdown editor" }))!;
+  act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "\n\nDraft" } }));
+  fireEvent.click(screen.getByText("web"), { metaKey: true });
+  expect(external).toHaveBeenCalledWith("https://example.com/test");
+  fireEvent.click(screen.getByText("guide"), { ctrlKey: true });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.markdownDocumentRead, { hostId: "a", filePath: "/repo/guide.md" }));
+  await waitFor(() => expect(document.querySelector('.md-target[data-line="3"]')).toHaveTextContent("Next step"));
+  fireEvent.click(screen.getByRole("tab", { name: /start\.md/u }));
+  expect(screen.getByRole("textbox", { name: "Markdown editor" })).toHaveTextContent("Draft");
+  expect(external).toHaveBeenCalledTimes(1);
 });

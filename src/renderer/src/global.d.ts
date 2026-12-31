@@ -87,6 +87,7 @@ interface MoshiBridge {
 declare global {
   interface Window {
     moshi: MoshiBridge;
+    moshiMarkdownPopout?: import("../../shared/markdown-popout").MarkdownPopoutBridge;
   }
 }
 

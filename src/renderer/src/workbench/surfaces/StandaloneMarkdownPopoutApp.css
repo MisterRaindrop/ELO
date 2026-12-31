@@ -1,0 +1,102 @@
+.standalone-markdown {
+  --elo-bg: var(--skin-base, var(--mac-window));
+  --elo-fg: var(--skin-text, var(--mac-text));
+  --elo-muted: var(--skin-muted, var(--mac-secondary));
+  --elo-border: var(--skin-border, var(--mac-separator));
+  --elo-accent: var(--skin-accent, var(--mac-accent-text));
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background: var(--elo-bg);
+  color: var(--elo-fg);
+  font: 13px var(--mac-font, system-ui);
+}
+.standalone-markdown .md-toolbar {
+  -webkit-app-region: drag;
+  height: 42px;
+  padding: 6px 12px;
+  gap: 4px;
+  background-color: color-mix(in srgb, var(--md-bg) 85%, transparent);
+}
+.standalone-markdown[data-platform="darwin"] .md-toolbar { padding-left: 82px; }
+.standalone-markdown :is(button, input, label, .md-mode) { -webkit-app-region: no-drag; }
+.standalone-markdown .md-status {
+  display: flex;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 560px);
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  color: var(--md-fg);
+  letter-spacing: -.012em;
+  font-size: 13px;
+  font-weight: 570;
+}
+/* Electron suppresses hover and tooltips inside draggable areas. */
+.md-window-name { -webkit-app-region: no-drag; overflow: hidden; text-overflow: ellipsis; }
+.standalone-markdown .md-document[inert] .md-toolbar { -webkit-app-region: no-drag; }
+.standalone-markdown .md-return {
+  gap: 5px;
+  margin-left: 4px;
+  padding: 4px 11px;
+  background: var(--md-soft);
+  color: var(--md-ink);
+  border-radius: 99px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-accent) 12%, transparent);
+  font-weight: 550;
+}
+.standalone-markdown .md-return:is(:hover, :focus-visible):not(:disabled) {
+  background: color-mix(in srgb, var(--md-accent) 17%, transparent);
+  color: var(--md-ink);
+}
+.standalone-markdown .md-return span { font-size: 15px; }
+@container markdown (width < 700px) {
+  .standalone-markdown .md-toolbar { gap: 2px; padding-right: 7px; }
+  .standalone-markdown .md-toolbar button { padding-inline: 5px; min-width: 24px; }
+  .standalone-markdown .md-mode span { display: none; }
+  .standalone-markdown .md-mode svg { display: block; width: 15px; }
+  .standalone-markdown .md-toolbar .md-return { padding-inline: 8px; font-size: 11.5px; }
+  .standalone-markdown .md-status { max-width: calc(100% - 490px); }
+}
+@container markdown (width < 590px) {
+  .standalone-markdown .md-status { position: static; max-width: none; transform: none; font-size: 12px; }
+  .standalone-markdown .md-toolbar { gap: 1px; }
+  .standalone-markdown .md-toolbar button { padding-inline: 4px; }
+}
+.md-window-error {
+  position: absolute;
+  bottom: 18px;
+  z-index: 30;
+  align-self: center;
+  border: 1px solid var(--elo-border);
+  background: var(--elo-bg);
+  color: var(--elo-fg);
+  border-radius: 9px;
+  box-shadow: 0 6px 28px #0002;
+  padding: 10px;
+}
+.md-close-cover {
+  position: fixed;
+  inset: 0;
+  background: #0004;
+  display: grid;
+  place-items: center;
+  z-index: 100000;
+}
+.md-close-prompt {
+  background: var(--elo-bg);
+  color: var(--elo-fg);
+  border-radius: 14px;
+  box-shadow: 0 16px 52px #0004;
+  padding: 22px;
+  width: min(360px, 92vw);
+  overflow-wrap: anywhere;
+}
+.md-close-prompt strong { font-size: 15px; }
+.md-close-prompt p { color: var(--elo-muted); margin: 8px 0 22px; }
+.md-close-prompt div { display: flex; gap: 9px; }
+.md-close-prompt button { border: 0; background: var(--elo-border); color: inherit; border-radius: 7px; padding: 6px 12px; }
+.md-close-prompt button:first-child { margin-right: auto; color: var(--mac-red, #de5757); }
+.md-close-prompt button:last-child { color: var(--elo-bg); background: var(--elo-accent); }

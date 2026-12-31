@@ -14,7 +14,7 @@ type ChatTabProps = Pick<ChatViewProps, "feed" | "language" | "visible" | "takeF
 
 export const ChatTab = memo(function ChatTab({ chat, actions, hostName, isRemoteHost, onAttachBrowserContext, ...props }: ChatTabProps) {
   const { id, hostId } = chat;
-  const onOpenFile = useCallback((path: string) => actions.current.openFile(hostId, path), [actions, hostId]);
+  const onOpenFile = useCallback((path: string, line?: number) => actions.current.openFile(hostId, path, line), [actions, hostId]);
   const onSearchFiles = useCallback((query: string) => searchStructuredChatFiles(id, query), [id]);
   const onForkSideChat = useCallback<NonNullable<ChatViewProps["onForkSideChat"]>>(
     (options) => actions.current.fork(id, options), [actions, id],

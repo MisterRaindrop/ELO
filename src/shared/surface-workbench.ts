@@ -104,6 +104,7 @@ export interface CodeTransferReceipt {
 export interface CodePopoutPayload {
   transfer?: CodeSurfaceTransfer;
   ownerScopeKey?: string;
+  snapDockingEnabled?: boolean;
   dockEdge?: SurfaceSnapEdge;
   gitLabLogSource?: CodePopoutLogSource;
   hostId?: string;
@@ -255,6 +256,69 @@ export interface SurfaceWorkspaceWatchRequest {
   rootPath: string;
   openFiles?: string[];
 }
+
+export interface MarkdownDocumentRequest {
+  hostId: string;
+  filePath: string;
+}
+
+interface MarkdownFileInfo {
+  path: string;
+  canonicalPath: string;
+  sizeBytes: number;
+  modifiedAt?: number;
+  diskVersion: string;
+}
+
+/** The editor sees LF text without the UTF-8 signature. Versions describe the on-disk file. */
+export type MarkdownDocumentResult = MarkdownFileInfo & {
+  eol: "lf" | "crlf";
+  hasBom: boolean;
+} & (
+  | { kind: "text"; content: string }
+  | { kind: "binary" }
+  | { kind: "too-large"; limitBytes: number }
+);
+
+export interface MarkdownSaveRequest extends MarkdownDocumentRequest {
+  content: string;
+  /** Omit for creation. Existing documents require a baseline or explicit overwrite. */
+  expectedDiskVersion?: string;
+  forceOverwrite?: boolean;
+}
+
+export type MarkdownSaveResult =
+  | ({ ok: true } & MarkdownFileInfo)
+  | { ok: false; kind: "conflict"; conflict: true; diskVersion: string; diskContent: string | null; modifiedAt?: number }
+  | { ok: false; kind: "too-large"; limitBytes: number; sizeBytes: number }
+  | { ok: false; kind: "binary" };
+
+export interface MarkdownAssetRequest {
+  hostId: string;
+  documentPath: string;
+  workspaceRoot?: string;
+  src: string;
+  allowRemote?: boolean;
+}
+
+export interface MarkdownAssetResult {
+  mime: string;
+  base64: string;
+  sizeBytes: number;
+  resolvedPath: string;
+}
+
+export interface MarkdownWatchRequest extends MarkdownDocumentRequest {
+  subscriberId: string;
+}
+
+export interface MarkdownWatchResult {
+  diskVersion: string;
+}
+
+export type MarkdownDocumentChangedEvent = MarkdownWatchRequest & MarkdownWatchResult & {
+  type: "markdown-doc-changed";
+};
 
 export interface SurfaceFileCreateRequest {
   hostId: string;
@@ -754,6 +818,7 @@ export type SurfaceWorkbenchEvent =
   | {
       type: "code-popout-changed";
       open: boolean;
+      reason?: "return" | "closed";
       ownerScopeKey?: string;
       dockEdge?: SurfaceSnapEdge;
       activeFilePath?: string;
@@ -771,6 +836,10 @@ export type SurfaceWorkbenchEvent =
       type: "open-settings";
       page: "codeEditor" | "shortcuts";
     }
+  | import("./markdown-popout").MarkdownRestore
+  | import("./markdown-popout").MarkdownWindowChange
+  | import("./markdown-popout").MarkdownCancel
+  | MarkdownDocumentChangedEvent
   | {
       type: "workspace-fs-changed";
       hostId: string;
@@ -810,6 +879,11 @@ export type SurfaceWorkbenchEvent =
     };
 
 export const surfaceWorkbenchChannels = {
+  markdownDocumentRead: "moshi-surface:markdown-document-read",
+  markdownDocumentSave: "moshi-surface:markdown-document-save",
+  markdownAssetRead: "moshi-surface:markdown-asset-read",
+  markdownWatchStart: "moshi-surface:markdown-watch-start",
+  markdownWatchStop: "moshi-surface:markdown-watch-stop",
   htmlPreview: "moshi-surface:html-preview",
   htmlPreviewRelease: "moshi-surface:html-preview-release",
   localFileRead: "moshi-surface:local-file-read",
@@ -917,6 +991,10 @@ export const surfaceWorkbenchChannels = {
   aiListModels: "moshi-surface:ai-list-models",
   aiInlineRun: "moshi-surface:ai-inline-run",
   aiInlineCancel: "moshi-surface:ai-inline-cancel",
+  markdownPopoutOpen: "moshi-surface:markdown-popout-open",
+  markdownPopoutFocus: "moshi-surface:markdown-popout-focus",
+  markdownPopoutRestored: "moshi-surface:markdown-popout-restored",
+  markdownPopoutAppearance: "moshi-surface:markdown-popout-appearance",
   codePopoutOpen: "moshi-surface:code-popout-open",
   codePopoutDock: "moshi-surface:code-popout-dock",
   codePopoutReady: "moshi-surface:code-popout-ready",

@@ -1,7 +1,8 @@
 import "../markdown/rich-text.css";
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isBuiltinAgent, terminalAgentLabel } from "../../../shared/agent-catalog";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type UrlTransform } from "react-markdown";
+import { ChatFileOpener, routeChatLink } from "../chat/chat-file-links";
 import remarkGfm from "remark-gfm";
 import type { Root } from "mdast";
 import { visit } from "unist-util-visit";
@@ -884,7 +885,7 @@ let lastInsertedMarkdownKey: string | undefined;
 
 function parseMarkdownNow(text: string, inspect?: (tree: Root) => void): React.ReactElement {
   const remarkPlugins = inspect ? [...markdownPlugins, () => inspect] : markdownPlugins;
-  return ReactMarkdown({ children: text, remarkPlugins, components: markdownComponents });
+  return ReactMarkdown({ children: text, remarkPlugins, components: markdownComponents, urlTransform: chatUrlTransform });
 }
 
 function evictMarkdown(text: string): void {
@@ -1062,8 +1063,32 @@ function keepLineBreaks() {
 }
 
 const markdownPlugins = [remarkGfm, remarkTrimCjkAutolinks, keepLineBreaks];
-// Links open in the browser: the window's open handler sends `_blank` to shell.openExternal.
-const markdownComponents = { a: ({ node: _node, ...props }: React.ComponentProps<"a"> & { node?: unknown }) => <a {...props} target="_blank" rel="noreferrer" /> };
+
+const chatUrlTransform: UrlTransform = (url, key, node) => {
+  const safe = defaultUrlTransform(url);
+  // Restrict the exception for file: URIs, drive letters and notes.md:5 to
+  // clickable links. Never enable file: for embedded resources.
+  if (safe || key !== "href" || node.tagName !== "a") return safe;
+  return routeChatLink(url).kind === "file" ? url : "";
+};
+
+function ChatMarkdownLink({ node: _node, ...props }: React.ComponentProps<"a"> & { node?: unknown }) {
+  const openFile = useContext(ChatFileOpener);
+  if (routeChatLink(props.href ?? null).kind === "web") {
+    return <a {...props} target="_blank" rel="noreferrer" />;
+  }
+  const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button > 1) return;
+    // .href would resolve a workspace path against the Electron renderer URL.
+    const route = routeChatLink(event.currentTarget.getAttribute("href"));
+    if (route.kind === "file") openFile?.(route.pathText, route.line ?? undefined);
+  };
+  return <a {...props} onClick={follow} onAuxClick={follow} />;
+}
+
+const markdownComponents = { a: ChatMarkdownLink };
 
 export function ScheduleDialog({
   conversationId, conversationOptions, initialScheduleId, initialCreating, schedules, language, onCancel, onSave, onDelete, onRun, onResetBreaker, workspaceLabel, agentLabel, outputLabel,

@@ -25,6 +25,21 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+it("opens a Bot reply link in the conversation worktree with its source line", async () => {
+  const client = localBotClient();
+  client.repository.initialize(null);
+  const { id } = client.repository.snapshot().conversations[0];
+  client.repository.setConversationOptions(id, { workspace: {
+    kind: "project", hostId: "moshi-core", path: "/repo",
+    worktree: { repo: "/repo", path: "/tree", cwd: "/tree/app", branch: "fix/docs", base: "abcd" },
+  } });
+  client.repository.appendMessage({ conversationId: id, sender: "bot", senderBotId: "personal-assistant", text: "[plan](docs/plan.md#L12)" });
+  const open = vi.fn();
+  render(<BotWorkspace tasks={[]} stages={[]} hosts={[]} client={client} onOpenFile={open} />);
+  expect(fireEvent.click(await screen.findByRole("link", { name: "plan" }))).toBe(false);
+  expect(open).toHaveBeenCalledWith({ hostId: "moshi-core", cwd: "/tree/app", filePath: "docs/plan.md", line: 12 });
+});
+
 it("leaves the message rows alone while typing, and draws only the new row when a reply arrives", async () => {
   const client = localBotClient();
   client.repository.initialize(null);
