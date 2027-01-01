@@ -108,6 +108,7 @@ enum PrimaryRoute: Hashable {
     var showQuotaSheet = false
     var showNewWork = false
     var newWorkPrefill: SessionCreationPrefill? = nil
+    var newWorkTargetBoardColumnID: String? = nil
     var showNewBot = false
 
     var selectedTab: AppTab = .feed {
@@ -130,6 +131,7 @@ enum PrimaryRoute: Hashable {
     var soloHostID: String? = nil
     var homeShowsBoard = false
     var boardColumn: SessionBoardColumn = .waiting
+    var boardColumnID: String? = nil
     var homeQuery = ""
 
     var showsBottomBar: Bool {
@@ -179,7 +181,9 @@ enum PrimaryRoute: Hashable {
         }
         soloHostID = nil
         homeQuery = ""
+        boardColumnID = nil
         newWorkPrefill = nil
+        newWorkTargetBoardColumnID = nil
         showNewWork = false
         showNewBot = false
         showFullSearch = false
@@ -216,6 +220,7 @@ enum PrimaryRoute: Hashable {
         closeFullSettings()
         showQuotaSheet = false
         showNewWork = false
+        newWorkTargetBoardColumnID = nil
         showNewBot = false
     }
 
@@ -255,9 +260,10 @@ enum PrimaryRoute: Hashable {
         drawerOpen = false
     }
 
-    func openNewWork(prefill: SessionCreationPrefill? = nil) {
+    func openNewWork(prefill: SessionCreationPrefill? = nil, targetBoardColumnID: String? = nil) {
         world = .work
         newWorkPrefill = prefill
+        newWorkTargetBoardColumnID = targetBoardColumnID
         showNewWork = true
         drawerOpen = false
     }
