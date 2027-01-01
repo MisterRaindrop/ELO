@@ -161,6 +161,7 @@ import { sessionSearchIpcHandlers, type SessionSearchService } from "../session-
 import { worktreeCleanupChannels, worktreeCleanupJobChanged } from "../../shared/worktree-cleanup";
 import { worktreeChannels } from "../../shared/worktrees";
 import type { WorktreeCleanupJobs, WorktreeCleanupService } from "../worktree-cleanup";
+import { holdWorktree } from "../worktrees/worktree-guard";
 import type { WorktreeOverviewService } from "../worktrees/worktree-overview";
 import type { WorktreeSettingsStore } from "../worktrees/worktree-settings-store";
 import { detectLocalOpenInApps, openWorktreeInApp } from "../worktrees/worktree-open-in";
@@ -302,6 +303,7 @@ interface PendingKeeperSession {
   name: string;
   target?: string;
   timer?: ReturnType<typeof setTimeout>;
+  releaseWorktree: () => void;
 }
 
 const TMUX_CREATE_HANDOFF_MS = 10_000;
@@ -360,7 +362,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const pendingKeepers = new Set<PendingKeeperSession>();
   const releasePending = (entry: PendingKeeperSession): void => {
     clearTimeout(entry.timer);
-    pendingKeepers.delete(entry);
+    if (pendingKeepers.delete(entry)) entry.releaseWorktree();
   };
   // The keeper can list the session before createSession returns its target. Scope the initial
   // name match to this host and backend, then narrow it to the daemon's terminal id when available.
@@ -371,8 +373,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     };
     return {
       release,
-      async create(backend: SessionBackendId, name: string, create: () => Promise<TmuxSessionInfo>) {
-        const entry: PendingKeeperSession = { connectionKey: hostConnectionKey(host), backend, name };
+      async create(backend: SessionBackendId, { name, cwd }: Pick<CreateTmuxInput, "name" | "cwd">, create: () => Promise<TmuxSessionInfo>) {
+        // Until the session is in the snapshot: that is where the deletion of a worktree looks for it.
+        const entry: PendingKeeperSession = { connectionKey: hostConnectionKey(host), backend, name, releaseWorktree: holdWorktree(host, cwd) };
         pending = entry;
         pendingKeepers.add(entry);
         try {
@@ -1008,7 +1011,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       backends: {
         listAllSessions: (target) => sessionBackends.listAllSessions(target),
         get: (id) => sessionBackends.get(id),
-        createSession: (target, creation) => pending.create(sessionBackends.forHost(target).id, creation.name,
+        createSession: (target, creation) => pending.create(sessionBackends.forHost(target).id, creation,
           () => sessionBackends.createSession(target, creation)),
       },
       sessions: manualSessionStore,
@@ -1118,7 +1121,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       const created = await createSplitSession({
         backends: sessionBackends,
         sessions: manualSessionStore,
-        createKeeperSession: (backend, target, creation) => pending.create(backend.id, creation.name,
+        createKeeperSession: (backend, target, creation) => pending.create(backend.id, creation,
           () => backend.createSession(target, creation)),
       }, host, source, cwd);
       await coordinator.reloadManualSessions();
@@ -1238,7 +1241,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const host = await requireHost(hostStore, requireId(input?.hostId, "host"));
     // New sessions go to the host's keeper; the reply says which (backend "moshi" for the daemon).
     return trackKeeperCreation(host, { expiresIn: TMUX_CREATE_HANDOFF_MS }).create(
-      sessionBackends.forHost(host).id, input.name, () => sessionBackends.createSession(host, input),
+      sessionBackends.forHost(host).id, input, () => sessionBackends.createSession(host, input),
     );
   });
   handle(ipcChannels.tmuxPageWheel, async (_event, value: unknown) => {

@@ -745,10 +745,10 @@ export class WorktreeCleanupService {
 
   /**
    * What became of a removal whose answer never came. Undefined while the host cannot be asked or is
-   * still at it; an error when it never can be, or the removal is over without having removed. It starts
-   * no removal, whatever it finds.
+   * still at it, `unanswered` when it was asked and the look failed; an error when it never can be, or the
+   * removal is over without having removed. It starts no removal, whatever it finds.
    */
-  async settle(target: WorktreeRemovalTarget): Promise<Extract<ScriptSettle, { removed: boolean }> | { error: string } | undefined> {
+  async settle(target: WorktreeRemovalTarget): Promise<Extract<ScriptSettle, { removed: boolean }> | { error: string } | { unanswered: string } | undefined> {
     const host = await this.options.host(target.hostId);
     if (!host) return { error: "这台主机已从 Moshi 中删除，无法确认这个 worktree 是否已删除" };
     if (machineKey(host) !== target.machine) return { error: "主机设置已改动，无法确认这个 worktree 是否已删除" };
@@ -764,8 +764,8 @@ export class WorktreeCleanupService {
         }),
         timeoutMs: seconds * 1000 + GRACE_MS,
       }));
-    } catch {
-      return undefined;
+    } catch (error) {
+      return { unanswered: hostFailure(error) };
     }
     let found: ScriptSettle;
     try {

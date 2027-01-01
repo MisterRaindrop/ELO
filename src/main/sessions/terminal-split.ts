@@ -81,9 +81,9 @@ export async function createSplitSession(
     : await backend.listSessions(host);
   const taken = new Set([...listed.map((session) => session.name), ...kept]);
   const name = nextSplitName(tmuxNameBase(base), taken);
-  const create = (path?: string) => {
+  const create = async (path?: string) => {
     const input = { hostId: host.id, name, ...(path ? { cwd: path } : {}) };
-    return startInWorktree(host, path, () => dependencies.createKeeperSession?.(backend, host, input) ?? backend.createSession(host, input));
+    return { path, ...await startInWorktree(host, path, () => dependencies.createKeeperSession?.(backend, host, input) ?? backend.createSession(host, input)) };
   };
   const created = await create(directory)
     // A directory that went away since is no reason not to open the pane.
@@ -94,5 +94,7 @@ export async function createSplitSession(
   return dependencies.sessions.create(host, {
     hostId: host.id, kind: backend.id, name: created.name,
     tmuxTarget: backend.id === "moshi" ? listedSessionTarget(created) : created.name,
+    // Known before the first look at its terminal, to the deletion of a worktree too.
+    ...(created.path ? { cwd: created.path } : {}),
   });
 }

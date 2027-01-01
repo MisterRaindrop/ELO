@@ -230,7 +230,7 @@ describe("DaemonBackend sessions", () => {
     const source = { id: "s", provider: "moshi", hostId: "local", remoteSessionId: "work", tmuxPane: "work", runtimeState: "ready" } as SessionRecord;
     await createSplitSession({ backends, sessions }, local, source, undefined);
     expect(daemon.createTerminal).toHaveBeenCalledWith(expect.objectContaining({ name: "work-1", cwd: scratch }));
-    expect(created).toEqual([{ hostId: "local", kind: "moshi", name: "work-1", tmuxTarget: daemon.terminals[1].id }]);
+    expect(created).toEqual([{ hostId: "local", kind: "moshi", name: "work-1", tmuxTarget: daemon.terminals[1].id, cwd: scratch }]);
   });
 });
 

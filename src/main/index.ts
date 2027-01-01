@@ -2956,7 +2956,7 @@ app.whenReady().then(async () => {
     worktreeCommands: chatCommands,
   });
   disposeIpc = ipc;
-  void cleanupJobs.recover().catch((error) => console.error("核对未完成的 worktree 删除失败", error)).then(() => trash.resume());
+  void cleanupJobs.recover().then(() => trash.resume()).catch((error) => console.error("核对未完成的 worktree 删除失败", error));
   desktopControlServer = new DesktopControlServer({
     dataDirectory,
     profile: runtimeProfile.userDataDirectoryName,

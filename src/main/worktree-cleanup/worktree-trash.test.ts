@@ -378,6 +378,20 @@ describe("WorktreeTrash", () => {
     trash.stop();
     warn.mockRestore();
   });
+
+  plain("fails quietly when the database is closed or locked under it", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const quitting = trashOver(() => ({ ok: true, done: true }));
+    const resumed = quitting.trash.resume();
+    quitting.trash.stop();
+    quitting.core.close();
+    await expect(resumed).resolves.toBeUndefined();
+    const locked = trashOver(() => ({ ok: true, done: true }));
+    locked.core.close();
+    await expect(locked.trash.empty()).resolves.toBeUndefined();
+    expect(error).toHaveBeenCalledOnce();
+    error.mockRestore();
+  });
 });
 
 describe.concurrent("WorktreeCleanupService with the trash", { timeout: 30_000 }, () => {

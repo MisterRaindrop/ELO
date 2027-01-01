@@ -237,6 +237,80 @@ describe("WorktreeCleanupJobs", () => {
     expect(states()).toEqual(["a:completed", "b:completed"]);
   });
 
+  plain("still finds out what became of a deletion when that it is not known cannot be saved", async () => {
+    const core = new CoreDatabase(":memory:");
+    const store = new WorktreeCleanupJobStore(core);
+    const { jobs, service, runs, states } = queue({ store });
+    await jobs.start({ id: "a" }, actions);
+    runs.get("a")!.progress({ state: "removing", forget: ["chat-1"] });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(store, "save").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    runs.get("a")!.end({ ok: false, error: "lost", unknown: true });
+    await vi.waitFor(() => expect(service.settle).toHaveBeenCalled());
+    expect(states()).toEqual(["a:unknown"]);
+    service.settle.mockResolvedValue({ removed: true });
+    await vi.waitFor(async () => { await jobs["settle"](); expect(jobs.list()).toMatchObject([{ state: "completed", result: { removedChats: ["chat-1"] } }]); });
+  });
+
+  plain("after a restart looks for every deletion, also when one cannot be saved", async () => {
+    const before = queue();
+    for (const id of ["a", "b"]) {
+      await before.jobs.start({ id }, actions);
+      before.runs.get(id)!.progress({ state: "removing", forget: [] });
+    }
+    const store = new WorktreeCleanupJobStore(before.core);
+    const after = queue({ store }, before.core);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(store, "save").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    await after.jobs.recover();
+    expect(after.states()).toEqual(["a:unknown", "b:unknown"]);
+    expect(after.jobs.deleting(host, "/w/b")).toBe(true);
+  });
+
+  plain("does not hold up other machines for one that does not answer", async () => {
+    const { jobs, service, runs, states } = queue({ host: async (id) => ({ ...host, id, address: id }) });
+    service.settle.mockImplementation(({ hostId }) => hostId === "slow" ? new Promise(() => undefined) : Promise.resolve({ removed: true }));
+    for (const id of ["a", "b", "c"]) await jobs.start({ id, hostId: id === "c" ? "h1" : "slow" }, actions);
+    for (const id of ["a", "b", "c"]) {
+      runs.get(id)!.progress({ state: "removing", forget: [] });
+      runs.get(id)!.end({ ok: false, unknown: true });
+    }
+    await vi.waitFor(() => expect(states()).toEqual(["a:unknown", "b:unknown", "c:completed"]));
+  });
+
+  plain("after a restart goes on looking on one machine while another does not answer", async () => {
+    const hosts = { host: async (id: string) => ({ ...host, id, address: id }) };
+    const before = queue(hosts);
+    for (const id of ["slow", "h1"]) {
+      await before.jobs.start({ id, hostId: id }, actions);
+      before.runs.get(id)!.progress({ state: "removing", forget: [] });
+    }
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const after = queue(hosts, before.core);
+    let looks = 0;
+    after.service.settle.mockImplementation(({ hostId }) => hostId === "slow" ? new Promise(() => undefined) : Promise.resolve(looks++ ? { removed: true } : undefined));
+    void after.jobs.recover();
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(after.states()).toEqual(["slow:unknown", "h1:completed"]);
+  });
+
+  plain("gives up on a host that is there but can no longer say what became of a deletion", async () => {
+    const { jobs, service, runs, clock, states } = queue();
+    service.settle.mockResolvedValue({ unanswered: "python3: command not found" });
+    await jobs.start({ id: "a" }, actions);
+    runs.get("a")!.progress({ state: "removing", forget: [] });
+    runs.get("a")!.end({ ok: false, unknown: true });
+    await vi.waitFor(() => expect(states()).toEqual(["a:unknown"]));
+    for (let look = 0; look < 30; look += 1) await jobs["settle"]();
+    // The command on the host may not be over yet.
+    expect(jobs.deleting(host, "/w/a")).toBe(true);
+    clock.now += REMOVE_ENDS_WITHIN_MS;
+    await jobs["settle"]();
+    expect(jobs.list()).toMatchObject([{ state: "failed", result: { ok: false, error: expect.stringContaining("python3: command not found") } }]);
+    expect(jobs.deleting(host, "/w/a")).toBe(false);
+  });
+
   plain("leaves the schema version both engines check as it is", () => {
     const core = new CoreDatabase(":memory:");
     const version = core.db.prepare("PRAGMA user_version").get();

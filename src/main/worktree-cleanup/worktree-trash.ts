@@ -86,7 +86,7 @@ export class WorktreeTrash {
         if (!round.length) break;
         for (const id of round) if (!this.stopped && await this.delete(id)) tried.add(id);
       }
-    })().catch((error) => console.error("清理已删除的 worktree 失败", error)).finally(() => {
+    })().finally(() => {
       this.emptying = undefined;
       if (this.stopped || this.timer || !this.waiting().length) return;
       this.timer = setTimeout(() => {
@@ -94,12 +94,14 @@ export class WorktreeTrash {
         void this.empty();
       }, RETRY_EVERY_MS);
       this.timer.unref?.();
-    });
+    }).catch((error) => console.error("清理已删除的 worktree 失败", error));
   }
 
   /** At the start of the app, once the deletions it was closed on are settled. */
   async resume(): Promise<void> {
     const ids = await readdir(join(this.options.root, "ready")).catch(() => []);
+    // The database is closed by then.
+    if (this.stopped) return;
     const known = new Set((this.options.core.db.prepare("SELECT id FROM worktree_trash").all() as Array<{ id: string }>).map(({ id }) => id));
     const unknown = ids.filter((id) => !known.has(id));
     // An older database, say. Not deleted without its word.

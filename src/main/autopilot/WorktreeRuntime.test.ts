@@ -319,6 +319,26 @@ describe("WorktreeRuntime (local)", () => {
     expect(gitSync(repo, ["worktree", "list", "--porcelain"])).toContain(shortRunId("nested"));
   });
 
+  it("preserves a submodule's own commit when git cannot read the worktree's status", async () => {
+    const library = await initGitRepo();
+    const repo = await initGitRepo();
+    gitSync(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", library, "lib"]);
+    gitSync(repo, ["commit", "-m", "submodule"]);
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, setupCommands: [[
+      "git -c protocol.file.allow=always submodule update -q --init",
+      "git -C lib -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m 'only here'",
+      "git submodule deinit -q -f lib",
+      "printf damaged > \"$(git rev-parse --git-path index)\"",
+      "exit 3",
+    ].join(" && ")] });
+
+    await expect(runtime.prepare(project, "submodule", false)).rejects.toThrow(/worktree rollback: Moshi could not check/u);
+    const [, checkout] = gitSync(repo, ["worktree", "list", "--porcelain"]).match(/^worktree (.*moshi-wt-root-.*)$/mu)!;
+    const lib = join(gitSync(checkout!, ["rev-parse", "--absolute-git-dir"]), "modules", "lib");
+    expect(gitSync(lib, ["--work-tree=/", "log", "--all", "--format=%s", "HEAD", "--"])).toContain("only here");
+  });
+
   it("preserves a commit made on a detached HEAD while it looks", async () => {
     const repo = await initGitRepo();
     const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });

@@ -31,7 +31,7 @@ describe("split sessions", () => {
     const { deps, created, tmuxCreated } = dependencies();
     const session = await createSplitSession(deps, host, tmuxSession, "/stale/osc7");
     expect(tmuxCreated).toEqual([{ name: "work-2", cwd: "/srv/app" }]);
-    expect(created).toEqual([{ hostId: "h1", kind: "tmux", name: "work-2", tmuxTarget: "work-2" }]);
+    expect(created).toEqual([{ hostId: "h1", kind: "tmux", name: "work-2", tmuxTarget: "work-2", cwd: "/srv/app" }]);
     expect(session.id).toBe("manual:h1:work-2");
   });
 
@@ -61,8 +61,9 @@ describe("split sessions", () => {
     const create = vi.fn()
       .mockRejectedValueOnce(new Error("tmux initial directory does not exist or is not accessible: /gone"))
       .mockResolvedValueOnce({ name: "work-2", windows: 1, attachedClients: 0 });
-    const { deps } = dependencies({ createSession: create });
+    const { deps, created } = dependencies({ createSession: create });
     await createSplitSession(deps, host, tmuxSession, undefined);
+    expect(created[0]).not.toHaveProperty("cwd");
     expect(create.mock.calls.map(([, input]) => input)).toEqual([
       { hostId: "h1", name: "work-2", cwd: "/srv/app" },
       { hostId: "h1", name: "work-2" },

@@ -18,7 +18,8 @@ export async function worktreeBystanders(
     stdin: JSON.stringify({ v: 1, op: "scan", seconds: SECONDS, dirs: [repo], only: path, checkNested: true, submoduleCommits: true }),
     timeoutMs: (SECONDS + 20) * 1000,
   }).then(({ stdout }) => parseScanAnswer(stdout).worktrees[0]).catch(() => undefined);
-  if (!worktree) return unchecked;
+  // Without a status (a damaged index, no time left) the scan did not get to everything asked below.
+  if (!worktree || worktree.status?.ok === false) return unchecked;
   const nested = worktree.nested[0] ?? (worktree.nestedBlocker?.code === "nested" ? worktree.nestedBlocker.path : undefined);
   if (nested !== undefined) return `The worktree contains another repository: ${nested}`;
   if (worktree.nestedBlocker?.code === "mount") return `The worktree contains a mounted directory: ${worktree.nestedBlocker.path ?? ""}`;

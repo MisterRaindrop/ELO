@@ -74,6 +74,7 @@ vi.mock("electron", () => ({
 import { ackSilenceMs, connectionInFlightChars, pendingHardLimitChars } from "./terminal-output-scheduler";
 import { registerIpcHandlers, sessionKeeperField, type IpcDependencies } from "./register-ipc";
 import { DaemonBackend, ManualSessionStore, SessionBackends, TmuxBackend } from "../sessions";
+import { heldWorktrees } from "../worktrees/worktree-guard-fixture";
 
 beforeEach(() => {
   electron.handlers.clear();
@@ -351,6 +352,7 @@ describe("IPC handlers", () => {
     const sessionStarted = vi.fn();
     values.usageStats = { sessionStarted } as unknown as IpcDependencies["usageStats"];
     registerIpcHandlers(values);
+    const held = heldWorktrees();
 
     const list = (includePending = false) => electron.handlers.get(ipcChannels.tmuxList)!({}, { hostId: "host-1", includePending });
     const starting = electron.handlers.get(ipcChannels.sessionStart)!({}, {
@@ -366,8 +368,10 @@ describe("IPC handlers", () => {
     await publishing.promise;
     await expect(list()).resolves.toMatchObject([{ name: "app-claude" }]);
     expect(tmux.panes).not.toHaveBeenCalled();
+    expect(held).toEqual(["/srv/app"]);
     publishGate.resolve();
     await waitingForPrompt.promise;
+    expect(held).toEqual([]);
     expect(values.coordinator.getSnapshot().hosts[0].sessions).toContain(record);
     expect(typeCommand).not.toHaveBeenCalled();
     await expect(list()).resolves.toMatchObject([{ name: "app-claude" }, { name: "app-claude-3" }]);
@@ -457,7 +461,8 @@ describe("IPC handlers", () => {
     const dispose = registerIpcHandlers(values);
     try {
       const list = () => electron.handlers.get(ipcChannels.tmuxList)!({}, { hostId: host.id });
-      const create = (name: string) => electron.handlers.get(ipcChannels.tmuxCreate)!({}, { hostId: host.id, name });
+      const held = heldWorktrees();
+      const create = (name: string) => electron.handlers.get(ipcChannels.tmuxCreate)!({}, { hostId: host.id, name, cwd: `/w/${name}` });
       await expect(create(terminal.name)).resolves.toMatchObject({ terminalId: terminal.terminalId, backend: "moshi" });
       await expect(list()).resolves.toMatchObject([other, abandoned]);
       const attaching = electron.handlers.get(ipcChannels.sessionCreate)!({}, {
@@ -466,14 +471,18 @@ describe("IPC handlers", () => {
       await publishing.promise;
       await vi.advanceTimersByTimeAsync(10_001);
       await expect(list()).resolves.toMatchObject([other, abandoned]);
+      expect(held).toEqual(["/w/moshi-1"]);
       publishGate.resolve();
       await expect(attaching).resolves.toMatchObject({ createdSessionId: record.id });
+      expect(held).toEqual([]);
       await expect(list()).resolves.toMatchObject([terminal, other, abandoned]);
 
       await create(abandoned.name);
       await expect(list()).resolves.toMatchObject([terminal, other]);
+      expect(held).toEqual(["/w/moshi-2"]);
       await vi.advanceTimersByTimeAsync(10_001);
       await expect(list()).resolves.toMatchObject([terminal, other, abandoned]);
+      expect(held).toEqual([]);
     } finally {
       dispose();
       vi.useRealTimers();

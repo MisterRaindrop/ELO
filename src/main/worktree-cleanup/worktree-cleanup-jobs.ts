@@ -19,6 +19,8 @@ import { REMOVE_ENDS_WITHIN_MS, type WorktreeCleanupActions, type WorktreeCleanu
 /** Deletions are mostly disk work: a batch over many repositories does not start them all at once. */
 const MAX_RUNNING = 3;
 const SETTLE_EVERY_MS = 15_000;
+/** So many looks that fail on a host that is there, and it is not going to say what became of a deletion. */
+const MAX_UNANSWERED = 20;
 
 export interface WorktreeCleanupJobsOptions {
   service: Pick<WorktreeCleanupService, "admit" | "admitDiscard" | "settle" | "forgetWorktree">;
@@ -44,6 +46,10 @@ interface LiveJob {
   place: string;
   /** After this, a removal that may still be running on the host without us is over. */
   overAt?: number;
+  /** The look at what became of it that is under way. */
+  settling?: Promise<void>;
+  /** Looks its host failed to answer. */
+  unanswered?: number;
 }
 
 interface Waiting {
@@ -77,7 +83,8 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
   private readonly running = new Map<string, Promise<void>>();
   private readonly uses = new Set<{ place: string; paths: readonly string[] }>();
   private readonly listeners = new Set<(job: WorktreeCleanupJob) => void>();
-  private settling: Promise<void> | undefined;
+  /** The machines being asked what became of their deletions. */
+  private readonly settling = new Map<string, Promise<void>>();
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
 
@@ -227,8 +234,8 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
         // A command on this Mac is ended with its failure, so what is there now is final.
         const host = await this.options.host(live.job.hostId).catch(() => undefined);
         if (host && this.options.isLocal(host)) live.overAt = this.now();
-        this.update(live, { state: "unknown" });
-        await this.settle();
+        this.note(live, { state: "unknown" });
+        await this.settleOne(live);
         result = live.job.result ?? { ...outcome, error: `${outcome.error ? `${outcome.error}。` : ""}还不知道这个 worktree 有没有删掉，ELO 会继续确认` };
         if (!live.job.result) {
           // Whoever waited leaves without it: how it ended is for the windows to say then.
@@ -254,32 +261,45 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
       if (job.state === "pending" || job.state === "checking") {
         this.end(live, { id: job.id, ok: false, error: "ELO 在删除开始前退出了，没有删除", endedSessions: [] });
       } else if (job.state === "removing") {
-        this.update(live, { state: "unknown" });
+        this.note(live, { state: "unknown" });
       }
     }
-    await this.settle();
     this.watch();
+    await this.settle();
   }
 
-  /** Looks once for what became of each deletion whose end was not seen. */
-  private settle(): Promise<void> {
-    return this.settling ??= (async () => {
-      for (const live of this.live.values()) {
-        // One that cannot be looked at now is looked at again; the others do not wait for it.
-        if (live.job.state === "unknown" && !this.stopped) await this.settleOne(live).catch(() => undefined);
-      }
-    })().finally(() => {
-      this.settling = undefined;
+  /** Looks once for what became of each deletion whose end was not seen. A machine that takes long holds up its own only. */
+  private async settle(): Promise<void> {
+    const places = new Set([...this.live.values()].filter(({ job }) => job.state === "unknown").map(({ place }) => place));
+    await Promise.all([...places].map((place) => {
+      const looking = this.settling.get(place) ?? (async () => {
+        for (const live of this.live.values()) {
+          if (live.place === place && live.job.state === "unknown" && !this.stopped) await this.settleOne(live);
+        }
+      })().finally(() => this.settling.delete(place));
+      this.settling.set(place, looking);
+      return looking;
+    }));
+  }
+
+  private settleOne(live: LiveJob): Promise<void> {
+    // One that cannot be looked at now is looked at again; the others do not wait for it.
+    return live.settling ??= this.lookFor(live).catch(() => undefined).finally(() => {
+      live.settling = undefined;
       this.pump();
     });
   }
 
-  private async settleOne(live: LiveJob): Promise<void> {
+  private async lookFor(live: LiveJob): Promise<void> {
     const { job } = live;
     const found = await this.options.service.settle(job.target);
     if (!found || this.stopped) return;
     const failed = (error: string): void => this.end(live, { id: job.id, ok: false, error, endedSessions: [] });
-    if ("error" in found) failed(found.error);
+    if ("unanswered" in found) {
+      // The worktree is not kept from use for good because its host has no python3 any more, say.
+      live.unanswered = (live.unanswered ?? 0) + 1;
+      if (live.unanswered >= MAX_UNANSWERED && this.now() >= (live.overAt ?? 0)) failed(`一直没能确认这个 worktree 是否已删除，请自己检查：${found.unanswered}`);
+    } else if ("error" in found) failed(found.error);
     else if (found.removed) {
       const removedChats = await this.options.service.forgetWorktree(job, job.forget, { forgetChat: this.options.forgetChat });
       this.end(live, { id: job.id, ok: true, endedSessions: [], ...(removedChats.length ? { removedChats } : {}), ...(found.branch ? { branch: found.branch } : {}) });
@@ -294,20 +314,25 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
     if (this.timer || this.stopped || ![...this.live.values()].some(({ job }) => job.state === "unknown")) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.settle().then(() => this.watch());
+      void this.settle();
+      this.watch();
     }, SETTLE_EVERY_MS);
     this.timer.unref?.();
   }
 
   private end(live: LiveJob, result: WorktreeCleanupRemoveResult): void {
     if (this.stopped) return;
+    this.note(live, { state: result.ok ? "completed" : "failed", result });
+    if (result.ok) this.options.onRemoved?.(shown(live.job));
+  }
+
+  /** So it is, also when that cannot be saved: the next start finds the job as it was last saved, and looks what became of it. */
+  private note(live: LiveJob, change: Parameters<WorktreeCleanupJobs["update"]>[1]): void {
     try {
-      this.update(live, { state: result.ok ? "completed" : "failed", result });
+      this.update(live, change);
     } catch (error) {
-      // Over all the same: the next start finds it as it was last saved, and looks what became of it.
       console.error("保存 worktree 删除结果失败", error);
     }
-    if (result.ok) this.options.onRemoved?.(shown(live.job));
   }
 
   private update(live: LiveJob, change: Partial<Pick<StoredWorktreeCleanupJob, "state" | "forget" | "result">>): void {
