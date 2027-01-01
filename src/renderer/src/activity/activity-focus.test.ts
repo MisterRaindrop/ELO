@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
-import { acknowledgeVisibleSessions, focusTargetSession, markSessionThreadRead } from "./activity-focus";
+import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { acknowledgeVisibleChat, acknowledgeVisibleSessions, focusTargetSession, markChatThreadRead, markSessionThreadRead } from "./activity-focus";
 import { markActivityUnread, readActivityState, resetActivityStoreForTests } from "./activity-store";
-import { buildActivityThreads } from "./activity-threads";
+import { buildActivityThreads, structuredChatUnread } from "./activity-threads";
 
 const session = (id: string, hostId: string, overrides: Partial<SessionRecord> = {}): SessionRecord => ({
   id, hostId, provider: "tmux", remoteSessionId: id, runtimeState: "idle", ...overrides,
@@ -60,5 +61,36 @@ describe("a clicked session notification", () => {
     vi.mocked(Date.now).mockReturnValue(now + 1);
     acknowledgeVisibleSessions([hooked]);
     expect(readActivityState()).toBe(before);
+  });
+});
+
+describe("a structured chat in front", () => {
+  const endedAt = "2026-11-24T10:00:00.000Z";
+  const chat: StructuredChatSummary = {
+    id: "c1", hostId: "h1", agent: "antigravity", title: "Fix", cwd: "/src", createdAt: endedAt, updatedAt: endedAt,
+    status: "idle", lastTurn: { status: "done", endedAt },
+  };
+  const unread = (value: StructuredChatSummary) => structuredChatUnread(value, readActivityState().marks);
+
+  it("reads each finished turn as it comes, but not the next one", () => {
+    expect(unread(chat)).toBe(true);
+    acknowledgeVisibleChat({ ...chat, status: "working", lastTurn: undefined });
+    expect(unread(chat)).toBe(true);
+    acknowledgeVisibleChat(chat);
+    expect(unread(chat)).toBe(false);
+    expect(unread({ ...chat, lastTurn: { status: "done", endedAt: "2026-11-24T11:00:00.000Z" } })).toBe(true);
+  });
+
+  it("stays read after a restart, when only the saved record is left", () => {
+    acknowledgeVisibleChat(chat);
+    expect(unread({ ...chat, lastTurn: undefined })).toBe(false);
+  });
+
+  it("keeps a hand-made unread mark until the chat is opened", () => {
+    markActivityUnread([{ key: "chat:c1", event: `chat-turn:done:${endedAt}` }]);
+    acknowledgeVisibleChat(chat);
+    expect(unread(chat)).toBe(true);
+    markChatThreadRead(chat);
+    expect(unread(chat)).toBe(false);
   });
 });

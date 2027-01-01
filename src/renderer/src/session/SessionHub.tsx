@@ -80,6 +80,7 @@ import {
 } from "./projects";
 import { NeedsYouHoverCard } from "./NeedsYouBell";
 import { ActivityPanel } from "../activity/ActivityPanel";
+import { useUnreadChatIds } from "../activity/activity-store";
 import { type ActivityTerminalObservations, type DailyChatNeedRow } from "../activity/activity-threads";
 import { type ActivityThreads, useActivityThreads } from "../activity/use-activity";
 import { useRuntimeHosts, useRuntimeSnapshot } from "../app/session-runtime";
@@ -804,6 +805,7 @@ export function SessionHub({
   }, [activeMode, botActive, autopilotActive, selectedSessionId, chats?.activeId]);
 
   const chatList = chats?.list ?? noChats;
+  const unreadChatIds = useUnreadChatIds(chatList);
   const where = useMemo(() => ({ notes: terminalNotes, found: foundDirectories }), [terminalNotes, foundDirectories]);
   const baseFolders = useMemo(() => deriveFolders(hosts, projects, chatList, paneParents, where), [hosts, projects, chatList, paneParents, where]);
   // Poll and resolve checkout actions for filed sessions too. File the resulting
@@ -1335,6 +1337,7 @@ export function SessionHub({
       sessionNamesById,
       sessionTitlesById: effectiveSessionTitlesById,
       unreadCompletedSessionIds,
+      unreadChatIds,
       selectedSessionId: selectedProjectSessionId,
       activeChatId: activeProjectChatId,
       paneParents,
@@ -1362,7 +1365,7 @@ export function SessionHub({
       selectedSessionId: selectedProjectSessionId, activeChatId: activeProjectChatId,
     });
   }, [
-    showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds,
+    showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds, unreadChatIds,
     selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects, defaultWorkspaceStatuses,
     viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths, cloudLabels,
   ]);

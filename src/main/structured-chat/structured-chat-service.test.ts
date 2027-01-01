@@ -524,6 +524,26 @@ describe("structured chats", () => {
     expect(await chats.list()).toMatchObject([{ id: chat.id, status: "stopped", lastTurn: finished.lastTurn }]);
   });
 
+  it.each(["completed", "crashed"] as const)("dates a chat by the end of a long turn that %s, not by when it was sent", async (how) => {
+    let now = new Date("2027-01-01T03:28:22.000Z");
+    const { chats, connections, patches, store } = await service({ now: () => now });
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "Run everything" });
+    expect((await chats.list())[0].updatedAt).toBe("2027-01-01T03:28:22.000Z");
+    now = new Date("2027-01-01T04:44:28.000Z");
+    if (how === "completed") {
+      connections[0].sink.turnEnded?.({ kind: "completed" });
+      connections[0].sink.activity("idle");
+    } else {
+      connections[0].die("exit code 1");
+    }
+    await until(() => patches.some((patch) => patch.record?.updatedAt === "2027-01-01T04:44:28.000Z"));
+    const [ended] = await chats.list();
+    expect(ended).toMatchObject({ id: chat.id, updatedAt: "2027-01-01T04:44:28.000Z" });
+    expect(ended.lastTurn?.endedAt).toBe(ended.updatedAt);
+    await vi.waitFor(async () => expect((await store.list())[0]).toMatchObject({ updatedAt: "2027-01-01T04:44:28.000Z" }));
+    expect((await store.list())[0]).not.toHaveProperty("turn");
+  });
+
   it("creates a chat on a host, starts its Agent there with the chosen options and sends the first message", async () => {
     const { chats, connections, patches, store } = await service();
     const result = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex", model: "gpt-5.5", effort: "high", permission: "auto", prompt: "fix the build\nplease" });
@@ -2138,9 +2158,12 @@ it("defers completion for tasks first seen at turn end and only wakes the inbox 
     await chats.snapshot({ chatId });
     expect(patches.at(-1)?.head.runningSummary?.backgroundTaskCount).toBe(2);
     expect(inbox).not.toHaveBeenCalled();
+    const endedAt = Date.parse((await chats.list())[0].lastTurn!.endedAt);
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(endedAt));
     await appendFile(transcript, finish(8) + finish(10));
     await sideband.poll();
     expect(patches.at(-1)?.head.runningSummary?.backgroundTaskCount).toBe(0);
+    expect(Date.parse(patches.at(-1)!.record!.updatedAt!)).toBeGreaterThan(endedAt);
     expect(chats.activeBusyChatCount()).toBe(0);
     expect((await chats.list())[0].runningSummary).toMatchObject({ totalCount: 2, backgroundTaskCount: 0 });
     await chats.snapshot({ chatId });

@@ -158,6 +158,28 @@ rl.on("line", line => {
     }
   });
 
+  it("waits for the session to load before it decides whether the Agent can compact", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-early-compact-"));
+    const executable = join(dir, "agent.cjs");
+    await writeFile(executable, `#!/usr/bin/env node
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+rl.on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (method === "session/load") send({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] } } });
+  send({ id, result: method === "initialize" ? { protocolVersion: 1 } : {} });
+});`, { mode: 0o755 });
+    const chat = new AcpChat("antigravity", {
+      host: localHost, local: true, cwd: dir, executable, env: process.env, process: {}, resume: "s1",
+    }, makeSink().sink);
+    try {
+      await expect(chat.compact()).resolves.toBe(true);
+    } finally {
+      chat.close(0);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("sends both a host path and a vision block to session/prompt", async () => {
     const dir = await mkdtemp(join(tmpdir(), "acp-files-"));
     const executable = join(dir, "agent.cjs");

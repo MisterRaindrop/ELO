@@ -282,6 +282,32 @@ describe("useVirtualRows measurements", () => {
     unmount();
   });
 
+  it("never takes a new row's content-visibility placeholder for its height", () => {
+    const { add, result, rerender, notify, style, unmount } = measuredRows();
+    const read = window.getComputedStyle.bind(window);
+    vi.mocked(style).mockRestore();
+    vi.spyOn(window, "getComputedStyle").mockImplementation((node, pseudo) => {
+      const value = read(node, pseudo);
+      if ((node as HTMLElement).dataset.row !== "c") return value;
+      return new Proxy(value, {
+        get: (target, name) => name === "getPropertyValue"
+          ? (property: string) => property === "content-visibility" ? "auto" : target.getPropertyValue(property)
+          : Reflect.get(target, name),
+      });
+    });
+    const before = result.current.totalHeight;
+    // Chromium reports the 72px placeholder, and checkVisibility() still says true, until its first decision.
+    const c = add("c", 72);
+    Object.assign(c.node, { checkVisibility: () => true });
+    rerender({});
+    notify(c.node, 72);
+    expect(result.current.totalHeight).toBe(before);
+    c.read.mockReturnValue(1143);
+    act(() => { c.node.dispatchEvent(Object.assign(new Event("contentvisibilityautostatechange"), { skipped: false })); });
+    expect(result.current.totalHeight).toBe(120 + 1143 + 5);
+    unmount();
+  });
+
   it("counts only inter-row gaps, retaining margins across measurement and reset", () => {
     const scroller = document.createElement("div");
     Object.defineProperties(scroller, { clientHeight: { value: 400 }, clientWidth: { value: 600 } });

@@ -10,6 +10,7 @@ import type { HostSnapshot, SessionRecord, SidebarProjectsState, TmuxSessionInfo
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import { activityChannels, type SessionTitlesSnapshot } from "../../../shared/activity";
+import { acknowledgeVisibleChat } from "../activity/activity-focus";
 import { resetActivityStoreForTests } from "../activity/activity-store";
 import { SessionRuntimeContext, SessionRuntimeStore } from "../app/session-runtime";
 import { resetSessionTitlesForTests } from "./use-session-titles";
@@ -845,6 +846,25 @@ describe("SessionHub structured chats", () => {
 });
 
 describe("SessionHub session status", () => {
+  it("marks a chat that finished out of sight unread and dates it by its end", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2027-01-01T04:48:10.000Z") });
+    try {
+      const endedAt = "2027-01-01T04:44:28.000Z";
+      const base = projectChats().list[0];
+      const working: StructuredChatSummary = { ...base, id: "long", title: "Long run", status: "working", updatedAt: "2027-01-01T03:28:22.000Z", lastTurn: undefined };
+      const done: StructuredChatSummary = { ...working, status: "idle", updatedAt: endedAt, lastTurn: { status: "done", endedAt } };
+      const { rerender } = renderHub({ chats: projectChats([working]) });
+      expect(within(row("Long run")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
+      rerender({ chats: projectChats([done]) });
+      expect(within(row("Long run")).getByRole("img", { name: "未读" })).toHaveClass("elo-status-dot--unread");
+      expect(row("Long run").querySelector(".flat-project-row__time")).toHaveTextContent("3m");
+      act(() => acknowledgeVisibleChat(done));
+      expect(within(row("Long run")).queryByRole("img")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks a green unread completion as read from the menu without opening the terminal", () => {
     render(<style>{statusStyles}</style>);
     const completed: SessionRecord = { ...manual, runtimeState: "completed" };
