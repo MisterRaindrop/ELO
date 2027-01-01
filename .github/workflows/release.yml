@@ -236,6 +236,10 @@ jobs:
       - name: Verify the Linux elo-uplink archives before packaging
         run: node scripts/uplink/check-uplink.mjs
 
+      # The first cargo call installs the pinned toolchain, which outlasts the build script's 5s probe.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
       - name: Build the macOS Rust binaries including elo-uplink
         env:
           MOSHI_SIGNED: "1"

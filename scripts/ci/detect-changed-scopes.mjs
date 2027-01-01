@@ -9,7 +9,7 @@ const patterns = {
   go: /^(services\/moshi-relay\/|\.github\/workflows\/ci\.yml)/u,
   python: /^(services\/(qwen-voice|livekit-voice)\/|\.github\/workflows\/ci\.yml)/u,
   js: /^(src\/|scripts\/|tests\/|plugins\/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github\/workflows\/ci\.yml)/su,
-  mac: /^(scripts\/(mac-|mobile-pairing-qr|build-mobile-pairing-qr|prepare-|fix-node-pty|check-node-pty|after-(pack|sign))|package(-lock)?\.json|\.github\/workflows\/(ci|release)\.yml)/u,
+  mac: /^(scripts\/(mac-|mobile-pairing-qr|build-mobile-pairing-qr|prepare-|build-local-rust-binaries|fix-node-pty|check-node-pty|after-(pack|sign))|package(-lock)?\.json|\.github\/workflows\/(ci|release)\.yml)/u,
 };
 
 function releaseOnly(files, base, git) {

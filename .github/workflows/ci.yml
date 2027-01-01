@@ -419,6 +419,15 @@ jobs:
             node scripts/prepare-local-voice-runtime.cjs
           npm run prepackage:mac
 
+      # The first cargo call installs the pinned toolchain, which outlasts the build script's 5s probe.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build the macOS Rust binaries including elo-uplink
+        env:
+          MOSHI_SIGNED: "1"
+        run: npm run build:rust-binaries
+
   typecheck-and-build:
     needs: changes
     name: typecheck-and-build (${{ matrix.os }})
