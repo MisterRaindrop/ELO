@@ -191,6 +191,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
+      # The runner defaults to Xcode 16.4, whose SDK lacks Sendable annotations the Mac helpers need.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       NODE_OPTIONS: "--max-old-space-size=6144"
       ELO_SKIP_UPLINK_BUILD: "0"
       RELEASE_TAG: ${{ needs.release-gates.outputs.tag }}
@@ -233,6 +235,10 @@ jobs:
 
       - name: Verify the Linux elo-uplink archives before packaging
         run: node scripts/uplink/check-uplink.mjs
+
+      # The first cargo call installs the pinned toolchain, which outlasts the build script's 5s probe.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
 
       - name: Build the macOS Rust binaries including elo-uplink
         env:
