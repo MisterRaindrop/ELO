@@ -1404,7 +1404,7 @@ export class AcpChat implements ChatConnection {
   }
 
   async compact(instructions?: string): Promise<boolean> {
-    await this.readyPromise;
+    await this.sessionLoaded;
     const command = this.commands.has("compact") ? "compact" : this.commands.has("compress") ? "compress" : undefined;
     if (!command) return false;
     const focus = instructions?.trim();
