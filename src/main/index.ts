@@ -129,6 +129,7 @@ import { pluginModelProviderInfo } from "../shared/plugins/plugin-model-settings
 import { RuntimeBotRepository, type BotSupervisor, type TaskBrief } from "./executions/BotSupervisor";
 import type { AppSnapshot, HostRecord, SessionRecord, TaskRecord } from "../shared/contracts";
 import { localPerformance } from "./health/local-performance";
+import { setWorktreeTimingSink } from "./health/worktree-timing";
 import { ThreadpoolWatchdog } from "./health/threadpool-watchdog";
 import { ExecutionStore } from "./executions/ExecutionStore";
 import { AgentBackendRegistry, findExecutable, type AgentRunInput } from "./agents/agent-backend";
@@ -562,6 +563,11 @@ app.whenReady().then(async () => {
     : windows ? "ssh.exe" : "/usr/bin/ssh";
   // This Mac is a host record on a loopback address, port 22, with this user (`isLocalHost`).
   const localUser = currentLocalUser();
+  // Its own file, so weeks of worktree timings are not rotated out by the Bot runtime's lines.
+  const worktreeTimings = new BotRuntimeLogger({ filePath: join(dataDirectory, "logs", "worktree-timing.jsonl") });
+  setWorktreeTimingSink(({ operation, ...timing }, host) => worktreeTimings.info("worktree", operation, {
+    ...timing, location: !host || host.id === coreHostId || isLocalHost(host, localUser) ? "local" : "ssh",
+  }));
   const uplink = await installUplinkSubsystem({
     dataDirectory, runtimeProfile, testRoot, ipcMain, keychain, askpass, sshPath,
     isTrustedSender: trustedMainWindowSender,

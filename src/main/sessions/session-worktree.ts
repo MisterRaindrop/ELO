@@ -24,6 +24,7 @@ import {
   type WorktreeRepoSettings,
 } from "../../shared/worktrees";
 import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
+import { WorktreeTimer } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
 
 export interface SessionWorktree {
@@ -468,18 +469,41 @@ export async function prepareSessionWorktree(
   runner: RemoteCommandRunner,
   host: HostRecord,
   directory: string,
-  options: SessionWorktreeOptions & {
-    /** The repository's settings by its main checkout, on the host's machine. */
-    settings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "disableAutoSharedDefaults" | "setupScript" | "needsConfirmation"> | undefined>;
-    /** When settings were vetted before creation, the worktree must belong to that repository. */
-    expectedMain?: string;
-    /** The setup script is run only in a terminal, and only when this is not false. */
-    terminal: boolean;
-    runSetup?: boolean;
-  },
+  options: PrepareSessionWorktreeOptions,
+): Promise<PreparedWorktree> {
+  const timer = new WorktreeTimer({ operation: "create", source: "session" }, host);
+  let prepared: PreparedWorktree | undefined;
+  try {
+    prepared = await prepare(runner, host, directory, options, timer);
+    return prepared;
+  } finally {
+    timer.finish(prepared !== undefined, {
+      // A remote branch is fetched within the create stage.
+      start: options.baseRemote ? "remote" : options.baseRef ? "local" : options.baseCommit ? "commit" : "head",
+      shared: prepared?.outcome.shared?.linked.length ?? 0,
+    });
+  }
+}
+
+interface PrepareSessionWorktreeOptions extends SessionWorktreeOptions {
+  /** The repository's settings by its main checkout, on the host's machine. */
+  settings?: (host: HostRecord, repo: string) => Promise<Pick<WorktreeRepoSettings, "sharedDirectories" | "disableAutoSharedDefaults" | "setupScript" | "needsConfirmation"> | undefined>;
+  /** When settings were vetted before creation, the worktree must belong to that repository. */
+  expectedMain?: string;
+  /** The setup script is run only in a terminal, and only when this is not false. */
+  terminal: boolean;
+  runSetup?: boolean;
+}
+
+async function prepare(
+  runner: RemoteCommandRunner,
+  host: HostRecord,
+  directory: string,
+  options: PrepareSessionWorktreeOptions,
+  timer: WorktreeTimer,
 ): Promise<PreparedWorktree> {
   const { settings: settingsOf, expectedMain, terminal, runSetup, ...create } = options;
-  const worktree = await createSessionWorktree(runner, host, directory, create);
+  const worktree = await createSessionWorktree(runner, host, directory, create).finally(() => timer.mark("create"));
   // Check before reading settings or provisioning: a different repository has not been vetted.
   if (expectedMain !== undefined && worktree.main !== expectedMain) {
     throw new Error(`新 worktree 所在的仓库（${worktree.main}）和事先检查的不是同一个（${expectedMain}），所以没有开始会话；新 worktree 已建好：${worktree.path}，分支 ${worktree.branch}。`);
@@ -511,7 +535,7 @@ export async function prepareSessionWorktree(
       path: worktree.path,
       sharedDirectories: shared,
       ...(runScript ? { setupScript: script } : {}),
-    });
+    }).finally(() => timer.mark("provision"));
     if (shared.length) {
       const linked = provisioned.linked.map((entry) => entry.path);
       const skipped = isAutoShared ? [] : provisioned.skipped;

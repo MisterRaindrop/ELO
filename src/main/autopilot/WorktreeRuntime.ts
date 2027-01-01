@@ -11,6 +11,7 @@ import type {
   RunWorktreeInfo,
 } from "../../shared/autopilot-contracts";
 import type { HostRecord } from "../../shared/contracts";
+import { WorktreeTimer } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
 
 const INCLUDE_FILE_LIMIT = 2_000;
@@ -484,7 +485,7 @@ export class WorktreeRuntime {
     const sourceBase = realPathOrSelf(project.path);
 
     return this.addWorktree(project, runId, repoTop, worktreeDir, workPath, baseCommit, checkpoint,
-      () => this.setupLocalWorktree(project, repoTop, worktreeDir, workPath, sourceBase));
+      (timer) => this.setupLocalWorktree(project, repoTop, worktreeDir, workPath, sourceBase, timer));
   }
 
   private async setupLocalWorktree(
@@ -493,6 +494,7 @@ export class WorktreeRuntime {
     worktreeDir: string,
     workPath: string,
     sourceBase: string,
+    timer: WorktreeTimer,
   ): Promise<{ symlinked: string[]; copiedIgnored: number }> {
     // 1. Symlink configured shared directories/files (e.g. node_modules, .venv)
     const symlinked: string[] = [];
@@ -534,6 +536,8 @@ export class WorktreeRuntime {
       copiedIgnored += 1;
     }
 
+    timer.mark("copy");
+
     // 3. Run setup commands sequentially inside workPath
     for (const cmd of project.setupCommands) {
       const trimmed = cmd.trim();
@@ -543,6 +547,8 @@ export class WorktreeRuntime {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Setup command failed (${trimmed}): ${message}`);
+      } finally {
+        timer.mark("setup");
       }
     }
 
@@ -584,7 +590,7 @@ export class WorktreeRuntime {
     const workPath = inside && !inside.startsWith("..") ? posix.join(worktreeDir, inside) : worktreeDir;
 
     return this.addWorktree(project, runId, repoTop, worktreeDir, workPath, baseCommit, checkpoint,
-      () => this.setupSshWorktree(project, repoTop, worktreeDir, workPath, normalizedProject));
+      (timer) => this.setupSshWorktree(project, repoTop, worktreeDir, workPath, normalizedProject, timer));
   }
 
   private async setupSshWorktree(
@@ -593,6 +599,7 @@ export class WorktreeRuntime {
     worktreeDir: string,
     workPath: string,
     normalizedProject: string,
+    timer: WorktreeTimer,
   ): Promise<{ symlinked: string[]; copiedIgnored: number }> {
     const { host, ssh } = this.requireSshHost(project);
     // 1. Symlink configured paths safely over SSH
@@ -646,6 +653,8 @@ export class WorktreeRuntime {
       }
     }
 
+    timer.mark("copy");
+
     // 3. Run setup commands sequentially inside remote workPath
     for (const cmd of project.setupCommands) {
       const trimmed = cmd.trim();
@@ -655,6 +664,8 @@ export class WorktreeRuntime {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Remote setup command failed (${trimmed}): ${message}`);
+      } finally {
+        timer.mark("setup");
       }
     }
 
@@ -682,7 +693,7 @@ export class WorktreeRuntime {
     workPath: string,
     baseCommit: string,
     checkpoint: WorktreeCheckpoint | undefined,
-    setup: () => Promise<{ symlinked: string[]; copiedIgnored: number }>,
+    setup: (timer: WorktreeTimer) => Promise<{ symlinked: string[]; copiedIgnored: number }>,
   ): Promise<ManagedRunWorktree> {
     if (!GIT_OBJECT_ID.test(baseCommit)) throw new Error("Invalid worktree base commit");
     if (await this.pathExists(project, rootPath)) {
@@ -697,19 +708,30 @@ export class WorktreeRuntime {
     // Persist the intent before touching Git. A ref transaction proves ownership even
     // if checkout fails or the process dies after the remote command has run.
     checkpoint?.(worktree);
+    const timer = this.timer(project, "create");
+    let ready = false;
     try {
       await this.runGit(project, repoPath, ["update-ref", "--stdin"], {
         stdin: `create refs/heads/${branch} ${baseCommit}\ncreate ${ownerRef} ${baseCommit}\n`,
       });
-      await this.runGit(project, repoPath, ["worktree", "add", "--", rootPath, branch]);
-      return { ...worktree, ...await setup(), setupPending: false };
+      await this.runGit(project, repoPath, ["worktree", "add", "--", rootPath, branch]).finally(() => timer.mark("create"));
+      const made = await setup(timer);
+      ready = true;
+      return { ...worktree, ...made, setupPending: false };
     } catch (error) {
       if (checkpoint) throw error;
       const result = await this.rollback(project, worktree).catch((rollbackError: unknown) => ({
         status: "preserved" as const, reason: String(rollbackError),
       }));
       throw new Error(`${error instanceof Error ? error.message : String(error)} (worktree rollback: ${result.reason ?? result.status})`, { cause: error });
+    } finally {
+      timer.finish(ready, { setupCommands: project.setupCommands.length });
     }
+  }
+
+  private timer(project: AutopilotProject, operation: "create" | "remove"): WorktreeTimer {
+    const host = project.location.kind === "ssh" ? this.opts.resolveHost?.(project.location.hostId) : undefined;
+    return new WorktreeTimer({ operation, source: "autopilot" }, host);
   }
 
   async rollback(project: AutopilotProject, worktree: ManagedRunWorktree): Promise<WorktreeRollbackResult> {
@@ -1057,10 +1079,18 @@ export class WorktreeRuntime {
     const removeArgs = force
       ? ["worktree", "remove", "--force", worktreeTop]
       : ["worktree", "remove", worktreeTop];
-    await this.runGit(project, worktree.repoPath, removeArgs);
-    if (worktree.ownerRef && worktree.baseCommit) {
-      await this.runGit(project, worktree.repoPath, ["update-ref", "-d", worktree.ownerRef, worktree.baseCommit]);
+    const timer = this.timer(project, "remove");
+    let removed = false;
+    try {
+      await this.runGit(project, worktree.repoPath, removeArgs).finally(() => timer.mark("remove"));
+      if (worktree.ownerRef && worktree.baseCommit) {
+        await this.runGit(project, worktree.repoPath, ["update-ref", "-d", worktree.ownerRef, worktree.baseCommit]);
+      }
+      removed = true;
+    } finally {
+      timer.finish(removed, { force });
     }
-    await this.runGit(project, worktree.repoPath, ["worktree", "prune"]).catch(() => undefined);
+    // Never `git worktree prune`: it drops the records of every worktree whose directory is missing (an
+    // unmounted disk, a checkout moved by hand), and with a record the only name of a detached HEAD's commits.
   }
 }

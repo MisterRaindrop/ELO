@@ -291,18 +291,18 @@ describe("installDualTrackIpcRouter", () => {
     const bridge = createFakeCoreBridge(["worktrees"]);
     const router = installDualTrackIpcRouter(fake.ipcMain, bridge, { isTrustedSender });
 
-    const legacyRemove = vi.fn(async () => ({ ok: true }));
-    fake.ipcMain.handle(worktreeCleanupChannels.remove, legacyRemove);
+    const legacyReuse = vi.fn(async () => ({ ok: true }));
+    fake.ipcMain.handle("worktrees:reuse", legacyReuse);
 
     for (const code of ["INVALID_ARGUMENT", "NOT_FOUND", "FORBIDDEN", "CONFLICT"] as const) {
       bridge.callCoreMock.mockRejectedValueOnce(new CoreRpcError(code, `Domain error ${code}`));
-      await expect(fake.invoke(worktreeCleanupChannels.remove, trustedEvent, { path: "/repo-wt" })).rejects.toMatchObject({
+      await expect(fake.invoke("worktrees:reuse", trustedEvent, { path: "/repo-wt" })).rejects.toMatchObject({
         code,
         message: `Domain error ${code}`,
       });
     }
 
-    expect(legacyRemove).not.toHaveBeenCalled();
+    expect(legacyReuse).not.toHaveBeenCalled();
     expect(router.getStats().worktrees).toEqual({
       rustCalls: 0,
       legacyCalls: 0,
@@ -347,7 +347,7 @@ describe("installDualTrackIpcRouter", () => {
     router.dispose();
   });
 
-  it("keeps host-level worktree cleanup scans on Node when Rust worktrees are enabled", async () => {
+  it("keeps worktree cleanup on Node when Rust worktrees are enabled", async () => {
     const fake = createFakeIpcMain();
     const bridge = createFakeCoreBridge(["worktrees"]);
     const router = installDualTrackIpcRouter(fake.ipcMain, bridge, { isTrustedSender });
@@ -361,20 +361,21 @@ describe("installDualTrackIpcRouter", () => {
     } satisfies WorktreeCleanupHostScan;
     const legacyScan = vi.fn(() => scan);
     fake.ipcMain.handle(worktreeCleanupChannels.scan, legacyScan);
-    fake.ipcMain.handle(worktreeCleanupChannels.inspect, vi.fn());
     const input = { hostId: scan.hostId, directories: ["/repo"], sessionCwds: { "term-1": "/repo/wt" } };
 
     await expect(fake.invoke(worktreeCleanupChannels.scan, trustedEvent, input)).resolves.toEqual(scan);
     expect(legacyScan).toHaveBeenCalledExactlyOnceWith(trustedEvent, input);
-    expect(bridge.callCoreMock).not.toHaveBeenCalled();
-    expect(router.getStats().worktrees.legacyCalls).toBe(1);
 
-    await fake.invoke(worktreeCleanupChannels.inspect, trustedEvent, {
-      hostId: scan.hostId, repo: "/repo", path: "/repo/wt",
-    });
-    expect(bridge.callCoreMock).toHaveBeenCalledExactlyOnceWith("worktrees.plan-cleanup", {
-      hostId: scan.hostId, repository: "/repo", path: "/repo/wt",
-    });
+    // A row is known by the id and token of the scan that found it, so the same engine has to answer.
+    for (const channel of [worktreeCleanupChannels.inspect, worktreeCleanupChannels.remove]) {
+      const legacy = vi.fn(() => channel);
+      fake.ipcMain.handle(channel, legacy);
+      const row = { hostId: scan.hostId, repo: "/repo", path: "/repo/wt", token: "seen" };
+      await expect(fake.invoke(channel, trustedEvent, row)).resolves.toBe(channel);
+      expect(legacy).toHaveBeenCalledExactlyOnceWith(trustedEvent, row);
+    }
+    expect(bridge.callCoreMock).not.toHaveBeenCalled();
+    expect(router.getStats().worktrees.legacyCalls).toBe(3);
     router.dispose();
   });
 

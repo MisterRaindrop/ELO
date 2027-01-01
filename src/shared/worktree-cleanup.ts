@@ -77,7 +77,10 @@ export type WorktreeCleanupFlag =
   /** `rev-list --not --remotes` failed: whether commits exist elsewhere is unknown. */
   | "unknown-base"
   | "ignored-files"
-  /** Initialized submodules: their unpushed work cannot be checked and goes with a forced removal. */
+  /**
+   * Submodules initialized at some point, also ones deinitialized since: their unpushed work cannot be
+   * checked and goes with a forced removal.
+   */
   | "submodules"
   /** A tmux session Moshi does not manage has a pane in it. */
   | "unmanaged-tmux"

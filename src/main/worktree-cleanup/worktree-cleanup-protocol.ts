@@ -45,7 +45,15 @@ export interface ScriptRemove {
   code?: string;
   error?: string;
   branch?: { name: string; outcome: "deleted" | "kept"; reason?: string };
+  /** Milliseconds the host spent in each stage of the removal. */
+  stages?: Record<string, number>;
 }
+
+/** What op_remove times, and every reason it gives not to remove: nothing else a host says is logged. */
+const REMOVE_STAGES = ["evidence", "nested", "recheck", "gitRemove", "branch"] as const;
+export const REMOVE_REFUSALS: ReadonlySet<string> = new Set([
+  "request", "git", "missing", "main", "locked", "changed", "protected", "too-many", "nested", "nested-unknown", "mount", "tmux", "running",
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 && value.length <= 8_192 ? value : undefined;
@@ -163,7 +171,9 @@ export function parseRemoveAnswer(stdout: string): ScriptRemove {
   const branch: ScriptRemove["branch"] = raw && typeof raw.name === "string" && outcome
     ? { name: raw.name, outcome, ...(text(raw.reason) ? { reason: text(raw.reason) } : {}) }
     : undefined;
-  return { ok: true, ...(branch ? { branch } : {}) };
+  const times = isRecord(answer.stages) ? answer.stages : undefined;
+  const stages = times && Object.fromEntries(REMOVE_STAGES.flatMap((name) => count(times[name]) === null ? [] : [[name, count(times[name])!]]));
+  return { ok: true, ...(branch ? { branch } : {}), ...(stages ? { stages } : {}) };
 }
 
 export function parseSizesAnswer(stdout: string): Record<string, number | null> {

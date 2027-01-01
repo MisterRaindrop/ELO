@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, vi } from "vitest";
 import type { AppSnapshot, HostRecord, HostRuntimeState, SessionRecord } from "../../shared/contracts";
 import type { StructuredChatSummary } from "../../shared/structured-chat";
 import { isWorktreeCleanupBulkSelectable, worktreeCleanupChannels, type WorktreeCleanupCandidate, type WorktreeCleanupHostScan, type WorktreeCleanupRemoveResult } from "../../shared/worktree-cleanup";
+import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
 import { RemoteCommandError, type RemoteCommandOptions, type RemoteCommandRunner } from "../remote";
 import { cleanupTest as it, runPython, type CleanupFixture } from "./worktree-cleanup-fixture";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
@@ -357,6 +358,35 @@ describe.concurrent("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-dirty"))).toBe(false);
   });
 
+  it("asks before dropping the record of a missing worktree that holds a submodule's repository", async ({ fixture, repository: { repo, wt } }) => {
+    renameSync(wt("wt-sub"), join(fixture.root, "moved-away"));
+    const h = harness(fixture);
+    const missing = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-sub");
+    expect(missing).toMatchObject({ missing: true, flags: ["submodules"] });
+    const remove = (acknowledged: boolean) => h.service.remove({ id: missing.id, token: missing.token, acknowledged, endSessions: false, deleteBranch: false }, actions());
+    expect(await remove(false)).toMatchObject({ ok: false, error: "请先确认这个 worktree 会丢失的内容，再删除" });
+    expect(await remove(true)).toMatchObject({ ok: true });
+  });
+
+  it("times each stage of a removal, also one the host refuses, and names no path", async ({ fixture, repository: { repo } }) => {
+    const h = harness(fixture);
+    const timings: WorktreeTiming[] = [];
+    setWorktreeTimingSink((timing, timed) => { if (timed === h.record) timings.push(timing); });
+    const scan = await h.service.scan({ hostId: "h1", directories: [repo] });
+    const merged = row(scan, "wt-merged");
+    await h.service.remove({ id: merged.id, token: merged.token, acknowledged: false, endSessions: false, deleteBranch: true }, actions());
+    const gone = row(scan, "wt-gone");
+    await fixture.git(repo, "worktree", "lock", gone.path);
+    await h.service.remove({ id: gone.id, token: gone.token, acknowledged: true, endSessions: false, deleteBranch: true }, actions());
+    expect(timings).toMatchObject([
+      { operation: "remove", source: "cleanup", ok: true, detail: { missing: false, force: false, gitRemoveMs: expect.any(Number), nestedMs: expect.any(Number) } },
+      { operation: "remove", source: "cleanup", ok: false, detail: { missing: true } },
+    ]);
+    expect(Object.keys(timings[0]!.stagesMs)).toEqual(["preflight", "endSessions", "remove", "forgetChats"]);
+    expect(Object.keys(timings[1]!.stagesMs)).toEqual(["preflight"]);
+    expect(JSON.stringify(timings)).not.toContain(fixture.root);
+  });
+
   it("ends the Moshi sessions and chats in a worktree only with consent, then removes it", async ({ fixture, repository: { repo, wt } }) => {
     const h = harness(fixture, { sessions: [
       session("work", { cwd: wt("wt-merged") }),
@@ -385,6 +415,26 @@ describe.concurrent("WorktreeCleanupService remove", () => {
     expect(act.closeChat).toHaveBeenCalledWith("c-run");
     expect(act.forgetChat.mock.calls).toEqual([["c-run"], ["c-stopped"]]);
     expect(existsSync(wt("wt-merged"))).toBe(false);
+  });
+
+  it("keeps a detached checkout whose last branch goes between the final look and the removal", async ({ fixture, repository: { repo, wt } }) => {
+    await fixture.git(repo, "worktree", "add", "-q", "--detach", wt("wt-kept"));
+    fixture.write(join(wt("wt-kept"), "k.txt"), "k\n");
+    await fixture.git(wt("wt-kept"), "add", "k.txt");
+    await fixture.git(wt("wt-kept"), "commit", "-qm", "k");
+    await fixture.git(wt("wt-kept"), "branch", "keeper");
+    const runner = pythonRunner(fixture);
+    const run = runner.run;
+    runner.run = async (target, argv, options = {}) => {
+      if (options.stdin?.includes('"op":"remove"')) await fixture.git(repo, "branch", "-D", "keeper");
+      return run(target, argv, options);
+    };
+    const h = harness(fixture, { runner });
+    const kept = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-kept");
+    expect(kept.flags).toEqual(["unpushed-commits"]);
+    const result = await h.service.remove({ id: kept.id, token: kept.token, acknowledged: true, endSessions: false, deleteBranch: true }, actions());
+    expect(result).toMatchObject({ ok: false, stale: true });
+    expect(existsSync(wt("wt-kept"))).toBe(true);
   });
 
   it("refuses nested repositories in preflight BEFORE ending sessions or forgetting chats", async ({ fixture, repository: { repo, wt } }) => {

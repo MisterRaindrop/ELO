@@ -1,13 +1,14 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AutopilotProject, RunWorktreeInfo } from "../../shared/autopilot-contracts";
 import type { HostRecord } from "../../shared/contracts";
+import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
 import { DirectLockBusyError, WorktreeRuntime, shortRunId, type ManagedRunWorktree } from "./WorktreeRuntime";
 
@@ -403,6 +404,46 @@ describe("WorktreeRuntime (local)", () => {
     // cleanWorktree on direct_lock is a safe no-op
     await runtime.cleanWorktree(project, { mode: "direct_lock", repoPath: repo, workPath: repo }, true);
     expect(existsSync(repo)).toBe(true);
+  });
+
+  it("times creation and removal by stage, also when setup fails", async () => {
+    const timings: WorktreeTiming[] = [];
+    setWorktreeTimingSink((timing) => timings.push(timing));
+    try {
+      const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+      const project = makeProject({ path: await initGitRepo(), isolation: "worktree", setupCommands: ["true"] });
+      await runtime.cleanWorktree(project, await runtime.prepare(project, "run-timed001", false), true);
+      await expect(runtime.prepare({ ...project, setupCommands: ["exit 3"] }, "run-timed002", false)).rejects.toThrow("Setup command failed");
+    } finally {
+      setWorktreeTimingSink(undefined);
+    }
+    expect(timings.map(({ operation, source, ok, stagesMs }) => [operation, source, ok, Object.keys(stagesMs)])).toEqual([
+      ["create", "autopilot", true, ["create", "copy", "setup"]],
+      ["remove", "autopilot", true, ["remove"]],
+      ["create", "autopilot", false, ["create", "copy", "setup"]],
+    ]);
+  });
+
+  it("drops only its own record: another worktree whose directory is missing keeps its own", async () => {
+    const repo = await initGitRepo();
+    const elsewhere = await makeTempDir("moshi-wt-unmounted-");
+    const unmounted = join(elsewhere, "checkout");
+    gitSync(repo, ["worktree", "add", "--detach", unmounted]);
+    await writeFile(join(unmounted, "only-here.txt"), "x\n", "utf8");
+    gitSync(unmounted, ["add", "-A"]);
+    gitSync(unmounted, ["commit", "-m", "only on this detached HEAD"]);
+    const commit = gitSync(unmounted, ["rev-parse", "HEAD"]);
+    // An unplugged disk: the directory is away for now, git's record names its only commit.
+    await rename(unmounted, join(elsewhere, "away"));
+
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, isolation: "worktree" });
+    const wt = await runtime.prepare(project, "run-prune001", false);
+    await runtime.cleanWorktree(project, wt, true);
+
+    const listed = gitSync(repo, ["worktree", "list", "--porcelain"]);
+    expect(listed).not.toContain(wt.workPath);
+    expect(listed).toContain(commit);
   });
 
   it("detects uncommitted changes accurately via hasUncommittedChanges", async () => {

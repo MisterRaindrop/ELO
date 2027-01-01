@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it as test } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandOptions, RemoteCommandResult, RemoteCommandRunner } from "../remote";
+import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
 import { createSessionWorktree, prepareSessionWorktree, provisionSessionWorktree, resolveMainCheckout } from "./session-worktree";
 
 const host = { id: "host-1" } as HostRecord;
@@ -578,11 +579,18 @@ esac`);
     writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "module.exports = 42;\n");
 
     // Unconfigured repo: automatically shares main checkout's gitignored node_modules.
-    const auto = await prepareSessionWorktree(runner, host, repo, {
+    const timed = { ...host };
+    const timings: WorktreeTiming[] = [];
+    setWorktreeTimingSink((timing, on) => { if (on === timed) timings.push(timing); });
+    const auto = await prepareSessionWorktree(runner, timed, repo, {
       id: "a0000001",
       settings: async () => ({ sharedDirectories: [] }),
       terminal: true,
     });
+    expect(timings).toEqual([{
+      operation: "create", source: "session", ok: true, stagesMs: { create: expect.any(Number), provision: expect.any(Number) },
+      totalMs: expect.any(Number), detail: { start: "head", shared: 1 },
+    }]);
     expect(auto.outcome.shared).toEqual({ linked: ["node_modules"], skipped: [] });
     expect(readFileSync(join(auto.worktree.path, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 42;\n");
 

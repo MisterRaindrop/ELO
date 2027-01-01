@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect } from "vitest";
 import { cleanupTest as it, type CleanupFixture } from "./worktree-cleanup-fixture";
@@ -21,7 +21,8 @@ function removeRequest(worktree: Worktree, extra: Record<string, unknown> = {}):
     common: worktree.common,
     path: worktree.path,
     expect: { head: worktree.head ?? null, branch: worktree.branch ?? null, status: worktree.status?.digest ?? null,
-      ignored: worktree.ignored?.digest ?? null, missing: worktree.missing, unpushed: worktree.unpushed ?? null, landed: worktree.landed ?? null },
+      ignored: worktree.ignored?.digest ?? null, missing: worktree.missing, unpushed: worktree.unpushed ?? null, landed: worktree.landed ?? null,
+      detachedCommits: worktree.detachedCommits ?? null, submodules: worktree.submodules === true },
     deleteBranch: true,
     ...extra,
   };
@@ -70,6 +71,21 @@ describe.concurrent("worktree cleanup host script: scan", { timeout: 30_000 }, (
     expect(byName(answer.worktrees, "wt 中文 空格")).toMatchObject({ branch: "feat/空格", utf8: true, landed: "main" });
     expect(byName(answer.worktrees, "wt-sub").submodules).toBe(true);
     expect(answer.tmux).toEqual([]);
+  });
+
+  it("names a deinitialized submodule whose repository is kept, not one that was never initialized", async ({ fixture, repository: { repo, wt } }) => {
+    // Deinitialized: nothing of it is left in the checkout, but its repository (and any commit made there) is.
+    await fixture.git(wt("wt-sub"), "submodule", "deinit", "-q", "-f", "sub");
+    expect(existsSync(join(wt("wt-sub"), "sub", ".git"))).toBe(false);
+    expect(existsSync(join(repo, ".git", "worktrees", "wt-sub", "modules", "sub"))).toBe(true);
+    // Never initialized: the same commit checked out in a new worktree.
+    await fixture.git(repo, "worktree", "add", "-q", "--detach", wt("wt-sub-plain"), "withsub");
+    const worktrees = (await scan(fixture, [repo])).worktrees;
+    expect(byName(worktrees, "wt-sub").submodules).toBe(true);
+    expect(byName(worktrees, "wt-sub-plain").submodules).toBe(false);
+    // As git sees them, without --force.
+    await expect(fixture.git(repo, "worktree", "remove", wt("wt-sub"))).rejects.toThrow("containing submodules");
+    await fixture.git(repo, "worktree", "remove", wt("wt-sub-plain"));
   });
 
   it("finds a repository through the worktrees under a seed root, and resolves probes on the host", async ({ fixture, repository: { repo } }) => {
@@ -145,10 +161,13 @@ describe.concurrent("worktree cleanup host script: scan", { timeout: 30_000 }, (
 });
 
 describe.concurrent("worktree cleanup host script: remove", { timeout: 30_000 }, () => {
-  it("removes a merged worktree, prunes, and deletes its branch because every commit is in main", async ({ fixture, repository: { repo, wt } }) => {
+  it("removes a merged worktree and deletes its branch because every commit is in main", async ({ fixture, repository: { repo, wt } }) => {
     const merged = byName((await scan(fixture, [repo])).worktrees, "wt-merged");
     // No prune: it would also drop the record of wt-gone, which nobody asked to remove.
-    expect(await fixture.run(removeRequest(merged))).toEqual({ v: 1, ok: true, removed: true, branch: { name: "merged", outcome: "deleted" } });
+    expect(await fixture.run(removeRequest(merged))).toEqual({
+      v: 1, ok: true, removed: true, branch: { name: "merged", outcome: "deleted" },
+      stages: { evidence: expect.any(Number), nested: expect.any(Number), recheck: expect.any(Number), gitRemove: expect.any(Number), branch: expect.any(Number) },
+    });
     expect(existsSync(wt("wt-merged"))).toBe(false);
     expect(await fixture.git(repo, "branch", "--list", "merged")).toBe("");
     expect(await fixture.git(repo, "worktree", "list")).toContain("wt-gone");
@@ -307,6 +326,89 @@ describe.concurrent("worktree cleanup host script: remove", { timeout: 30_000 },
     await fixture.git(repo, "update-ref", "-d", "refs/remotes/origin/topic");
     expect(await fixture.run(removeRequest(candidate))).toMatchObject({ ok: false, code: "changed", error: "unpushed" });
     expect(existsSync(candidate.path)).toBe(true);
+  });
+
+  it("refuses a detached checkout once nothing else names its commits, its directory there or gone", async ({ fixture, repository: { repo, wt } }) => {
+    for (const name of ["wt-tagged", "wt-tagged-gone"]) {
+      await fixture.git(repo, "worktree", "add", "-q", "--detach", wt(name));
+      fixture.write(join(wt(name), "t.txt"), name);
+      await fixture.git(wt(name), "add", "t.txt");
+      await fixture.git(wt(name), "commit", "-qm", name);
+      await fixture.git(wt(name), "tag", name);
+    }
+    renameSync(wt("wt-tagged-gone"), join(fixture.root, "moved-away"));
+    const worktrees = (await scan(fixture, [repo])).worktrees;
+    for (const name of ["wt-tagged", "wt-tagged-gone"]) {
+      const candidate = byName(worktrees, name);
+      expect(candidate).toMatchObject({ detached: true, detachedCommits: 0 });
+      await fixture.git(repo, "tag", "-d", name);
+      expect(await fixture.run(removeRequest(candidate)), name).toMatchObject({ ok: false, code: "changed", error: "detached" });
+    }
+    expect(existsSync(wt("wt-tagged"))).toBe(true);
+    expect(await fixture.git(repo, "worktree", "list")).toContain("wt-tagged-gone");
+  });
+
+  it("asks again right before removing, after the walk through the worktree, what its commits hang on", async ({ fixture, repository: { repo, wt } }) => {
+    for (const name of ["wt-untagged", "wt-moved"]) {
+      await fixture.git(repo, "worktree", "add", "-q", "--detach", wt(name));
+      fixture.write(join(wt(name), "t.txt"), name);
+      await fixture.git(wt(name), "add", "t.txt");
+      await fixture.git(wt(name), "commit", "-qm", name);
+      await fixture.git(wt(name), "tag", name);
+    }
+    const worktrees = (await scan(fixture, [repo])).worktrees;
+    // The tmux listing runs after the walk: a tmux that changes the repository is a change during it.
+    const during = (command: string): string => {
+      const bin = fixture.fakeTmux([]);
+      writeFileSync(join(bin, "tmux"), `#!/bin/sh\n${command} >/dev/null 2>&1\n`);
+      return bin;
+    };
+    const untagged = during(`git -C '${repo}' tag -d wt-untagged`);
+    expect(await fixture.run(removeRequest(byName(worktrees, "wt-untagged"), { tmux: true }), { path: untagged })).toMatchObject({ ok: false, code: "changed", error: "detached" });
+    const moved = during(`git -C '${wt("wt-moved")}' commit --allow-empty -m later`);
+    expect(await fixture.run(removeRequest(byName(worktrees, "wt-moved"), { tmux: true }), { path: moved })).toMatchObject({ ok: false, code: "changed", error: "head" });
+    for (const name of ["wt-untagged", "wt-moved"]) expect(existsSync(wt(name)), name).toBe(true);
+  });
+
+  it("never takes along a submodule's repository the user was not shown", async ({ fixture, repository: { repo, wt } }) => {
+    const unshared = async (checkout: string, name: string): Promise<string> => {
+      await fixture.git(checkout, "submodule", "update", "-q", "--init");
+      fixture.write(join(checkout, "sub", "private.txt"), name);
+      await fixture.git(join(checkout, "sub"), "add", "private.txt");
+      await fixture.git(join(checkout, "sub"), "commit", "-qm", "private");
+      await fixture.git(checkout, "submodule", "deinit", "-q", "-f", "sub");
+      return join(repo, ".git", "worktrees", name, "modules", "sub");
+    };
+    for (const name of ["wt-forced", "wt-away"]) await fixture.git(repo, "worktree", "add", "-q", "--detach", wt(name), "withsub");
+    // Confirmed with --force for an edit, before the submodule was ever there.
+    fixture.write(join(wt("wt-forced"), "a.txt"), "edited\n");
+    const forced = byName((await scan(fixture, [repo])).worktrees, "wt-forced");
+    expect(forced).toMatchObject({ submodules: false, status: { changes: 1 } });
+    const forcedRepository = await unshared(wt("wt-forced"), "wt-forced");
+    expect(await fixture.run(removeRequest(forced, { force: true }))).toMatchObject({ ok: false, code: "changed", error: "submodules" });
+    expect(existsSync(forcedRepository)).toBe(true);
+    // A missing directory: git drops the record without --force, with the repository inside it.
+    const awayRepository = await unshared(wt("wt-away"), "wt-away");
+    renameSync(wt("wt-away"), join(fixture.root, "moved-away"));
+    const away = byName((await scan(fixture, [repo])).worktrees, "wt-away");
+    expect(away).toMatchObject({ missing: true, submodules: true });
+    expect(await fixture.run(removeRequest({ ...away, submodules: false }))).toMatchObject({ ok: false, code: "changed", error: "submodules" });
+    expect(existsSync(awayRepository)).toBe(true);
+    expect(await fixture.run(removeRequest(away))).toMatchObject({ ok: true });
+  });
+
+  it("counts on submodules when two records name the same missing worktree", async ({ fixture, repository: { repo, wt } }) => {
+    const gone = byName((await scan(fixture, [repo])).worktrees, "wt-gone");
+    expect(gone).toMatchObject({ missing: true, submodules: false });
+    const records = join(repo, ".git", "worktrees");
+    for (const copy of ["aaa", "zzz"]) {
+      cpSync(join(records, "wt-gone"), join(records, copy), { recursive: true });
+      writeFileSync(join(records, copy, "gitdir"), `${join(wt("wt-gone"), "..")}/./wt-gone/.git\n`);
+    }
+    mkdirSync(join(records, "wt-gone", "modules"));
+    expect(await fixture.run(removeRequest(gone))).toMatchObject({ ok: false, code: "changed", error: "submodules" });
+    expect(existsSync(join(records, "wt-gone", "modules"))).toBe(true);
+    for (const row of (await scan(fixture, [repo])).worktrees.filter((w) => w.path.endsWith("wt-gone"))) expect(row.submodules).toBe(true);
   });
 
   it("never removes the main checkout, a locked worktree or one with another worktree inside", async ({ fixture, repository: { repo, wt } }) => {

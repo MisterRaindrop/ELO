@@ -40,9 +40,10 @@
  *   roots), lists their worktrees and gathers each linked worktree's evidence. Read-only:
  *   GIT_OPTIONAL_LOCKS=0 keeps `git status` from refreshing the index; nothing is fetched.
  * - `remove`: one worktree. It is looked up again, its evidence gathered again and compared with
- *   what the user confirmed (HEAD, branch, status and at-risk ignored files, each with the inode,
- *   size and times of the files behind it); any difference, a lock, a tmux pane the user did not
- *   see, another repository or a mount point anywhere inside it refuses the removal. Then
+ *   what the user confirmed (HEAD, branch, commits only a detached HEAD holds, submodules, status and
+ *   at-risk ignored files, each with the inode, size and times of the files behind it); any
+ *   difference, a lock, a tmux pane the user did not see, another repository or a mount point
+ *   anywhere inside it refuses the removal. Then
  *   `git worktree remove` (--force only when asked) of that one worktree, and the branch deleted only
  *   when every commit is in the base branch or on a remote ref, compare-and-delete on its OID.
  *   `git worktree prune` is never run: it drops the records of every worktree whose directory is
@@ -150,6 +151,20 @@ def admin_dir(path):
     d=text[7:].strip()
     return d if os.path.isabs(d) else os.path.join(path,d)
 
+def record_dir(common,path):
+    """A listed worktree's git directory by git's own record of it, for one whose directory is missing.
+    None when two records name the same path: which of them git would delete cannot be told."""
+    root=os.path.join(common,b"worktrees"); link=os.path.join(os.path.normpath(path),b".git"); found=[]
+    try: names=os.listdir(root)
+    except OSError: return None
+    for name in names:
+        d=os.path.join(root,name)
+        try:
+            with open(os.path.join(d,b"gitdir"),"rb") as handle: target=handle.read(4200).strip()
+        except OSError: continue
+        if target and os.path.normpath(os.path.join(d,target))==link: found.append(d)
+    return found[0] if len(found)==1 else None
+
 def lock_reason(entry,common):
     if "locked" in entry: return entry["locked"]
     # Older git does not print the lock in --porcelain; its marker file is the lock itself.
@@ -207,7 +222,11 @@ def commit_facts(ev,common,head,branch,bases):
     """By OID against the repository, so a worktree whose directory is gone is answered too."""
     ev["landed"]=landed_in(common,head,branch,bases)
     ev["unpushed"]=count(b"--git-dir="+common,b"rev-list",b"--count",fsb(head),b"--not",b"--remotes")
-    if branch is None: ev["detachedCommits"]=count(b"--git-dir="+common,b"rev-list",b"--count",fsb(head),b"--not",b"--branches",b"--tags",b"--remotes")
+    if branch is None: ev["detachedCommits"]=only_here(common,head)
+
+def only_here(common,head):
+    """How many commits no branch, tag or remote reaches: a detached HEAD is the last name they have."""
+    return count(b"--git-dir="+common,b"rev-list",b"--count",fsb(head),b"--not",b"--branches",b"--tags",b"--remotes")
 
 def count(*args):
     rc,o,e=git(*args,timeout=30)
@@ -367,7 +386,13 @@ def snapshot_digest(root,rels,complete):
     h.update(b"c" if complete else b"i")
     return h.hexdigest(),True
 
-def has_submodules(path):
+def has_submodules(path,admin):
+    """Whether the worktree has submodule repositories of its own. A deinitialized submodule leaves
+    nothing in the checkout, but its repository stays in the worktree's git directory, with commits
+    that may exist nowhere else: git refuses to remove it without --force, as for one checked out
+    (but not once the worktree's directory is missing). One never initialized has no repository; git
+    removes the worktree, and nothing is lost. A git directory that cannot be found may hold some."""
+    if admin is None or os.path.isdir(os.path.join(admin,b"modules")): return True
     modules=os.path.join(path,b".gitmodules")
     if not os.path.isfile(modules): return False
     rc,o,e=git(b"-C",path,b"config",b"-z",b"--file",b".gitmodules",b"--get-regexp",b"^submodule\\..*\\.path$",timeout=10)
@@ -388,6 +413,7 @@ def evidence(entry,common,main,bases,all_reals):
     if ev["missing"]:
         ev["real"]=u(path)
         if ev["head"]: commit_facts(ev,common,ev["head"],branch,bases)
+        ev["submodules"]=has_submodules(path,record_dir(common,path))
         return ev
     rp=real(path); ev["real"]=u(rp)
     ev["protected"]=protected(rp) or os.path.islink(path)
@@ -408,7 +434,7 @@ def evidence(entry,common,main,bases,all_reals):
     ev["upstream"]=st["upstream"]; ev["ahead"]=st["ahead"]; ev["behind"]=st["behind"]
     if ev["head"]: commit_facts(ev,common,ev["head"],branch,bases)
     ev["ignored"]=at_risk_files(path,main)
-    ev["submodules"]=has_submodules(path)
+    ev["submodules"]=has_submodules(path,d)
     return ev
 
 def find_tmux():
@@ -645,6 +671,25 @@ def op_scan():
 
 def refuse(code,message=""): out({"v":1,"ok":False,"code":code,"error":message})
 
+STAGES={}; stage_start=time.monotonic()
+def stage(name):
+    """Ends a stage of the removal: its milliseconds, for the service's timing log."""
+    global stage_start
+    now=time.monotonic(); STAGES[name]=int((now-stage_start)*1000); stage_start=now
+
+def unseen_loss(common,path,expect):
+    """What changed since the user confirmed that neither git status nor the files show, and would be
+    lost with the worktree: a HEAD that moved, commits left with no other name, a submodule's
+    repository. Asked last, because the walk through the worktree can take minutes."""
+    entries,error=list_worktrees(common)
+    now=next((entry for entry in entries or [] if entry["path"]==path),None)
+    if now is None or now.get("head")!=expect.get("head"): return "head"
+    branch=short_branch(now.get("branch"))
+    if (u(branch) if branch is not None else None)!=expect.get("branch"): return "branch"
+    if branch is None and now.get("head") and only_here(common,now["head"])!=expect.get("detachedCommits"): return "detached"
+    if has_submodules(path,record_dir(common,path)) and expect.get("submodules") is not True: return "submodules"
+    return None
+
 def op_remove():
     common=path_arg(req.get("common")); path=path_arg(req.get("path")); expect=req.get("expect")
     if common is None or path is None or not isinstance(expect,dict): return refuse("request")
@@ -667,12 +712,14 @@ def op_remove():
     if (u(branch) if branch is not None else None)!=expect.get("branch"): return refuse("changed","branch")
     if expect.get("missing") is True:
         if os.path.isdir(path): return refuse("changed","exists")
-        if entry.get("head")!=expect.get("head"): return refuse("changed","head")
+        unseen=unseen_loss(common,path,expect)
+        if unseen is not None: return refuse("changed",unseen)
         # Only this record: worktree remove drops one whose directory is gone (prune would drop all such).
         rc,o,e=git(b"--git-dir="+common,b"worktree",b"remove",b"--",path,timeout=60)
         if rc!=0: return refuse("git",oneline(e) or "git worktree remove")
         after,error=list_worktrees(common)
         if after is None or any(other["path"]==path for other in after): return refuse("locked")
+        stage("gitRemove")
         return finish(common,branch,entry.get("head"),req.get("deleteBranch") is True)
     if not os.path.isdir(path): return refuse("missing")
     # A worktree replaced by a symlink, or one at the root or above the home directory, is not touched.
@@ -690,7 +737,9 @@ def op_remove():
     ignored=ev.get("ignored") or {}
     if ignored.get("digest")!=expect.get("ignored"): return refuse("changed","ignored")
     if ev.get("nested"): return refuse("nested")
+    stage("evidence")
     found=nested_repository(path,common)
+    stage("nested")
     if found is not None:
         kind,where=found
         if kind=="unknown": return refuse("nested-unknown")
@@ -700,25 +749,32 @@ def op_remove():
     panes=tmux_panes([real(path)])
     if panes is None: return refuse("tmux")
     if any(p["session"]+"\t"+p["pane"] not in allowed for p in panes): return refuse("running")
+    unseen=unseen_loss(common,path,expect)
+    if unseen is not None: return refuse("changed",unseen)
+    stage("recheck")
     args=[b"--git-dir="+common,b"worktree",b"remove"]
     if req.get("force") is True: args.append(b"--force")
     rc,o,e=git(*(args+[b"--",path]),timeout=300)
+    stage("gitRemove")
     if rc!=0: return refuse("git",oneline(e) or "git worktree remove")
     return finish(common,branch,ev.get("head"),req.get("deleteBranch") is True)
 
 def finish(common,branch,head,delete_branch):
     result={"v":1,"ok":True,"removed":True}
-    if branch is None: out(result); return
-    name=u(branch)
-    if not delete_branch:
-        result["branch"]={"name":name,"outcome":"kept","reason":"option"}; out(result); return
+    if branch is not None:
+        kept=keep_reason(common,branch,head) if delete_branch else "option"
+        result["branch"]={"name":u(branch),"outcome":"deleted"} if kept is None else {"name":u(branch),"outcome":"kept","reason":kept}
+        stage("branch")
+    result["stages"]=STAGES; out(result)
+
+def keep_reason(common,branch,head):
+    """Deletes the branch when that loses nothing and answers None, or answers why it was kept."""
     ref=b"refs/heads/"+branch
     oid=resolve(common,ref)
-    if oid is None: result["branch"]={"name":name,"outcome":"kept","reason":"gone"}; out(result); return
-    if oid!=head: result["branch"]={"name":name,"outcome":"kept","reason":"moved"}; out(result); return
+    if oid is None: return "gone"
+    if oid!=head: return "moved"
     entries,error=list_worktrees(common)
-    if entries is None or any(entry.get("branch")==ref for entry in entries):
-        result["branch"]={"name":name,"outcome":"kept","reason":"checked-out"}; out(result); return
+    if entries is None or any(entry.get("branch")==ref for entry in entries): return "checked-out"
     bases=base_refs(common)
     safe=False
     for base in bases:
@@ -728,12 +784,12 @@ def finish(common,branch,head,delete_branch):
     if not safe:
         n=count(b"--git-dir="+common,b"rev-list",b"--count",fsb(oid),b"--not",b"--remotes")
         safe=n==0
-    if not safe: result["branch"]={"name":name,"outcome":"kept","reason":"unmerged"}; out(result); return
+    if not safe: return "unmerged"
     # Compare-and-delete: a commit that lands on the branch now keeps it.
     rc,o,e=git(b"--git-dir="+common,b"update-ref",b"-d",ref,fsb(oid),timeout=30)
-    if rc!=0: result["branch"]={"name":name,"outcome":"kept","reason":"moved"}; out(result); return
+    if rc!=0: return "moved"
     git(b"--git-dir="+common,b"config",b"--remove-section",b"branch."+branch,timeout=15)
-    result["branch"]={"name":name,"outcome":"deleted"}; out(result)
+    return None
 
 def op_sizes():
     sizes={}

@@ -50,8 +50,9 @@ import {
   type WorktreeCleanupSession,
 } from "../../shared/worktree-cleanup";
 import { MOSHI_WORKTREE_ROOT } from "../../shared/worktrees";
+import { WorktreeTimer, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
-import { parseRemoveAnswer, parseScanAnswer, parseSizesAnswer, type ScriptScan, type ScriptWorktree } from "./worktree-cleanup-protocol";
+import { parseRemoveAnswer, parseScanAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptWorktree } from "./worktree-cleanup-protocol";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import type { WorktreeCleanupStore } from "./worktree-cleanup-store";
 
@@ -457,9 +458,13 @@ export class WorktreeCleanupService {
     }
     if (confirmed.running.sessions.length > 0 && input.endSessions !== true) return fail("需要先同意结束在这个 worktree 里的会话");
     this.removing.add(id);
+    let timer: WorktreeTimer | undefined;
+    let removed = false;
+    const detail: NonNullable<WorktreeTiming["detail"]> = { missing: confirmed.missing, force: needsWorktreeCleanupForce(confirmed) };
     try {
       const host = await this.options.host(confirmed.hostId);
       if (!host) return fail("这台主机已从 Moshi 中删除", true);
+      timer = new WorktreeTimer({ operation: "remove", source: "cleanup" }, host);
       if (machineKey(host) !== stored.machine) return fail("主机设置已改动，请重新扫描", true);
       const entry = this.options.snapshot().hosts.find((item) => item.host.id === confirmed.hostId);
       if (!entry || !connected(entry)) return fail("主机未连接，没有删除");
@@ -471,6 +476,8 @@ export class WorktreeCleanupService {
         look = [...scanned.stored.values()].find((record) => record.candidate.path === confirmed.path);
       } catch (error) {
         return fail(hostFailure(error));
+      } finally {
+        timer.mark("preflight");
       }
       const changed = "确认之后这个 worktree 有了变化，请刷新后再看";
       if (!look && !confirmed.missing) return fail("这个 worktree 已不存在", true);
@@ -509,6 +516,8 @@ export class WorktreeCleanupService {
         }
       }
 
+      timer.mark("endSessions");
+
       // Re-check Bot references after ending sessions so a conversation that bound this worktree meanwhile cannot lose it.
       const postEndBot = await this.resolveBotWorktreeGuard(host);
       if (isLockedByBot(postEndBot, confirmed.path, confirmed.realPath)) {
@@ -526,6 +535,7 @@ export class WorktreeCleanupService {
           head: confirmed.head ?? null, branch: confirmed.branch ?? null,
           status: stored.statusDigest ?? null, ignored: stored.ignoredDigest ?? null, missing: confirmed.missing,
           unpushed: confirmed.git.unpushed, landed: confirmed.git.landedIn ?? null,
+          detachedCommits: confirmed.git.detachedCommits ?? null, submodules: confirmed.git.submodules,
         },
         force: needsWorktreeCleanupForce(confirmed),
         deleteBranch: input.deleteBranch === true,
@@ -549,11 +559,16 @@ export class WorktreeCleanupService {
         }
       } catch (error) {
         return fail(hostFailure(error), false, ended);
+      } finally {
+        timer.mark("remove");
       }
+      for (const [name, ms] of Object.entries(answer.stages ?? {})) detail[`${name}Ms`] = ms;
       if (!answer.ok) {
+        detail.refused = answer.code !== undefined && REMOVE_REFUSALS.has(answer.code) ? answer.code : "unknown";
         const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running";
         return fail(removeRefusal(answer.code, answer.error), stale, ended);
       }
+      removed = true;
       const chatsToForget = [...new Set([...closedChatIds, ...(look?.stoppedChatIds ?? stored.stoppedChatIds)])];
       const removedChats: string[] = [];
       if (actions.forgetChat) {
@@ -565,6 +580,7 @@ export class WorktreeCleanupService {
             // The worktree is already deleted; chat removal is best-effort.
           }
         }
+        timer.mark("forgetChats");
       }
       for (const state of this.hostsState.values()) {
         if (state.stored.delete(id)) state.result = { ...state.result, candidates: state.result.candidates.filter((candidate) => candidate.id !== id) };
@@ -580,6 +596,7 @@ export class WorktreeCleanupService {
       };
     } finally {
       this.removing.delete(id);
+      timer?.finish(removed, detail);
     }
   }
 
@@ -760,6 +777,8 @@ export class WorktreeCleanupService {
     if (!worktree.utf8) flags.push("path-unreadable");
     if (worktree.locked !== undefined) flags.push("locked");
     if (worktree.detached && worktree.detachedCommits !== 0) flags.push("detached-commits");
+    // Dropping the record of a missing worktree deletes its git directory, its submodules' repositories with it.
+    if (worktree.missing && worktree.submodules) flags.push("submodules");
     if (!worktree.missing) {
       if (!status || !status.ok) flags.push("git-status-error");
       else {
