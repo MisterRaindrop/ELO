@@ -6,7 +6,9 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.28.4] - 2027-01-01
+## [0.28.5] - 2027-01-01
+
+Version 0.28.4 was tagged but not published. This release includes its changes.
 
 ### Added
 
@@ -17,7 +19,7 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Bumped Desktop to v0.28.4 and iOS to 0.11.2 (build 29).
+- Bumped Desktop to v0.28.5 and iOS to 0.11.2 (build 29).
 - Model lists and agent detection now load from a persistent cache and refresh in the background, so slow CLI discovery no longer blocks model pickers. (#88)
 
 ### Fixed
@@ -25,6 +27,7 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed missing working indicators for Antigravity background tasks, nested agents, and subagents, including in tmux panes. (#90)
 - Fixed invalid branch errors when creating worktrees from iOS New Work, and kept Terminal and Chat model selections in sync. (#91)
 - Fixed the macOS release script failing under Bash 3.2 when optional arguments are empty. (#86)
+- Fixed the macOS release workflow failing because of the runner's default Xcode and missing Rust toolchain. (#96)
 - Fixed long structured chats rebuilding their message list on every frame and opening on old content instead of the latest reply. (#94)
 - Structured chats in the sidebar are now dated by when their last run or background task finished, and show an unread dot when they finish out of sight. (#94)
 
