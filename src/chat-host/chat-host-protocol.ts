@@ -97,6 +97,9 @@ export const chatHostRequest = z.discriminatedUnion("method", [
   })),
   rpc("answer", chatId.extend({ promptId: z.string().min(1), answer })),
   rpc("stop", chatId),
+  rpc("compact", chatId.extend({ instructions: z.string().max(2_000).optional() })),
+  rpc("clear", chatId),
+  rpc("rewind", chatId.extend({ upToEventId: z.string().trim().min(1) })),
   rpc("options", chatId.extend({ ...selection, permission: permission.optional() })),
   rpc("rename", chatId.extend({ title: singleLine })),
   rpc("archive", chatId.extend(flags)),
@@ -124,6 +127,9 @@ export interface ChatHostResults {
   send: WithChat & { queued?: boolean; deliveryPending?: boolean };
   answer: Ok & { alreadyResolved?: boolean; chat?: RemoteChatSummary };
   stop: Ok & Partial<WithChat>;
+  compact: Ok & WithChat;
+  clear: Ok & WithChat;
+  rewind: Ok & WithChat;
   options: SetStructuredChatOptionsResult & { permission?: NewSessionPermission; permissionPendingRestart?: boolean } & Partial<WithChat>;
   rename: WithChat;
   archive: WithChat;

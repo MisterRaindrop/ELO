@@ -86,7 +86,7 @@ export function ChatContextRing({
     : CIRCUMFERENCE;
   const label = displayPct === undefined && usage
     ? `${t.contextTitle} · ${formatTokens(usage.usedTokens)}`
-    : t.ringLabel(displayPct);
+    : !usage && quotaPct !== undefined ? `${t.quotaTitle} · ${t.usedPct(quotaPct)}` : t.ringLabel(displayPct);
 
   return (
     <div className="chat-context-ring">
@@ -115,7 +115,7 @@ export function ChatContextRing({
         <ChevronDownIcon />
       </button>
       {open ? (
-        <div className="chat-context-ring__details" role="region" aria-label={t.contextTitle}>
+        <div className="chat-context-ring__details" role="region" aria-label={usage ? t.contextTitle : t.quotaTitle}>
           {usage ? (
             <div className="chat-context-ring__section">
               <div className="chat-context-ring__heading">

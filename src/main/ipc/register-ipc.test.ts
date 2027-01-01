@@ -1420,6 +1420,7 @@ describe("IPC handlers", () => {
       send: vi.fn(async () => undefined), answer: vi.fn(async () => undefined), interrupt: vi.fn(async () => undefined),
       loadEarlier: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
       recover: vi.fn().mockResolvedValue({ resumed: true }),
+      compactContext: vi.fn(async () => undefined),
       configureRuntime: vi.fn().mockResolvedValue({ autoRecover: false }),
       subscribe: vi.fn((listener: (patch: unknown) => void) => { push = listener; return unsubscribe; }),
     };
@@ -1430,7 +1431,7 @@ describe("IPC handlers", () => {
     electron.windows.push({ setBackgroundColor: vi.fn(), isDestroyed: () => false, webContents: { send } } as never);
     const dispose = registerIpcHandlers(values);
     const channels = [
-      ipcChannels.structuredChatRecover, ipcChannels.structuredChatRuntimeSettings,
+      ipcChannels.structuredChatRecover, ipcChannels.structuredChatRuntimeSettings, ipcChannels.structuredChatCompact,
       ipcChannels.structuredChatList, ipcChannels.structuredChatCreate, ipcChannels.structuredChatSnapshot, ipcChannels.structuredChatSend,
       ipcChannels.structuredChatAnswer, ipcChannels.structuredChatInterrupt, ipcChannels.structuredChatLoadEarlier, ipcChannels.structuredChatClose,
     ];
@@ -1443,6 +1444,9 @@ describe("IPC handlers", () => {
     const recovery = { chatId: "c", action: "resume" };
     await expect(electron.handlers.get(ipcChannels.structuredChatRecover)!({}, recovery)).resolves.toEqual({ resumed: true });
     expect(chats.recover).toHaveBeenCalledWith(recovery);
+    const compact = { chatId: "c", instructions: "keep tests" };
+    await electron.handlers.get(ipcChannels.structuredChatCompact)!({}, compact);
+    expect(chats.compactContext).toHaveBeenCalledWith(compact);
     await electron.handlers.get(ipcChannels.structuredChatRuntimeSettings)!({}, { autoRecover: false });
     expect(chats.configureRuntime).toHaveBeenCalledWith({ autoRecover: false });
     // 已启动 Agent counts a chat when its Agent answers (the service), never from the create reply.

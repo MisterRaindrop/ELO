@@ -291,6 +291,24 @@ describe("RemoteChatRouter", () => {
     expect(await router.getRecord(base.id)).toMatchObject({ hostId: mac.id });
   });
 
+  it("routes context operations to the owner without applying failed requests to a local mirror", async () => {
+    const { make, call, remote, agents } = await fixture();
+    remote.set(b.host.id, [row("x")]);
+    const router = make();
+    await router.observeHosts([a, b]);
+    const ref = { chatId: "x" };
+    await expect(router.compactContext({ ...ref, hostId: a.host.id })).rejects.toThrow("不属于");
+    await router.compactContext({ ...ref, hostId: b.host.id, instructions: "keep tests" });
+    expect(call).toHaveBeenLastCalledWith(b.host.id, "compact", { ...ref, instructions: "keep tests" });
+    await router.rewind({ ...ref, upToEventId: "event-1" });
+    expect(call).toHaveBeenLastCalledWith(b.host.id, "rewind", { ...ref, upToEventId: "event-1" });
+    await router.clearContext(ref);
+    expect(call).toHaveBeenLastCalledWith(b.host.id, "clear", ref);
+    call.mockRejectedValueOnce(new Error("unsupported by old host"));
+    await expect(router.compactContext(ref)).rejects.toThrow("unsupported by old host");
+    expect(agents).toHaveLength(0);
+  });
+
   it("routes to the owner, preserves the v1 answer envelope and fetches earlier rows by cursor", async () => {
     const { make, call, remote, agents, patches, detach, transport } = await fixture();
     remote.set(b.host.id, [row("x")]);

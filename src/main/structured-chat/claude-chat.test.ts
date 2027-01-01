@@ -37,6 +37,64 @@ function startClaude(launch: Partial<ConnectionLaunch> = {}, fakeOptions: { stal
 const rows = (sink: ReturnType<typeof recordingSink>) => sink.timeline.events;
 
 describe("Claude Code structured chat", () => {
+  it("reports the latest main-chain sample, merges streaming deltas and discards cumulative tool usage", async () => {
+    const { chat, sink, fake } = startClaude();
+    const usage = vi.fn();
+    sink.contextUsage = usage;
+    await chat.send("run tools", []);
+    await until(() => fake()?.users.length === 1);
+    const assistant = (input: number, parent?: string) => fake().send({
+      type: "assistant", parent_tool_use_id: parent, message: { model: "claude-main", content: [], usage: {
+        input_tokens: input, cache_creation_input_tokens: 300, cache_read_input_tokens: 1000, output_tokens: 100,
+      } },
+    });
+    const result = { type: "result", subtype: "success", usage: { input_tokens: 700_000 },
+      modelUsage: { child: { contextWindow: 1_000_000 }, "claude-main": { contextWindow: 200_000 } } };
+    assistant(3000);
+    assistant(4000);
+    assistant(100_000, "child");
+    fake().send({ type: "assistant", message: { usage: { output_tokens: 99_000 }, content: [] } });
+    fake().send(result);
+    await until(() => sink.outcomes.length === 1);
+    expect(usage).toHaveBeenLastCalledWith({ usedTokens: 5400, maxTokens: 200000, inputTokens: 4000, outputTokens: 100, cachedInputTokens: 1300 });
+    await chat.send("next", []);
+    fake().send({ type: "stream_event", event: { type: "message_start", message: { id: "m", usage: { input_tokens: 8800, cache_read_input_tokens: 100 } } } });
+    fake().send({ type: "stream_event", event: { type: "message_delta", usage: { input_tokens: null, cache_read_input_tokens: null, output_tokens: 130 } } });
+    fake().send({ type: "stream_event", parent_tool_use_id: "child", event: { type: "message_delta", usage: { output_tokens: 9999 } } });
+    fake().send(result);
+    await until(() => sink.outcomes.length === 2);
+    expect(usage).toHaveBeenLastCalledWith(expect.objectContaining({ usedTokens: 9030, maxTokens: 200000 }));
+    await chat.send("result only", []);
+    fake().send(result);
+    await until(() => sink.outcomes.length === 3);
+    expect(usage).toHaveBeenLastCalledWith(expect.objectContaining({ usedTokens: 700000 }));
+  });
+
+  it("waits for the native /compact result without echoing a bubble or overwriting post_tokens", async () => {
+    const { chat, sink, fake } = startClaude();
+    const usage = vi.fn();
+    sink.contextUsage = usage;
+    const done = vi.fn();
+    const pending = chat.compact("  keep tests  ").then(done);
+    await until(() => fake()?.users.length === 1);
+    expect(fake().users[0].message.content).toBe("/compact keep tests");
+    fake().send(fake().users[0]);
+    fake().send({ type: "system", subtype: "compact_boundary", compact_metadata: { pre_tokens: 86400, post_tokens: 12100 } });
+    await until(() => usage.mock.calls.length > 0);
+    expect(done).not.toHaveBeenCalled();
+    expect(usage).toHaveBeenCalledWith({ usedTokens: 12100 });
+    expect(sink.notices).toContain("上下文已压缩（86.4k → 12.1k tokens）");
+    fake().send({ type: "result", subtype: "success", usage: { input_tokens: 98765 } });
+    await pending;
+    expect(done).toHaveBeenCalledWith(true);
+    expect(usage).toHaveBeenLastCalledWith({ usedTokens: 12100 });
+    expect(rows(sink).some((row) => row.kind === "user")).toBe(false);
+    fake().send({ type: "system", subtype: "compact_boundary", compact_metadata: { pre_tokens: 86400 } });
+    fake().send({ type: "system", subtype: "compact_boundary" });
+    await until(() => sink.notices.length >= 3);
+    expect(sink.notices.slice(-2)).toEqual(["上下文已压缩（压缩前 86.4k tokens）", "上下文已压缩。"]);
+  });
+
   it("sends a host path and a vision block in the same request", async () => {
     const { chat, fake } = startClaude();
     const text = "<elo_attachments>\n- a.png (image): /host/a.png\n</elo_attachments>";
@@ -800,7 +858,7 @@ describe("Claude Code structured chat", () => {
     expect(rows(sink).every((row) => row.model !== "<synthetic>")).toBe(true);
   });
 
-  it("reports per-model supportedEfforts from supportedModels without unioning across models", async () => {
+  it("reports per-model supportedEfforts and filters terminal-only commands after init", async () => {
     let fake: FakeClaude | undefined;
     const { sink } = startClaude({
       process: {
@@ -815,7 +873,7 @@ describe("Claude Code structured chat", () => {
                   subtype: "success",
                   request_id: frame.request_id,
                   response: {
-                    commands: [],
+                    commands: ["doctor", "color", "reload-plugins", "review"].map((name) => ({ name, description: name })),
                     models: [
                       { value: "claude-opus-4-6", displayName: "Claude Opus 4.6", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "max"] },
                       { value: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
@@ -834,6 +892,8 @@ describe("Claude Code structured chat", () => {
       },
     });
     const liveUpdates: Array<{ models?: readonly unknown[]; efforts?: readonly unknown[] }> = [];
+    const commands = vi.fn();
+    sink.commands = commands;
     sink.liveOptions = (live) => { liveUpdates.push(live); };
     await until(() => Boolean(fake));
     fake!.send({
@@ -841,8 +901,10 @@ describe("Claude Code structured chat", () => {
       subtype: "init",
       session_id: "11111111-2222-3333-4444-555555555555",
       model: "claude-sonnet-4-6",
+      terminal_slash_commands: ["doctor", "/color", "reload-plugins"],
     });
-    await until(() => liveUpdates.length >= 1);
+    await until(() => liveUpdates.length >= 1 && commands.mock.calls.length > 0);
+    expect(commands).toHaveBeenCalledWith([{ name: "review", description: "review" }]);
     expect(liveUpdates.at(-1)).toEqual({
       models: [
         { id: "claude-opus-4-6", label: "Claude Opus 4.6", supportedEfforts: ["low", "medium", "high", "max"] },

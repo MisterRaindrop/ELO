@@ -49,12 +49,16 @@ describe("a structured chat's earlier rows", () => {
       line({ type: "assistant", sessionId: sid, message: { model: "claude-x", content: [{ type: "text", text: "Sure." }, { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] } }),
       line({ type: "user", sessionId: sid, message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "a.txt", is_error: false }] } }),
       line({ type: "assistant", sessionId: sid, isSidechain: true, message: { content: [{ type: "text", text: "subagent" }] } }),
+      line({ type: "user", sessionId: sid, message: { content: "/compact keep tests" } }),
+      line({ type: "system", sessionId: sid, subtype: "compact_boundary", compactMetadata: { preTokens: 86400, postTokens: 12100 } }),
+      line({ type: "user", sessionId: sid, isCompactSummary: true, message: { content: "private summary" } }),
     ].join(""));
     const page = await readHistoryPage(runner, HOST, { agent: "claude", agentSessionId: sid, cwd });
     expect(calls[0].slice(0, 4)).toEqual(["python3", "-I", "-B", "-c"]);
     expect(calls[0].slice(5, 8)).toEqual(["claude", sid, cwd]);
     expect(page.events.map((event) => [event.kind, event.text, event.callID ?? ""])).toEqual([
       ["user", "list files", ""], ["assistant", "Sure.", ""], ["tool", '{"command":"ls"}', "t1"], ["result", "a.txt", "t1"],
+      ["notice", "上下文已压缩（86.4k → 12.1k tokens）", ""],
     ]);
     expect(page.events[0].at).toBe("2026-11-20T01:00:01Z");
     expect(page.earlier).toBeUndefined();

@@ -1,4 +1,5 @@
-import MoshiCore
+@testable import MoshiCore
+import Synchronization
 import SwiftUI
 import XCTest
 @testable import Moshi
@@ -9,6 +10,91 @@ import XCTest
         ["available": true, "identity": .string(identity), "cursor": .string(cursor),
          "mode": .string(mode), "beforeOffset": .number(Double(before)), "state": "idle",
          "events": .array(ids.map { ["id": .string($0), "text": .string($0), "kind": "user"] })]
+    }
+
+    func testContextCardAndSlashCommandsFollowMetadataOnlyPolls() async throws {
+        let model = AgentSessionModel()
+        try await model.applyTranscriptPage([
+            "available": true, "identity": "log", "cursor": "a", "mode": "tail", "state": "idle",
+            "agent": "antigravity", "model": "claude-opus-5-5",
+            "availableCommands": [["name": "kb-tool"]], "contextUsage": ["usedTokens": 130000]
+        ])
+        func config() -> MinimalComposerContextConfig {
+            MinimalComposerContextConfig(agent: model.transcriptAgent, usage: model.contextUsage,
+                inferredMaxTokens: inferModelContextWindow(agent: model.transcriptAgent, model: model.transcriptModel),
+                isCompacting: model.isCompacting, canCompact: model.canCompact, onCompact: {})
+        }
+        XCTAssertEqual(config().agent, "antigravity")
+        XCTAssertEqual(config().percentLabel, "65%")
+        XCTAssertTrue(config().canCompact)
+        XCTAssertEqual(config().tint(dark: true), Color(hex: 0xff9f0a))
+        let revision = model.transcriptEntriesRevision
+        try await model.applyTranscriptPage([
+            "available": true, "identity": "log", "cursor": "b", "state": "working", "agent": "antigravity",
+            "contextUsage": ["usedTokens": 170000, "maxTokens": 200000]
+        ])
+        XCTAssertEqual(model.transcriptEntriesRevision, revision)
+        XCTAssertEqual(model.availableCommands.map(\.name), ["kb-tool"])
+        XCTAssertEqual(config().percentLabel, "85%")
+        XCTAssertEqual(config().tint(dark: false), Color(hex: 0xd23a30))
+        XCTAssertFalse(config().canCompact)
+        try await model.applyTranscriptPage(page([], identity: "other"))
+        XCTAssertNil(model.contextUsage)
+        XCTAssertTrue(model.availableCommands.isEmpty)
+        for name in ["antigravity", "gemini", "claude", "codex", "opencode", "deepseek"] {
+            XCTAssertNotNil(UIImage(named: "micro-" + name))
+        }
+    }
+
+    func testCompactUsesTheCheckedSendRouteAndWaitsForUsageThenRecoversFromFailure() async throws {
+        let store = WorkspaceStore()
+        let workspace = PreviewData.workspace()
+        let sessionID = try XCTUnwrap(workspace.sessions.first?.id)
+        let requests = Mutex<[JSONValue]>([])
+        let credentials = PairedMac(baseURL: try XCTUnwrap(URL(string: "https://127.0.0.1:1")),
+                                    fingerprint: String(repeating: "a", count: 64), token: "fixture", name: "Mac", deviceID: "test")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let json = String(decoding: try encoder.encode(workspace), as: UTF8.self)
+        let transport = PinnedHTTPTransport(origin: credentials.baseURL, fingerprint: credentials.fingerprint,
+                                            pool: PinnedConnectionPool(), makeConnection: { _, _, _ in
+            FixtureConnection { request in
+                guard let split = request.range(of: Data("\r\n\r\n".utf8)),
+                      let command = try? JSONDecoder().decode(JSONValue.self, from: request[split.upperBound...]),
+                      command["command"].string == "mobile:session-chat-send" else { return Data() }
+                let sent = requests.withLock { values in
+                    values.append(command["input"])
+                    return values.count == 1
+                }
+                let body = Data(#"{"result":{"sent":\#(sent)},"workspace":\#(json)}"#.utf8)
+                return Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+            }
+        })
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport),
+                                persistence: FileWorkspacePersistence(url: directory.appending(path: "workspace.json")))
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: workspace, name: "Mac", version: "test", protocol: 1, capabilities: ["mobile:session-chat-send"])
+        })
+        let model = AgentSessionModel()
+        try await model.applyTranscriptPage(["available": true, "identity": "live", "cursor": "a", "state": "idle",
+                                             "sequence": 3, "contextUsage": ["usedTokens": 50000]])
+        let sent = await model.compact(focus: "  保留接口 ", store: store, sessionID: sessionID, transcriptIdentity: "live")
+        XCTAssertTrue(sent)
+        XCTAssertTrue(model.isCompacting)
+        XCTAssertFalse(model.canCompact)
+        let input = try XCTUnwrap(requests.withLock { $0.first })
+        XCTAssertEqual(input["text"].string, "/compact 保留接口")
+        XCTAssertEqual(input["identity"].string, "live")
+        XCTAssertEqual(input["sequence"].number, 3)
+        try await model.applyTranscriptPage(["available": true, "identity": "live", "cursor": "b", "state": "idle",
+                                             "sequence": 3, "contextUsage": ["usedTokens": 3200]])
+        XCTAssertFalse(model.isCompacting)
+        let failed = await model.compact(store: store, sessionID: sessionID, transcriptIdentity: "live")
+        XCTAssertFalse(failed)
+        XCTAssertFalse(model.isCompacting)
+        XCTAssertEqual(requests.withLock { $0.last?["text"].string }, "/compact")
     }
 
     func testColdRequestHistoryAndIncrementalCursorAreIndependent() async throws {

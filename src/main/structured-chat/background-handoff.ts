@@ -10,6 +10,15 @@ function clipSnippet(text: string, max: number): string {
   return `${cleaned.slice(0, max - 1)}…`;
 }
 
+/** Archived rows remain visible but never become input to a later context. */
+export function activeContextEvents(events: readonly ChatEvent[]): readonly ChatEvent[] {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    if (event.kind === "notice" && /^(?:clear|compact):/u.test(event.id)) return events.slice(i + 1);
+  }
+  return events;
+}
+
 /**
  * Extracts safe, read-only background context from prior conversation turns for cross-agent
  * handoff. Deliberately excludes raw tool outputs, patches, environment variables, and
@@ -23,17 +32,7 @@ export function buildBackgroundHandoff(input: {
   maxChars?: number;
 }): string | undefined {
   const maxChars = Math.max(1_000, input.maxChars ?? MAX_BACKGROUND_HANDOFF_CHARS);
-  // Respect `/clear` context epoch boundaries so cleared turns are never handed off to another provider.
-  let lastClearIndex = -1;
-  for (let i = input.events.length - 1; i >= 0; i -= 1) {
-    const ev = input.events[i]!;
-    if (ev.kind === "notice" && ev.id.startsWith("clear:")) {
-      lastClearIndex = i;
-      break;
-    }
-  }
-  const activeEpochEvents = lastClearIndex >= 0 ? input.events.slice(lastClearIndex + 1) : input.events;
-  const conversational = activeEpochEvents
+  const conversational = activeContextEvents(input.events)
     .filter((event) => (event.kind === "user" || event.kind === "assistant") && !event.pending && event.text.trim().length > 0)
     .slice(-MAX_RECENT_TURNS);
   if (conversational.length === 0) return undefined;

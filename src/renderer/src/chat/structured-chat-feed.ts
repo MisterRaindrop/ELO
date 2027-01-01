@@ -222,6 +222,14 @@ export class StructuredChatFeed implements ChatFeed {
     }
   }
 
+  async compactContext(instructions?: string): Promise<void> {
+    try {
+      await this.bridge.invoke(ipcChannels.structuredChatCompact, { chatId: this.chatId, instructions });
+    } catch (error) {
+      throw userError(error);
+    }
+  }
+
   async clearContext(): Promise<void> {
     try {
       await this.bridge.invoke(ipcChannels.structuredChatClear, { chatId: this.chatId });

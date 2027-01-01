@@ -452,7 +452,7 @@ export class RemoteChatRouter extends StructuredChatService {
 
   /** Preserve v1 receipts (queued, alreadyResolved, unchanged) for the phone.
    * Undefined is a local/legacy operation. An RPC failure never falls through. */
-  async remoteCommand<M extends "snapshot" | "send" | "answer" | "stop" | "options" | "rename" | "archive" | "delete" | "recover">(
+  async remoteCommand<M extends "snapshot" | "send" | "answer" | "stop" | "compact" | "clear" | "rewind" | "options" | "rename" | "archive" | "delete" | "recover">(
     method: M, value: unknown,
   ): Promise<ChatHostResults[M] | undefined> {
     const params = input(value);
@@ -513,6 +513,18 @@ export class RemoteChatRouter extends StructuredChatService {
   }
 
   stop(value: unknown) { return this.interrupt(value); }
+
+  override async compactContext(value: unknown) {
+    if (!await this.remoteCommand("compact", value)) return super.compactContext(value);
+  }
+
+  override async clearContext(value: unknown) {
+    if (!await this.remoteCommand("clear", value)) return super.clearContext(value);
+  }
+
+  override async rewind(value: unknown) {
+    if (!await this.remoteCommand("rewind", value)) return super.rewind(value);
+  }
 
   override async setOptions(value: unknown) {
     const result = await this.remoteCommand("options", value);

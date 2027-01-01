@@ -47,6 +47,7 @@ struct SessionChatView: View {
     @State private var clipboardOffer: ComposerContextAttachment?
     @State private var dismissedClipboardHash: Int?
     @State private var showSnippetManager = false
+    @State private var showModelPopover = false
     @State private var showTimelineSheet = false
     @State private var showCheckpoints = false
     @State private var showHandoffSheet = false
@@ -254,12 +255,11 @@ struct SessionChatView: View {
                 ) { picked in
                     Task { await attachThreadReference(picked) }
                 }
-            } else if !suggestions.isEmpty {
-                suggestionList
-            } else if let slashQuery = activeSlashSnippetQuery {
-                ComposerSlashSnippetPopover(
-                    query: slashQuery,
-                    onSelect: { snippet in
+            } else if let slashQuery = extractSlashQuery(from: draft) {
+                SessionSlashPanel(
+                    query: slashQuery, agent: model.transcriptAgent, availableCommands: model.availableCommands,
+                    canCompact: canSendCompact, onCommand: selectCommand,
+                    onSnippet: { snippet in
                         draft = snippet.body
                         focusDraft()
                     },
@@ -312,6 +312,7 @@ struct SessionChatView: View {
                 if claude { tuiComposer } else { composer }
             }
             .id(conversationScope)
+            .onChange(of: conversationScope) { _, _ in showModelPopover = false }
             .disabled(!scratch.chatReady || draftScope != conversationScope)
         }
         .padding(.horizontal, 10)
@@ -729,9 +730,7 @@ struct SessionChatView: View {
         }
     }
 
-    private var composer: some View {
-        let queueing = isQueueing
-        let canSend = !sendDisabled(queueing: queueing)
+    private var modelPickerBindings: ([MinimalAgentOption], Binding<String>, Binding<MinimalEffortLevel>) {
         let prefs = MinimalComposerPreferences.shared
         let liveBrand = MinimalComposerModelCatalog.brandKey(for: model.transcriptAgent)
         let resolvedModels: [MinimalAgentOption] = {
@@ -778,6 +777,14 @@ struct SessionChatView: View {
             }
         )
 
+        return (resolvedModels, modelSelection, effortSelection)
+    }
+
+    private var composer: some View {
+        let queueing = isQueueing
+        let canSend = !sendDisabled(queueing: queueing)
+        let prefs = MinimalComposerPreferences.shared
+        let (resolvedModels, modelSelection, effortSelection) = modelPickerBindings
         return VStack(alignment: .trailing, spacing: 4) {
             if queueing {
                 Text("发送的消息会在本轮结束后送达")
@@ -853,9 +860,10 @@ struct SessionChatView: View {
                     models: resolvedModels,
                     selectedModelID: modelSelection,
                     effort: effortSelection,
+                    contextRing: contextRing,
+                    modelPopover: $showModelPopover,
                     permissionLabel: prefs.permission,
-                    hasAttachments: !pendingAttachments.isEmpty || !contextAttachments.isEmpty
-                        || !citationState.citations.isEmpty || simulator?.queuedAnnotations.isEmpty == false,
+                    hasAttachments: hasSendExtras,
                     playsSendHaptic: false,
                     canSend: canSend,
                     isSendingOrRunning: isSending,
@@ -921,27 +929,36 @@ struct SessionChatView: View {
         }
     }
 
-    private var modelMenu: some View {
-        let (stateLabel, stateColor) = stateText
-        let fullModelName = modelName
-        let detail = stateLabel + (fullModelName.isEmpty ? "" : " · \(fullModelName)")
-        return Menu {
-            Button(detail) {}.disabled(true)
-            Button("切换模型 (/model)", systemImage: "cpu") {
-                draft = "/model "
-                focusDraft()
+    private var canCompact: Bool {
+        model.canCompact && !isQueueing && recoveryScope != nil && scratch.chatReady &&
+            scratch.chatSubmission == nil && simulator?.isSubmitting != true
+    }
+
+    private var hasSendExtras: Bool {
+        !contextAttachments.isEmpty || !pendingAttachments.isEmpty || !citationState.citations.isEmpty ||
+            simulator?.queuedAnnotations.isEmpty == false
+    }
+
+    private var canSendCompact: Bool { canCompact && !hasSendExtras && loadingThreadLinkID == nil }
+
+    private var contextRing: MinimalComposerContextConfig {
+        let scope = recoveryScope
+        let connection = store.connectionGeneration
+        return MinimalComposerContextConfig(
+            agent: model.transcriptAgent, usage: model.contextUsage,
+            inferredMaxTokens: inferModelContextWindow(agent: model.transcriptAgent, model: model.transcriptModel),
+            isCompacting: model.isCompacting, canCompact: canCompact
+        ) {
+            guard let scope, let identity = scope.transcriptIdentity else { return }
+            showModelPopover = false
+            // The card has its own action. Leave the user's draft and attachments intact.
+            Task {
+                guard connection == store.connectionGeneration, recoveryScope == scope, canCompact else { return }
+                stopGuard.arm()
+                let sent = await model.compact(store: store, sessionID: sessionID, transcriptIdentity: identity)
+                MoshiHaptics.play(sent ? .send : .errorOrAbort)
             }
-            Button("查看会话状态 (/status)", systemImage: "info.circle") {
-                draft = "/status"
-                focusDraft()
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Circle().fill(stateColor).frame(width: 6, height: 6)
-                Text(shortModelLabel.isEmpty ? stateLabel : shortModelLabel)
-                    .font(.footnote.weight(.semibold)).foregroundStyle(palette.ink).lineLimit(2)
-            }.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(detail).accessibilityIdentifier("sessionChat.model")
+        }
     }
 
     /// Claude TUI: a bordered `>` prompt with ⏎, and the state line under it.
@@ -1004,7 +1021,10 @@ struct SessionChatView: View {
                 Text("⏵ " + state).foregroundStyle(color == palette.faint ? c.secondary : c.orange)
                 if queueing { Text("(发送的消息会在本轮结束后送达)").foregroundStyle(c.secondary) }
                 Spacer(minLength: 4)
-                if !modelName.isEmpty { Text(modelName).foregroundStyle(c.secondary) }
+                let (models, selection, effort) = modelPickerBindings
+                MinimalModelPicker(availableModels: models, selectedModelID: selection, effort: effort,
+                                   showModelPopover: $showModelPopover, contextRing: contextRing)
+                    .onChange(of: showModelPopover) { _, open in if open { focused = false } }
             }.font(.caption2.monospaced()).lineLimit(2)
         }.font(TUIColors.font)
     }
@@ -1054,11 +1074,6 @@ struct SessionChatView: View {
         guard scope == conversationScope else { return }
         contextAttachments.append(chip)
         focusDraft()
-    }
-
-    private var activeSlashSnippetQuery: String? {
-        guard draft.hasPrefix("/"), !draft.contains(" "), !draft.contains("\n") else { return nil }
-        return String(draft.dropFirst())
     }
 
     private func insertAtFileAttachment(_ hit: RemoteFileSearchHit) {
@@ -1111,6 +1126,13 @@ struct SessionChatView: View {
 
     private func sendDisabled(queueing: Bool) -> Bool {
         guard recoveryScope != nil, scratch.chatReady, scratch.chatSubmission == nil, loadingThreadLinkID == nil else { return true }
+        switch SessionSlashAction(draft: draft) {
+        case .context, .model: return false
+        case .compact: return !canSendCompact
+        case .clear: if hasSendExtras { return true }
+        case nil: break
+        }
+        if model.isCompacting { return true }
         if let simulator {
             return !simulator.canSubmit(draft, hasAttachments: !contextAttachments.isEmpty || !pendingAttachments.isEmpty,
                                         agent: model, store: store, sessionID: sessionID)
@@ -1118,45 +1140,31 @@ struct SessionChatView: View {
         return empty || (queueing ? !model.canQueue(store: store) : model.sending)
     }
 
-    /// Slash commands the Agent's own TUI understands; typed as text, never run here.
-    private var suggestions: [(String, String)] {
-        guard draft.hasPrefix("/"), !draft.contains(" "), !draft.contains("\n") else { return [] }
-        let commands: [(String, String)]
-        switch model.transcriptAgent {
-        case "codex":
-            commands = [("/compact", "压缩上下文"), ("/diff", "看当前改动"), ("/review", "审一遍改动"), ("/model", "切换模型"), ("/status", "会话状态")]
-        case "antigravity":
-            commands = [("/compact", "压缩上下文"), ("/plan", "制定计划"), ("/goal", "设置目标"),
-                        ("/grill-me", "追问需求"), ("/boost", "加速执行"), ("/schedule", "安排任务")]
-        case "claude":
-            commands = [("/compact", "压缩上下文"), ("/clear", "清空对话"), ("/review", "审一遍改动"), ("/model", "切换模型"), ("/cost", "本次花费"), ("/init", "生成 CLAUDE.md")]
-        default:
-            return []
+    private func selectCommand(_ item: SlashCommandCatalog.Command, completeOnly: Bool) {
+        guard let query = extractSlashQuery(from: draft) else { return }
+        if completeOnly || !query.chain.isEmpty || !item.runsImmediately {
+            draft = applySlashCommand(item.name, to: draft)
+            focusDraft()
+            return
         }
-        return commands.filter { $0.0.hasPrefix(draft) && $0.0 != draft }
-    }
-    private var suggestionList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("斜杠命令").font(.caption2.weight(.bold)).foregroundStyle(palette.secondary).padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
-            ForEach(suggestions, id: \.0) { command, detail in
-                Button { draft = command + " " } label: {
-                    HStack(spacing: 10) {
-                        Text(command).font(.subheadline.monospaced().weight(.semibold))
-                        Text(detail).font(.caption).foregroundStyle(palette.secondary)
-                        Spacer()
-                    }.padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityIdentifier("sessionChat.command\(command)")
-            }
-        }
-        .background(palette.card, in: .rect(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.line, lineWidth: 0.5))
+        draft = "/" + item.name
+        if !sendDisabled(queueing: isQueueing) { submit(queueing: isQueueing) }
     }
 
     private func submit(queueing: Bool) {
+        let action = SessionSlashAction(draft: draft)
+        if action == .context || action == .model {
+            draft = ""
+            if talkBar { focusDraft() }
+            focused = false
+            showModelPopover = true
+            return
+        }
+        guard !sendDisabled(queueing: queueing) else { return }
         let target = scratch
         guard let scope = recoveryScope, target.matches(scope), let receipt = target.beginChatSend() else { return }
         if !stopGuard.stopGuarded { stopGuard.arm() }
-        let originalDraft = draft
+        let originalDraft = action == .clear ? "/clear" : draft
         let connection = store.connectionGeneration
         let originalCitations = citationState
         let outgoingCitations = originalCitations.citations
@@ -1170,7 +1178,10 @@ struct SessionChatView: View {
             var sent = false
             defer { target.finishChatSend(receipt, sent: sent) }
             guard connection == store.connectionGeneration, recoveryScope == scope, target === scratch else { return }
-            if let simulator {
+            if case let .compact(focus) = action {
+                guard let identity = scope.transcriptIdentity else { return }
+                sent = await model.compact(focus: focus, store: store, sessionID: sessionID, transcriptIdentity: identity)
+            } else if let simulator {
                 sent = await simulator.submit(message: composed, agent: model, store: store, sessionID: sessionID)
             } else if queueing {
                 sent = await model.enqueue(composed, in: scope, store: store)

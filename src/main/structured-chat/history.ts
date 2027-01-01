@@ -148,7 +148,9 @@ export async function readHistoryPage(
     const at = typeof record.timestamp === "string" ? record.timestamp : undefined;
     const payload = object(record.payload);
     const message = object(record.message);
-    if (chat.agent === "claude" && record.isSidechain === true) continue;
+    if (chat.agent === "claude") {
+      if (record.isSidechain === true || record.isCompactSummary === true) continue;
+    }
     if (chat.agent === "codex") {
       if ((record.type === "turn_context" || (record.type === "event_msg" && payload.type === "task_started")) && typeof payload.turn_id === "string" && codexTurn !== payload.turn_id) {
         codexTurn = payload.turn_id;

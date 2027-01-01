@@ -431,6 +431,13 @@ struct SessionChatFeed: View {
             }
         } else if entry.kind == "result" {
             ChatOrphanResultRowView(event: ChatRowEvent(entry), disclosures: disclosures)
+        } else if entry.kind == "notice", entry.text.hasPrefix("上下文已压缩") {
+            HStack(spacing: 9) {
+                Rectangle().fill(palette.subtleLine).frame(height: 0.5)
+                Text(entry.text).font(.caption).foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center).layoutPriority(1).textSelection(.enabled)
+                Rectangle().fill(palette.subtleLine).frame(height: 0.5)
+            }
         } else {
             ChatNoticeRowView(event: ChatRowEvent(entry))
         }

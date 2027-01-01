@@ -74,6 +74,11 @@ struct HistorySearchOperation: Sendable {
     private var publishedIdentity = ""
     private var publishedAgentSessionID: String?
     private var publishedTruncated = false
+    private(set) var contextUsage: AgentContextUsage?
+    private(set) var availableCommands: [AgentSlashCommand] = []
+    private(set) var isCompacting = false
+    @ObservationIgnored private var compaction: AgentCompaction?
+    @ObservationIgnored private var compactTimeout: Task<Void, Never>?
 
     var transcriptState: String { publishedState }
     var transcriptAgent: String { publishedAgent }
@@ -84,7 +89,7 @@ struct HistorySearchOperation: Sendable {
     var transcript: AgentTranscript {
         get {
             // Preserve the full snapshot while observing only what the chat can display.
-            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision)
+            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision, contextUsage, availableCommands)
             return rawTranscript
         }
         set {
@@ -441,6 +446,9 @@ struct HistorySearchOperation: Sendable {
             interruptedTurnID = nil
         }
         if stateChanged { publishedState = next.state }
+        if contextUsage != next.contextUsage { contextUsage = next.contextUsage }
+        if availableCommands != next.availableCommands { availableCommands = next.availableCommands }
+        if compaction?.finished(in: next) == true { finishCompaction() }
         if publishedAgent != next.agent { publishedAgent = next.agent }
         if publishedModel != next.currentModel { publishedModel = next.currentModel }
         if publishedIdentity != next.identity { publishedIdentity = next.identity }
@@ -676,6 +684,7 @@ struct HistorySearchOperation: Sendable {
                     historyError = error.localizedDescription
                     loadingOlder = false
                 } else {
+                    finishCompaction()
                     self.error = error.localizedDescription
                 }
             }
@@ -689,25 +698,62 @@ struct HistorySearchOperation: Sendable {
         return scope
     }
 
+    var canCompact: Bool {
+        !sending && !isCompacting && !transcriptUnavailable && !showingCachedPreview &&
+            !effectiveWaiting && transcriptState == "idle" && !transcriptIdentity.isEmpty
+    }
+
+    func compact(focus: String = "", store: WorkspaceStore, sessionID: String, transcriptIdentity: String) async -> Bool {
+        guard canCompact else { return false }
+        let instructions = focus.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await send(instructions.isEmpty ? "/compact" : "/compact \(instructions)",
+                          store: store, sessionID: sessionID, transcriptIdentity: transcriptIdentity)
+    }
+
+    private func beginCompaction() {
+        compaction = AgentCompaction(startingAt: rawTranscript)
+        isCompacting = true
+        compactTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            self?.finishCompaction()
+        }
+    }
+
+    private func finishCompaction() {
+        compactTimeout?.cancel()
+        compactTimeout = nil
+        compaction = nil
+        if isCompacting { isCompacting = false }
+    }
+
     /// Capture before scheduling an async action. A late response must never
     /// acknowledge another pairing, host or incarnation of the same pane.
     func send(_ text: String, store: WorkspaceStore, sessionID: String, transcriptIdentity: String? = nil) async -> Bool {
         guard let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
               transcriptIdentity == nil || transcriptIdentity == destination.transcriptIdentity,
-              !sending, !transcriptUnavailable, !showingCachedPreview else { return false }
+              !sending, !isCompacting, !transcriptUnavailable, !showingCachedPreview else { return false }
+        if case .compact = SessionSlashAction(draft: text) {
+            guard canCompact else { return false }
+            beginCompaction()
+        }
         let connection = store.connectionGeneration
         let sequence = rawTranscript.sequence
         func current() -> Bool {
             connection == store.connectionGeneration && scope(store: store, sessionID: sessionID) == destination
         }
         sending = true
-        defer { sending = false }
+        var accepted = false
+        defer {
+            sending = false
+            if !accepted { finishCompaction() }
+        }
         do {
             let result = try await store.command("mobile:session-chat-send", input: ["hostId": .string(destination.hostID),
                 "sessionId": .string(sessionID), "identity": .string(rawTranscript.identity),
                 "sequence": .number(Double(sequence)), "text": .string(text)])
             guard current() else { return false }
             guard result["sent"].bool else { throw MacError.invalidResponse }
+            accepted = true
             error = nil
             if inFlightID == nil {
                 await updateQueue(store: store, sessionID: sessionID) {
@@ -719,7 +765,8 @@ struct HistorySearchOperation: Sendable {
             return true
         } catch {
             guard current() else { return false }
-            self.error = "发送结果未确认，文字已保留。请查看原会话后决定是否重发。\n\(error.localizedDescription)"
+            let detail = isCompacting ? "未能确认压缩结果，请检查原会话。" : "发送结果未确认，文字已保留。请查看原会话后决定是否重发。"
+            self.error = detail + "\n" + error.localizedDescription
             return false
         }
     }
@@ -1039,7 +1086,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func deliverQueued(store: WorkspaceStore, sessionID: String) async {
-        guard !Task.isCancelled, !sending, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
+        guard !Task.isCancelled, !sending, !isCompacting, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
               let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
               let queue = queue(store: store, sessionID: sessionID), let head = queue.messages.first,
               head.failure == nil else { return }

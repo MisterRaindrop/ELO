@@ -278,7 +278,7 @@ export interface IpcDependencies {
   rateLimits?: RateLimitsIpcService;
   /** Structured chats (Claude Code / Codex with no terminal); without it their channels are not handled. */
   structuredChats?: Pick<StructuredChatService, "list" | "create" | "snapshot" | "send" | "answer" | "interrupt" | "loadEarlier" | "close" | "subscribe">
-    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume" | "listRunningItems" | "inspectRunningItem">> & {
+    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "compactContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume" | "listRunningItems" | "inspectRunningItem">> & {
       configureRuntime?(value: unknown): StructuredChatRuntimeSettings | Promise<StructuredChatRuntimeSettings>;
     };
   /** Shared turn-level shadow checkpoints store (desktop only). */
@@ -2104,6 +2104,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (chats.searchFiles) {
       const searchFiles = chats.searchFiles.bind(chats);
       handle(ipcChannels.structuredChatSearchFiles, (_event, value: unknown) => searchFiles(value));
+    }
+    if (chats.compactContext) {
+      const compactContext = chats.compactContext.bind(chats);
+      handle(ipcChannels.structuredChatCompact, (_event, value: unknown) => compactContext(value));
     }
     if (chats.clearContext) {
       const clearContext = chats.clearContext.bind(chats);

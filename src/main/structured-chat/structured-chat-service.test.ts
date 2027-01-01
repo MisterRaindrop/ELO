@@ -115,6 +115,155 @@ function applied(patches: StructuredChatPatch[], chatId: string): ChatEvent[] {
 }
 
 describe("structured chats", () => {
+  it("publishes compacting until native completion, rejects busy chats and resets on errors", async () => {
+    const { chats, connections, patches } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex" });
+    const live = connections[0]!;
+    const input = { chatId: chat.id, instructions: "  keep tests " };
+    let finish!: (handled: boolean) => void;
+    const compact = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    Object.assign(live, { compact });
+    try {
+      live.sink.activity("working");
+      await expect(chats.compactContext(input)).rejects.toThrow("当前回合");
+      live.sink.activity("idle");
+      live.sink.contextUsage?.({ usedTokens: 110000, maxTokens: 258400 });
+      const pending = chats.compactContext(input);
+      await until(() => compact.mock.calls.length === 1);
+      expect(compact).toHaveBeenCalledWith("keep tests");
+      expect(patches.at(-1)?.head.compacting).toBe(true);
+      expect(chats.activeBusyChatCount()).toBe(1);
+      live.sink.contextUsage?.({ usedTokens: 3000 });
+      finish(true);
+      await pending;
+      expect(patches.at(-1)?.head.compacting).toBeFalsy();
+      expect(chats.activeBusyChatCount()).toBe(0);
+      expect(patches.at(-1)?.head.contextUsage).toEqual({ usedTokens: 3000, maxTokens: 258400 });
+      compact.mockRejectedValueOnce(new Error("transport failed"));
+      await expect(chats.compactContext(input)).rejects.toThrow("transport failed");
+      expect(patches.at(-1)?.head.compacting).toBeFalsy();
+      expect(live.closes).toHaveLength(0);
+      expect(live.sent).toEqual([]);
+      expect((await chats.snapshot(input)).snapshot.events).toEqual([]);
+    } finally {
+      await chats.closeAll(50);
+    }
+  });
+
+  it.each(["stopped", "unsupported"])("compacts only the current epoch and restores its hidden handoff after restart (%s)", async (mode) => {
+    const { chats, connections, dataDirectory, make, store } = await service();
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "antigravity", model: "gemini-neon" });
+    const input = { chatId: chat.id };
+    const live = connections[0]!;
+    const compact = vi.fn(async () => false);
+    Object.assign(live, { compact });
+    await expect(chats.compactContext(input)).rejects.toThrow("没有可压缩");
+    live.sink.session("old-session");
+    live.sink.timeline.upsert({ id: "u1", kind: "user", text: "archived before clear" });
+    live.sink.timeline.upsert({ id: "clear:old", kind: "notice", text: "cleared" });
+    live.sink.timeline.upsert({ id: "u2", kind: "user", text: "preserve parser" });
+    live.sink.timeline.upsert({ id: "a2", kind: "assistant", text: "parser fixed" });
+    live.sink.contextUsage?.({ usedTokens: 742000, maxTokens: 1000000 });
+    if (mode === "stopped") live.die(undefined);
+    await chats.compactContext({ ...input, instructions: "retain failures" });
+    expect(live.ended).toBe(true);
+    expect(compact).toHaveBeenCalledTimes(mode === "stopped" ? 1 : 2);
+    expect((await store.get(chat.id))?.agentSessionId).toBeUndefined();
+    expect((await chats.snapshot(input)).snapshot.contextUsage).toEqual({ usedTokens: 500, maxTokens: 1000000 });
+    await chats.closeAll(50);
+
+    const restarted = make();
+    try {
+      const { snapshot } = await restarted.snapshot(input, { waitForHistory: true });
+      expect(snapshot.events.at(-1)).toMatchObject({ id: expect.stringMatching(/^compact:/), kind: "notice", text: expect.stringContaining("742k → 500 tokens") });
+      expect(snapshot.contextUsage?.usedTokens).toBe(500);
+      await expect(restarted.compactContext(input)).rejects.toThrow("没有可压缩");
+      await restarted.send({ ...input, text: "next question" });
+      const next = connections.at(-1)!;
+      expect(next.launch.resume).toBeUndefined();
+      const wire = next.sent[0]!.text;
+      expect(wire).toContain("preserve parser");
+      expect(wire).toContain("parser fixed");
+      expect(wire).toContain("retain failures");
+      expect(wire).not.toContain("archived before clear");
+      expect(wire.endsWith("next question")).toBe(true);
+      expect((await restarted.snapshot(input)).snapshot.events.at(-1)?.text).toBe("next question");
+      if (mode === "unsupported") {
+        // Transport enqueue succeeded, but the agent subsequently refused the first turn.
+        next.sink.turnEnded?.({ kind: "failed", message: "refused" });
+        next.sink.activity("idle");
+        await restarted.send({ ...input, text: "retry" });
+        expect(next.sent[1]?.text).toContain("retain failures");
+        expect(next.sent[1]?.text.endsWith("retry")).toBe(true);
+      }
+      next.sink.turnEnded?.({ kind: "completed" });
+      next.sink.activity("idle");
+      await restarted.send({ ...input, text: "again" });
+      expect(next.sent.at(-1)?.text).toBe("again");
+    } finally {
+      await restarted.closeAll(50);
+    }
+  });
+
+  it("keeps a local compact divider and hides its summary in a native transcript after restart", async () => {
+    const sid = "0f0e0d0c-1111-4222-8333-444455556666";
+    let wire = "";
+    const { chats, make, connections, dataDirectory } = await service({ history: () => ({
+      available: true, agent: "claude", agentSessionID: sid, identity: "current", start: 0,
+      records: [{ offset: 1, value: { type: "user", message: { content: wire } } }],
+    }) });
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "claude" });
+    const input = { chatId: chat.id };
+    connections[0]!.sink.timeline.upsert({ id: "old", kind: "user", text: "remember the parser" });
+    await chats.compactContext(input);
+    await chats.send({ ...input, text: "continue" });
+    const next = connections.at(-1)!;
+    wire = next.sent[0]!.text;
+    expect(wire).toContain("remember the parser");
+    next.sink.session(sid);
+    next.sink.turnEnded?.({ kind: "completed" });
+    next.sink.activity("idle");
+    await chats.closeAll(50);
+    const restarted = make();
+    try {
+      const { snapshot } = await restarted.snapshot(input, { waitForHistory: true });
+      expect(snapshot.events).toMatchObject([
+        { id: expect.stringMatching(/^compact:/u), kind: "notice" },
+        { kind: "user", text: "continue" },
+      ]);
+    } finally {
+      await restarted.closeAll(50);
+    }
+  });
+
+  it("replaces Antigravity defaults with live commands and persists model window changes", async () => {
+    const { chats, connections, make, dataDirectory } = await service();
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "antigravity", model: "gemini-neon" });
+    const input = { chatId: chat.id };
+    expect((await chats.snapshot(input)).snapshot.availableCommands?.map((cmd) => cmd.name)).toEqual([
+      "plan", "grill-me", "goal", "compact", "boost", "swarm", "browser", "schedule", "teamwork", "learn", "run-workflow", "usage",
+    ]);
+    const commands = [{ name: "custom", description: "live skill" }];
+    connections[0]!.sink.commands?.(commands);
+    connections[0]!.sink.contextUsage?.({ usedTokens: 55000, maxTokens: 1000000 });
+    await chats.setOptions({ ...input, model: "claude-opus-5-5" });
+    expect((await chats.snapshot(input)).snapshot).toMatchObject({
+      availableCommands: commands, contextUsage: { usedTokens: 55000, maxTokens: 200000 },
+    });
+    await chats.closeAll(50);
+    const restarted = make();
+    try {
+      expect((await restarted.snapshot(input, { waitForHistory: true })).snapshot).toMatchObject({
+        availableCommands: commands, contextUsage: { usedTokens: 55000, maxTokens: 200000 },
+      });
+      await restarted.reconnect(input);
+      connections.at(-1)!.sink.commands?.([]);
+      expect((await restarted.snapshot(input)).snapshot.availableCommands).toEqual([]);
+    } finally {
+      await restarted.closeAll(50);
+    }
+  });
+
   it("keeps observed defaults out of reconnect and restart after explicit clears", async () => {
     const { chats, connections, store, make } = await service();
     const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex", model: "custom", effort: "high" });
@@ -1978,6 +2127,9 @@ it("defers completion for tasks first seen at turn end and only wakes the inbox 
       status: "idle", lastTurn: { status: "done" }, runningSummary: { backgroundTaskCount: 1 },
     });
     expect(chats.activeBusyChatCount()).toBe(1);
+    await expect(chats.compactContext({ chatId })).rejects.toThrow("当前回合");
+    await expect(chats.clearContext({ chatId })).rejects.toThrow("仍在执行中");
+    await expect(chats.rewind({ chatId, upToEventId: "user" })).rejects.toThrow("仍在执行中");
     expect(inbox).not.toHaveBeenCalledWith({ chatId, type: "completed" });
     expect(inbox).toHaveBeenLastCalledWith({ chatId, type: "activity-changed" });
     inbox.mockClear();

@@ -1,5 +1,5 @@
 import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from "react";
+import { useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from "react";
 import {
   isStructuredChatAgentId,
   structuredChatAgentIds,
@@ -21,10 +21,16 @@ import {
   evaluateCrossAgentPermission,
   structuredAgentCapability,
 } from "../../../shared/structured-chat-capabilities";
-import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { hasActiveRunningItems, type StructuredChatSummary } from "../../../shared/structured-chat";
 import { ChevronDownIcon, TerminalIcon } from "../bot/workspace/workspace-icons";
 import { useFocusScope } from "../focus-scope";
 import { MicroCheckIcon, MicroCloseIcon } from "../shell/icons";
+import { inferModelContextWindow } from "../../../shared/model-context-window";
+import type { ProviderQuotaSnapshot } from "../../../shared/rate-limits";
+import { AgentMicroMark, modelBrand, ModelContextRingBadge } from "./ModelContextRingBadge";
+import { ModelContextCard, type ContextCardProps } from "./ModelContextCard";
+import { ComposerMenus, type ComposerMenu } from "./composer-menus";
+import { contextPercent, formatContextTokens } from "./context-usage-format";
 import { chatDraft } from "./chat-draft";
 import type { ChatFeed, ChatSnapshot, ChatTargetSelection } from "./chat-feed";
 
@@ -60,7 +66,9 @@ function useMenuPlacement(
     const available = below ? spaceBelow : spaceAbove;
     const maxHeight = available > 0 && available < 340 ? Math.max(120, Math.floor(available)) : undefined;
     let shiftX = 0;
-    if (viewportWidth > 0 && menuRect.width > 0) {
+    // The fused dialog already clamps its right edge to the composer on every resize.
+    const clampedToBar = menuEl.classList.contains("chat-model-dialog") && menuEl.closest(".chat-view .chat-composer__bar");
+    if (!clampedToBar && viewportWidth > 0 && menuRect.width > 0) {
       if (menuRect.right > viewportWidth - 8) shiftX = Math.round(viewportWidth - 8 - menuRect.right);
       else if (menuRect.left < 8) shiftX = Math.round(8 - menuRect.left);
     }
@@ -102,7 +110,7 @@ const COPY = {
     modelAria: "选择模型或切换 Agent",
     effortAria: "选择思考深度",
     currentAgent: "当前 Agent",
-    switchAgent: "其他 Agent",
+    switchAgent: "切换其他 Agent",
     defaultModel: "默认模型",
     nextTurn: "下轮生效",
     confirmRelaxation: "确认降级只读沙箱",
@@ -116,7 +124,7 @@ const COPY = {
     modelAria: "Choose model or switch Agent",
     effortAria: "Choose thinking depth",
     currentAgent: "Current Agent",
-    switchAgent: "Other Agents",
+    switchAgent: "Switch Agent",
     defaultModel: "Default model",
     nextTurn: "Next turn",
     confirmRelaxation: "Confirm read-only relaxation",
@@ -283,6 +291,248 @@ export function effortsForAgent(
   return normalizeEfforts(spec.efforts.filter((e) => CONSERVATIVE_FALLBACK_EFFORTS.includes(e)));
 }
 
+function useComposerPicker(language: Language, setFeedback: (message: string) => void, enabled = true) {
+  const [openMenu, setOpenMenu] = useState<ComposerMenu | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortMenuRef = useRef<HTMLDivElement>(null);
+  useFocusScope(effortMenuRef, {
+    kind: "menu",
+    enabled: enabled && openMenu === "effort",
+    initialFocus: false,
+    returnFocus: effortTriggerRef,
+    onEscape: () => setOpenMenu(null),
+  });
+  const effortPlacement = useMenuPlacement(enabled && openMenu === "effort", effortTriggerRef, effortMenuRef);
+  const menus = useContext(ComposerMenus);
+  useImperativeHandle(menus?.controls, () => ({
+    open(menu: ComposerMenu) {
+      setFeedback("");
+      const trigger = rootRef.current?.querySelector<HTMLButtonElement>(menu === "effort" ? ".chat-control-pill--effort" : "button.chat-control-pill--model");
+      if (!trigger || trigger.disabled) {
+        setFeedback(language === "zh-CN" ? "当前模型暂不支持这项操作" : "This option is unavailable for the current model");
+        return;
+      }
+      setOpenMenu(menu);
+    },
+  }), [language, setFeedback]);
+
+  useLayoutEffect(() => {
+    if (!openMenu) return;
+    const root = rootRef.current;
+    const panel = root?.querySelector<HTMLElement>('.chat-model-dialog, .chat-control-menu--compact');
+    if (!panel) return;
+    const focus = openMenu === "context"
+      ? panel.querySelector<HTMLElement>(".chat-context-compact:enabled")
+      : panel.querySelector<HTMLElement>('[aria-checked="true"]')
+        ?? panel.querySelector<HTMLElement>('[role="menuitemradio"], input');
+    (focus ?? panel).focus({ preventScroll: true });
+    focus?.scrollIntoView?.({ block: "nearest" });
+    const outside = (event: MouseEvent): void => {
+      if (!root?.contains(event.target as Node)) setOpenMenu(null);
+    };
+    const key = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (!panel.contains(event.target as Node) || event.target instanceof HTMLInputElement
+        || !["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const items = Array.from(panel.querySelectorAll<HTMLButtonElement>("button:enabled"));
+      const index = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+        : event.key === "ArrowDown" ? (index + 1) % items.length : index <= 0 ? items.length - 1 : index - 1;
+      items[next]?.focus();
+    };
+    document.addEventListener("mousedown", outside);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", outside);
+      document.removeEventListener("keydown", key);
+    };
+  }, [openMenu]);
+  useEffect(() => {
+    if (!enabled || menus?.autocomplete) setOpenMenu(null);
+  }, [enabled, menus?.autocomplete]);
+  return { rootRef, openMenu, setOpenMenu, effortMenuRef, effortTriggerRef, effortPlacement };
+}
+
+function ModelPicker({
+  activeAgent, effectiveAgent, models, otherAgents, discoveredModels, currentModel, label, nextTurn,
+  language, snapshot, disabled, openMenu, setOpenMenu, accountQuota, onOpenQuota, onCompact, onSelect,
+}: {
+  activeAgent: StructuredChatAgentId;
+  effectiveAgent: StructuredChatAgentId;
+  models: readonly ModelChoice[];
+  otherAgents: readonly StructuredChatAgentId[];
+  discoveredModels: readonly BrainModelOption[];
+  currentModel?: string;
+  label: string;
+  nextTurn?: boolean;
+  language: Language;
+  snapshot?: ChatSnapshot;
+  disabled: boolean;
+  openMenu: ComposerMenu | null;
+  setOpenMenu(menu: ComposerMenu | null): void;
+  accountQuota?: ProviderQuotaSnapshot;
+  onOpenQuota?(): void;
+  onCompact?(): void;
+  onSelect(agent: StructuredChatAgentId, model?: string): void;
+}): React.JSX.Element {
+  const t = COPY[language];
+  const menus = useContext(ComposerMenus);
+  const [customModel, setCustomModel] = useState("");
+  const [openAgent, setOpenAgent] = useState<string | null>();
+  const fold = openAgent === undefined ? (effectiveAgent !== activeAgent ? effectiveAgent : otherAgents[0]) : openAgent;
+  const [peek, setPeek] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const picker = useRef<HTMLDivElement>(null);
+  const expanded = openMenu === "model" || openMenu === "context";
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  useFocusScope(modelMenuRef, {
+    kind: "menu",
+    enabled: expanded,
+    initialFocus: false,
+    returnFocus: modelTriggerRef,
+    onEscape: () => setOpenMenu(null),
+  });
+  const modelPlacement = useMenuPlacement(expanded, modelTriggerRef, modelMenuRef);
+  const blocked = Boolean(openMenu || menus?.autocomplete || disabled);
+  const wantPeek = (show: boolean): void => {
+    clearTimeout(timer.current);
+    if (blocked) return;
+    timer.current = setTimeout(() => setPeek(show), show ? 130 : 80);
+  };
+  useEffect(() => {
+    if (blocked) setPeek(false);
+    return () => clearTimeout(timer.current);
+  }, [blocked]);
+
+  useLayoutEffect(() => {
+    const anchor = picker.current;
+    const pop = anchor?.querySelector<HTMLElement>(".chat-model-popover");
+    const pane = anchor?.closest(".chat-view");
+    const bar = anchor?.closest(".chat-composer__bar");
+    if (!anchor || !pane || !bar || !pop) return;
+    const place = () => {
+      const trigger = anchor.getBoundingClientRect();
+      const bounds = bar.getBoundingClientRect();
+      const paneRect = pane.getBoundingClientRect();
+      const room = (expanded && modelPlacement.below ? paneRect.bottom - trigger.bottom : trigger.top - paneRect.top) - 22;
+      if (room > 0) pop.style.setProperty("--room", `${room}px`);
+      // In narrow splits the bar becomes the containing block. Clamp both surfaces to this composer.
+      const parent = pop.offsetParent;
+      if (!parent || !bounds.width) return;
+      pop.style.maxWidth = `${bounds.width}px`;
+      const width = pop.offsetWidth;
+      const desired = expanded ? trigger.right : trigger.left + (trigger.width + width) / 2;
+      const right = Math.min(bounds.right, Math.max(bounds.left + width, desired));
+      pop.style.right = `${parent.getBoundingClientRect().right - right}px`;
+      pop.style.setProperty("--origin", `${trigger.left + trigger.width / 2 - (right - width)}px`);
+    };
+    place();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(place);
+    observer.observe(pane);
+    observer.observe(bar);
+    observer.observe(anchor);
+    return () => observer.disconnect();
+  }, [expanded, peek, modelPlacement.below]);
+
+  const usage = snapshot?.contextUsage;
+  const inferredMaxTokens = inferModelContextWindow(activeAgent, snapshot?.model ?? currentModel);
+  const pct = Math.round(contextPercent(usage, inferredMaxTokens));
+  const card: ContextCardProps = {
+    agent: activeAgent, language, usage, inferredMaxTokens, accountQuota, compacting: snapshot?.compacting,
+    disabled: disabled || hasActiveRunningItems(snapshot?.runningSummary) || snapshot?.status === "starting" || snapshot?.status === "working" || snapshot?.status === "waiting"
+      || (!usage?.usedTokens && !snapshot?.events.some((row) => row.kind === "user" || row.kind === "assistant")),
+    onCompact: onCompact && (() => { setOpenMenu(null); onCompact(); }),
+    onOpenQuota: onOpenQuota && (() => { setOpenMenu(null); onOpenQuota(); }),
+  };
+  const row = (agent: StructuredChatAgentId, model?: ModelChoice): React.JSX.Element => {
+    const active = agent === effectiveAgent && currentModel === model?.id;
+    const name = model?.label ?? `${terminalAgent(agent).label} · ${t.defaultModel}`;
+    const limit = (active && agent === activeAgent && usage?.maxTokens) || inferModelContextWindow(agent, model?.id);
+    return (
+      <button key={`${agent}:${model?.id ?? ""}`} type="button" role="menuitemradio" aria-checked={active}
+        aria-label={name} className="chat-model-row" onClick={() => onSelect(agent, model?.id)}>
+        <AgentMicroMark agent={modelBrand(agent, model?.id ?? "")} size={agent === activeAgent ? 15 : 13} />
+        <span>{name}</span>
+        {limit ? <small>{formatContextTokens(limit)}</small> : null}
+        <svg className="chat-model-check" aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none"
+          stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 4.5 4.5L19 7" /></svg>
+      </button>
+    );
+  };
+  const applyCustom = () => {
+    if (!customModel.trim()) return;
+    onSelect(activeAgent, customModel.trim());
+    setCustomModel("");
+  };
+  return (
+    <div className="chat-control-picker chat-control-picker--model" ref={picker}>
+      <button ref={modelTriggerRef} type="button" className="chat-control-pill chat-control-pill--model"
+        title={peek || expanded ? undefined : nextTurn ? `${label} · ${t.nextTurn}` : undefined}
+        aria-label={t.modelAria}
+        aria-description={language === "zh-CN" ? `${label}，上下文已用 ${pct}%` : `${label}, ${pct}% context used`}
+        aria-haspopup="dialog" aria-expanded={expanded} disabled={disabled || snapshot?.compacting}
+        onPointerEnter={(event) => { if (event.pointerType !== "touch") wantPeek(true); }}
+        onPointerLeave={() => wantPeek(false)}
+        onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) wantPeek(true); }}
+        onBlur={() => wantPeek(false)}
+        onClick={() => {
+          clearTimeout(timer.current);
+          setPeek(false);
+          setOpenAgent(undefined);
+          setOpenMenu(expanded ? null : "model");
+        }}>
+        <ModelContextRingBadge agent={effectiveAgent} usage={usage} inferredMaxTokens={inferredMaxTokens} compacting={snapshot?.compacting} />
+        <span className="chat-control-pill__label">{label}</span>
+        <ChevronDownIcon />
+      </button>
+      {peek && !blocked ? <ModelContextCard {...card} peek /> : null}
+      {expanded ? (
+        <div ref={modelMenuRef}
+          className={`chat-model-dialog chat-model-popover${modelPlacement.below ? " chat-control-menu--below" : ""}`}
+          data-placement={modelPlacement.below ? "below" : "above"}
+          style={modelPlacement.style}
+          role="dialog" aria-label={language === "zh-CN" ? "上下文与模型" : "Context and models"} tabIndex={-1}>
+          <ModelContextCard {...card} />
+          <div className="chat-model-list" role="menu" aria-label={t.modelAria}>
+            <h3>{t.currentAgent} · {terminalAgent(activeAgent).label}</h3>
+            {currentModel && activeAgent === effectiveAgent && !models.some((model) => model.id === currentModel)
+              ? row(activeAgent, { id: currentModel, label }) : null}
+            {models.length ? models.map((model) => row(activeAgent, model)) : (
+              <div className="chat-control-menu__custom">
+                <input type="text" value={customModel} placeholder={t.customModelPlaceholder}
+                  onChange={(event) => setCustomModel(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); applyCustom(); } }} />
+                <button type="button" disabled={!customModel.trim()} onClick={applyCustom}>{t.apply}</button>
+              </div>
+            )}
+            {otherAgents.length ? <><hr /><h3>{t.switchAgent}</h3></> : null}
+            {otherAgents.map((id) => {
+              const choices = modelsForAgent(id, undefined, discoveredModels);
+              if (!choices.length) return row(id);
+              return (
+                <div className="chat-model-fold" key={id}>
+                  <button type="button" role="menuitem" className="chat-model-row" aria-expanded={fold === id}
+                    onClick={() => setOpenAgent(fold === id ? null : id)}>
+                    <AgentMicroMark agent={id} size={15} />
+                    <span>{terminalAgent(id).label}</span>
+                    <small>{choices.length} {language === "zh-CN" ? "个模型" : "models"}</small>
+                    <ChevronDownIcon />
+                  </button>
+                  {fold === id ? choices.map((model) => row(id, model)) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export interface StructuredChatComposerControlsProps {
   chat: Pick<StructuredChatSummary, "id" | "hostId" | "cwd" | "agent" | "model" | "effort" | "permission">;
   feed: ChatFeed;
@@ -291,6 +541,8 @@ export interface StructuredChatComposerControlsProps {
   discoveredModels?: readonly BrainModelOption[];
   installedAgents?: readonly string[];
   gitBranch?: string;
+  accountQuota?: ProviderQuotaSnapshot;
+  onOpenQuota?(): void;
 }
 
 export function StructuredChatComposerControls({
@@ -300,6 +552,8 @@ export function StructuredChatComposerControls({
   discoveredModels: injectedModels,
   installedAgents: injectedAgents,
   gitBranch: injectedBranch,
+  accountQuota,
+  onOpenQuota,
 }: StructuredChatComposerControlsProps): React.JSX.Element {
   const t = COPY[language];
   const snapshot = useFeedSnapshot(feed);
@@ -315,36 +569,12 @@ export function StructuredChatComposerControls({
     const cached = readFresh(cache?.gitBranch.get(gitCacheKey));
     return cached.hit ? cached.value : undefined;
   });
-  const [openMenu, setOpenMenu] = useState<"model" | "effort" | null>(null);
-  const [customModel, setCustomModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<{ target: ChatTargetSelection; warning: string } | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const modelTriggerRef = useRef<HTMLButtonElement>(null);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
-  const effortTriggerRef = useRef<HTMLButtonElement>(null);
-  const effortMenuRef = useRef<HTMLDivElement>(null);
-  const closeMenu = useCallback((): void => setOpenMenu(null), []);
+  const { rootRef, openMenu, setOpenMenu, effortMenuRef, effortTriggerRef, effortPlacement } = useComposerPicker(language, setFeedback);
 
-  useFocusScope(modelMenuRef, {
-    kind: "menu",
-    enabled: openMenu === "model",
-    initialFocus: "first",
-    returnFocus: modelTriggerRef,
-    onEscape: closeMenu,
-  });
-  useFocusScope(effortMenuRef, {
-    kind: "menu",
-    enabled: openMenu === "effort",
-    initialFocus: "first",
-    returnFocus: effortTriggerRef,
-    onEscape: closeMenu,
-  });
-  const modelPlacement = useMenuPlacement(openMenu === "model", modelTriggerRef, modelMenuRef);
-  const effortPlacement = useMenuPlacement(openMenu === "effort", effortTriggerRef, effortMenuRef);
-
-  const { discoveredModels, installedAgents } = useComposerCatalog(chat.hostId, true, openMenu === "model", injectedModels, injectedAgents);
+  const { discoveredModels, installedAgents } = useComposerCatalog(chat.hostId, true, openMenu === "model" || openMenu === "context", injectedModels, injectedAgents);
 
   useEffect(() => {
     if (injectedBranch !== undefined) {
@@ -378,19 +608,6 @@ export function StructuredChatComposerControls({
     void req.then((branch) => { if (active) setGitBranch(branch); });
     return () => { active = false; };
   }, [chat.hostId, chat.cwd, injectedBranch]);
-
-  useEffect(() => {
-    if (!openMenu) return;
-    const onPointerDown = (event: MouseEvent): void => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpenMenu(null);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-    };
-  }, [openMenu]);
 
   const activeAgent: StructuredChatAgentId = isStructuredChatAgentId(snapshot?.agent)
     ? snapshot.agent
@@ -499,128 +716,29 @@ export function StructuredChatComposerControls({
         </span>
       ) : null}
 
-      {/* Model / Agent Picker */}
-      <div className="chat-control-picker chat-control-picker--model">
-        <button
-          ref={modelTriggerRef}
-          type="button"
-          className="chat-control-pill chat-control-pill--model"
-          title={modelNextTurn ? `${modelButtonText} · ${t.nextTurn}` : modelButtonText}
-          aria-label={t.modelAria}
-          aria-haspopup="menu"
-          aria-expanded={openMenu === "model"}
-          disabled={unavailable || busy}
-          onClick={() => setOpenMenu((cur) => (cur === "model" ? null : "model"))}
-        >
-          <span className={`chat-control-model-mark chat-control-model-mark--${effectiveAgent}`} aria-hidden="true" />
-          <span className="chat-control-pill__label">{modelButtonText}</span>
-          <ChevronDownIcon />
-        </button>
-
-        {openMenu === "model" ? (
-          <div
-            ref={modelMenuRef}
-            className={`chat-control-menu${modelPlacement.below ? " chat-control-menu--below" : ""}`}
-            data-placement={modelPlacement.below ? "below" : "above"}
-            style={modelPlacement.style}
-            role="menu"
-            aria-label={t.modelAria}
-          >
-            <div className="chat-control-menu__section">{t.currentAgent} · {terminalAgent(activeAgent)?.label ?? activeAgent}</div>
-            {activeAgentModels.length > 0 ? activeAgentModels.map((model) => {
-              const active = !pendingTarget && currentModel === model.id;
-              return (
-                <button
-                  key={`${activeAgent}:${model.id}`}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  className={`chat-control-menu__item${active ? " chat-control-menu__item--active" : ""}`}
-                  onClick={() => void selectSameAgentModel(model.id)}
-                >
-                  <span>{model.label}</span>
-                  {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
-                </button>
-              );
-            }) : (
-              <div className="chat-control-menu__custom">
-                <input
-                  type="text"
-                  value={customModel}
-                  placeholder={t.customModelPlaceholder}
-                  onChange={(event) => setCustomModel(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && customModel.trim()) {
-                      event.preventDefault();
-                      void selectSameAgentModel(customModel.trim());
-                      setCustomModel("");
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  disabled={!customModel.trim()}
-                  onClick={() => {
-                    if (!customModel.trim()) return;
-                    void selectSameAgentModel(customModel.trim());
-                    setCustomModel("");
-                  }}
-                >
-                  {t.apply}
-                </button>
-              </div>
-            )}
-
-            {switchableAgents.length > 0 ? (
-              <>
-                <div className="chat-control-menu__divider" />
-                <div className="chat-control-menu__section">{t.switchAgent}</div>
-                {switchableAgents.map((agentId) => {
-                  const label = terminalAgent(agentId)?.label ?? agentId;
-                  const models = modelsForAgent(agentId, undefined, discoveredModels);
-                  const isPending = pendingTarget?.agent === agentId;
-                  if (models.length === 0) {
-                    return (
-                      <button
-                        key={agentId}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={isPending}
-                        className={`chat-control-menu__item${isPending ? " chat-control-menu__item--active" : ""}`}
-                        onClick={() => selectCrossAgent(agentId)}
-                      >
-                        <span>{label} · {t.defaultModel}</span>
-                        {isPending ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
-                      </button>
-                    );
-                  }
-                  return (
-                    <div key={agentId} className="chat-control-menu__group">
-                      <div className="chat-control-menu__group-title">{label}</div>
-                      {models.slice(0, 6).map((model) => {
-                        const active = isPending && pendingTarget?.model === model.id;
-                        return (
-                          <button
-                            key={`${agentId}:${model.id}`}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={active}
-                            className={`chat-control-menu__item${active ? " chat-control-menu__item--active" : ""}`}
-                            onClick={() => selectCrossAgent(agentId, model.id)}
-                          >
-                            <span>{model.label}</span>
-                            {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+      <ModelPicker
+        activeAgent={activeAgent} effectiveAgent={effectiveAgent} models={activeAgentModels}
+        otherAgents={switchableAgents} discoveredModels={discoveredModels}
+        currentModel={currentModel} label={modelButtonText} nextTurn={modelNextTurn}
+        language={language} snapshot={snapshot} disabled={unavailable || busy}
+        openMenu={openMenu} setOpenMenu={setOpenMenu}
+        accountQuota={accountQuota} onOpenQuota={onOpenQuota}
+        onCompact={feed.compactContext ? async () => {
+          setFeedback("");
+          setBusy(true);
+          try {
+            await feed.compactContext?.();
+          } catch (error) {
+            setFeedback(error instanceof Error ? error.message : String(error));
+          } finally {
+            setBusy(false);
+          }
+        } : undefined}
+        onSelect={(agent, model) => {
+          if (agent === activeAgent && model) void selectSameAgentModel(model);
+          else selectCrossAgent(agent, model);
+        }}
+      />
 
       {/* Thinking / Reasoning Effort Picker */}
       {showEffortPicker ? (
@@ -645,7 +763,7 @@ export function StructuredChatComposerControls({
               className={`chat-control-menu chat-control-menu--compact${effortPlacement.below ? " chat-control-menu--below" : ""}`}
               data-placement={effortPlacement.below ? "below" : "above"}
               style={effortPlacement.style}
-              role="menu"
+              role="menu" tabIndex={-1}
               aria-label={t.effortAria}
             >
               {availableEfforts.map((effort) => {
@@ -727,47 +845,12 @@ export function TerminalChatComposerControls({
 }): React.JSX.Element {
   const t = COPY[language];
   const snapshot = useFeedSnapshot(feed);
-  const [openMenu, setOpenMenu] = useState<"model" | "effort" | null>(null);
-  const [customModel, setCustomModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
-  const rootRef = useRef<HTMLDivElement>(null);
-  const modelTriggerRef = useRef<HTMLButtonElement>(null);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
-  const effortTriggerRef = useRef<HTMLButtonElement>(null);
-  const effortMenuRef = useRef<HTMLDivElement>(null);
-  const closeMenu = useCallback((): void => setOpenMenu(null), []);
   const switchable = Boolean(onSwitchOptions);
+  const { rootRef, openMenu, setOpenMenu, effortMenuRef, effortTriggerRef, effortPlacement } = useComposerPicker(language, setFeedback, switchable);
 
-  useFocusScope(modelMenuRef, {
-    kind: "menu",
-    enabled: switchable && openMenu === "model",
-    initialFocus: "first",
-    returnFocus: modelTriggerRef,
-    onEscape: closeMenu,
-  });
-  useFocusScope(effortMenuRef, {
-    kind: "menu",
-    enabled: switchable && openMenu === "effort",
-    initialFocus: "first",
-    returnFocus: effortTriggerRef,
-    onEscape: closeMenu,
-  });
-  const modelPlacement = useMenuPlacement(switchable && openMenu === "model", modelTriggerRef, modelMenuRef);
-  const effortPlacement = useMenuPlacement(switchable && openMenu === "effort", effortTriggerRef, effortMenuRef);
-
-  const { discoveredModels, installedAgents } = useComposerCatalog(hostId, switchable, openMenu === "model", injectedModels, injectedAgents);
-
-  useEffect(() => {
-    if (!openMenu) return;
-    const onPointerDown = (event: MouseEvent): void => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpenMenu(null);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-    };
-  }, [openMenu]);
+  const { discoveredModels, installedAgents } = useComposerCatalog(hostId, switchable, openMenu === "model" || openMenu === "context", injectedModels, injectedAgents);
 
   if (!onSwitchOptions) {
     const label = snapshot?.model
@@ -776,7 +859,8 @@ export function TerminalChatComposerControls({
     return (
       <div className="chat-composer-controls">
         <span className="chat-control-pill chat-control-pill--model chat-control-pill--readonly" title={`${label} · ${t.terminalModelHint}`}>
-          <span className="chat-control-model-mark" aria-hidden="true" />
+          <ModelContextRingBadge agent={snapshot?.agent ?? ""} usage={snapshot?.contextUsage} compacting={snapshot?.compacting}
+            inferredMaxTokens={inferModelContextWindow(snapshot?.agent ?? "", snapshot?.model)} />
           <span className="chat-control-pill__label">{label}</span>
         </span>
         <button
@@ -837,125 +921,14 @@ export function TerminalChatComposerControls({
 
   return (
     <div className="chat-composer-controls" ref={rootRef}>
-      <div className="chat-control-picker chat-control-picker--model">
-        <button
-          ref={modelTriggerRef}
-          type="button"
-          className="chat-control-pill chat-control-pill--model"
-          aria-label={t.modelAria}
-          aria-haspopup="menu"
-          aria-expanded={openMenu === "model"}
-          title={modelButtonText}
-          disabled={busy || switching}
-          onClick={() => setOpenMenu((cur) => (cur === "model" ? null : "model"))}
-        >
-          <span className={`chat-control-model-mark chat-control-model-mark--${activeAgent}`} aria-hidden="true" />
-          <span className="chat-control-pill__label">{modelButtonText}</span>
-          <svg aria-hidden="true" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-            <path d="m3 4.5 3 3 3-3" />
-          </svg>
-        </button>
-
-        {openMenu === "model" ? (
-          <div
-            ref={modelMenuRef}
-            className={`chat-control-menu${modelPlacement.below ? " chat-control-menu--below" : ""}`}
-            data-placement={modelPlacement.below ? "below" : "above"}
-            style={modelPlacement.style}
-            role="menu"
-            aria-label={t.modelAria}
-          >
-            <div className="chat-control-menu__section">{t.currentAgent} · {activeAgentLabel}</div>
-            {activeAgentModels.length > 0 ? activeAgentModels.map((model) => {
-              const active = currentModel === model.id;
-              return (
-                <button
-                  key={`${activeAgent}:${model.id}`}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  className={`chat-control-menu__item${active ? " chat-control-menu__item--active" : ""}`}
-                  onClick={() => void runSwitch({ targetAgentType: activeAgent, model: model.id })}
-                >
-                  <span>{model.label}</span>
-                  {active ? <MicroCheckIcon size={12} className="chat-control-menu__check" /> : null}
-                </button>
-              );
-            }) : (
-              <div className="chat-control-menu__custom">
-                <input
-                  type="text"
-                  value={customModel}
-                  placeholder={t.customModelPlaceholder}
-                  onChange={(event) => setCustomModel(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && customModel.trim()) {
-                      event.preventDefault();
-                      const value = customModel.trim();
-                      setCustomModel("");
-                      void runSwitch({ targetAgentType: activeAgent, model: value });
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  disabled={!customModel.trim()}
-                  onClick={() => {
-                    if (!customModel.trim()) return;
-                    const value = customModel.trim();
-                    setCustomModel("");
-                    void runSwitch({ targetAgentType: activeAgent, model: value });
-                  }}
-                >
-                  {t.apply}
-                </button>
-              </div>
-            )}
-
-            {switchableAgents.length > 0 ? (
-              <>
-                <div className="chat-control-menu__divider" />
-                <div className="chat-control-menu__section">{t.switchAgent}</div>
-                {switchableAgents.map((agentId) => {
-                  const label = terminalAgent(agentId)?.label ?? agentId;
-                  const models = modelsForAgent(agentId, undefined, discoveredModels);
-                  if (models.length === 0) {
-                    return (
-                      <button
-                        key={agentId}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={false}
-                        className="chat-control-menu__item"
-                        onClick={() => void runSwitch({ targetAgentType: agentId })}
-                      >
-                        <span>{label} · {t.defaultModel}</span>
-                      </button>
-                    );
-                  }
-                  return (
-                    <div key={agentId} className="chat-control-menu__group">
-                      <div className="chat-control-menu__group-title">{label}</div>
-                      {models.slice(0, 6).map((model) => (
-                        <button
-                          key={`${agentId}:${model.id}`}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={false}
-                          className="chat-control-menu__item"
-                          onClick={() => void runSwitch({ targetAgentType: agentId, model: model.id })}
-                        >
-                          <span>{model.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  );
-                })}
-              </>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+      <ModelPicker
+        activeAgent={activeAgent} effectiveAgent={activeAgent} models={activeAgentModels}
+        otherAgents={switchableAgents} discoveredModels={discoveredModels}
+        currentModel={currentModel} label={modelButtonText}
+        language={language} snapshot={snapshot} disabled={busy || switching}
+        openMenu={openMenu} setOpenMenu={setOpenMenu}
+        onSelect={(targetAgentType, model) => void runSwitch({ targetAgentType, model })}
+      />
 
       {showEffortPicker ? (
         <div className="chat-control-picker chat-control-picker--effort">
@@ -980,7 +953,7 @@ export function TerminalChatComposerControls({
               className={`chat-control-menu chat-control-menu--compact${effortPlacement.below ? " chat-control-menu--below" : ""}`}
               data-placement={effortPlacement.below ? "below" : "above"}
               style={effortPlacement.style}
-              role="menu"
+              role="menu" tabIndex={-1}
               aria-label={t.effortAria}
             >
               {availableEfforts.map((effort) => {

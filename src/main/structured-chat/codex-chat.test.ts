@@ -708,7 +708,8 @@ describe("Codex structured chat", () => {
     chat.close(5_000);
     expect(sink.prompts.size).toBe(0);
     expect(() => pending.answer(["accept"], undefined)).toThrow("没有送到");
-    expect(fake().received.some((frame) => frame.id === 5)).toBe(false);
+    // Server requests and our outgoing calls (including skills/list) have independent ID spaces.
+    expect(fake().received.some((frame) => frame.id === 5 && !frame.method)).toBe(false);
     // Quitting while it closes: the signal goes now.
     chat.close(0);
     await until(() => fake().signals.includes("SIGTERM"));
@@ -904,6 +905,64 @@ describe("Codex structured chat", () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(sink.prompts.size).toBe(0);
     expect(fake().received.some((frame) => frame.id === 88)).toBe(false);
+  });
+
+  it.each(["item", "turn"])("waits for the matching compact %s and reports the new window", async (finish) => {
+    const { chat, fake, sink } = startCodex({}, (child) => {
+      const original = child.onFrame;
+      child.onFrame = (frame) => {
+        if (frame.method === "thread/compact/start") {
+          child.send({ id: frame.id, result: {} });
+          child.notify("turn/started", { turn: { id: "compact-turn" } });
+        } else original?.(frame);
+      };
+    });
+    const usage = vi.fn();
+    sink.contextUsage = usage;
+    const done = vi.fn();
+    const pending = chat.compact().then(done);
+    await until(() => sink.activities.at(-1) === "working");
+    const request = await fake().next((frame) => frame.method === "thread/compact/start");
+    expect(request.params).toEqual({ threadId: fake().threadId });
+    fake().notify("item/completed", { turnId: "old", item: { id: "old", type: "contextCompaction" } });
+    fake().notify("thread/tokenUsage/updated", { tokenUsage: { last: { totalTokens: 1250 } } });
+    await until(() => usage.mock.calls.length > 0);
+    expect(usage).toHaveBeenCalledWith({ usedTokens: 1250, maxTokens: 258400 });
+    expect(done).not.toHaveBeenCalled();
+    if (finish === "item") fake().notify("item/completed", { turnId: "compact-turn", item: { id: "c", type: "contextCompaction" } });
+    else fake().notify("turn/completed", { turn: { id: "compact-turn", status: "completed" } });
+    await pending;
+    expect(done).toHaveBeenCalledWith(true);
+  });
+
+  it("falls back for unsupported RPCs and custom focus, keeping the built-ins on older servers", async () => {
+    const { chat, sink } = startCodex();
+    const commands = vi.fn();
+    sink.commands = commands;
+    await expect(chat.compact()).resolves.toBe(false);
+    await expect(chat.compact("retain tasks")).resolves.toBe(false);
+    expect(commands).toHaveBeenCalledWith([expect.objectContaining({ name: "compact" }), expect.objectContaining({ name: "review" })]);
+  });
+
+  it("merges enabled skills/list entries with compact and review without duplicates", async () => {
+    const { sink, fake } = startCodex({}, (child) => {
+      const original = child.onFrame;
+      child.onFrame = (frame) => {
+        if (frame.method === "skills/list") {
+          child.send({ id: frame.id, result: { data: [{ skills: [
+            { name: "/kb-lookup", description: "Lookup" }, { name: "off", enabled: false }, { name: "review" },
+          ] }, { skills: [{ name: "kb-lookup" }, { name: "orca-cli" }] }] } });
+        } else original?.(frame);
+      };
+    });
+    const commands = vi.fn();
+    sink.commands = commands;
+    await until(() => commands.mock.calls.length > 0);
+    expect((await fake().next((frame) => frame.method === "skills/list")).params.cwds).toEqual(["/srv/app"]);
+    expect(commands).toHaveBeenCalledWith([
+      expect.objectContaining({ name: "compact" }), expect.objectContaining({ name: "review" }),
+      { name: "kb-lookup", description: "Lookup" }, { name: "orca-cli" },
+    ]);
   });
 
   it("queries model/list after opening and emits per-model supportedEfforts in liveOptions", async () => {

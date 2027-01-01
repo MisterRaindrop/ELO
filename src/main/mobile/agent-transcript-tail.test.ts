@@ -56,6 +56,25 @@ async function fixture(contents: string) {
 }
 
 describe("mobile:session-chat bidirectional JSONL pages", () => {
+  it("keeps a real compact boundary and fresh usage across empty forward reads without exposing internal turns", async () => {
+    const rows = [
+      { type: "assistant", message: { model: "claude-opus[1m]", content: "last", usage: { input_tokens: 86400 } } },
+      { type: "user", message: { content: "/compact keep docs" } },
+      { type: "user", message: { content: [{ type: "text", text: "<command-name>/compact</command-name>" }] } },
+      { type: "system", subtype: "compact_boundary", compactMetadata: { preTokens: 86400, postTokens: 12100 } },
+      { type: "user", isCompactSummary: true, message: { content: "private background" } },
+    ];
+    const { read } = await fixture(rows.map(row => JSON.stringify(row) + "\n").join(""));
+    const tail = await read({ tail: true });
+    expect(tail.events.map(event => event.text)).toEqual(["last", "上下文已压缩（86.4k → 12.1k tokens）"]);
+    expect(tail.contextUsage).toEqual({ usedTokens: 12100, maxTokens: 1000000 });
+    expect(tail.availableCommands?.map(c => c.name)).toContain("cost");
+    const update = await read({ cursor: tail.cursor });
+    expect(update.events).toEqual([]);
+    expect(update.contextUsage).toEqual(tail.contextUsage);
+    expect(update.availableCommands).toBeUndefined();
+  });
+
   it("reads the latest page in one probe, keeps legacy order and stitches every byte boundary exactly once", async () => {
     const texts = Array.from({ length: 86 }, (_, index) => String(index) + "中文".repeat(2600));
     const log = texts.map(line).join("");

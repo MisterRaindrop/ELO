@@ -15,6 +15,38 @@ afterEach(async () => {
 });
 
 describe("StructuredChatLedger", () => {
+  it("migrates v5 chats and retains live commands, including an explicit empty list", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sc-context-"));
+    dirs.push(dir);
+    const file = join(dir, "chat.sqlite");
+    const old = new StructuredChatLedger(file);
+    old.upsertState("c", { lastContextUsage: { usedTokens: 123 } });
+    old.db.exec(`ALTER TABLE chat_state DROP COLUMN available_commands_json;
+      ALTER TABLE chat_state DROP COLUMN pending_handoff;
+      PRAGMA user_version = 5;`);
+    old.close();
+    const ledger = new StructuredChatLedger(file);
+    const commands = [{ name: "plan", description: "Plan", inputHint: "<task>" }, { name: "kb-new" }];
+    try {
+      expect(ledger.getState("c")?.lastContextUsage?.usedTokens).toBe(123);
+      expect(ledger.getState("c")?.availableCommands).toBeUndefined();
+      ledger.upsertState("c", { availableCommands: commands, pendingHandoff: "summary" });
+      ledger.upsertState("c", { lastContextUsage: { usedTokens: 4 } });
+      ledger.upsertState("empty", { availableCommands: [] });
+    } finally {
+      ledger.close();
+    }
+    const reopened = new StructuredChatLedger(file);
+    try {
+      expect(reopened.getState("c")).toMatchObject({ availableCommands: commands, pendingHandoff: "summary", lastContextUsage: { usedTokens: 4 } });
+      expect(reopened.getState("empty")?.availableCommands).toEqual([]);
+      reopened.db.exec("UPDATE chat_state SET available_commands_json = 'bad json'");
+      expect(reopened.getState("c")?.availableCommands).toBeUndefined();
+    } finally {
+      reopened.close();
+    }
+  });
+
   it.each(["not_sent", "rejected", "sent_unknown", "accepted", "completed"] as const)(
     "updates recovery content on retry only when safe (previous status %s)", (status) => {
       const ledger = new StructuredChatLedger(":memory:");

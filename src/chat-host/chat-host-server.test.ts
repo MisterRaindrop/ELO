@@ -289,6 +289,30 @@ describe("chat host v1", () => {
     expect(agents).toHaveLength(0);
   });
 
+  it("runs context commands on the host, preserving native usage and the delivered transcript", async () => {
+    const { chat } = await call("create", { agent: "codex", directory: root, prompt: "first" });
+    const chatId = chat.id;
+    const live = agents[0];
+    const compact = vi.fn(async () => {
+      live.sink.contextUsage?.({ usedTokens: 520, maxTokens: 258400 });
+      return true;
+    });
+    Object.assign(live, { compact });
+    live.sink.activity("idle");
+    live.sink.turnEnded?.({ kind: "completed" });
+    await failure("compact", { chatId, instructions: "a".repeat(2001) });
+    await failure("rewind", { chatId, upToEventId: "" });
+    expect(await call("compact", { chatId, instructions: "keep tests" })).toMatchObject({ ok: true, chat: { id: chatId } });
+    expect(compact).toHaveBeenCalledWith("keep tests");
+    const page = (await snapshot(chatId)).snapshot;
+    expect(page.contextUsage).toMatchObject({ usedTokens: 520, maxTokens: 258400 });
+    expect(live.sent).toEqual(["first"]);
+    const user = page.events.find(event => event.kind === "user")!;
+    expect(await call("rewind", { chatId, upToEventId: user.id })).toMatchObject({ ok: true });
+    expect(await call("clear", { chatId })).toMatchObject({ ok: true });
+    expect((await snapshot(chatId)).snapshot.events.at(-1)?.id).toMatch(/^clear:/u);
+  });
+
   it("coerces the local host, forwards options and enqueues busy follow-ups", async () => {
     const result = await call("create", { hostId: "elsewhere", directory: root, agent: "codex", prompt: "first" });
     expect(result.chat).toMatchObject({ hostId: "local", cwd: root, archived: false, pinned: false, preview: "first" });

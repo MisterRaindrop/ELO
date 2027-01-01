@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetection } from "../../../shared/agent-launch-defaults";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
 import type { ChatFeed, ChatSnapshot } from "./chat-feed";
+import { ModelContextRingBadge } from "./ModelContextRingBadge";
 import { ChatView } from "./ChatView";
 import { StructuredChatComposerControls, TerminalChatComposerControls, effortsForAgent } from "./StructuredChatComposerControls";
 
@@ -48,6 +50,160 @@ const DISCOVERED_MODELS: BrainModelOption[] = [
 ];
 
 describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
+  it.each([
+    [0, "ok"], [42, "ok"], [64.99, "ok"], [65, "warn"], [84, "warn"], [85, "danger"], [100, "danger"],
+  ] as const)("shows %s percent on a stationary %s ring with a fixed host mark", (pct, level) => {
+    const { container } = render(<ModelContextRingBadge agent="antigravity"
+      usage={{ usedTokens: pct * 100, maxTokens: 10_000 }} compacting={pct === 84} />);
+    const ring = container.querySelector(".chat-model-ring")!;
+    expect(ring).toHaveAttribute("width", "20");
+    expect(ring).toHaveAttribute("height", "20");
+    expect(ring).toHaveAttribute("data-level", level);
+    expect(ring.hasAttribute("data-empty")).toBe(!pct);
+    expect(ring.hasAttribute("data-busy")).toBe(pct === 84);
+    expect(ring.querySelector(".chat-model-ring__track")).toHaveAttribute("r", "9.8");
+    expect(ring.querySelector(".chat-model-ring__arc")).toHaveAttribute("transform", "rotate(-84.45 12 12)");
+    expect(container.querySelector(".chat-agent-micro")).toHaveAttribute("data-mark", "antigravity");
+  });
+
+  it("keeps every gradient local and renders a quiet zero state for structured and terminal composers", () => {
+    const { feed } = makeFeed({ agent: "antigravity", model: "claude-opus-5-5", status: "idle", events: [], hasEarlier: false });
+    const { container } = render(<>
+      <StructuredChatComposerControls chat={{ id: "a", hostId: "local", cwd: "/tmp", agent: "antigravity" }}
+        language="zh-CN" feed={feed} installedAgents={["antigravity"]} />
+      <TerminalChatComposerControls feed={feed} language="zh-CN" onOpenTerminal={vi.fn()} />
+      <ModelContextRingBadge agent="gemini" /><ModelContextRingBadge agent="gemini" />
+    </>);
+    expect(container.querySelectorAll(".chat-model-ring[data-empty]")).toHaveLength(4);
+    const gradients = [...container.querySelectorAll("linearGradient")];
+    expect(new Set(gradients.map((g) => g.id)).size).toBe(4);
+    for (const gradient of gradients) {
+      expect(gradient.closest("svg")?.querySelector("path")).toHaveAttribute("fill", `url(#${gradient.id})`);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("0%")).toBeInTheDocument();
+    expect(dialog.getByText("/ 200k")).toBeInTheDocument();
+  });
+
+  it("opens a single fused menu from the ring, suppresses the hover card and compacts or opens quota", async () => {
+    const { feed, send } = makeFeed({
+      agent: "antigravity", model: "claude-opus-5-5", status: "idle", events: [], hasEarlier: false,
+      liveOptions: { models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }] },
+      contextUsage: { usedTokens: 150123, inputTokens: 140000, cachedInputTokens: 10000, outputTokens: 123 },
+    });
+    const compact = vi.fn().mockResolvedValue(undefined);
+    const quota = vi.fn();
+    feed.compactContext = compact;
+    render(<StructuredChatComposerControls chat={{ id: "a", hostId: "local", cwd: "/tmp", agent: "antigravity" }}
+      language="zh-CN" feed={feed} installedAgents={["antigravity", "codex"]} onOpenQuota={quota} discoveredModels={DISCOVERED_MODELS} />);
+    const pill = screen.getByRole("button", { name: "选择模型或切换 Agent" });
+    fireEvent.pointerEnter(pill, { pointerType: "mouse" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("150,123 / 200,000");
+    expect(tooltip).toHaveTextContent("75%");
+    expect(tooltip).toHaveTextContent("/compact");
+    expect(tooltip.querySelectorAll(".chat-context-meter i")).toHaveLength(3);
+    fireEvent.click(pill.querySelector(".chat-model-ring")!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("当前会话上下文")).toBeInTheDocument();
+    expect(dialog.getByText("150.1k")).toBeInTheDocument();
+    const row = dialog.getByRole("menuitemradio", { name: "Claude Opus 5.5" });
+    expect(row).toHaveAttribute("aria-checked", "true");
+    expect(row).toHaveTextContent("200k");
+    expect(row.querySelector(".chat-agent-micro")).toHaveAttribute("data-mark", "claude");
+    expect(pill.querySelector(".chat-agent-micro")).toHaveAttribute("data-mark", "antigravity");
+    const fold = dialog.getByRole("menuitem", { name: /Codex/u });
+    fireEvent.click(fold);
+    expect(dialog.queryByRole("menuitemradio", { name: "GPT-5.4" })).toBeNull();
+    fireEvent.click(fold);
+    expect(dialog.getByRole("menuitemradio", { name: "GPT-5.4" })).toHaveTextContent("258.4k");
+    fireEvent.click(dialog.getByRole("button", { name: "用量与额度" }));
+    expect(quota).toHaveBeenCalledOnce();
+    fireEvent.click(pill);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /压缩上下文/u })); });
+    expect(compact).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps context visible but prevents compaction while Antigravity has background tasks", () => {
+    const { feed } = makeFeed({
+      agent: "antigravity", status: "idle", events: [], hasEarlier: false,
+      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+      contextUsage: { usedTokens: 100000, maxTokens: 1000000 },
+    });
+    feed.compactContext = vi.fn();
+    render(<StructuredChatComposerControls chat={{ id: "active", hostId: "mac", cwd: "/tmp", agent: "antigravity" }}
+      language="zh-CN" feed={feed} installedAgents={["antigravity"]} discoveredModels={DISCOVERED_MODELS} />);
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    expect(screen.getByText("当前会话上下文")).toBeVisible();
+    expect(screen.getByRole("button", { name: /压缩上下文/u })).toBeDisabled();
+  });
+
+  it("centers the hover card and keeps the fused menu inside a 310px split composer", async () => {
+    const { feed } = makeFeed({ agent: "codex", model: "gpt-5.4", status: "idle", events: [], hasEarlier: false });
+    const { container } = render(<div className="chat-view"><div className="chat-composer__bar">
+      <StructuredChatComposerControls chat={{ id: "a", hostId: "mac", cwd: "/tmp", agent: "codex" }}
+        language="en" feed={feed} installedAgents={["codex"]} discoveredModels={DISCOVERED_MODELS} />
+    </div></div>);
+    const bar = container.querySelector<HTMLElement>(".chat-composer__bar")!;
+    const anchor = container.querySelector<HTMLElement>(".chat-control-picker--model")!;
+    bar.getBoundingClientRect = () => new DOMRect(100, 450, 310, 34);
+    anchor.getBoundingClientRect = () => new DOMRect(190, 450, 110, 34);
+    const parent = vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockReturnValue(bar);
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".chat-model-dialog") ? new DOMRect(-44, 50, 344, 390) : new DOMRect();
+    });
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".chat-context-peek") ? 264 : 310;
+    });
+    try {
+      const pill = within(anchor).getByRole("button");
+      fireEvent.pointerEnter(pill, { pointerType: "mouse" });
+      expect(await screen.findByRole("tooltip")).toHaveStyle({ right: "33px" });
+      fireEvent.click(pill);
+      const dialog = screen.getByRole("dialog");
+      expect(dialog).toHaveStyle({ maxWidth: "310px", right: "0px" });
+      expect(dialog.style.getPropertyValue("--room")).toBe("428px");
+      expect(dialog.style.transform).toBe("");
+    } finally {
+      rect.mockRestore();
+      parent.mockRestore();
+      width.mockRestore();
+    }
+  });
+
+  it("lets /context, /model, /effort and /permissions focus the corresponding picker in this composer", async () => {
+    const { feed, send } = makeFeed({ agent: "codex", model: "gpt-5.4", status: "idle", events: [], hasEarlier: false,
+      contextUsage: { usedTokens: 66000, maxTokens: 258400 } });
+    feed.compactContext = vi.fn();
+    feed.setPermission = vi.fn();
+    render(<ChatView language="zh-CN" feed={feed} composerControls={<StructuredChatComposerControls
+      chat={{ id: "c", hostId: "mac", cwd: "/tmp", agent: "codex" }} language="zh-CN" feed={feed}
+      discoveredModels={DISCOVERED_MODELS} installedAgents={["codex"]} />} />);
+    const box = screen.getByRole("textbox");
+    const submit = async (value: string) => {
+      fireEvent.change(box, { target: { value } });
+      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+      expect(box).toHaveValue("");
+    };
+    await submit("/context");
+    expect(screen.getByRole("button", { name: /压缩上下文/u })).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await submit("/model");
+    expect(screen.getByRole("menuitemradio", { name: "GPT-5.4" })).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await submit("/effort");
+    expect(screen.getByRole("menu", { name: "选择思考深度" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await submit("/permissions");
+    expect(screen.getByRole("menu", { name: "选择对话权限模式" })).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("deduplicates live ACP families and hides empty catalog efforts", () => {
     const family: BrainModelOption = { provider: "antigravity", id: "neon", label: "Neon", supportedEfforts: ["high", "xhigh"], variants: { high: "neon-high", xhigh: "neon-xhigh" } };
     const catalog: BrainModelOption[] = [
@@ -477,11 +633,11 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
       const scrollHeightSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(220);
       try {
         fireEvent.click(trigger);
-        const menu = screen.getByRole("menu", { name: "Choose model or switch Agent" });
+        const menu = screen.getByRole("dialog", { name: "Context and models" });
         expect(menu.dataset.placement).toBe("below");
         expect(menu.className).toContain("chat-control-menu--below");
         const activeOption = screen.getByRole("menuitemradio", { name: "GPT-5.4" });
-        expect(activeOption.querySelector("svg")).toBeTruthy();
+        expect(activeOption.querySelector("svg.chat-model-check")).toBeTruthy();
         expect(activeOption.textContent).not.toContain("✓");
 
         // Escape closes the menu via useFocusScope and returns focus to trigger.

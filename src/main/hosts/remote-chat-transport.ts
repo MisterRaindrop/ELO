@@ -224,7 +224,8 @@ export class RemoteChatTransport implements ChatHostTransport {
   async call(hostId: string, method: string, params: unknown = {}): Promise<unknown> {
     const link = this.links.get(hostId);
     if (!link) throw new Error("Chat host disconnected");
-    return this.channel(link).request(method, params);
+    // Native compaction can wait for a turn to finish for three minutes after the initial RPC.
+    return this.channel(link).request(method, params, method === "compact" ? 250_000 : undefined);
   }
 
   subscribe(hostId: string, onEvent: (event: ChatHostEvent) => void, onReconnect?: () => void) {

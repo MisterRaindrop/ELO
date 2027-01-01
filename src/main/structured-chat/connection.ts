@@ -93,6 +93,27 @@ export interface ChatSink {
   turnEnded?(outcome: ChatTurnOutcome, seq?: number): void;
 }
 
+/** A native compact request is acknowledged before its final item/result arrives. */
+export class CompactionCompletion {
+  private settle!: (error?: Error) => void;
+  private readonly completion = new Promise<Error | undefined>((resolve) => { this.settle = resolve; });
+
+  finish(error?: Error): void {
+    this.settle(error);
+  }
+
+  async wait(): Promise<boolean> {
+    const timer = setTimeout(() => this.finish(new Error("等待压缩完成超时，请检查会话状态")), 180_000);
+    try {
+      const error = await this.completion;
+      if (error) throw error;
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface ChatConnection {
   readonly ended: boolean;
   /** Permission mode baked into the process when it was launched. */
@@ -106,6 +127,8 @@ export interface ChatConnection {
    * message joined the running turn (Codex) instead of starting one, so no turn of its own ends.
    */
   send(text: string, images: readonly ChatImage[], seq?: number): Promise<void | "steer">;
+  /** Resolves after native compaction. False asks the service to compact locally. */
+  compact?(instructions?: string): Promise<boolean>;
   interrupt(): Promise<void>;
   /** Updates the permission mode on a live connection and reconciles any open prompts. */
   setPermission?(permission: NewSessionPermission): Promise<{ applied: "immediate" | "next_turn" | "next_restart" } | void>;
