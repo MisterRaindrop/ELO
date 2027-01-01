@@ -45,6 +45,25 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("terminal chat feed", () => {
+  it("publishes usage-only changes, keeps metrics across legacy deltas and resets with the log", async () => {
+    const update = forward([]);
+    const initial = { usedTokens: 158000, maxTokens: 200000 };
+    const h = harness([tail([], { model: "claude-opus", contextUsage: initial }), forward([]),
+      { ...update, record: { ...update.record, contextUsage: { ...initial, usedTokens: 11100 } } },
+      tail([], { identity: "new", reset: true })]);
+    h.subscribe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.latest()).toMatchObject({ model: "claude-opus", contextUsage: initial });
+    await vi.advanceTimersByTimeAsync(chatPollMs.idle);
+    expect(h.latest().contextUsage).toEqual(initial);
+    await vi.advanceTimersByTimeAsync(chatPollMs.idle);
+    expect(h.latest().contextUsage?.usedTokens).toBe(11100);
+    await vi.advanceTimersByTimeAsync(chatPollMs.idle);
+    expect(h.latest().contextUsage).toBeUndefined();
+    expect(h.latest().model).toBeUndefined();
+    h.feed.dispose();
+  });
+
   it("keeps the launch agent before a read and resumes polling after switching away mid-read", async () => {
     let finish!: (response: unknown) => void;
     const next = forward([row("b", "assistant", "answer")]);

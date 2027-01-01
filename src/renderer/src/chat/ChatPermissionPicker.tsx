@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isStructuredChatAgentId, structuredChatPermissions } from "../../../shared/agent-catalog";
 import type { Language, NewSessionPermission } from "../../../shared/contracts";
+import { ComposerMenus } from "./composer-menus";
 import { ApprovalIcon, ChevronDownIcon } from "../bot/workspace/workspace-icons";
 import { useFocusScope } from "../focus-scope";
 import { MicroCheckIcon } from "../shell/icons";
@@ -82,6 +83,7 @@ export function ChatPermissionPicker({
   onError,
 }: ChatPermissionPickerProps): React.JSX.Element {
   const t = COPY[language];
+  const menus = useContext(ComposerMenus);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [menuLayout, setMenuLayout] = useState<{ below: boolean; maxHeight?: number; shiftX: number }>({
@@ -89,7 +91,8 @@ export function ChatPermissionPicker({
     shiftX: 0,
   });
   const rootRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const localTriggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = menus?.permission ?? localTriggerRef;
   const menuRef = useRef<HTMLDivElement>(null);
 
   const options: NewSessionPermission[] = isStructuredChatAgentId(agent)

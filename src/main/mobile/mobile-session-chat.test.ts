@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, appendFile, readdir, rm, symlink, realpath, stat, utimes } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { mobileInteraction } from "./mobile-chat-interaction";
+import { SessionCommandCatalog } from "./agent-transcript-commands";
 import { readAgentTranscript } from "./agent-transcript-reader";
 import { MobileSessionChat, mobileHostServices, normalizeAgentRecord } from "./mobile-session-chat";
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
@@ -47,6 +48,180 @@ async function antigravityLog(base: string, sid: string, content: string, name =
   await writeFile(path, content);
   return path;
 }
+
+describe("live session context and commands", () => {
+  const target = { hostId: "mac", sessionId: "s" };
+  function setup(agent: string, home: string) {
+    const session = { id: "s", provider: "tmux", remoteSessionId: "s", cwd: join(home, "workspace") };
+    const host = { id: "mac", address: "127.0.0.1", username: userInfo().username };
+    const snapshot = () => ({ hosts: [{ host, sessions: [session] }] }) as unknown as AppSnapshot;
+    const terminal = { ...tmuxRules, panes: async () => [{ paneId: "%1", panePid: 42, agent, seq: 5,
+      state: "idle", currentCommand: agent, sessionName: "s", active: true, windowActive: true }] } as unknown as AgentTerminal;
+    let offset = 0;
+    const run = vi.fn();
+    const chat = new MobileSessionChat(snapshot, terminal, { run } as never, { skills: { home } });
+    const push = (records: object[], identity = "session", extra: object = {}) => {
+      const rows = records.map(value => ({ value, offset: offset++ }));
+      run.mockResolvedValueOnce({ stdout: JSON.stringify({ available: true, agent, agentSessionID: "sid", identity,
+        cursor: JSON.stringify({ identity, offset }), records: rows, ...extra }), stderr: "", exitCode: 0 });
+    };
+    const read = async (cursor = "") => {
+      const page = await chat.read({ ...target, cursor });
+      if (!("events" in page)) throw new Error(String(page.reason));
+      return page;
+    };
+    return { read, push, chat, session };
+  }
+
+  it("uses only the newest main-chain Claude snapshot and shares it with terminal reads", async () => {
+    const { root } = await fixture();
+    const { push, read, chat } = setup("claude", root);
+    const assistant = (usage: object) => ({ type: "assistant", message: { model: "claude-opus-5-5", usage } });
+    push([assistant({ input_tokens: 6000 }), assistant({ input_tokens: 11, cache_read_input_tokens: 85,
+      cache_creation_input_tokens: 4, output_tokens: 5 }), { ...assistant({ input_tokens: 100000 }), isSidechain: true },
+      { ...assistant({ input_tokens: 99999 }), parent_tool_use_id: "sub" }]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 105, maxTokens: 200000, inputTokens: 11, cachedInputTokens: 89, outputTokens: 5 });
+    expect(first.availableCommands?.map(c => c.name)).toEqual(expect.arrayContaining(["compact", "clear", "security-review"]));
+    push([]);
+    expect(await chat.chatRead({ ...target, cursor: first.cursor })).toMatchObject({ record: {
+      model: "claude-opus-5-5", contextUsage: first.contextUsage, events: [],
+    } });
+    push([{ type: "system", subtype: "compact_boundary", compact_metadata: { pre_tokens: 105, post_tokens: 31 } }]);
+    const compact = await read(first.cursor);
+    expect(compact.contextUsage).toEqual({ usedTokens: 31, maxTokens: 200000 });
+    expect(compact.events).toMatchObject([{ kind: "notice", text: "上下文已压缩（105 → 31 tokens）" }]);
+    expect(compact).not.toHaveProperty("availableCommands");
+    push([assistant({ input_tokens: 999 })], "session", { mode: "older" });
+    await read(compact.cursor);
+    push([]);
+    expect((await read(compact.cursor)).contextUsage).toEqual(compact.contextUsage);
+    push([], "session", { reset: true });
+    const reset = await read(compact.cursor);
+    expect(reset.contextUsage).toBeUndefined();
+    expect(reset.model).toBeUndefined();
+    expect(reset.availableCommands).toEqual(first.availableCommands);
+  });
+
+  it("keeps Codex last_token_usage rather than cumulative counters and drops stale identity state", async () => {
+    const { root } = await fixture();
+    const { push, read } = setup("codex", root);
+    const count = (info: object) => ({ type: "event_msg", payload: { type: "token_count",
+      info: { total_token_usage: { total_tokens: 999000 }, ...info } } });
+    push([{ type: "turn_context", payload: { model: "gpt-6" } },
+      count({ model_context_window: 400000, last_token_usage: {
+        input_tokens: 200, cached_input_tokens: 90, output_tokens: 50, reasoning_output_tokens: 12, total_tokens: 251,
+      } })]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 251, maxTokens: 400000, inputTokens: 200,
+      cachedInputTokens: 90, outputTokens: 50, reasoningTokens: 12 });
+    expect(first.availableCommands?.map(c => c.name)).toContain("review");
+    push([count({ last_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 5 } })]);
+    expect((await read(first.cursor)).contextUsage).toMatchObject({ usedTokens: 105, maxTokens: 258400 });
+    push([], "other");
+    const other = await read(first.cursor);
+    expect(other.contextUsage).toBeUndefined();
+    expect(other.model).toBeUndefined();
+    expect(other.availableCommands).toEqual(first.availableCommands);
+  });
+
+  it("follows Antigravity's actual model and separate input, cache and output counters", async () => {
+    const { root } = await fixture();
+    const { push, read } = setup("antigravity", root);
+    push([{ type: "PLANNER_RESPONSE", model: "claude-opus-5-5", input_tokens: 500, cache_read_tokens: 100, output_tokens: 60 }]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 660, inputTokens: 500, cachedInputTokens: 100, outputTokens: 60, maxTokens: 200000 });
+    push([{ type: "PLANNER_RESPONSE", model: "gemini-4-high" }]);
+    expect(await read(first.cursor)).toMatchObject({ model: "gemini-4-high", contextUsage: { usedTokens: 660, maxTokens: 1000000 } });
+    push([{ type: "PLANNER_RESPONSE", tokens: { input: 600, cached: 400, output: 23, thoughts: 7, tool: 5 } }]);
+    expect((await read(first.cursor)).contextUsage).toEqual({ inputTokens: 205, cachedInputTokens: 400,
+      outputTokens: 30, reasoningTokens: 7, usedTokens: 635, maxTokens: 1000000 });
+    push([{ type: "PLANNER_RESPONSE", model: "claude-opus-5-5" }], "next");
+    const fresh = await read();
+    expect(fresh.model).toBe("claude-opus-5-5");
+    expect(fresh.contextUsage).toBeUndefined();
+  });
+
+  it("reads remote skill headers on their own host, once per workspace, without transferring bodies", async () => {
+    const { root } = await fixture();
+    const workspace = join(root, "repo");
+    const path = join(workspace, ".codex/skills/remote-review");
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "SKILL.md"), "---\nname: remote-review\ndescription: Remote tool\n---\nSECRET BODY");
+    const host = { id: "remote", address: "example.invalid" } as HostRecord;
+    const run = vi.fn(async (_host: unknown, argv: string[]) => {
+      const result = await execute(argv[0], argv.slice(1), { env: { ...process.env, HOME: root } });
+      expect(result.stdout).not.toContain("SECRET BODY");
+      return result;
+    });
+    const catalog = new SessionCommandCatalog();
+    const read = (cwd: string) => catalog.read({ run } as never, host, cwd, "codex");
+    const [one, two] = await Promise.all([read(workspace), read(workspace)]);
+    expect(one.commands).toContainEqual({ name: "remote-review", description: "Remote tool" });
+    expect(two).toEqual(one);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0]).toBe(host);
+    expect((await read(root)).commands.map(c => c.name)).not.toContain("remote-review");
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not delay transcript reads on a slow remote skill scan", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (reply: { stdout: string }) => void;
+      const run = vi.fn(() => new Promise<{ stdout: string }>(resolve => { finish = resolve; }));
+      const catalog = new SessionCommandCatalog();
+      const read = () => catalog.read({ run } as never, { id: "remote", address: "example.invalid" } as HostRecord, "/repo", "codex");
+      const first = read();
+      await vi.advanceTimersByTimeAsync(251);
+      const fallback = await first;
+      expect(fallback.commands.map(c => c.name)).toContain("compact");
+      expect(await read()).toEqual(fallback);
+      finish({ stdout: JSON.stringify({ slug: "later", text: "" }) });
+      await vi.advanceTimersByTimeAsync(1);
+      const loaded = await read();
+      expect(loaded.revision).not.toBe(fallback.revision);
+      expect(loaded.commands.map(c => c.name)).toContain("later");
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("discovers only invocable skill headers and refreshes each reader after 30 seconds", async () => {
+    const { root } = await fixture();
+    const { push, read, session } = setup("antigravity", root);
+    const install = async (directory: string, name: string, meta = "") => {
+      const path = join(directory, name);
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), `---\nname: ${name}\ndescription: use ${name}\n${meta}\n---\nPRIVATE BODY`);
+    };
+    const workspace = join(session.cwd, ".agents/skills");
+    await install(workspace, "project-tool", "argument-hint: <task>");
+    await install(workspace, "hidden", "disable-slash-command: true");
+    await install(workspace, "plan");
+    await install(join(root, ".gemini/antigravity-cli/builtin/skills"), "agy-customizations");
+    await install(join(root, ".agents/skills"), "user-tool");
+    push([]);
+    const first = await read();
+    const commands = first.availableCommands!;
+    expect(commands.map(c => c.name)).toEqual(expect.arrayContaining(["user-tool", "project-tool", "agy-customizations", "grill-me", "usage"]));
+    expect(commands.filter(c => c.name === "plan")).toHaveLength(1);
+    expect(commands.find(c => c.name === "project-tool")).toEqual({ name: "project-tool", description: "use project-tool", inputHint: "<task>" });
+    expect(JSON.stringify(commands)).not.toMatch(/hidden|PRIVATE BODY/u);
+    await install(workspace, "later");
+    push([]);
+    expect((await read(first.cursor)).availableCommands).toBeUndefined();
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    try {
+      push([]);
+      const updated = await read(first.cursor);
+      expect(updated.availableCommands?.map(c => c.name)).toContain("later");
+      push([]);
+      expect((await read(first.cursor)).availableCommands).toEqual(updated.availableCommands);
+      push([]);
+      expect((await read(updated.cursor)).availableCommands).toBeUndefined();
+    } finally { now.mockRestore(); }
+  });
+});
 
 describe("native Agent transcript view", () => {
   it("normalizes user/assistant/tool/result and separates thinking from answers while ignoring sidechains", () => {

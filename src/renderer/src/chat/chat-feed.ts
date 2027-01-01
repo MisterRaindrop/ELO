@@ -171,6 +171,7 @@ export interface ChatSnapshot {
   availableCommands?: readonly ChatSlashCommand[];
   /** Latest context window usage reported by the agent. */
   contextUsage?: ChatContextUsage;
+  compacting?: boolean;
   /** Durable submission whose delivery outcome is unknown after a crash/disconnect. */
   pendingSubmission?: ChatPendingSubmission;
   /** Persisted reason why this chat stopped, when known. */
@@ -264,6 +265,7 @@ export interface ChatFeed {
   reconnect?(): Promise<void>;
   /** Resets the agent's context epoch while keeping visual history with a clear divider. */
   clearContext?(): Promise<void>;
+  compactContext?(instructions?: string): Promise<void>;
   /** Rewinds conversation history to strictly before `upToEventId` and resets provider context. */
   rewind?(upToEventId: string): Promise<void>;
   /** Picks up the snapshot's `recovery` now, or calls off its automatic continue (a structured chat). */

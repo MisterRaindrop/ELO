@@ -140,6 +140,8 @@ public struct AgentTranscript: Equatable, Sendable {
     /// hard bound while an Agent keeps streaming new records.
     public static let maxPreservedHistoryRecords = 8_000
     public private(set) var currentModel = ""
+    public private(set) var contextUsage: AgentContextUsage?
+    public private(set) var availableCommands: [AgentSlashCommand] = []
     public init() {}
 
     public init(previewEntries: [AgentTranscriptEntry], identity: String, agentSessionID: String? = nil) {
@@ -220,8 +222,8 @@ public struct AgentTranscript: Equatable, Sendable {
         let continuing = !cursor.isEmpty
         let priorCount = entries.count
         identity = nextIdentity
-        updatePane(page, cursor: nextCursor)
         commit(prepareEvents(page["events"].array))
+        updatePane(page, cursor: nextCursor)
         guard entries.count > Self.liveLimit else { return }
         var cut = entries.count - Self.liveLimit
         if beforeOffset != nil {
@@ -338,17 +340,22 @@ public struct AgentTranscript: Equatable, Sendable {
         guard change.identity == identity, change.count == entries.count, change.cursor == cursor,
               let nextCursor = change.page["cursor"].string,
               change.updates.allSatisfy({ entries[$0.key].id == $0.value.id }) else { throw MacError.invalidResponse }
-        updatePane(change.page, cursor: nextCursor)
         commit(change)
+        updatePane(change.page, cursor: nextCursor)
     }
 
     private mutating func updatePane(_ page: JSONValue, cursor: String) {
         self.cursor = cursor
         if let id = page["agentSessionID"].string, !id.isEmpty { agentSessionID = id }
         state = page["state"].string ?? "unknown"
-        agent = page["agent"].string ?? ""
+        if let value = page["agent"].string { agent = value }
         sequence = page["sequence"].number.flatMap { Int(exactly: $0) } ?? 0
         hasMore = page["hasMore"].bool
+        if let model = page["model"].string, !model.isEmpty { currentModel = model }
+        if let usage = AgentContextUsage(page["contextUsage"]) { contextUsage = usage }
+        if case .array(let commands) = page["availableCommands"] {
+            availableCommands = commands.compactMap(AgentSlashCommand.init)
+        }
     }
 
     private func prepareEvents(_ events: [JSONValue]) -> ForwardPage {

@@ -277,6 +277,7 @@ export interface ChatSnapshot {
   availableCommands?: readonly ChatSlashCommand[];
   /** Latest context window usage reported by the agent. */
   contextUsage?: ChatContextUsage;
+  compacting?: boolean;
   /** Durable submission whose delivery outcome is unknown after a crash/disconnect. */
   pendingSubmission?: ChatPendingSubmission;
   /** Persisted reason why this chat stopped, when known. */

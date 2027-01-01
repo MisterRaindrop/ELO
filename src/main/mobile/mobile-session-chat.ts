@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { ChatApprovalReceipt, ChatArtifact, ChatInteraction, ChatToolStatus } from "../../shared/structured-chat";
+import type { ChatApprovalReceipt, ChatArtifact, ChatContextUsage, ChatInteraction, ChatSlashCommand, ChatToolStatus } from "../../shared/structured-chat";
+import { formatCompactionNotice } from "../../shared/model-context-window";
+import { hostConnectionKey } from "../../shared/session-keeper";
+import { SessionCommandCatalog, type SessionSkillOptions } from "./agent-transcript-commands";
+import { belongsToTranscript, TranscriptContextCache } from "./agent-transcript-context";
 import { sessionCapabilities, type SessionCapabilities } from "../../shared/cloud-sessions";
 import type { AppSnapshot, CreateSessionInput, HostRecord, SessionRecord } from "../../shared/contracts";
 import {
@@ -72,6 +76,8 @@ export type TerminalChatRead =
             available: true; agent: string; identity: string; mode: "tail" | "forward";
             /** A tail read: where its page begins, for the page before it (`agent:history`). */
             start?: number;
+            model?: string;
+            contextUsage?: ChatContextUsage;
             /** The record was replaced since the cursor (a /clear, a new session): these rows replace the old ones. */
             reset?: boolean;
             /** Where the next read goes on. */
@@ -123,6 +129,9 @@ export type MobileSessionPrompt =
 const PENDING_QUESTION_TOOLS = new Set(["ask_question", "AskUserQuestion", "request_user_input"]);
 const object = (v: unknown): RecordValue => v && typeof v === "object" && !Array.isArray(v) ? v as RecordValue : {};
 const string = (v: unknown): string => typeof v === "string" ? v : "";
+function cursorFields(value: unknown): RecordValue {
+  try { return object(JSON.parse(string(value))); } catch { return {}; }
+}
 const canonicalAgent = (v: unknown): string => v === "agy" ? "antigravity" : string(v);
 /** How the host found a hookless Agent: by its processes, and in which container. */
 const foundBy = (page: RecordValue) => page.byProcess !== true ? {}
@@ -246,8 +255,14 @@ export function normalizeAgentRecord(agent: string, record: RecordValue, id: str
     return finish();
   }
   if (agent === "claude") {
-    if (!["user", "assistant"].includes(string(record.type)) || record.isSidechain === true) return [];
+    if (!belongsToTranscript(agent, undefined, record)) return [];
+    if (record.type === "system" && record.subtype === "compact_boundary") {
+      const meta = object(record.compactMetadata ?? record.compact_metadata);
+      return [{ id, kind: "notice", text: formatCompactionNotice(meta.preTokens ?? meta.pre_tokens, meta.postTokens ?? meta.post_tokens) }];
+    }
+    if (record.isCompactSummary === true || record.isMeta === true || !["user", "assistant"].includes(string(record.type))) return [];
     const message = object(record.message), content = message.content;
+    if (record.type === "user" && /^(?:\/compact(?:\s|$)|<command-name>\/compact<\/command-name>)/u.test(contentText(content).trimStart())) return [];
     const model = string(message.model) || undefined;
     if (typeof content === "string") push({ id, kind: record.type as "user" | "assistant", text: content.slice(0, 24_000), model });
     if (Array.isArray(content)) content.forEach((item, index) => {
@@ -311,6 +326,8 @@ export function canWriteMobileTerminal(capabilities: SessionCapabilities, text: 
 }
 
 export class MobileSessionChat {
+  private readonly contexts = new TranscriptContextCache();
+  private readonly commandCatalog = new SessionCommandCatalog();
   private deciding = new Set<string>();
   private captureCheckpoint?: CheckpointCapture;
   private readonly pendingPaneReads = new WeakMap<AppSnapshot["hosts"][number]["host"],
@@ -332,6 +349,7 @@ export class MobileSessionChat {
     private options: MobileLaunchServices & {
       promptGoneConfirmMs?: number;
       keyGapMs?: number;
+      skills?: SessionSkillOptions;
       guardTerminalAction?: GuardTerminalAction;
     } = {}) {}
   /**
@@ -421,8 +439,8 @@ export class MobileSessionChat {
     return this.readTranscript(value);
   }
 
-  private async readTranscript(value: unknown) {
-    const input = object(value), { host, pane } = await this.target(value, { read: true });
+  private async readTranscript(value: unknown, verifyOnly = false) {
+    const input = object(value), { host, pane, session } = await this.target(value, { read: true });
     if (input.cursor !== undefined && (typeof input.cursor !== "string" || input.cursor.length > 8_192)) throw new Error("记录游标无效");
     let cursor = string(input.cursor);
     // Older clients (including callers passing raw Bot tail cursors) keep the
@@ -456,7 +474,27 @@ export class MobileSessionChat {
       ? this.pageEvents(page, page.headRecords, false).map(({ offset: _offset, ...event }) => event)
       : undefined;
     const nativeTitle = string(page.nativeTitle).trim().slice(0, 200) || undefined;
-    return { available: true, agent: canonicalAgent(page.agent), agentSessionID: page.agentSessionID, identity, cursor: page.cursor,
+    const agent = canonicalAgent(page.agent);
+    const context = verifyOnly ? undefined : this.contexts.read(JSON.stringify([hostConnectionKey(host), pane.paneId]), identity, agent, page);
+    let next = string(page.cursor);
+    let availableCommands: readonly ChatSlashCommand[] | undefined;
+    if (!verifyOnly && (page.mode !== "older" || !input.cursor)) {
+      const { commands, revision } = await this.commandCatalog.read(this.runner, host, session.cwd ?? "", agent, this.options.skills);
+      // The opaque live cursor carries each reader's own revision, so two phones
+      // polling the same pane cannot consume one another's command updates.
+      const previous = cursorFields(input.cursor);
+      if (page.mode !== "older" && (page.reset || page.mode === "tail" || previous.identity !== identity || previous.commandRevision !== revision)) {
+        availableCommands = commands;
+      }
+      const fields = cursorFields(next);
+      if (fields.identity === identity) {
+        const extended = JSON.stringify({ ...fields, commandRevision: revision });
+        if (extended.length <= 8_192) next = extended;
+      }
+    }
+    return { available: true, agent, agentSessionID: page.agentSessionID, identity, cursor: next,
+      ...context,
+      ...(availableCommands && { availableCommands }),
       reset: page.reset, hasMore: page.hasMore, state: pane.state ?? "unknown", sequence: pane.seq,
       ...(page.mode === "tail" || page.mode === "older"
         ? { mode: page.mode, beforeOffset: page.start, hasOlder: typeof page.start === "number" && page.start > 0 } : {}),
@@ -656,7 +694,7 @@ export class MobileSessionChat {
   async send(value: unknown) {
     const input = object(value), text = string(input.text);
     if (!text.trim() || Buffer.byteLength(text) > 32_768 || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text)) throw new Error("请输入 32 KB 以内的普通文本");
-    const page = await this.read({ ...input, cursor: "" });
+    const page = await this.readTranscript({ ...input, cursor: "" }, true);
     if (!page.available || !("identity" in page) || input.identity !== page.identity) throw new Error("Agent 会话已变化，请刷新后再发送");
     const { host, session, pane } = await this.target(input);
     if (pane.seq !== input.sequence || pane.state !== "idle") throw new Error("Agent 状态已变化或正在工作，请刷新后再发送");
@@ -686,13 +724,7 @@ export class MobileSessionChat {
       })()) : undefined;
     return (Array.isArray(records) ? records : []).flatMap((row) => {
       const r = object(row), record = object(r.value);
-      const recordSession = agent === "antigravity"
-        ? record.conversationId ?? record.conversation_id ?? record.sessionId ?? record.session_id
-        : record.sessionId ?? (record.type === "session_meta" ? object(record.payload).id : undefined);
-      // Resumed or forked Claude Code transcripts legitimately contain records carrying both the
-      // original and resumed sessionId inside the same conversation file; sidechains are already
-      // excluded in normalizeAgentRecord via isSidechain.
-      if (agent !== "claude" && recordSession !== undefined && recordSession !== page.agentSessionID) return [];
+      if (!belongsToTranscript(agent, page.agentSessionID, record)) return [];
       const offset = typeof r.offset === "number" ? r.offset : 0;
       const stableID = createHash("sha256").update(`${identity}:${offset}`).digest("hex").slice(0, 24);
       const at = string(record.timestamp) || string(record.created_at) || undefined;
@@ -751,6 +783,7 @@ export class MobileSessionChat {
       return { pane: false, reason: error instanceof Error ? error.message : String(error) };
     }
     const { host, pane } = found;
+    const contextKey = JSON.stringify([hostConnectionKey(host), pane.paneId]);
     const hookedPane = Boolean(pane.agent && pane.state && pane.state !== "ended");
     const chatAgent = hookedPane ? (canonicalAgent(pane.agent) === "antigravity" ? "antigravity" as const : terminalAgent(pane.agent)) : undefined;
     const state = !chatAgent ? "unknown" : pane.state === "working" || pane.state === "waiting_permission" ? pane.state : "idle";
@@ -764,6 +797,7 @@ export class MobileSessionChat {
         if (hookedPane && pane.agent && canonicalAgent(page.agent) !== canonicalAgent(pane.agent)) return unavailable("Agent 已切换，等待新的会话记录。");
         if (page.reset !== true) {
           return { ...head, record: { available: true, agent: canonicalAgent(page.agent), identity: string(page.identity), mode: "forward",
+            ...this.contexts.read(contextKey, string(page.identity), canonicalAgent(page.agent), page),
             cursor: string(page.cursor), hasMore: page.hasMore === true, ...foundBy(page), events: this.pageEvents(page) } };
         }
         reset = true;
@@ -774,6 +808,7 @@ export class MobileSessionChat {
       const identity = string(page.identity);
       const end = typeof page.end === "number" ? page.end : typeof page.size === "number" ? page.size : 0;
       return { ...head, record: { available: true, agent: canonicalAgent(page.agent), identity, mode: "tail",
+        ...this.contexts.read(contextKey, identity, canonicalAgent(page.agent), page, reset),
         start: typeof page.start === "number" ? page.start : 0, ...(reset ? { reset: true } : {}),
         // A tail page reads to the end of the record (a half-written last line waits for the next read).
         cursor: JSON.stringify({ identity, offset: end, ...(Array.isArray(page.sampleOffsets) ? { sampleOffsets: page.sampleOffsets } : {}) }), hasMore: false,

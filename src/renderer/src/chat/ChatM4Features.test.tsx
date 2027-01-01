@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatFeed, ChatSnapshot } from "./chat-feed";
 import type { DictationAdapter } from "./ChatDictationButton";
+import { buildSlashCandidates, extractSlashQuery } from "./ChatSlashMenu";
 import { ChatView, parseClearCommand } from "./ChatView";
 
 afterEach(cleanup);
@@ -25,6 +26,92 @@ function makeFeed(snapshot: ChatSnapshot, overrides: Partial<ChatFeed> = {}): Ch
 }
 
 describe("M4 ChatView features (/clear, Dual Rewind, Composer Dictation)", () => {
+  it("searches complete groups, resolves aliases and completes only a leading chain", () => {
+    expect(extractSlashQuery("/plan /gr")).toBe("gr");
+    expect(extractSlashQuery("/plan /goal /")).toBe("");
+    for (const text of ["src/renderer", "text /plan", "/plan text /gr", "/src/renderer", "https://example.org"]) {
+      expect(extractSlashQuery(text)).toBeUndefined();
+    }
+    const options = { language: "en" as const, supportsSideChat: true, supportsClear: true };
+    const candidates = buildSlashCandidates("key", [
+      { name: "a", description: "Key" }, { name: "some-key" }, { name: "key-start" },
+    ], options);
+    expect(candidates.map((cmd) => cmd.name)).toEqual(["key-start", "some-key", "a"]);
+    expect(buildSlashCandidates("new", [{ name: "new-workflow" }], options)[0]?.name).toBe("clear");
+  });
+
+  it("keeps all grouped commands reachable and sends chained workflows and native usage unmodified", async () => {
+    const skills = Array.from({ length: 24 }, (_, i) => ({ name: `kb-${i}` }));
+    const feed = makeFeed({
+      agent: "antigravity", status: "idle", events: [], hasEarlier: false,
+      availableCommands: [...skills, { name: "plan" }, { name: "grill-me" }, { name: "usage" },
+        { name: "compact" }, { name: "kb-0" }, { name: "usage" }],
+    }, { compactContext: vi.fn(), clearContext: vi.fn() });
+    const quota = vi.fn();
+    render(<ChatView feed={feed} language="zh-CN" onOpenQuota={quota} />);
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "/" } });
+    expect(screen.getAllByRole("option")).toHaveLength(29);
+    for (const name of ["会话与上下文", "Agent 工作流", "Skills"]) expect(screen.getByRole("group", { name })).toBeInTheDocument();
+    const last = screen.getByRole("option", { name: /\/kb-23/u });
+    const scrollIntoView = vi.fn();
+    last.scrollIntoView = scrollIntoView;
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(last).toHaveAttribute("aria-selected", "true");
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    fireEvent.change(box, { target: { value: "/plan /gr" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("/plan /grill-me ");
+    expect(feed.send).not.toHaveBeenCalled();
+    for (const value of ["/plan /grill-me explain this", "/usage", "/kb-23"]) {
+      fireEvent.change(box, { target: { value } });
+      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+      expect(feed.send).toHaveBeenLastCalledWith(value, []);
+    }
+    expect(quota).not.toHaveBeenCalled();
+  });
+
+  it("dispatches local actions without sending them and restores the exact failed compact draft", async () => {
+    const compactContext = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("压缩失败"));
+    const rewind = vi.fn();
+    const clearContext = vi.fn();
+    const fork = vi.fn();
+    const quota = vi.fn();
+    const feed = makeFeed({
+      agent: "claude", status: "idle", hasEarlier: false, availableCommands: [{ name: "new-workflow" }],
+      events: [{ id: "u", kind: "user", text: "a" }, { id: "v", kind: "user", text: "b" }, { id: "a", kind: "assistant", text: "c" }],
+    }, { compactContext, rewind, clearContext });
+    render(<ChatView feed={feed} language="zh-CN" onOpenQuota={quota} onForkSideChat={fork} />);
+    const box = screen.getByRole("textbox");
+    const enter = async (value: string) => {
+      fireEvent.change(box, { target: { value } });
+      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    };
+    await enter("/compact");
+    expect(compactContext).toHaveBeenCalledWith(undefined);
+    expect(box).toHaveValue("");
+    const draft = "/compact  保留 API 和测试  ";
+    fireEvent.change(box, { target: { value: draft } });
+    expect(screen.getByText("⏎ 压缩当前会话上下文")).toBeInTheDocument();
+    await enter(draft);
+    expect(compactContext).toHaveBeenLastCalledWith("保留 API 和测试");
+    expect(screen.getByRole("alert")).toHaveTextContent("压缩失败");
+    expect(box).toHaveValue(draft);
+    await enter("/new");
+    expect(clearContext).toHaveBeenCalledOnce();
+    await enter("/btw what about tests?");
+    expect(fork).toHaveBeenLastCalledWith({ question: "what about tests?" });
+    await enter("/side 继续吗");
+    expect(fork).toHaveBeenLastCalledWith({ question: "继续吗" });
+    await enter("/fork");
+    expect(fork).toHaveBeenLastCalledWith({});
+    await enter("/rewind");
+    expect(rewind).toHaveBeenCalledWith("v");
+    await enter("/usage");
+    expect(quota).toHaveBeenCalledOnce();
+    expect(feed.send).not.toHaveBeenCalled();
+  });
+
   it("parses and executes /clear via feed.clearContext() without calling feed.send()", async () => {
     expect(parseClearCommand("/clear")).toBe(true);
     expect(parseClearCommand(" /CLEAR  ")).toBe(true);

@@ -605,6 +605,14 @@ export class ChatHostServer {
       case "stop":
         await this.service.interrupt({ chatId });
         return { ok: true, chat: await this.summary(chatId) };
+      case "compact":
+      case "clear":
+      case "rewind":
+        this.workspace(record.cwd);
+        if (method === "compact") await this.service.compactContext(params);
+        else if (method === "clear") await this.service.clearContext(params);
+        else await this.service.rewind(params);
+        return { ok: true, chat: await this.summary(chatId) };
       case "options": {
         if (params.permission !== undefined) await this.service.setPermission(params);
         const options = await this.service.setOptions(params);

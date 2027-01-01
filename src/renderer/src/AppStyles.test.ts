@@ -177,9 +177,14 @@ describe("App workspace containment styles", () => {
     expect(rule(".bot-markdown a:hover", rich)).toContain("text-decoration: underline;");
     expect(missing(rule(".workspace-breadcrumb__host", shell), "border: 0;", "border-radius: 999px;", "background: transparent;", "font-family: inherit;")).toEqual([]);
     expect(missing(rule(".chat-status__action", chat), "border: 0;", "border-radius: 999px;", "padding: 3px 10px;")).toEqual([]);
-    // A ring with one bright side reads as a spinner.
-    expect(rule(".chat-control-model-mark", chat)).toContain("background: var(--mac-secondary);");
-    expect(rule(".chat-control-model-mark", chat)).not.toMatch(/border(?:-top|-color)?\s*:|animation/);
+    const ring = chat.slice(chat.indexOf(".chat-model-ring {"), chat.indexOf(".chat-model-popover {"));
+    expect(rule(".chat-model-ring__track", chat)).toContain("stroke-width: 1.9");
+    expect(rule(".chat-model-ring__arc", chat)).toContain("stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(rule(".chat-model-ring[data-empty] .chat-model-ring__arc", chat)).toContain("opacity: 0");
+    expect(ring).toContain("chat-context-breathe");
+    expect(ring).toContain("chat-context-halo");
+    expect(ring).not.toMatch(/spin|rotate/iu);
+    expect(chat).not.toMatch(/\.chat-model-(?:badge|ring)\s*\{[^}]*display:\s*none/u);
   });
 
   it("centers the chat stream and dock with identical reading widths and gutters", () => {

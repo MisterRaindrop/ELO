@@ -5,7 +5,7 @@
  * terminal and a structured chat show the same way.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import { agentLabel } from "./agent-label";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { ComposerAttachment } from "../../../shared/attachments";
@@ -43,13 +43,14 @@ import { ChatFindBar } from "./ChatFindBar";
 import { ChatInteractionDock } from "./ChatInteractionDock";
 import { ChatLiveStatusBar } from "./ChatLiveStatusBar";
 import { ChatMentionMenu, extractMentionToken } from "./ChatMentionMenu";
+import { ComposerMenus, type ComposerMenuHandle } from "./composer-menus";
 import { ChatPermissionPicker } from "./ChatPermissionPicker";
 import { ChatPlanDock, StepPlanChip } from "./ChatPlanDock";
 import { ChatRunningItemDrawer } from "./ChatRunningItemDrawer";
 import { ChatTurnDiffPanel } from "./ChatTurnDiffPanel";
 import { ChatTurnRail } from "./ChatTurnRail";
 import { deriveChatTurns, type ChatTurnNode } from "./chat-turns";
-import { buildSlashCandidates, ChatSlashMenu, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
+import { buildSlashCandidates, ChatSlashMenu, completesSlashCommand, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
 import { fitStructuredChatImage, type StructuredChatFileMatch } from "./structured-chat-feed";
 import { appendChatDraftText, chatDraft, getSideChatParentDraftKey } from "./chat-draft";
 import { TurnActivityCard } from "./TurnActivityCard";
@@ -291,7 +292,7 @@ export function parseSideChatCommand(raw: string): { question: string } | undefi
 }
 
 export function parseClearCommand(raw: string): boolean {
-  return /^\/clear$/iu.test(raw.trim());
+  return /^\/(?:clear|new)$/iu.test(raw.trim());
 }
 
 /** Rows drawn at first and added per 「加载更早的消息」; older ones wait above. */
@@ -1819,6 +1820,8 @@ export function ChatView({
           resumable={snapshot?.resumable === true}
           supportsSteer={snapshot?.supportsSteer === true}
           availableCommands={snapshot?.availableCommands}
+          compacting={snapshot?.compacting}
+          events={snapshot?.events}
           onSearchFiles={onSearchFiles}
           onForkSideChat={onForkSideChat}
           dictationAdapter={dictationAdapter}
@@ -2658,7 +2661,7 @@ export function ComposerTools({
 function Composer({
   feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, runningSummary, accountQuota, onOpenQuota,
   onAttachBrowserContext, dropFilesRef, draggingFiles = false,
-  status, cannotSend, resumable = false, supportsSteer = false, availableCommands, onSearchFiles, onForkSideChat,
+  status, cannotSend, resumable = false, supportsSteer = false, availableCommands, compacting, events, onSearchFiles, onForkSideChat,
   dictationAdapter, onPermissionChange, permissionChangePending,
   textarea, spellCheck = true, composerControls, citations, onCitationsChange, onJumpToMessage, stashStore,
   snapShotClient, snapShotInvoke, onSent,
@@ -2685,6 +2688,8 @@ function Composer({
   resumable?: boolean;
   supportsSteer?: boolean;
   availableCommands?: readonly ChatSlashCommand[];
+  compacting?: boolean;
+  events?: readonly ChatEvent[];
   onSearchFiles?(query: string): Promise<{ files: StructuredChatFileMatch[] }>;
   onForkSideChat?(options: { question?: string; upToEventId?: string }): void | Promise<void>;
   dictationAdapter?: DictationAdapter;
@@ -2761,14 +2766,25 @@ function Composer({
   const [mentionFiles, setMentionFiles] = useState<StructuredChatFileMatch[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
 
+  const menuControl = useRef<ComposerMenuHandle>(null);
+  const permissionTrigger = useRef<HTMLButtonElement>(null);
+  const slashMenuId = useId();
   const slashQuery = useMemo(() => (popupDismissed ? undefined : extractSlashQuery(draft)), [draft, popupDismissed]);
+  const chain = useMemo(() => slashQuery === undefined ? []
+    : draft.slice(0, draft.lastIndexOf("/")).trim().toLowerCase().split(/\s+/u).filter(Boolean).map((name) => name.slice(1)),
+  [draft, slashQuery]);
   const slashCandidates = useMemo(
     () => buildSlashCandidates(slashQuery, availableCommands, {
       supportsSideChat: Boolean(onForkSideChat),
-      supportsClear: typeof feed.clearContext === "function",
-      language,
+      supportsClear: Boolean(feed.clearContext),
+      supportsCompact: Boolean(feed.compactContext),
+      supportsControls: Boolean(composerControls),
+      supportsPermissions: Boolean(onPermissionChange || feed.setPermission),
+      supportsRewind: Boolean(feed.rewind),
+      supportsQuota: Boolean(onOpenQuota),
+      chain, language,
     }),
-    [slashQuery, availableCommands, onForkSideChat, feed.clearContext, language],
+    [slashQuery, availableCommands, onForkSideChat, feed, composerControls, onPermissionChange, onOpenQuota, chain, language],
   );
   const mentionToken = useMemo(
     () => (!popupDismissed && slashCandidates.length === 0 && onSearchFiles ? extractMentionToken(draft) : undefined),
@@ -2807,12 +2823,6 @@ function Composer({
     };
   }, [mentionToken?.query, onSearchFiles, visible]);
 
-  const applySlashCommand = useCallback((cmd: SlashMenuCandidate): void => {
-    store.setText(cmd.name === "clear" ? "/clear" : `/${cmd.name} `);
-    setPopupDismissed(true);
-    textarea.current?.focus({ preventScroll: true });
-  }, [store, textarea]);
-
   const applyMentionFile = useCallback((file: StructuredChatFileMatch): void => {
     if (!mentionToken) return;
     const next = `${draft.slice(0, mentionToken.start)}@${file.relativePath} ${draft.slice(mentionToken.end)}`;
@@ -2833,8 +2843,7 @@ function Composer({
   const stopGuardUntilRef = useRef(0);
   const stopGuardTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const stopHintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [forkingSide, setForkingSide] = useState(false);
-  const [clearingContext, setClearingContext] = useState(false);
+  const [runningCommand, setRunningCommand] = useState(false);
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -2881,8 +2890,9 @@ function Composer({
     element.style.height = `${element.scrollHeight}px`;
   }, [draft, textarea]);
 
-  const sideCommand = onForkSideChat && images.length === 0 && draftAttachments.length === 0 ? parseSideChatCommand(draft) : undefined;
-  const clearCommand = typeof feed.clearContext === "function" && images.length === 0 && draftAttachments.length === 0 && parseClearCommand(draft);
+  const sideCommand = onForkSideChat && parseSideChatCommand(draft);
+  const clearCommand = Boolean(feed.clearContext) && parseClearCommand(draft);
+  const compactCommand = Boolean(feed.compactContext) && /^\/compact(?:\s|$)/iu.test(draft.trim());
   const stopped = status === "stopped" && !resumable;
   const closed = status === "starting" || stopped || status === "unavailable";
   // Nothing can be typed into this Agent from here (none runs, it has no hooks): the box itself is
@@ -2936,11 +2946,8 @@ function Composer({
   }, [images, attachmentsCtrl.attachments, t.image]);
 
   const hasDraftContent = draft.trim() !== "" || images.length > 0 || attachmentsCtrl.attachments.length > 0 || citations.length > 0 || capturedSnapshots.length > 0;
-  const canSend = sideCommand
-    ? !forkingSide && !sending
-    : clearCommand
-      ? !clearingContext && !closed && !cannotSend && !sending
-      : !closed && !cannotSend && !sending && !restoring && !failed && hasDraftContent;
+  const canSend = !runningCommand && !compacting && !sending && (sideCommand
+    ? true : !closed && !cannotSend && !restoring && !failed && hasDraftContent);
   const working = status === "working";
   const activeTurn = status === "working" || status === "waiting";
   const hasActiveBackgroundWork = ((runningSummary?.backgroundTaskCount ?? 0) + (runningSummary?.subagentCount ?? 0)) > 0;
@@ -2953,8 +2960,9 @@ function Composer({
   const effectiveSetPermission = onPermissionChange
     ?? (feed.setPermission ? (next: NewSessionPermission) => feed.setPermission!(next) : undefined);
   const showPermissionPicker = typeof effectiveSetPermission === "function";
-  const defaultNote = readOnly ? "" : sideCommand ? t.sideHint : clearCommand ? t.clearHint : cannotSend || t.newline;
-  const note = error || deliveryError || stopHint || (composerControls == null ? defaultNote : cannotSend);
+  const compactHint = language === "zh-CN" ? "⏎ 压缩当前会话上下文" : "⏎ Compact current session context";
+  const commandHint = compactCommand ? compactHint : sideCommand ? t.sideHint : clearCommand ? t.clearHint : undefined;
+  const note = error || deliveryError || stopHint || cannotSend || commandHint || (!readOnly && !composerControls ? t.newline : undefined);
 
   const applyRestoredStash = useCallback((entry: PromptStashEntry): void => {
     store.setText(entry.text);
@@ -2985,48 +2993,78 @@ function Composer({
     }
   };
 
-  const send = async (retry = false, mode?: "queue" | "steer"): Promise<void> => {
-    if (!retry && clearCommand && feed.clearContext) {
-      const submitted = draft;
-      setClearingContext(true);
-      setError("");
-      store.setText("");
-      try {
-        await feed.clearContext();
-        onSent?.();
-      } catch (reason) {
-        if (mountedRef.current) {
-          store.setText(submitted);
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      } finally {
-        if (mountedRef.current) setClearingContext(false);
+  const runLocalCommand = async (text: string): Promise<boolean> => {
+    const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text.trim());
+    if (!command) return false;
+    const name = command[1]!.toLowerCase();
+    const argument = command[2]?.trim();
+    const zh = language === "zh-CN";
+    let run: () => void | Promise<void>;
+    let usesCitations = false;
+    if (name === "compact" && feed.compactContext) {
+      run = () => feed.compactContext!(argument || undefined);
+    } else if (parseClearCommand(text) && feed.clearContext) {
+      run = () => feed.clearContext!();
+    } else if ((name === "btw" || name === "side") && onForkSideChat) {
+      if (!argument) {
+        setError(zh ? `请在 /${name} 后面补上问题` : `Add a question after /${name}`);
+        return true;
       }
-      return;
+      usesCitations = citations.length > 0;
+      run = () => onForkSideChat({ question: usesCitations ? formatPromptWithCitations(argument, citations) : argument });
+    } else if (name === "fork" && !argument && onForkSideChat) {
+      run = () => onForkSideChat({});
+    } else if (name === "rewind" && !argument && feed.rewind) {
+      run = () => {
+        const last = events?.findLast((row) => row.kind === "user" && !row.pending);
+        if (!last) throw new Error(zh ? "还没有可回溯的用户消息" : "No user message to rewind");
+        return feed.rewind!(last.id);
+      };
+    } else if (name === "usage" && !argument && onOpenQuota
+      && !availableCommands?.some((cmd) => cmd.name.replace(/^\/+/u, "").toLowerCase() === "usage")) {
+      run = onOpenQuota;
+    } else if (!argument && (name === "context" || name === "model" || name === "effort") && composerControls) {
+      run = () => {
+        if (!menuControl.current) throw new Error(zh ? "当前会话没有可用的模型菜单" : "Model menu unavailable");
+        menuControl.current.open(name);
+      };
+    } else if (name === "permissions" && !argument && showPermissionPicker) {
+      run = () => {
+        const trigger = permissionTrigger.current;
+        if (!trigger || trigger.disabled) throw new Error(zh ? "当前无法调整权限" : "Permissions unavailable");
+        if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+        trigger.focus({ preventScroll: true });
+      };
+    } else {
+      return false;
     }
-    if (!retry && sideCommand && onForkSideChat) {
-      const submitted = draft;
-      const submittedCitations = [...citations];
-      const question = submittedCitations.length > 0
-        ? formatPromptWithCitations(sideCommand.question, submittedCitations)
-        : sideCommand.question;
-      setForkingSide(true);
-      setError("");
-      store.setText("");
-      if (submittedCitations.length > 0) onCitationsChange([]);
-      try {
-        await onForkSideChat({ question });
-      } catch (reason) {
-        if (mountedRef.current) {
-          store.setText(submitted);
-          if (submittedCitations.length > 0) onCitationsChange(submittedCitations);
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      } finally {
-        if (mountedRef.current) setForkingSide(false);
+    if (images.length || draftAttachments.length || capturedSnapshots.length || (citations.length && !usesCitations)) {
+      setError(zh ? "请先移除附件或引用，再执行此命令" : "Remove attachments or citations before running this command");
+      return true;
+    }
+    setRunningCommand(true);
+    setPopupDismissed(true);
+    setError("");
+    store.setText("");
+    if (usesCitations) onCitationsChange([]);
+    try {
+      await run();
+      if (name === "compact" || parseClearCommand(text)) onSent?.();
+    } catch (reason) {
+      if (!store.getSnapshot().text) store.setText(text);
+      if (mountedRef.current) {
+        if (usesCitations) onCitationsChange([...citations]);
+        setError(reason instanceof Error ? reason.message : String(reason));
       }
-      return;
+    } finally {
+      if (mountedRef.current) setRunningCommand(false);
     }
+    return true;
+  };
+
+  const send = async (retry = false, mode?: "queue" | "steer", submitted = draft): Promise<void> => {
+    if (compacting || runningCommand) return;
+    if (!retry && submitted.trimStart().startsWith("/") && await runLocalCommand(submitted)) return;
     if (closed || cannotSend) return;
     setError("");
     if (retry) {
@@ -3078,8 +3116,8 @@ function Composer({
 
       const snapshotPrefix = pendingSnapshots.map((snap) => formatSnapShotForPrompt(snap)).join("\n\n");
       const baseText = pendingCitations.length > 0
-        ? formatPromptWithCitations(draft, pendingCitations)
-        : draft;
+        ? formatPromptWithCitations(submitted, pendingCitations)
+        : submitted;
       const formattedText = snapshotPrefix
         ? (baseText.trim() ? `${snapshotPrefix}\n\n${baseText}` : snapshotPrefix)
         : baseText;
@@ -3108,6 +3146,20 @@ function Composer({
     if (await store.send(feed, false, mode ? { mode } : undefined) && mountedRef.current) {
       armStopGuard();
       onSent?.();
+    }
+  };
+  const applySlashCommand = (cmd: SlashMenuCandidate, tab = false): void => {
+    const prefix = draft.slice(0, draft.lastIndexOf("/"));
+    const complete = tab || completesSlashCommand(cmd, chain.length > 0);
+    const text = `${prefix}/${cmd.name}`;
+    setPopupDismissed(true);
+    if (complete) {
+      store.setText(`${text} `);
+      textarea.current?.focus({ preventScroll: true });
+    } else {
+      const submitted = cmd.exact ? draft : text;
+      store.setText(submitted);
+      void send(false, undefined, submitted);
     }
   };
   const executeStop = async (): Promise<void> => {
@@ -3226,6 +3278,9 @@ function Composer({
             candidates={slashCandidates}
             selectedIndex={Math.min(popupIndex, slashCandidates.length - 1)}
             language={language}
+            id={slashMenuId}
+            chained={chain.length > 0}
+            onHighlight={setPopupIndex}
             onSelect={applySlashCommand}
           />
         ) : !readOnly && mentionToken ? (
@@ -3285,10 +3340,14 @@ function Composer({
         rows={1}
         disabled={readOnly}
         spellCheck={spellCheck}
-        placeholder={readOnly && cannotSend ? cannotSend : t.placeholder(displayAgent)}
+        readOnly={compacting}
+        aria-controls={slashCandidates.length ? slashMenuId : undefined}
+        aria-activedescendant={slashCandidates.length ? `${slashMenuId}-${Math.min(popupIndex, slashCandidates.length - 1)}` : undefined}
+        placeholder={compacting ? (language === "zh-CN" ? "正在压缩上下文…" : "Compacting context…") : readOnly && cannotSend ? cannotSend : t.placeholder(displayAgent)}
         aria-label={t.placeholder(displayAgent)}
         onChange={(event) => {
           setPopupDismissed(false);
+          setError("");
           store.setText(event.target.value);
         }}
         onPaste={(event) => {
@@ -3323,14 +3382,8 @@ function Composer({
                 return;
               }
               if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey)) {
-                if (event.key === "Enter" && clearCommand) {
-                  event.preventDefault();
-                  setPopupDismissed(true);
-                  void send();
-                  return;
-                }
                 event.preventDefault();
-                applySlashCommand(slashCandidates[Math.min(popupIndex, slashCandidates.length - 1)]!);
+                applySlashCommand(slashCandidates[Math.min(popupIndex, slashCandidates.length - 1)]!, event.key === "Tab");
                 return;
               }
             } else if (mentionToken && mentionFiles.length > 0) {
@@ -3367,6 +3420,7 @@ function Composer({
           void send();
         }}
       />
+      <ComposerMenus.Provider value={{ controls: menuControl, permission: permissionTrigger, autocomplete: Boolean(slashCandidates.length || mentionToken) }}>
       <div className="chat-composer__bar">
         <ComposerTools
           language={language}
@@ -3397,7 +3451,7 @@ function Composer({
             textarea.current?.focus({ preventScroll: true });
           }}
           onError={setError}
-          contextUsage={contextUsage}
+          contextUsage={composerControls ? undefined : contextUsage}
           accountQuota={accountQuota}
           onOpenQuota={onOpenQuota}
         />
@@ -3439,6 +3493,7 @@ function Composer({
           </button>
         ) : null}
       </div>
+      </ComposerMenus.Provider>
       <ComposerIdleScene
         eligible={
           visible

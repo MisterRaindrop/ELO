@@ -9,6 +9,7 @@ import type { NewSessionEffort, NewSessionPermission } from "../../shared/contra
 import type {
   ChatContextUsage,
   ChatImage,
+  ChatSlashCommand,
   ChatStopReason,
   ChatTargetSelection,
   StructuredChatAgent,
@@ -68,6 +69,8 @@ export interface LedgerChatState {
   effort?: NewSessionEffort | "auto";
   permission?: NewSessionPermission;
   lastContextUsage?: ChatContextUsage;
+  availableCommands?: readonly ChatSlashCommand[];
+  pendingHandoff?: string;
   stopReason?: ChatStopReason;
   queuePaused: boolean;
   queuePauseReason?: string;
@@ -189,7 +192,12 @@ CREATE TABLE chat_message_attachments (
 );
 `;
 
-const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL, SCHEMA_V5_SQL];
+const SCHEMA_V6_SQL = `
+ALTER TABLE chat_state ADD COLUMN available_commands_json TEXT;
+ALTER TABLE chat_state ADD COLUMN pending_handoff TEXT;
+`;
+
+const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL, SCHEMA_V5_SQL, SCHEMA_V6_SQL];
 
 function wireHash(text: string): string {
   return createHash("sha256").update(text.trim()).digest("hex");
@@ -277,11 +285,12 @@ export class StructuredChatLedger {
 
   getState(chatId: string): LedgerChatState | undefined {
     const row = this.db.prepare(
-      `SELECT chat_id, model, effort, permission, last_context_usage_json, stop_reason,
+      `SELECT chat_id, model, effort, permission, last_context_usage_json, available_commands_json, pending_handoff, stop_reason,
               queue_paused, queue_pause_reason, relay_placement_json, last_acked_seq, deleted_at, updated_at
        FROM chat_state WHERE chat_id = ?`,
     ).get(chatId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
+    const commands = parseJson<ChatSlashCommand[]>(row.available_commands_json);
     const relayPlacement = parseJson<RelayPlacement>(row.relay_placement_json);
     return {
       chatId: String(row.chat_id),
@@ -289,6 +298,10 @@ export class StructuredChatLedger {
       ...(typeof row.effort === "string" ? { effort: row.effort as NewSessionEffort | "auto" } : {}),
       ...(typeof row.permission === "string" ? { permission: row.permission as NewSessionPermission } : {}),
       ...(parseJson<ChatContextUsage>(row.last_context_usage_json) ? { lastContextUsage: parseJson<ChatContextUsage>(row.last_context_usage_json) } : {}),
+      ...(Array.isArray(commands) && commands.every((cmd) => typeof cmd?.name === "string"
+        && (cmd.description == null || typeof cmd.description === "string") && (cmd.inputHint == null || typeof cmd.inputHint === "string"))
+        ? { availableCommands: commands } : {}),
+      ...(typeof row.pending_handoff === "string" ? { pendingHandoff: row.pending_handoff } : {}),
       ...(typeof row.stop_reason === "string" ? { stopReason: row.stop_reason as ChatStopReason } : {}),
       queuePaused: Number(row.queue_paused) === 1,
       ...(typeof row.queue_pause_reason === "string" ? { queuePauseReason: row.queue_pause_reason } : {}),
@@ -313,6 +326,8 @@ export class StructuredChatLedger {
       effort: "effort" in patch ? patch.effort : existing?.effort,
       permission: "permission" in patch ? patch.permission : existing?.permission,
       lastContextUsage: "lastContextUsage" in patch ? patch.lastContextUsage : existing?.lastContextUsage,
+      availableCommands: "availableCommands" in patch ? patch.availableCommands : existing?.availableCommands,
+      pendingHandoff: "pendingHandoff" in patch ? patch.pendingHandoff : existing?.pendingHandoff,
       stopReason: "stopReason" in patch ? patch.stopReason : existing?.stopReason,
       queuePaused: patch.queuePaused ?? existing?.queuePaused ?? false,
       queuePauseReason: "queuePauseReason" in patch ? patch.queuePauseReason : existing?.queuePauseReason,
@@ -323,14 +338,16 @@ export class StructuredChatLedger {
     };
     this.db.prepare(
       `INSERT INTO chat_state (
-         chat_id, model, effort, permission, last_context_usage_json, stop_reason,
+         chat_id, model, effort, permission, last_context_usage_json, available_commands_json, pending_handoff, stop_reason,
          queue_paused, queue_pause_reason, relay_placement_json, last_acked_seq, deleted_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(chat_id) DO UPDATE SET
          model = excluded.model,
          effort = excluded.effort,
          permission = excluded.permission,
          last_context_usage_json = excluded.last_context_usage_json,
+         available_commands_json = excluded.available_commands_json,
+         pending_handoff = excluded.pending_handoff,
          stop_reason = excluded.stop_reason,
          queue_paused = excluded.queue_paused,
          queue_pause_reason = excluded.queue_pause_reason,
@@ -344,6 +361,8 @@ export class StructuredChatLedger {
       next.effort ?? null,
       next.permission ?? null,
       next.lastContextUsage ? JSON.stringify(next.lastContextUsage) : null,
+      next.availableCommands ? JSON.stringify(next.availableCommands) : null,
+      next.pendingHandoff ?? null,
       next.stopReason ?? null,
       next.queuePaused ? 1 : 0,
       next.queuePauseReason ?? null,
@@ -392,6 +411,8 @@ export class StructuredChatLedger {
     this.transaction(() => {
       this.upsertState(chatId, {
         deletedAt,
+        availableCommands: undefined,
+        pendingHandoff: undefined,
         queuePaused: false,
         queuePauseReason: undefined,
         relayPlacement: undefined,
@@ -630,7 +651,7 @@ export class StructuredChatLedger {
       JOIN chat_submissions USING (chat_id, client_message_id) WHERE chat_id = ? AND wire_hash = ?`).get(chatId, wireHash(wireText));
     if (!row) return undefined;
     const attachments = parseJson<MessageAttachmentSummary[]>(row.summaries_json);
-    return attachments?.length ? { text: String(row.display_text), attachments } : undefined;
+    return Array.isArray(attachments) ? { text: String(row.display_text), attachments } : undefined;
   }
 
   // ---- Persistent Queue -------------------------------------------------------------------------

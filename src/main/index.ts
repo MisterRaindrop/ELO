@@ -964,6 +964,10 @@ app.whenReady().then(async () => {
     launchDefaults: () => agentLaunchDefaults.get(),
     ...cloudLaunchServices,
     guardTerminalAction: (id, write, options) => ipc?.guardTerminalAction(id, write, options) ?? write(),
+    skills: { bundledRoots: [
+      join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), "resources"), "skills"),
+      join(bundledPluginsDirectory(app), "knowledge", "skills"),
+    ] },
     // Only the in-process launcher can persist cloud and account metadata.
     createInternalSession: async (host, input) => {
       const session = await manualSessionStore.create(host, input);

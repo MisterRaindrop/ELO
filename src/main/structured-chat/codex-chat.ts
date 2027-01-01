@@ -36,7 +36,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
-import type { ChatContextUsage, ChatImage, ChatLiveModelOption, ChatOptionState, ChatPrompt } from "../../shared/structured-chat";
+import { inferModelContextWindow } from "../../shared/model-context-window";
+import type { ChatSlashCommand, ChatContextUsage, ChatImage, ChatLiveModelOption, ChatOptionState, ChatPrompt } from "../../shared/structured-chat";
 import type {
   ChatApprovalDiff, ChatDecision, ChatInteractionSource, ChatPermissionInteraction, ChatPromptAnswerOutcome,
   ChatQuestion, ChatQuestionAnswer,
@@ -46,7 +47,7 @@ import { agentLaunchFlags, applySandboxToCommand, readAgentSandboxSettings, type
 import { AgentProcess, describeAgentExit, type AgentExit, type AgentLaunch } from "./agent-process";
 import { recentUserInstructions, StructuredChatAutoReviewer, type AutoReviewRequest } from "./auto-review";
 import { clipText, MAX_TOOL_CHARS, type PendingPrompt } from "./chat-timeline";
-import { checkBacklog, DeliveryUnknownError, messageBytes, promptId, textOf, type ChatConnection, type ChatSink, type ChatTurnOutcome, type ConnectionLaunch } from "./connection";
+import { checkBacklog, CompactionCompletion, DeliveryUnknownError, messageBytes, promptId, textOf, type ChatConnection, type ChatSink, type ChatTurnOutcome, type ConnectionLaunch } from "./connection";
 import type { FramedLine } from "./json-lines";
 
 type Record_ = Record<string, any>;
@@ -178,7 +179,7 @@ function codexCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
 }
 
-function extractCodexContextUsage(raw: unknown): ChatContextUsage | undefined {
+function extractCodexContextUsage(raw: unknown, model?: string): ChatContextUsage | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const record = raw as Record_;
   const last = (record.last && typeof record.last === "object" ? record.last
@@ -191,7 +192,8 @@ function extractCodexContextUsage(raw: unknown): ChatContextUsage | undefined {
   const reasoningTokens = codexCount(last.reasoningOutputTokens ?? last.reasoning_output_tokens);
   const totalTokens = codexCount(last.totalTokens ?? last.total_tokens)
     ?? (inputTokens !== undefined ? inputTokens + (outputTokens ?? 0) : undefined);
-  const maxTokens = codexCount(record.modelContextWindow ?? record.model_context_window ?? last.modelContextWindow ?? last.model_context_window);
+  const maxTokens = codexCount(record.modelContextWindow ?? record.model_context_window ?? last.modelContextWindow ?? last.model_context_window)
+    || inferModelContextWindow("codex", model);
   if (totalTokens === undefined) return undefined;
   return {
     usedTokens: totalTokens,
@@ -244,6 +246,8 @@ export class CodexChat implements ChatConnection {
   /** Bytes of messages sent but not written to Codex yet (waiting for the one before, or for the thread). */
   private waitingBytes = 0;
   private threadId?: string;
+  private currentModel?: string;
+  private compaction?: { completion: CompactionCompletion; turnId?: string };
   private turnId?: string;
   private readonly turnActivity = new Map<string, TurnActivityCollector>();
   private closing = false;
@@ -438,6 +442,25 @@ export class CodexChat implements ChatConnection {
     }
   }
 
+  async compact(instructions?: string): Promise<boolean> {
+    // thread/compact/start accepts only a thread ID. Preserve a custom focus via the local handoff.
+    if (instructions?.trim()) return false;
+    await this.ready;
+    if (this.closing || this.finished || !this.threadId) throw new Error("Codex 已停止");
+    if (this.turnId || this.compaction) throw new Error("请等待当前回合完成");
+    const completion = new CompactionCompletion();
+    this.compaction = { completion };
+    try {
+      await this.call("thread/compact/start", { threadId: this.threadId }, CALL_TIMEOUT_MS);
+      return await completion.wait();
+    } catch (error) {
+      if (error instanceof RpcError && (error.code === -32601 || /method not found|unknown (?:method|variant)|not supported|unsupported/iu.test(error.message))) return false;
+      throw error;
+    } finally {
+      this.compaction = undefined;
+    }
+  }
+
   async interrupt(): Promise<void> {
     if (this.finished || !this.turnId || !this.threadId) return;
     this.autoReviewEpoch += 1;
@@ -511,6 +534,7 @@ export class CodexChat implements ChatConnection {
     const state: ChatOptionState = {};
     if (options.model !== undefined) {
       this.modelOverride = options.model;
+      this.currentModel = options.model;
       this.modelOverridePending = Boolean(this.modelOverride);
       state.model = "next_turn";
       if (options.model) this.sink.model(options.model);
@@ -612,6 +636,7 @@ export class CodexChat implements ChatConnection {
       }
     }
     this.threadId = threadId;
+    this.currentModel = this.modelOverride ?? opened.model;
     this.sink.session(threadId);
     // app-server answered and opened the thread: Codex is really running.
     this.sink.started?.();
@@ -620,7 +645,34 @@ export class CodexChat implements ChatConnection {
     void this.refreshLiveOptions();
   }
 
+  private async refreshCommands(): Promise<void> {
+    const commands: ChatSlashCommand[] = [
+      { name: "compact", description: "压缩上下文" },
+      { name: "review", description: "审查代码变更" },
+    ];
+    const seen = new Set(commands.map(({ name }) => name));
+    try {
+      const result = await this.call("skills/list", { cwds: [this.launch.cwd] }, HANDSHAKE_TIMEOUT_MS) as {
+        data?: Array<{ skills?: Array<{ name: string; description?: string; enabled?: boolean }> }>;
+      };
+      for (const entry of result?.data ?? []) {
+        for (const skill of entry.skills ?? []) {
+          const name = typeof skill?.name === "string" ? skill.name.trim().replace(/^\/+/u, "") : "";
+          if (!name || seen.has(name) || skill.enabled === false) continue;
+          seen.add(name);
+          commands.push({ name, ...(typeof skill.description === "string" ? { description: skill.description } : {}) });
+        }
+      }
+    } catch {
+      // Older servers only support the built-in commands.
+    }
+    if (this.closing || this.finished) return;
+    this.sink.commands?.(commands);
+    this.sink.changed();
+  }
+
   private async refreshLiveOptions(): Promise<void> {
+    void this.refreshCommands();
     const validEfforts = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
     try {
       const models: ChatLiveModelOption[] = [];
@@ -772,7 +824,10 @@ export class CodexChat implements ChatConnection {
     switch (method) {
       case "turn/started":
         if (typeof params.turn?.id === "string" && this.endedTurns.has(params.turn.id)) return;
-        if (typeof params.turn?.id === "string") this.beginTurn(params.turn.id);
+        if (typeof params.turn?.id === "string") {
+          if (this.compaction) this.compaction.turnId ??= params.turn.id;
+          this.beginTurn(params.turn.id);
+        }
         this.lastError = undefined;
         this.sink.activity("working");
         return;
@@ -801,6 +856,10 @@ export class CodexChat implements ChatConnection {
           this.turnSequences.delete(turn.id);
           this.endedTurns.set(turn.id, outcome);
           if (this.endedTurns.size > 20) this.endedTurns.delete(this.endedTurns.keys().next().value!);
+        }
+        if (this.compaction && !stale && (!this.compaction.turnId || this.compaction.turnId === turn.id)) {
+          this.compaction.completion.finish(outcome.kind === "completed" ? undefined
+            : new Error(outcome.kind === "interrupted" ? "上下文压缩已中断" : outcome.message));
         }
         if (!this.tracked || seq !== undefined) this.sink.turnEnded?.(outcome, seq);
         if (stale) return;
@@ -839,6 +898,12 @@ export class CodexChat implements ChatConnection {
       }
       case "item/started":
       case "item/completed":
+        if (method === "item/completed" && params.item?.type === "contextCompaction"
+          && this.compaction && (!this.compaction.turnId || !params.turnId || this.compaction.turnId === params.turnId)) {
+          const usage = extractCodexContextUsage(params.item.tokenUsage, this.currentModel ?? this.launch.model);
+          if (usage) this.sink.contextUsage?.(usage);
+          this.compaction.completion.finish(params.item.error ? new Error(errorText(params.item.error)) : undefined);
+        }
         if (params.item && typeof params.item === "object" && typeof params.item.id === "string") this.onItem(method === "item/completed", params.item, typeof params.turnId === "string" ? params.turnId : this.turnId);
         return;
       case "turn/plan/updated": {
@@ -895,7 +960,7 @@ export class CodexChat implements ChatConnection {
         }
         return;
       case "thread/tokenUsage/updated": {
-        const usage = extractCodexContextUsage(params.tokenUsage ?? params);
+        const usage = extractCodexContextUsage(params.tokenUsage ?? params, this.currentModel ?? this.launch.model);
         if (usage) this.sink.contextUsage?.(usage);
         return;
       }
@@ -1442,6 +1507,7 @@ export class CodexChat implements ChatConnection {
   private finish(exit: AgentExit): void {
     if (this.finished) return;
     this.finished = true;
+    this.compaction?.completion.finish(new Error("Codex 已停止"));
     for (const call of this.calls.values()) {
       clearTimeout(call.timer);
       call.reject(new DeliveryUnknownError("Codex 已停止"));

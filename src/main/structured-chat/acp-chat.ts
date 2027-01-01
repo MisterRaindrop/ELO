@@ -11,6 +11,7 @@ import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import {
   type AcpConfigOption, isEffortConfigOption, isModelConfigOption, matchAcpEffort, normalizeEffortToken, parseAcpOptions,
 } from "../agents/acp-options";
+import { inferModelContextWindow } from "../../shared/model-context-window";
 import { terminalAgent } from "../../shared/agent-catalog";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import { needsRestartToApplyPermission } from "../../shared/structured-chat-capabilities";
@@ -732,17 +733,6 @@ function finiteNonNeg(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
 }
 
-function inferModelContextWindow(agent: StructuredChatAgent, model?: string): number | undefined {
-  const m = (model ?? "").toLowerCase();
-  if (/\[1m\]/u.test(m)) return 1_000_000;
-  if (m.includes("gemini") || agent === "gemini" || agent === "antigravity") return 1_000_000;
-  if (m.includes("claude") || agent === "claude") return 200_000;
-  if (m.includes("gpt-5") || m.includes("codex") || agent === "codex") return 258_400;
-  if (m.includes("grok") || agent === "grok") return 256_000;
-  if (m.includes("qwen") || m.includes("kimi") || m.includes("deepseek")) return 128_000;
-  return undefined;
-}
-
 function extractAcpContextUsage(source: unknown): ChatContextUsage | undefined {
   if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
   const record = source as Record<string, unknown>;
@@ -823,6 +813,9 @@ export class AcpChat implements ChatConnection {
   private currentModel?: string;
   private currentEffort?: NewSessionEffort | "auto";
   private lastContextMaxTokens?: number;
+  private lastContextUsage?: ChatContextUsage;
+  private commands = new Set<string>();
+  private compacting = false;
   private configOptions: AcpConfigOption[] = [];
   private hasConfigOptions = false;
   private turnInFlight = false;
@@ -1129,8 +1122,14 @@ export class AcpChat implements ChatConnection {
     const effortConfig = this.configOptions.find(isEffortConfigOption);
     const detectedModel = modelConfig?.currentValue ?? modelFromModels;
     if (detectedModel) {
+      const changed = detectedModel !== this.currentModel;
+      if (changed && this.currentModel) this.lastContextMaxTokens = undefined;
       this.currentModel = detectedModel;
       this.sink.model(detectedModel);
+      if (changed && this.lastContextUsage && !this.lastContextMaxTokens) {
+        const { maxTokens: _previous, ...usage } = this.lastContextUsage;
+        this.emitContextUsage(usage);
+      }
     }
     const detectedEffort = normalizeEffortToken(effortConfig?.currentValue);
     if (detectedEffort) {
@@ -1242,6 +1241,8 @@ export class AcpChat implements ChatConnection {
         : await this.rpcCall<Record<string, unknown>>("session/set_model", {
             sessionId: this.sessionId, modelId: options.model,
           }, 15_000);
+      // Even an agent that never advertised its initial model can have sent a window on resume.
+      if (options.model !== this.currentModel) this.lastContextMaxTokens = undefined;
       // Controls from the previous model cannot describe the new model's defaults.
       if (Array.isArray(reply?.configOptions)) {
         this.captureSessionMeta({ ...reply, models: { currentModelId: options.model } });
@@ -1295,10 +1296,8 @@ export class AcpChat implements ChatConnection {
       this.lastContextMaxTokens = parsed.maxTokens;
     }
     const maxTokens = parsed.maxTokens ?? this.lastContextMaxTokens ?? inferModelContextWindow(this.agent, this.currentModel ?? this.launch.model);
-    this.sink.contextUsage?.({
-      ...parsed,
-      ...(maxTokens !== undefined && maxTokens > 0 ? { maxTokens } : {}),
-    });
+    this.lastContextUsage = { ...parsed, maxTokens };
+    this.sink.contextUsage?.(this.lastContextUsage);
   }
 
   private hasNativeAutoModeActive(): boolean {
@@ -1399,6 +1398,19 @@ export class AcpChat implements ChatConnection {
    * creation and permission prompts never block on full turn completion.
    */
   async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void> {
+    await this.prompt(text, images, seq, false);
+  }
+
+  async compact(instructions?: string): Promise<boolean> {
+    await this.readyPromise;
+    const command = this.commands.has("compact") ? "compact" : this.commands.has("compress") ? "compress" : undefined;
+    if (!command) return false;
+    const focus = instructions?.trim();
+    await this.prompt(focus ? `/${command} ${focus}` : `/${command}`, [], undefined, true);
+    return true;
+  }
+
+  private async prompt(text: string, images: readonly ChatImage[], seq: number | undefined, compacting: boolean): Promise<void> {
     if (this.finished || this.closing) throw new Error("连接已关闭");
     await this.readyPromise;
     if (this.finished || this.closing || !this.sessionId) throw new Error("连接已关闭");
@@ -1433,6 +1445,7 @@ export class AcpChat implements ChatConnection {
     }
 
     this.turnInFlight = true;
+    this.compacting = compacting;
     this.turnSeq = seq;
     if (this.agent === "antigravity") {
       this.resetPlan();
@@ -1445,9 +1458,10 @@ export class AcpChat implements ChatConnection {
     this.resetStreamingChunks();
     this.sink.activity("working");
 
-    void turnPromise.then(
+    const completion = turnPromise.then(
       (result) => {
         this.turnInFlight = false;
+        this.compacting = false;
         this.resetStreamingChunks();
         if (!this.finished && !this.closing) {
           if (!this.turnAcceptedReported) {
@@ -1468,6 +1482,7 @@ export class AcpChat implements ChatConnection {
       },
       (error: unknown) => {
         this.turnInFlight = false;
+        this.compacting = false;
         this.turnActivityCollector = undefined;
         this.turnAnchorId = undefined;
         this.resetStreamingChunks();
@@ -1476,8 +1491,13 @@ export class AcpChat implements ChatConnection {
           this.sink.activity("idle");
           this.sink.turnEnded?.(this.interrupted ? { kind: "interrupted" } : { kind: "failed", message }, seq);
         }
+        if (compacting) throw error;
       },
     );
+    if (compacting) {
+      await completion;
+      if (this.interrupted || this.finished || this.closing) throw new Error("上下文压缩已中断");
+    }
   }
 
   async forkAtTurn(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<{ sessionId: string } | undefined> {
@@ -1597,6 +1617,32 @@ export class AcpChat implements ChatConnection {
       else this.sink.sessionTitle?.(title);
       return;
     }
+    // session/load replays transcript rows but also publishes the current session capabilities.
+    if (kind === "available_commands_update") {
+      const commands = parseAvailableCommands(update);
+      if (commands) {
+        this.commands = new Set(commands.map(({ name }) => name));
+        this.sink.commands?.(commands);
+        this.sink.changed();
+      }
+      return;
+    }
+
+    if (kind === "usage_update") {
+      this.emitContextUsage(update);
+      return;
+    }
+
+    if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
+      this.currentModeId = update.currentModeId;
+      return;
+    }
+
+    if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      this.captureSessionMeta({ configOptions: update.configOptions });
+      return;
+    }
+
     if (this.replaying && this.suppressReplay) return;
     const nativeId = update.messageId ?? update.message_id ?? record(update._meta).messageId
       ?? record(update.content).messageId ?? params.messageId ?? record(params._meta).messageId;
@@ -1621,15 +1667,6 @@ export class AcpChat implements ChatConnection {
       return;
     }
 
-    if (kind === "available_commands_update") {
-      const commands = parseAvailableCommands(update);
-      if (commands) {
-        this.sink.commands?.(commands);
-        this.sink.changed();
-      }
-      return;
-    }
-
     if (kind === "user_message_chunk") {
       // Always end any active assistant/thinking message so separated turns never concatenate.
       this.activeAssistantId = undefined;
@@ -1637,7 +1674,7 @@ export class AcpChat implements ChatConnection {
       this.activeThinkingId = undefined;
       this.activeThinkingText = "";
       if (!this.replaying) {
-        if (providerMessageId && this.turnInFlight) {
+        if (providerMessageId && this.turnInFlight && !this.compacting) {
           const user = [...this.sink.timeline.events].reverse().find((event) => event.kind === "user");
           if (user && !user.providerMessageId) {
             this.sink.timeline.upsert({ ...user, providerMessageId });
@@ -1712,21 +1749,6 @@ export class AcpChat implements ChatConnection {
         startedAt: this.thoughtStart,
         at: new Date().toISOString(),
       });
-      return;
-    }
-
-    if (kind === "usage_update") {
-      if (!this.replaying) this.emitContextUsage(update);
-      return;
-    }
-
-    if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
-      this.currentModeId = update.currentModeId;
-      return;
-    }
-
-    if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
-      this.captureSessionMeta({ configOptions: update.configOptions });
       return;
     }
 

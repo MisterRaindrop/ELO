@@ -1117,6 +1117,19 @@ describe("ChatView", () => {
     }
   });
 
+  it("keeps only account quota in the tools menu when the model pill displays context", () => {
+    const { feed } = fakeFeed({ contextUsage: { usedTokens: 50000, maxTokens: 200000 } });
+    render(<ChatView feed={feed} language="zh-CN" composerControls={<span>模型</span>} accountQuota={{
+      provider: "claude", status: "ok", plan: "Pro", updatedAt: new Date().toISOString(),
+      windows: [{ id: "5h", label: "5h", detailLabel: "5 小时窗口", usedPercent: 32 }],
+    }} />);
+    fireEvent.click(screen.getByRole("button", { name: "附件与工具" }));
+    expect(screen.queryByText(/25%/u)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /32%/u }));
+    expect(screen.getByText("当前账号额度")).toBeInTheDocument();
+    expect(screen.queryByText("上下文窗口")).toBeNull();
+  });
+
   it("renders Composer permission picker, switches permission, shows Stop during waiting, and displays context/quota ring", async () => {
     const setPermission = vi.fn().mockResolvedValue(undefined);
     const onOpenQuota = vi.fn();

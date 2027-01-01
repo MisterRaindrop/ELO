@@ -40,7 +40,8 @@ export const ChatTab = memo(function ChatTab({ chat, actions, hostName, isRemote
         showHeader={false}
         onOpenFile={onOpenFile}
         onSearchFiles={onSearchFiles}
-        composerControls={props.visible && <StructuredChatComposerControls chat={chat} feed={props.feed} language={props.language} />}
+        composerControls={props.visible && <StructuredChatComposerControls chat={chat} feed={props.feed} language={props.language}
+          accountQuota={props.accountQuota} onOpenQuota={onOpenQuota} />}
         onPromptRevealed={onPromptRevealed}
         onShareOpened={onShareOpened}
         onOpenQuota={onOpenQuota}

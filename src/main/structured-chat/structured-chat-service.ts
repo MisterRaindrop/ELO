@@ -73,7 +73,9 @@ import { ACTIVE_EVENTS, AcpTranscriptStore, type LocalTranscriptPage } from "./a
 import type { AgentRelayClient } from "./agent-relay-client";
 import type { AgentProcessOptions } from "./agent-process";
 import type { StructuredAutoReviewerFn } from "./auto-review";
-import { buildBackgroundHandoff } from "./background-handoff";
+import { ANTIGRAVITY_COMMANDS } from "../../shared/chat-commands";
+import { formatCompactionNotice, inferModelContextWindow } from "../../shared/model-context-window";
+import { activeContextEvents, buildBackgroundHandoff } from "./background-handoff";
 import { ChatMessageQueue, type QueuedMessageEntry } from "./chat-queue";
 import { isChatPromptAnswerOutcome } from "../../shared/chat-interaction";
 import { ChatTimeline, PromptQueue, type PendingPrompt } from "./chat-timeline";
@@ -371,9 +373,11 @@ interface Chat {
   snapshotDirty?: boolean;
   acpWriteFailed?: boolean;
   earlierSegments?: { seq: number; offset: number; firstId?: string }[];
-  /** Pre-rewind conversation context handed off to the fresh agent session on the next send. */
+  /** Rewind or local compaction summary, retained until the new session accepts it. */
   pendingRewindHandoff?: string;
+  handoffClaim?: string;
   contextUsage?: ChatContextUsage;
+  compacting?: boolean;
   /** Why it stopped, when it did on its own. */
   stoppedReason?: string;
   unavailable?: string;
@@ -513,7 +517,7 @@ function eventVersion(event: ChatEvent): string {
 function lastPlan(events: readonly ChatEvent[]): readonly ChatPlanStep[] | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.kind === "user" || /^(?:clear|rewind|switch):/u.test(event.id)) break;
+    if (event.kind === "user" || /^(?:clear|compact|rewind|switch):/u.test(event.id)) break;
     if (event.kind !== "tool" || event.toolStatus === "failed"
       || (event.metaTool !== "plan" && !/^(?:run\s+)?update_steps$/iu.test(event.name ?? ""))) continue;
     const steps = parseAntigravitySteps(event.text);
@@ -736,7 +740,13 @@ export class StructuredChatService {
   /** Capture immutable row versions before awaiting anything, including a later queued turn. */
   private persistLocalAcpEvents(chat: Chat, events?: readonly ChatEvent[]): Promise<void> {
     const { id, hostId, agent } = chat.record;
-    if (chat.removed || agent === "claude" || agent === "codex" || chat.localAcp === false) return Promise.resolve();
+    if (chat.removed) return Promise.resolve();
+    const native = agent === "claude" || agent === "codex";
+    if (native) {
+      // Provider logs do not contain the divider for a locally compacted segment.
+      events = events?.filter(event => event.kind === "notice" && event.id.startsWith("compact:"));
+      if (!events?.length) return Promise.resolve();
+    } else if (chat.localAcp === false) return Promise.resolve();
     // A stopped chat opened just for history must never rewrite a recovery snapshot.
     if (!events && chat.acpActive === undefined) return chat.acpWrites ?? Promise.resolve();
     const { generation, segmentSeq, turnSeq } = chat;
@@ -752,14 +762,14 @@ export class StructuredChatService {
     let start = timeline.length;
     while (!events && start > 0) {
       const event = timeline[--start];
-      if ((active && event.kind === "user") || /^(?:clear|switch):/u.test(event.id)) break;
+      if ((active && event.kind === "user") || /^(?:clear|compact|switch):/u.test(event.id)) break;
       if (active && timeline.length - start >= ACTIVE_EVENTS) break;
     }
     const source = events ?? timeline.slice(start);
     const previous = chat.acpWrites ?? Promise.resolve();
     const work = previous.then(async () => {
       if (!current()) return;
-      if (chat.localAcp === undefined) {
+      if (native || chat.localAcp === undefined) {
         const host = await this.options.host(hostId);
         if (!host || !this.options.isLocal(host) || !current()) return;
       }
@@ -963,6 +973,7 @@ export class StructuredChatService {
     const eligible = () => !this.quitting
       && !chat.removed
       && !chat.ending
+      && !chat.compacting
       && Boolean(chat.connection && !chat.connection.ended)
       && Boolean(chat.record.agentSessionId && AGENT_SESSION_ID.test(chat.record.agentSessionId))
       && chat.queue.isEmpty
@@ -1023,7 +1034,7 @@ export class StructuredChatService {
     let count = 0;
     for (const chat of this.chats.values()) {
       const { status, prompt, runningSummary } = this.head(chat);
-      if (status === "starting" || isChatWorking({ status, runningSummary }) || (status === "waiting" && prompt)) count += 1;
+      if (chat.compacting || status === "starting" || isChatWorking({ status, runningSummary }) || (status === "waiting" && prompt)) count += 1;
     }
     return count;
   }
@@ -1361,13 +1372,19 @@ export class StructuredChatService {
   }
 
   private recordReceipt(chat: Chat, entry: Outstanding, status: "accepted" | "completed" | "rejected"): void {
-    if (!this.ledgerOpen() || chat.removed) return;
+    if (chat.removed) return;
     const id = entry.clientMessageId;
+    const receivedHandoff = chat.handoffClaim === id && status !== "rejected";
+    const segment = chat.segmentSeq;
+    if (chat.handoffClaim === id) chat.handoffClaim = undefined;
+    if (receivedHandoff) chat.pendingRewindHandoff = undefined;
+    if (!this.ledgerOpen()) return;
     const now = this.now().toISOString();
     const dequeue = entry.queued && status !== "rejected" && chat.queue.remove(id);
     // Freeze the group at callback time. A later steer has its own acceptance and write order.
     const joined = status === "completed" ? entry.joinedIds?.slice() : undefined;
     const write = (): void => {
+      if (receivedHandoff && segment === chat.segmentSeq) this.ledger.upsertState(chat.record.id, { pendingHandoff: undefined });
       this.ledger.updateSubmissionStatus(chat.record.id, id, status, { clearHandoff: status !== "rejected", now });
       for (const child of joined ?? []) {
         this.ledger.updateSubmissionStatus(chat.record.id, child, "completed", { clearHandoff: true, now });
@@ -1578,6 +1595,7 @@ export class StructuredChatService {
   ): Promise<SetStructuredChatOptionsResult> {
     const connection = chat.connection;
     const generation = chat.generation;
+    const priorUsage = chat.contextUsage;
     const applied = connection && !connection.ended && connection.setOptions
       ? await connection.setOptions(options)
       : undefined;
@@ -1610,6 +1628,10 @@ export class StructuredChatService {
     chat.record = withSelection(chat.record);
     chat.recordChanged = true;
     if (options.model !== undefined) chat.model = options.model ? applied?.model ?? options.model : undefined;
+    // A live adapter may already have reported the new model's exact window during setOptions.
+    if (switched && chat.contextUsage && (chat.contextUsage === priorUsage || !chat.contextUsage.maxTokens)) {
+      chat.contextUsage = { ...chat.contextUsage, maxTokens: inferModelContextWindow(chat.record.agent, chat.model) };
+    }
     if (requested !== undefined || effort === "auto" || (switched && applied?.effort)) {
       chat.effort = applied?.effort ?? effort;
       chat.clearEffortOnPatch = chat.effort === "auto";
@@ -1618,6 +1640,7 @@ export class StructuredChatService {
     if (this.ledgerOpen()) {
       this.ledger.upsertState(chat.record.id, {
         ...(options.model !== undefined ? { model: model || undefined } : {}),
+        ...(switched ? { lastContextUsage: chat.contextUsage } : {}),
         ...(options.effort !== undefined || effort === "auto" ? { effort: nextEffort } : {}),
       });
     }
@@ -1660,6 +1683,122 @@ export class StructuredChatService {
     });
   }
 
+  async compactContext(value: unknown): Promise<void> {
+    const chatId = requireChatId(value);
+    const raw = isRecord(value) ? value.instructions : undefined;
+    if (raw !== undefined && (typeof raw !== "string" || raw.includes("\0") || raw.length > 2_000)) {
+      throw new Error("压缩时要保留的重点请控制在 2,000 字以内");
+    }
+    const instructions = raw?.trim() || undefined;
+    return this.withChatLock(chatId, async () => {
+      const chat = await this.chat(chatId);
+      if (chat.removed) throw new Error("这段聊天已关闭");
+      if (chat.ending) throw new Error(ENDING);
+      if (chat.ownershipUnknown) throw new Error("后台 Agent 进程状态待确认，暂不能压缩上下文");
+      if (chat.activity === "working" || hasActiveRunningItems(chat.runningSummary) || chat.outstanding.length || chat.prompts.size
+        || chat.starting || chat.pendingInitialDelivery || chat.failoverInProgress) {
+        throw new Error("请等待当前回合结束并处理待回答的问题后再压缩上下文");
+      }
+      chat.compacting = true;
+      this.clearIdleTimer(chat);
+      this.schedule(chat, true);
+      try {
+        const connection = chat.connection;
+        if (connection && !connection.ended && await connection.compact?.(instructions)) return;
+
+        if (!connection || connection.ended) await this.loadHistory(chat);
+        if (chat.history === "failed") throw new Error("无法读取聊天记录，暂不能压缩上下文");
+        const entries = activeContextEvents(chat.timeline.events).filter((event) => !event.pending);
+        if (!entries.some((event) => (event.kind === "user" || event.kind === "assistant") && event.text.trim())) {
+          throw new Error("当前还没有可压缩的对话内容");
+        }
+        const before = chat.contextUsage?.usedTokens;
+        const maxTokens = chat.contextUsage?.maxTokens ?? inferModelContextWindow(chat.record.agent, chat.model);
+        const { summary, changedFiles } = summarizeTranscriptEntries(entries);
+        const handoff = buildHandoffPrompt({
+          sourceName: chat.record.title,
+          directory: chat.record.cwd,
+          summary,
+          changedFiles,
+          extraInstruction: instructions,
+        }) + "\n\nTreat the summary as historical context. Do not repeat completed tasks. Answer only the new message below.\n[User's New Message]\n";
+        const usedTokens = Math.max(500, Math.round(handoff.length / 3.5));
+        const at = await this.startContextSegment(chat, handoff, { usedTokens, maxTokens });
+        const divider: ChatEvent = {
+          id: `compact:${randomUUID()}`, kind: "notice", at,
+          text: before ? `——— ${formatCompactionNotice(before, usedTokens)} ———`
+            : "——— 上下文已压缩，已保留核心摘要 ———",
+        };
+        chat.timeline.upsert(divider);
+        await this.persistLocalAcpEvents(chat, [divider]);
+      } finally {
+        chat.compacting = false;
+        this.syncIdleTimer(chat);
+        this.schedule(chat, true);
+      }
+    });
+  }
+
+  /** Retire the writer before opening a new segment. Clear, local compact and rewind share this boundary. */
+  private async startContextSegment(chat: Chat, handoff?: string, usage?: ChatContextUsage): Promise<string> {
+    const chatId = chat.record.id;
+    await this.persistLocalAcpEvents(chat);
+    if (chat.relayId && this.options.agentRelay) {
+      await this.options.agentRelay.stop(chat.relayId);
+      chat.relayId = undefined;
+      chat.relayAttachmentId = undefined;
+      if (this.ledgerOpen()) this.ledger.clearRelayPlacement(chatId);
+    }
+    const old = chat.connection;
+    await chat.acpWrites;
+    this.invalidateConnection(chat);
+    chat.connection = undefined;
+    if (old && !old.ended) {
+      old.close();
+      await old.waitExit?.(3_000);
+    }
+
+    this.clearIdleTimer(chat);
+    this.clearRecoveryTimer(chat);
+    const { agentSessionId: _sid, turn: _turn, usageLimit: _ul, ...restRecord } = chat.record;
+    await this.options.store.update(chatId, () => restRecord);
+    chat.record = restRecord;
+    chat.recordChanged = true;
+    chat.clearAgentSessionIdOnPatch = true;
+    chat.plan = undefined;
+    chat.turnDiff = undefined;
+    chat.contextUsage = usage;
+    chat.recovery = undefined;
+    chat.pendingSubmission = undefined;
+    chat.pendingRewindHandoff = handoff;
+    chat.handoffClaim = undefined;
+    chat.held = undefined;
+    chat.lastTurn = undefined;
+    chat.permissionPendingRestart = false;
+    chat.stopReason = undefined;
+    chat.stoppedReason = undefined;
+    chat.activeTurn = undefined;
+    chat.activity = "idle";
+
+    const now = this.now().toISOString();
+    const { hostId, agent, accountId } = chat.record;
+    if (this.ledgerOpen()) {
+      chat.segmentSeq = this.ledger.transaction(() => {
+        const seg = this.ledger.openSegment({
+          chatId, hostId, agent, accountId, startedAt: now,
+          transcriptSource: agent === "claude" || agent === "codex" ? "native" : "local-jsonl",
+        });
+        this.ledger.upsertState(chatId, {
+          stopReason: undefined, lastContextUsage: usage, pendingHandoff: handoff, updatedAt: now,
+        });
+        return seg.seq;
+      });
+    } else {
+      chat.segmentSeq++;
+    }
+    return now;
+  }
+
   /**
    * `/clear` Context Epoch: resets the provider session so the next turn starts a fresh context
    * window while keeping the prior visual history above a clear divider.
@@ -1673,70 +1812,11 @@ export class StructuredChatService {
       if (chat.ownershipUnknown) {
         throw new Error("后台 Agent 进程状态待确认，暂不能清空上下文");
       }
-      if (chat.activity === "working" || chat.outstanding.length > 0 || chat.prompts.size > 0) {
+      if (chat.activity === "working" || hasActiveRunningItems(chat.runningSummary) || chat.outstanding.length > 0 || chat.prompts.size > 0) {
         throw new Error("Agent 仍在执行中，请先停止后再清空上下文");
       }
 
-      if (chat.relayId && this.options.agentRelay) {
-        await this.options.agentRelay.stop(chat.relayId).catch(() => undefined);
-        chat.relayId = undefined;
-        chat.relayAttachmentId = undefined;
-        if (this.ledgerOpen()) this.ledger.clearRelayPlacement(chatId);
-      }
-      if (chat.connection && !chat.connection.ended) {
-        const old = chat.connection;
-        await chat.acpWrites;
-        this.invalidateConnection(chat);
-        chat.connection = undefined;
-        old.close();
-        await old.waitExit?.(3_000);
-      } else {
-        // Bump generation even when a start is in flight so stale connects abort cleanly.
-        this.invalidateConnection(chat);
-      }
-
-      this.clearIdleTimer(chat);
-      this.clearRecoveryTimer(chat);
-      const { agentSessionId: _sid, turn: _turn, usageLimit: _ul, ...restRecord } = chat.record;
-      chat.record = restRecord;
-      chat.recordChanged = true;
-      chat.clearAgentSessionIdOnPatch = true;
-      chat.plan = undefined;
-      chat.turnDiff = undefined;
-      chat.contextUsage = undefined;
-      chat.recovery = undefined;
-      chat.pendingSubmission = undefined;
-      chat.pendingRewindHandoff = undefined;
-      chat.held = undefined;
-      chat.lastTurn = undefined;
-      chat.permissionPendingRestart = false;
-      chat.stopReason = undefined;
-      chat.stoppedReason = undefined;
-      chat.activeTurn = undefined;
-      chat.activity = "idle";
-
-      const nowIso = this.now().toISOString();
-      const transcriptSource = chat.record.agent === "claude" || chat.record.agent === "codex" ? "native" : "local-jsonl";
-      if (this.ledgerOpen()) {
-        const seg = this.ledger.openSegment({
-          chatId: chat.record.id,
-          hostId: chat.record.hostId,
-          agent: chat.record.agent,
-          accountId: chat.record.accountId,
-          transcriptSource,
-          startedAt: nowIso,
-        });
-        chat.segmentSeq = seg.seq;
-        this.ledger.upsertState(chat.record.id, {
-          stopReason: undefined,
-          updatedAt: nowIso,
-        });
-      } else {
-        chat.segmentSeq += 1;
-      }
-
-      await this.options.store.update(chat.record.id, () => ({ ...chat.record })).catch(() => undefined);
-
+      const nowIso = await this.startContextSegment(chat);
       const divider: ChatEvent = {
         id: `clear:${randomUUID()}`,
         kind: "notice",
@@ -1795,7 +1875,7 @@ export class StructuredChatService {
       if (chat.ownershipUnknown) {
         throw new Error("后台 Agent 进程状态待确认，暂不能回溯对话");
       }
-      if (chat.activity === "working" || chat.outstanding.length > 0 || chat.prompts.size > 0) {
+      if (chat.activity === "working" || hasActiveRunningItems(chat.runningSummary) || chat.outstanding.length > 0 || chat.prompts.size > 0) {
         throw new Error("Agent 仍在执行中，请先停止后再回溯对话");
       }
 
@@ -1818,6 +1898,7 @@ export class StructuredChatService {
           chat.plan = undefined;
           chat.turnDiff = undefined;
           chat.contextUsage = undefined;
+          if (this.ledgerOpen()) this.ledger.upsertState(chatId, { lastContextUsage: undefined, pendingHandoff: undefined });
           chat.lastTurn = undefined;
           chat.activeTurn = undefined;
           chat.recovery = undefined;
@@ -1835,66 +1916,7 @@ export class StructuredChatService {
         })
         : "";
 
-      if (chat.relayId && this.options.agentRelay) {
-        await this.options.agentRelay.stop(chat.relayId).catch(() => undefined);
-        chat.relayId = undefined;
-        chat.relayAttachmentId = undefined;
-        if (this.ledgerOpen()) this.ledger.clearRelayPlacement(chatId);
-      }
-      if (chat.connection && !chat.connection.ended) {
-        const old = chat.connection;
-        await chat.acpWrites;
-        this.invalidateConnection(chat);
-        chat.connection = undefined;
-        old.close();
-        await old.waitExit?.(3_000);
-      } else {
-        // Bump generation even when a start is in flight so stale connects abort cleanly.
-        this.invalidateConnection(chat);
-      }
-
-      this.clearIdleTimer(chat);
-      this.clearRecoveryTimer(chat);
-      const { agentSessionId: _sid, turn: _turn, usageLimit: _ul, ...restRecord } = chat.record;
-      chat.record = restRecord;
-      chat.recordChanged = true;
-      chat.clearAgentSessionIdOnPatch = true;
-      chat.plan = undefined;
-      chat.turnDiff = undefined;
-      chat.contextUsage = undefined;
-      chat.recovery = undefined;
-      chat.pendingSubmission = undefined;
-      chat.pendingRewindHandoff = rewindHandoff || undefined;
-      chat.held = undefined;
-      chat.lastTurn = undefined;
-      chat.permissionPendingRestart = false;
-      chat.stopReason = undefined;
-      chat.stoppedReason = undefined;
-      chat.activeTurn = undefined;
-      chat.activity = "idle";
-
-      const nowIso = this.now().toISOString();
-      const transcriptSource = chat.record.agent === "claude" || chat.record.agent === "codex" ? "native" : "local-jsonl";
-      if (this.ledgerOpen()) {
-        const seg = this.ledger.openSegment({
-          chatId: chat.record.id,
-          hostId: chat.record.hostId,
-          agent: chat.record.agent,
-          accountId: chat.record.accountId,
-          transcriptSource,
-          startedAt: nowIso,
-        });
-        chat.segmentSeq = seg.seq;
-        this.ledger.upsertState(chat.record.id, {
-          stopReason: undefined,
-          updatedAt: nowIso,
-        });
-      } else {
-        chat.segmentSeq += 1;
-      }
-
-      await this.options.store.update(chat.record.id, () => ({ ...chat.record })).catch(() => undefined);
-
+      const nowIso = await this.startContextSegment(chat, rewindHandoff || undefined);
       const rewindNotice: ChatEvent = {
         id: `rewind:${randomUUID()}`,
         kind: "notice",
@@ -1973,6 +1995,7 @@ export class StructuredChatService {
         const page = await readHistoryPage(this.options.records, host, { agent: chat.record.agent, agentSessionId: sessionId, cwd: chat.record.cwd }, before, historyEnv, keys => this.options.store.readTurnActivities(chat.record.id, keys));
         const storedCheckpoints = await this.options.store.readTurnCheckpoints(chat.record.id).catch(() => []);
         chat.timeline.prepend(attachStoredCheckpoints(this.restoreAttachmentRows(chat, page.events), storedCheckpoints), page.offsets, page.earlier);
+        if (!page.earlier) await this.restoreNativeDivider(chat);
         this.schedule(chat, true);
       } finally {
         chat.earlierLoad = undefined;
@@ -2155,6 +2178,8 @@ export class StructuredChatService {
       activity: "idle",
       ...(isValidChatModel(record.model) ? { model: record.model } : {}),
       ...(record.effort ? { effort: record.effort } : {}),
+      availableCommands: ledgerState?.availableCommands,
+      pendingRewindHandoff: ledgerState?.pendingHandoff,
       ...(ledgerState?.lastContextUsage ? { contextUsage: ledgerState.lastContextUsage } : {}),
       ...(ledgerState?.stopReason ? { stopReason: ledgerState.stopReason } : {}),
       ...(unfinished && (unfinished.status === "sent_unknown" || unfinished.status === "not_sent") ? {
@@ -2220,6 +2245,7 @@ export class StructuredChatService {
     const queuedMessages = chat.queue.size > 0 ? chat.queue.snapshot() : undefined;
     const queuePaused = chat.queueRetryTimer || chat.queue.isPaused ? true : undefined;
     const queuePauseReason = chat.queueRetryTimer ? "队列尚未保存，正在重试" : chat.queue.pauseReason;
+    const availableCommands = chat.availableCommands ?? (chat.record.agent === "antigravity" ? ANTIGRAVITY_COMMANDS : undefined);
     const supportsSteer = chat.record.agent === "codex" ? true : undefined;
     const cannotSend = running && chat.ending
       ? ENDING
@@ -2239,7 +2265,8 @@ export class StructuredChatService {
       ...(chat.optionState ? { optionState: chat.optionState } : {}),
       ...(chat.plan && chat.plan.length > 0 ? { plan: chat.plan } : {}),
       ...(chat.runningSummary ? { runningSummary: chat.runningSummary } : {}),
-      ...(chat.availableCommands && chat.availableCommands.length > 0 ? { availableCommands: chat.availableCommands } : {}),
+      ...(availableCommands ? { availableCommands } : {}),
+      ...(chat.compacting ? { compacting: true } : {}),
       ...(chat.contextUsage ? { contextUsage: chat.contextUsage } : {}),
       ...(chat.pendingSubmission ? { pendingSubmission: chat.pendingSubmission } : {}),
       ...(chat.stopReason ? { stopReason: chat.stopReason } : {}),
@@ -2380,7 +2407,7 @@ export class StructuredChatService {
 
     const sourceLabel = terminalAgent(chat.record.agent).label;
     const targetLabel = terminalAgent(target.agent).label;
-    const backgroundPrefix = buildBackgroundHandoff({
+    const backgroundPrefix = chat.pendingRewindHandoff ?? buildBackgroundHandoff({
       sourceAgentLabel: sourceLabel,
       cwd: chat.record.cwd,
       events: chat.timeline.events,
@@ -2401,6 +2428,7 @@ export class StructuredChatService {
     chat.plan = undefined;
     chat.turnDiff = undefined;
     chat.availableCommands = undefined;
+    chat.contextUsage = undefined;
     chat.permissionPendingRestart = false;
     this.clearIdleTimer(chat);
     this.clearRecovery(chat);
@@ -2455,6 +2483,8 @@ export class StructuredChatService {
         model: nextModel,
         effort: target.effort,
         permission: verdict.targetPermission,
+        availableCommands: undefined,
+        lastContextUsage: undefined,
         stopReason: "switched",
         updatedAt: nowIso,
       });
@@ -2501,16 +2531,15 @@ export class StructuredChatService {
     }
     if (chat.acpWrites) await chat.acpWrites;
     const clientMessageId = options.clientMessageId ?? randomUUID();
-    const pendingHandoff = !options.handoffPending && this.ledgerOpen()
+    const pendingHandoff = !options.handoffPending && !chat.pendingRewindHandoff && this.ledgerOpen()
       ? this.ledger.hasPendingHandoff(chat.record.id)
       : undefined;
     let wireText = options.wireText ?? text;
     let handoffPending = options.handoffPending === true;
-    if (!options.wireText && chat.pendingRewindHandoff) {
+    if (!options.wireText && chat.pendingRewindHandoff && !chat.handoffClaim) {
       wireText = `${chat.pendingRewindHandoff}${text}`;
-      chat.pendingRewindHandoff = undefined;
       handoffPending = true;
-    } else if (pendingHandoff && !options.wireText) {
+    } else if (pendingHandoff?.segmentSeq === chat.segmentSeq && !options.wireText) {
       const retryBg = buildBackgroundHandoff({
         sourceAgentLabel: terminalAgent(chat.record.agent).label,
         cwd: chat.record.cwd,
@@ -2533,15 +2562,19 @@ export class StructuredChatService {
         clientMessageId,
         segmentSeq: chat.segmentSeq,
         displayText: text,
-        handoffPending,
+        // Local summaries already survive retries in chat_state. Only cross-agent history needs rebuilding.
+        handoffPending: handoffPending && !chat.pendingRewindHandoff,
         status: "not_sent",
         now: this.now().toISOString(),
       });
       if (!created && submission.status !== "rejected" && submission.status !== "not_sent") {
         return;
       }
-      if (summaries?.length) this.ledger.saveMessageAttachments(chat.record.id, clientMessageId, wireText, summaries);
+      // Map native transcript echoes back to the clean user bubble, even without attachments.
+      if (summaries?.length || handoffPending) this.ledger.saveMessageAttachments(chat.record.id, clientMessageId, wireText, summaries ?? []);
     }
+    // Claim before connecting. A second send must not inject the same summary while the first awaits receipt.
+    if (handoffPending && chat.pendingRewindHandoff) chat.handoffClaim = clientMessageId;
     // The cut this message would pick up, and its scheduled continue, claimed before anything is
     // awaited so the continue cannot fire while this message is on its way.
     const priorLimit = chat.record.usageLimit;
@@ -2556,6 +2589,7 @@ export class StructuredChatService {
     try {
       connection = await this.connect(chat, { strictResume: Boolean(chat.record.agentSessionId) });
     } catch (error) {
+      if (chat.handoffClaim === clientMessageId) chat.handoffClaim = undefined;
       if (this.ledgerOpen()) this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "rejected");
       this.stepIn(chat, priorRecovery);
       throw error;
@@ -2596,6 +2630,7 @@ export class StructuredChatService {
     } catch (error) {
       // Unmarked work could not be picked up after a crash (or a continue would repeat): not sent.
       const message = error instanceof Error ? error.message : String(error);
+      if (chat.handoffClaim === clientMessageId) chat.handoffClaim = undefined;
       if (this.ledgerOpen()) this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "rejected");
       settled();
       this.sendSettled(chat, entry, "refused", priorRecovery);
@@ -2926,11 +2961,12 @@ export class StructuredChatService {
       commands: (commands) => {
         if (!current()) return;
         chat.availableCommands = commands;
+        if (this.ledgerOpen()) this.ledger.upsertState(chat.record.id, { availableCommands: commands });
         this.schedule(chat);
       },
       contextUsage: (usage) => {
         if (!current()) return;
-        const maxTokens = usage.maxTokens ?? chat.contextUsage?.maxTokens;
+        const maxTokens = usage.maxTokens ?? chat.contextUsage?.maxTokens ?? inferModelContextWindow(chat.record.agent, chat.model);
         chat.contextUsage = {
           ...usage,
           ...(maxTokens !== undefined && maxTokens > 0 ? { maxTokens } : {}),
@@ -3284,6 +3320,8 @@ export class StructuredChatService {
       this.recordReceipt(chat, ended, "completed");
     } else if (outcome.kind !== "interrupted") {
       this.recordReceipt(chat, ended, "rejected");
+    } else if (chat.handoffClaim === ended.clientMessageId) {
+      chat.handoffClaim = undefined;
     }
     chat.lastTurn = {
       status: outcome.kind === "completed" ? "done" : outcome.kind === "interrupted" ? "interrupted" : "failed",
@@ -3449,7 +3487,7 @@ export class StructuredChatService {
 
       chat.triedFailoverAccounts.add(next.accountId);
       // Compact context before switching accounts because each managed profile has its own session store.
-      const compacted = summarizeTranscriptEntries(chat.timeline.events);
+      const compacted = summarizeTranscriptEntries(activeContextEvents(chat.timeline.events));
       const continuationPrompt = buildHandoffPrompt({
         sourceName: chat.record.title,
         directory: chat.record.cwd,
@@ -3628,13 +3666,28 @@ export class StructuredChatService {
 
   private restoreAttachmentRows(chat: Chat, events: readonly ChatEvent[]): ChatEvent[] {
     return events.map((event) => {
-      if (event.kind !== "user" || event.attachments || !event.text.includes(ATTACHMENT_CONTEXT_START)) return event;
+      if (event.kind !== "user" || event.attachments || !(event.text.includes(ATTACHMENT_CONTEXT_START)
+        || event.text.startsWith("# Handoff Compaction") || event.text.startsWith("[Conversation Background"))) return event;
       // ACP can replay the image blocks after the text as placeholder labels.
       const end = event.text.lastIndexOf(ATTACHMENT_CONTEXT_END);
       const wire = end < 0 ? event.text : event.text.slice(0, end + ATTACHMENT_CONTEXT_END.length);
       const saved = this.ledgerOpen() && this.ledger.messageAttachments(chat.record.id, wire);
-      return saved ? { ...event, ...saved } : event;
+      if (saved) return { ...event, ...saved };
+      // Providers may clip long wire messages, which prevents an exact hash match.
+      const marker = "\n[User's New Message]\n";
+      const start = wire.indexOf(marker);
+      if (start >= 0 && (wire.startsWith("# Handoff Compaction\n") || wire.startsWith("[Conversation Background"))) {
+        return { ...event, text: wire.slice(start + marker.length).split(ATTACHMENT_CONTEXT_START)[0]!.trimEnd() };
+      }
+      return event;
     });
+  }
+
+  private async restoreNativeDivider(chat: Chat): Promise<void> {
+    if (chat.segmentSeq <= 1) return;
+    const { events } = await this.acpTranscripts.readPage(chat.record.id, chat.segmentSeq);
+    const divider = events.find((event) => event.kind === "notice" && event.id.startsWith("compact:"));
+    if (divider) chat.timeline.prepend([divider], [], undefined);
   }
 
   private loadHistory(chat: Chat): Promise<void> {
@@ -3663,6 +3716,7 @@ export class StructuredChatService {
           const decorated = attachStoredCheckpoints(this.restoreAttachmentRows(chat, page.events), storedCheckpoints);
           if (chat.timeline.size === 0) chat.timeline.replaceAll(decorated, page.offsets, page.earlier);
           else chat.timeline.prepend(decorated, page.offsets, page.earlier);
+          if (!page.earlier) await this.restoreNativeDivider(chat);
           if (page.model && !chat.model) chat.model = page.model;
         } else {
           // Local ACP segments: load from turn-granular append-only JSONL + persisted TurnActivities + unfinished submission recovery.
@@ -3670,7 +3724,7 @@ export class StructuredChatService {
           // find the latest segment containing a `rewind:` marker and only replay from that baseline onward.
           const segments = this.ledgerOpen() ? this.ledger.listSegments(chat.record.id) : [];
           const localSeqs = segments.length > 0
-            ? segments.filter((seg) => seg.transcriptSource === "local-jsonl").map((seg) => seg.seq)
+            ? segments.filter((seg) => seg.transcriptSource === "local-jsonl" || seg.seq === chat.segmentSeq).map((seg) => seg.seq)
             : [chat.segmentSeq];
           chat.localAcp = !isNativeAgent && this.options.isLocal(host);
           const activePages: Array<LocalTranscriptPage & { seq: number }> = [];

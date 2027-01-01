@@ -23,6 +23,20 @@ const head = (status: ChatSnapshot["status"] = "idle") => ({ agent: "codex", sta
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("a structured chat's feed", () => {
+  it("sends compact instructions over IPC and reflects transient compaction state", async () => {
+    const ipc = bridge(() => ({ version: 1, snapshot: { ...head(), events: [] } }));
+    const feed = new StructuredChatFeed("c", { bridge: ipc.value });
+    feed.subscribe(vi.fn());
+    await flush();
+    await feed.compactContext("keep tests");
+    expect(ipc.invoke).toHaveBeenCalledWith(ipcChannels.structuredChatCompact, { chatId: "c", instructions: "keep tests" });
+    ipc.push({ chatId: "c", version: 2, head: { ...head(), compacting: true } });
+    expect(feed.getSnapshot().compacting).toBe(true);
+    ipc.push({ chatId: "c", version: 3, head: head() });
+    expect(feed.getSnapshot().compacting).toBeFalsy();
+    feed.dispose();
+  });
+
   it("applies active turn metadata and clears it when the next head omits it", async () => {
     const ipc = bridge(() => ({ version: 1, snapshot: { ...head(), events: [] } }));
     const feed = new StructuredChatFeed("c", { bridge: ipc.value });

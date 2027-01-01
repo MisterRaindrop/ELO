@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { inferModelContextWindow } from "../../shared/model-context-window";
 import { AgentProcess } from "./agent-process";
 import { mkdtemp, writeFile, chmod, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -95,6 +96,68 @@ function pidAlive(pid: number): boolean {
 }
 
 describe("AcpChat", () => {
+  it.each([
+    ["antigravity", "claude-opus-5-5", 200_000], ["claude", "claude-opus-5-5-1m", 1_000_000],
+    ["codex", "other[1M]", 1_000_000], ["antigravity", "GPT-6.2", 258_400],
+    ["gemini", "grok-4", 256_000], ["claude", "kimi", 128_000], ["codex", "qwen", 128_000],
+    ["antigravity", "deepseek-chat", 128_000], ["claude", "gemini-neon", 1_000_000],
+    ["antigravity", "unknown", 1_000_000], ["other", undefined, undefined],
+  ] as const)("infers %s / %s from the model before the host", (agent, model, limit) => {
+    expect(inferModelContextWindow(agent, model)).toBe(limit);
+  });
+
+  it.each(["compact", "compress", "other"])("keeps %s and current usage on suppressed replay, then compacts only when advertised", async (name) => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-reconnect-"));
+    const executable = join(dir, "agent.cjs");
+    const out = join(dir, "prompt.json");
+    await writeFile(executable, `#!/usr/bin/env node
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+const update = (sessionUpdate, data) => send({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate, ...data } } });
+rl.on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "session/load") {
+    update("user_message_chunk", { content: { type: "text", text: "duplicate" } });
+    update("agent_message_chunk", { content: { type: "text", text: "duplicate" } });
+    update("available_commands_update", { availableCommands: [{ name: "/${name}" }] });
+    if ("${name}" !== "other") update("config_option_update", { configOptions: [{ id: "model", category: "model", type: "select", currentValue: "gemini-neon" }] });
+    update("current_mode_update", { currentModeId: "auto" });
+    update("usage_update", { used: 35000, size: 999999 });
+  }
+  if (method === "session/prompt") {
+    require("node:fs").writeFileSync(process.env.OUT, JSON.stringify(params.prompt));
+    update("usage_update", { used: 1200 });
+    update("available_commands_update", { availableCommands: [] });
+  }
+  send({ id, result: method === "initialize" ? { protocolVersion: 1 } : {} });
+});`, { mode: 0o755 });
+    const { sink, timeline, sessions } = makeSink();
+    timeline.upsert({ id: "u", kind: "user", text: "existing" });
+    const commands = vi.fn();
+    const contextUsage = vi.fn();
+    const chat = new AcpChat("antigravity", {
+      host: localHost, local: true, cwd: dir, executable, env: { ...process.env, OUT: out }, process: {}, resume: "s1",
+    }, { ...sink, commands, contextUsage });
+    try {
+      await vi.waitFor(() => expect(sessions).toEqual(["s1"]));
+      expect(timeline.events.map((event) => event.text)).toEqual(["existing"]);
+      expect(commands).toHaveBeenCalledWith([{ name }]);
+      if (name !== "other") expect(sink.model).toHaveBeenCalledWith("gemini-neon");
+      expect(contextUsage).toHaveBeenLastCalledWith({ usedTokens: 35000, maxTokens: 999999 });
+      await chat.setOptions({ model: "claude-opus-5-5" });
+      expect(contextUsage).toHaveBeenLastCalledWith({ usedTokens: 35000, maxTokens: 200000 });
+      if (name !== "other") {
+        await expect(chat.compact("  API tests  ")).resolves.toBe(true);
+        expect(JSON.parse(await readFile(out, "utf8"))).toEqual([{ type: "text", text: `/${name} API tests` }]);
+        expect(contextUsage).toHaveBeenLastCalledWith({ usedTokens: 1200, maxTokens: 200000 });
+      }
+      await expect(chat.compact()).resolves.toBe(false);
+    } finally {
+      chat.close(0);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("sends both a host path and a vision block to session/prompt", async () => {
     const dir = await mkdtemp(join(tmpdir(), "acp-files-"));
     const executable = join(dir, "agent.cjs");

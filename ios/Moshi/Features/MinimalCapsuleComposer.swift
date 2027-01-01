@@ -188,7 +188,10 @@ struct MinimalCapsuleComposer: View {
     private var actions: [PendingPlusAction] { callbacks.available(in: context) }
     @FocusState private var isInputFocused: Bool
     @State private var showPlusPopover = false
-    @State private var showModelPopover = false
+    @State private var localModelPopover = false
+    private let contextRing: MinimalComposerContextConfig?
+    private let externalModelPopover: Binding<Bool>?
+    private var modelPopover: Binding<Bool> { externalModelPopover ?? $localModelPopover }
     @State private var pendingPlusAction: PendingPlusAction? = nil
     @State private var isTapRecording = false
 
@@ -199,6 +202,8 @@ struct MinimalCapsuleComposer: View {
         models: [MinimalAgentOption],
         selectedModelID: Binding<String>,
         effort: Binding<MinimalEffortLevel>,
+        contextRing: MinimalComposerContextConfig? = nil,
+        modelPopover: Binding<Bool>? = nil,
         permissionLabel: String? = nil,
         quotedLine: String? = nil,
         onClearQuote: (() -> Void)? = nil,
@@ -225,6 +230,8 @@ struct MinimalCapsuleComposer: View {
         self.models = models
         self._selectedModelID = selectedModelID
         self._effort = effort
+        self.contextRing = context == .work ? contextRing : nil
+        self.externalModelPopover = modelPopover
         self.permissionLabel = permissionLabel
         self.quotedLine = quotedLine
         self.onClearQuote = onClearQuote
@@ -259,10 +266,7 @@ struct MinimalCapsuleComposer: View {
     }
 
     private var isClaudeSelected: Bool {
-        activeModel.isClaude || activeModel.brand
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .hasPrefix("claude")
+        activeModel.isClaudeBrand
     }
 
     private var hasText: Bool {
@@ -460,7 +464,7 @@ struct MinimalCapsuleComposer: View {
     private var plusButton: some View {
         Button {
             Haptics.tap()
-            showModelPopover = false
+            modelPopover.wrappedValue = false
             showPlusPopover.toggle()
         } label: {
             Image(systemName: "plus")
@@ -633,73 +637,16 @@ struct MinimalCapsuleComposer: View {
     // MARK: Model & Effort Pill
 
     private var modelPillButton: some View {
-        Button {
-            Haptics.tap()
-            showPlusPopover = false
-            showModelPopover.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                MinimalAgentBrandGlyph(
-                    brand: activeModel.brand,
-                    isClaude: isClaudeSelected,
-                    size: 12.5
-                )
-
-                Text(activeModel.compactPillLabel(effort: effort))
-                    .font(.system(.caption, weight: .medium))
-                    .tracking(-0.1)
-                    .foregroundStyle(showModelPopover ? palette.ink : palette.secondary)
-                    .lineLimit(stacked ? 2 : 1)
-                    .truncationMode(.tail)
+        MinimalModelPicker(availableModels: availableModels, selectedModelID: $selectedModelID,
+                           effort: $effort, showModelPopover: modelPopover, contextRing: contextRing,
+                           compactWidth: controls.showStop && controls.showSend,
+                           isLoadingModels: isLoadingModels, onRefreshModels: onRefreshModels)
+            .onChange(of: modelPopover.wrappedValue) { _, open in
+                if open {
+                    showPlusPopover = false
+                    if contextRing != nil { isInputFocused = false }
+                }
             }
-            .padding(.leading, 9)
-            .padding(.trailing, 10)
-            .padding(.vertical, 4)
-            // `fixedSize` keeps the pill at its label's width; `maxWidth` alone would stretch it to
-            // the cap. It also stops a slot rounded to whole pixels from clipping the last word.
-            // Leave one extra hit target for Stop when a follow-up can be queued.
-            .frame(maxWidth: stacked ? nil : (controls.showStop && controls.showSend ? 136 : 180))
-            .fixedSize(horizontal: !stacked, vertical: false)
-            .frame(minHeight: 28)
-            .background(showModelPopover ? palette.fill : palette.bgSoft, in: Capsule())
-            .overlay { Capsule().strokeBorder(palette.subtleLine, lineWidth: 0.5) }
-            .controlHitTarget()
-        }
-        .buttonStyle(CapsulePressButtonStyle(pressedScale: 0.96))
-        .accessibilityLabel("模型与思考深度")
-        .accessibilityValue(activeModel.supportedEfforts.isEmpty ? activeModel.displayName
-            : "\(activeModel.displayName)，思考深度\(activeModel.validEffort(effort).label)")
-        .accessibilityIdentifier("composer.modelPill")
-        .popover(
-            isPresented: $showModelPopover,
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .bottom
-        ) {
-            Group {
-                if typeSize.isAccessibilitySize {
-                    ScrollView { modelPopoverContent }.presentationDetents([.medium, .large])
-                } else { modelPopoverContent }
-            }
-                .environment(\.moshiPalette, palette)
-                .preferredColorScheme(palette.dark ? .dark : .light)
-                .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .popover)
-                .presentationBackground(.regularMaterial)
-        }
-    }
-
-    private var modelPopoverContent: some View {
-        MinimalModelPopover(
-            models: availableModels,
-            activeModel: activeModel,
-            effort: $effort,
-            isLoading: isLoadingModels,
-            onRefresh: onRefreshModels
-        ) { option in
-            // Leave `effort` alone: hosts store it per model and clamp it when read. A write here can
-            // still resolve to the previous model, and `setEffort(_:for:)` would then reselect it.
-            selectedModelID = option.id
-            showModelPopover = false
-        }
     }
 
     // MARK: Far-Right Send / Stop Button
@@ -763,7 +710,7 @@ struct MinimalCapsuleComposer: View {
         guard controls.sendEnabled else { return }
         if playsSendHaptic { MoshiHaptics.play(.send) }
         showPlusPopover = false
-        showModelPopover = false
+        modelPopover.wrappedValue = false
         stopGuard.arm()
         onSend()
     }
@@ -772,6 +719,104 @@ struct MinimalCapsuleComposer: View {
         Haptics.tap()
         pendingPlusAction = action
         showPlusPopover = false
+    }
+}
+
+private extension MinimalAgentOption {
+    var isClaudeBrand: Bool {
+        isClaude || brand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("claude")
+    }
+}
+
+/// Shared by the Work capsule and the compact terminal-style status line.
+struct MinimalModelPicker: View {
+    let availableModels: [MinimalAgentOption]
+    @Binding var selectedModelID: String
+    @Binding var effort: MinimalEffortLevel
+    @Binding var showModelPopover: Bool
+    let contextRing: MinimalComposerContextConfig?
+    var compactWidth = false
+    var isLoadingModels = false
+    var onRefreshModels: (() -> Void)? = nil
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var stacked: Bool { typeSize >= .xxLarge }
+    private var activeModel: MinimalAgentOption {
+        availableModels.first(where: { $0.id == selectedModelID }) ?? availableModels.first ?? MinimalAgentOption.defaults[0]
+    }
+    private var accessibilityValue: String {
+        let label = activeModel.supportedEfforts.isEmpty ? activeModel.displayName
+            : "\(activeModel.displayName)，思考深度\(activeModel.validEffort(effort).label)"
+        return label + (contextRing.map { "，" + $0.accessibilityValue } ?? "")
+    }
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            showModelPopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                if let contextRing {
+                    ModelContextRingView(config: contextRing).fixedSize()
+                } else {
+                    MinimalAgentBrandGlyph(brand: activeModel.brand, isClaude: activeModel.isClaudeBrand, size: 12.5)
+                }
+
+                Text(activeModel.compactPillLabel(effort: effort))
+                    .font(.system(.caption, weight: .medium))
+                    .tracking(-0.1)
+                    .foregroundStyle(showModelPopover ? palette.ink : palette.secondary)
+                    .lineLimit(stacked ? 2 : 1)
+                    .truncationMode(.tail)
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 10)
+            .padding(.vertical, 4)
+            // `fixedSize` keeps the pill at its label's width; `maxWidth` alone would stretch it to
+            // the cap. It also stops a slot rounded to whole pixels from clipping the last word.
+            // Leave one extra hit target for Stop when a follow-up can be queued.
+            .frame(maxWidth: stacked ? nil : (compactWidth ? 136 : 180))
+            .fixedSize(horizontal: !stacked, vertical: false)
+            .frame(minHeight: 28)
+            .background(showModelPopover ? palette.fill : palette.bgSoft, in: Capsule())
+            .overlay { Capsule().strokeBorder(palette.subtleLine, lineWidth: 0.5) }
+            .controlHitTarget()
+        }
+        .buttonStyle(CapsulePressButtonStyle(pressedScale: 0.96))
+        .accessibilityLabel("模型与思考深度")
+        .accessibilityValue(accessibilityValue)
+        .accessibilityIdentifier("composer.modelPill")
+        .popover(
+            isPresented: $showModelPopover,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            Group {
+                if typeSize.isAccessibilitySize {
+                    ScrollView { modelPopoverContent }.presentationDetents([.medium, .large])
+                } else { modelPopoverContent }
+            }
+                .environment(\.moshiPalette, palette)
+                .preferredColorScheme(palette.dark ? .dark : .light)
+                .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .popover)
+                .presentationBackground(.regularMaterial)
+        }
+    }
+
+    private var modelPopoverContent: some View {
+        MinimalModelPopover(
+            models: availableModels,
+            activeModel: activeModel,
+            effort: $effort,
+            isLoading: isLoadingModels,
+            onRefresh: onRefreshModels,
+            contextRing: contextRing
+        ) { option in
+            // Leave `effort` alone: hosts store it per model and clamp it when read. A write here can
+            // still resolve to the previous model, and `setEffort(_:for:)` would then reselect it.
+            selectedModelID = option.id
+            showModelPopover = false
+        }
     }
 }
 
@@ -788,6 +833,7 @@ private struct MinimalModelPopover: View {
     @Binding var effort: MinimalEffortLevel
     let isLoading: Bool
     let onRefresh: (() -> Void)?
+    let contextRing: MinimalComposerContextConfig?
     let onSelect: (MinimalAgentOption) -> Void
 
     @Environment(\.moshiPalette) private var palette
@@ -846,6 +892,10 @@ private struct MinimalModelPopover: View {
         let drilled = groups.count > 1 ? groups.first { $0.brand == drilledBrand } : groups.first
 
         return VStack(spacing: 0) {
+            if let contextRing {
+                ModelContextCard(config: contextRing)
+                PopoverHairline()
+            }
             if !activeModel.supportedEfforts.isEmpty {
                 effortSection
                 PopoverHairline()
@@ -862,7 +912,7 @@ private struct MinimalModelPopover: View {
             }
             .clipped()
         }
-        .frame(width: typeSize.isAccessibilitySize ? nil : 252)
+        .frame(width: typeSize.isAccessibilitySize ? nil : (contextRing == nil ? 252 : 294))
     }
 
     /// The popover's only flexible part: it scrolls past about six rows, and gives up height

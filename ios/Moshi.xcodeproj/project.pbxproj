@@ -167,6 +167,7 @@
 		6EA54A15D951F4ABC6F9BD75 /* PromptStashAndCitationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC62AC09B30E480F0BAE5DAE /* PromptStashAndCitationStore.swift */; };
 		6F623FA3D6411DBFDDE39474 /* SessionChatOpt_Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58DA182DD9CA3531DAD6E9AC /* SessionChatOpt_Tools.swift */; };
 		6FD9EFF16958ED75A588A5AC /* RemoteGitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A00BB4578019C06F1273E8D /* RemoteGitView.swift */; };
+		701CC1681DF3DC1417A6A615 /* ModelContextRingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB07F584CDE177604710682F /* ModelContextRingView.swift */; };
 		707E677AFBF415A6CB2E077D /* TaskSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8363960119A8A4F45F9EF69C /* TaskSheets.swift */; };
 		71C9B0B118B5D31F307ED37C /* BotControlSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6488732BC28BE4AEE7306DC3 /* BotControlSettingsView.swift */; };
 		71D2226E6A65C1C138B3E940 /* SessionChatQueueUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBF3F06D3C165605FCE36D4F /* SessionChatQueueUITests.swift */; };
@@ -289,6 +290,7 @@
 		CB1C7ADA85A9965396EF40B8 /* MinimalNewWorkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CB98C073D9E440A573F4993 /* MinimalNewWorkView.swift */; };
 		CBB1B643DBAF1D6E5BA7FF41 /* SessionInstantCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF4700BCE48DD425DC6340D /* SessionInstantCacheTests.swift */; };
 		CC1790722A000EEBE312ED75 /* ServerDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4822DCDAEF32FB903553C790 /* ServerDetailView.swift */; };
+		CCEB54936686EAF829FB5339 /* SessionSlashPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E01FBF1002F1467C10D4F159 /* SessionSlashPanel.swift */; };
 		CD23B192AED173A64D8115CB /* AgentActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1ED7590B2A05C030C10137EF /* AgentActivity.swift */; };
 		CDB47B906FF1097C17E9BDD5 /* MacBridgeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EE1ED29B843D25C04B63BF2 /* MacBridgeUITests.swift */; };
 		CE87B0286C17997C1AD3F209 /* ContinuousVoiceBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2B435FD862465C05C3B27AB /* ContinuousVoiceBar.swift */; };
@@ -706,6 +708,7 @@
 		DE583A80422D9CB61F56FF57 /* MinimalBotEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MinimalBotEngine.swift; sourceTree = "<group>"; };
 		DFA9E9ADD31DBFE81A77AE55 /* LiveScreenDesktopControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveScreenDesktopControls.swift; sourceTree = "<group>"; };
 		DFC6C672013509ED32867FC9 /* MoshiUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MoshiUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E01FBF1002F1467C10D4F159 /* SessionSlashPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionSlashPanel.swift; sourceTree = "<group>"; };
 		E0A8789F203FD91CF9776072 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E11DE848061F60EF11B8DD5C /* MCPServersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPServersView.swift; sourceTree = "<group>"; };
 		E241881E15B3BA7FD3BEC6C9 /* GuestLinksClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestLinksClient.swift; sourceTree = "<group>"; };
@@ -721,6 +724,7 @@
 		E9514518B0408CB79F34970C /* SystemHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemHomeView.swift; sourceTree = "<group>"; };
 		EA8FEDDA709F256D9B9FA543 /* BotActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotActivity.swift; sourceTree = "<group>"; };
 		EAB03353CD0B673E14A229CE /* SecretRequestSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretRequestSheet.swift; sourceTree = "<group>"; };
+		EB07F584CDE177604710682F /* ModelContextRingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelContextRingView.swift; sourceTree = "<group>"; };
 		EC17EE032EECC8421576A1D7 /* MacConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacConnectionView.swift; sourceTree = "<group>"; };
 		EC62AC09B30E480F0BAE5DAE /* PromptStashAndCitationStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptStashAndCitationStore.swift; sourceTree = "<group>"; };
 		ED360209436BBB052CAB182A /* SettingsGeneralAndDisplayViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsGeneralAndDisplayViews.swift; sourceTree = "<group>"; };
@@ -1048,6 +1052,7 @@
 				B6710216336BA1487FED571C /* MinimalWorkBoardView.swift */,
 				44682413AE9F3CB7D34E4DE7 /* MinimalWorkHomeView.swift */,
 				BCF76011403396274446C3B7 /* MobileDataSaver.swift */,
+				EB07F584CDE177604710682F /* ModelContextRingView.swift */,
 				7ADAEC8CF52838E8B4C6650F /* MoshiAppIntents.swift */,
 				80B9B83B9B6A3F88E7728975 /* MoshiHaptics.swift */,
 				AF43344A45C10E7F7E99389B /* MoshiQuickActions.swift */,
@@ -1108,6 +1113,7 @@
 				4E20F829821C7082C805DAA9 /* SessionRows.swift */,
 				BB6D92F6F83C013AD3F1BD02 /* SessionShortcuts.swift */,
 				0C09D6E152929CE52B713E48 /* SessionSimulatorOverlay.swift */,
+				E01FBF1002F1467C10D4F159 /* SessionSlashPanel.swift */,
 				5F93CB31CF3F248040166910 /* SessionStatsView.swift */,
 				0043C073584F2B4505E4C647 /* SessionTimelineSheet.swift */,
 				4D64CE0A5BB8A950C812AAA6 /* SettingsAIAgentHubView.swift */,
@@ -1548,6 +1554,7 @@
 				E34F36CCB671204634BEC530 /* MinimalWorkBoardView.swift in Sources */,
 				5F8391C9DEAC69E596B49677 /* MinimalWorkHomeView.swift in Sources */,
 				901A32BE08D1B5E5C096BF49 /* MobileDataSaver.swift in Sources */,
+				701CC1681DF3DC1417A6A615 /* ModelContextRingView.swift in Sources */,
 				BCFC53863B5757EBBC781B7E /* MoshiActivityAttributes.swift in Sources */,
 				AD7CA143AEC858A8E7767CB0 /* MoshiApp.swift in Sources */,
 				8DA6AFC2C2F2DB36D9F1C1DA /* MoshiAppIntents.swift in Sources */,
@@ -1617,6 +1624,7 @@
 				2951F169B9280C413D3189B5 /* SessionRows.swift in Sources */,
 				C111C41F0B364588694955E2 /* SessionShortcuts.swift in Sources */,
 				C9DE7F34FD19E00E0A6524CB /* SessionSimulatorOverlay.swift in Sources */,
+				CCEB54936686EAF829FB5339 /* SessionSlashPanel.swift in Sources */,
 				80CFD75050A7B3652445F7EB /* SessionStatsView.swift in Sources */,
 				D2AEF1E8E18B168FB48EC039 /* SessionTimelineSheet.swift in Sources */,
 				6D9EA9A76F99B2790DA3422A /* SettingsAIAgentHubView.swift in Sources */,

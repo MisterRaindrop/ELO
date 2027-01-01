@@ -22,7 +22,15 @@ import { createMobileKnowledgeHandlers } from "./mobile-knowledge";
 import { knowledgePluginKey, mobileKnowledgeDependencies } from "./mobile-knowledge-runtime";
 import { MobileServer, mobileGuestLinkSecretsCommand, type MobileServerOptions } from "./mobile-server";
 import { mobileHostServices } from "./mobile-session-chat";
-import { mobileCommands, mobileProjectScope, mobileReadCommands, mobileSnapshot } from "./protocol";
+import { MOBILE_PROTOCOL, mobileCommands, mobileProjectScope, mobileReadCommands, mobileSnapshot } from "./protocol";
+
+it("keeps session metadata on protocol v1 reads and compaction on the existing authorized send route", () => {
+  expect(MOBILE_PROTOCOL).toBe(1);
+  expect(mobileReadCommands.has("mobile:session-chat")).toBe(true);
+  expect(mobileCommands.has("mobile:session-chat-send")).toBe(true);
+  expect(mobileReadCommands.has("mobile:session-chat-send")).toBe(false);
+  expect(mobileCommands.has("mobile:session-chat-compact")).toBe(false);
+});
 
 describe("the phone's snapshot of daemon sessions", () => {
   it("projects only visible structured chats with stable IDs, display titles, prompts and state precedence", () => {
