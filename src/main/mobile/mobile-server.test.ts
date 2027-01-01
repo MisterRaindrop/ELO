@@ -2674,7 +2674,8 @@ describe("mobile device permissions over the in-memory relay", () => {
     const snapshot: AppSnapshot = { hosts: [{ host, runtimeState: "online", sessions: [] }], tasks: [], stages: [], language: "zh-CN" };
     const local = snapshot.hosts[0];
     const store = new ManualSessionStore({ dataDirectory: home, createId: () => "one" });
-    const runner = new LocalCommandRunner({ env: { ...process.env, HOME: remote ? remoteHome : home } });
+    const { MOSHI_HOME: _moshiHome, ...runnerEnv } = process.env;
+    const runner = new LocalCommandRunner({ env: { ...runnerEnv, HOME: remote ? remoteHome : home } });
     const typeCommand = vi.fn<NonNullable<SessionBackend["typeCommand"]>>(async () => "sent");
     const backend = {
       id: "moshi", listSessions: async () => [], capture: async () => "$ ", typeCommand,

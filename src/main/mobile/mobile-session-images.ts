@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { ATTACHMENT_MAX_ITEMS, shellEscapePath } from "../../shared/attachments";
 import { estimateBase64Bytes } from "../../shared/cloud-sessions";
 import type { HostRecord, StartSessionInput } from "../../shared/contracts";
+import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import type { RemoteCommandRunner } from "../remote";
 import { MAX_LAUNCH_PROMPT } from "../sessions/agent-launch";
 import { validateCodexCloudImagePaths } from "../sessions/cloud-launch";
@@ -32,9 +33,13 @@ function decodeImage(item: unknown): Image {
 const STAGE_SCRIPT = String.raw`
 set -eu
 umask 077
-case "$HOME" in /*) ;; *) exit 1 ;; esac
-dir="$HOME/.moshi/uploads"
-for folder in "$HOME/.moshi" "$dir"; do
+if [ -z "${"${MOSHI_HOME:-}"}" ]; then
+  case "$HOME" in /*) ;; *) exit 1 ;; esac
+fi
+moshi_home="${SHELL_MOSHI_HOME}"
+case "$moshi_home" in /*) ;; *) exit 1 ;; esac
+dir="$moshi_home/uploads"
+for folder in "$moshi_home" "$dir"; do
   [ ! -L "$folder" ] || exit 1
   mkdir -p "$folder"
   [ -d "$folder" ] && [ -O "$folder" ] || exit 1
