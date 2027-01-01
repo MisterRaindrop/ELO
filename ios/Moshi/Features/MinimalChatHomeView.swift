@@ -74,6 +74,8 @@ struct MinimalChatHomeView: View {
 
     @State private var rawModels: [DailyChatModelOption] = []
     @State private var modelRequestID: UUID?
+    @State private var modelRefresh = 0
+    @State private var lastModelRefresh = 0
     private var isLoadingModels: Bool { modelRequestID != nil }
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -111,7 +113,8 @@ struct MinimalChatHomeView: View {
             connection: store.connectionGeneration,
             clientID: store.macClient.map(ObjectIdentifier.init),
             instanceID: store.remoteInstanceID,
-            supported: isChatSupported
+            supported: isChatSupported,
+            refresh: modelRefresh
         )
     }
 
@@ -211,7 +214,9 @@ struct MinimalChatHomeView: View {
         }
         .onChange(of: coordinator.composerRequestID) { _, _ in consumeComposerIntent() }
         .task(id: modelLoadKey) {
-            await loadModels()
+            let force = lastModelRefresh != modelRefresh
+            lastModelRefresh = modelRefresh
+            await loadModels(refresh: force)
         }
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
@@ -360,7 +365,7 @@ struct MinimalChatHomeView: View {
                 canSend: canSubmit,
                 isSendingOrRunning: isSubmitting,
                 isLoadingModels: isLoadingModels,
-                onRefreshModels: isChatSupported ? { Task { await loadModels(refresh: true) } } : nil,
+                onRefreshModels: isChatSupported ? { modelRefresh += 1 } : nil,
                 voice: MinimalCapsuleVoiceConfig(
                     canEdit: true,
                     releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
@@ -542,10 +547,10 @@ struct MinimalChatHomeView: View {
         let requestID = UUID()
         modelRequestID = requestID
         defer { if modelRequestID == requestID { modelRequestID = nil } }
-        guard let entry = await cache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: false),
-              !Task.isCancelled, modelRequestID == requestID, key == modelLoadKey,
-              store.macClient?.pairingCacheKey == macKey else { return }
-        rawModels = entry.dailyModels
+        _ = await cache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: false) { entry in
+            guard modelRequestID == requestID, key == modelLoadKey, !entry.dailyModels.isEmpty else { return }
+            rawModels = entry.dailyModels
+        }
     }
 
     private var submissionPayload: [String: JSONValue] {
@@ -837,6 +842,7 @@ struct MinimalChatHomeView: View {
         let clientID: ObjectIdentifier?
         let instanceID: String?
         let supported: Bool
+        let refresh: Int
     }
 }
 

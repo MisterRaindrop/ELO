@@ -1,43 +1,13 @@
 import SwiftUI
 import MoshiCore
 
-/// Lightweight synchronous cache for synced Agent defaults so `NewSessionSheet`
-/// can pre-select the user's preferred Agent and Worktree launch mode with 0ms delay.
-enum AgentDefaultsLocalCache: Sendable {
-    private static let defaultAgentKey = "moshi.agentDefaults.defaultAgent"
-    private static let defaultWorktreeModeKey = "moshi.agentDefaults.defaultWorktreeMode"
-    private static let snapshotKey = "moshi.agentDefaults.snapshot"
-
-    /// Latest synced default agent ID (empty string if unset / auto).
-    static var defaultAgent: String {
-        UserDefaults.standard.string(forKey: defaultAgentKey) ?? ""
+extension WorkspaceStore {
+    var cachedAgentDefaults: MobileAgentDefaultsSnapshot? {
+        ModelCatalogCache.shared.cached(for: macClient?.pairingCacheKey ?? "")?.agentDefaults
     }
 
-    /// Whether new sessions should pre-select Worktree launch mode by default.
-    static var defaultWorktreeMode: Bool {
-        UserDefaults.standard.bool(forKey: defaultWorktreeModeKey)
-    }
-
-    /// Full cached snapshot for instant rendering while refreshing from Mac.
-    static var snapshot: MobileAgentDefaultsSnapshot? {
-        guard let data = UserDefaults.standard.data(forKey: snapshotKey) else { return nil }
-        return try? JSONDecoder().decode(MobileAgentDefaultsSnapshot.self, from: data)
-    }
-
-    static func save(_ snapshot: MobileAgentDefaultsSnapshot) {
-        let defaults = UserDefaults.standard
-        defaults.set(snapshot.defaultAgent, forKey: defaultAgentKey)
-        defaults.set(snapshot.defaultWorktreeMode, forKey: defaultWorktreeModeKey)
-        if let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: snapshotKey)
-        }
-    }
-
-    static func clear() {
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: defaultAgentKey)
-        defaults.removeObject(forKey: defaultWorktreeModeKey)
-        defaults.removeObject(forKey: snapshotKey)
+    func cacheAgentDefaults(_ snapshot: MobileAgentDefaultsSnapshot) {
+        ModelCatalogCache.shared.save(dailyModels: [], agentDefaults: snapshot, for: macClient?.pairingCacheKey ?? "")
     }
 }
 
@@ -171,12 +141,26 @@ struct AgentDefaultsSettingsView: View {
                 savingGlobal = false
                 notice = nil
                 error = nil
-                // Decode only when opening the page. On a Mac switch, wait
-                // for that Mac's response before enabling any edits.
-                snapshot = loadedScope == nil || !store.isRemote ? AgentDefaultsLocalCache.snapshot : nil
+                snapshot = store.cachedAgentDefaults
                 loadedScope = connectionKey
             }
             await load()
+        }
+        .task(id: snapshot?.awaitingInstallations == true ? connectionKey : nil) {
+            // The first response already has usable defaults. Recheck only while this page is open.
+            let scope = connectionKey
+            for delay in [400, 1200, 3000, 6000, 8000, 8000] {
+                guard scope.isRemote, scope.canRead, snapshot?.awaitingInstallations == true else { return }
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard !Task.isCancelled, scope == connectionKey, let previous = snapshot else { return }
+                if loading || savingGlobal { continue }
+                guard let fetched = try? await ModelCatalogCache.shared.fetchDefaults(store: store),
+                      !Task.isCancelled, scope == connectionKey else { return }
+                if !fetched.awaitingInstallations, previous == snapshot, !loading, !savingGlobal {
+                    snapshot = fetched
+                    return
+                }
+            }
         }
         .sheet(isPresented: $showAgentPicker) {
             if let current = snapshot {
@@ -194,7 +178,7 @@ struct AgentDefaultsSettingsView: View {
         }
         .sheet(item: $editingAgent) { entry in
             AgentDefaultEditorSheet(
-                entry: entry,
+                entry: snapshot?.agents.first(where: { $0.id == entry.id }) ?? entry,
                 isDefaultAgent: snapshot?.defaultAgent == entry.id,
                 onSave: { model, effort, permission in
                     try await saveAgentParameters(
@@ -313,7 +297,7 @@ struct AgentDefaultsSettingsView: View {
         } header: {
             EloSettingsSectionHeader(
                 lang.t("Per-Agent Defaults", zh: "各 Agent 默认参数"),
-                detail: "\(current.agents.count(where: \.installed))/\(current.agents.count)"
+                detail: current.awaitingInstallations ? lang.t("Checking…", zh: "检测中…") : "\(current.agents.count(where: \.installed))/\(current.agents.count)"
             )
         } footer: {
             EloSettingsSectionFooter(lang.t(
@@ -343,7 +327,7 @@ struct AgentDefaultsSettingsView: View {
                         Circle()
                             .fill(entry.installed ? palette.dotOk : palette.dotOff)
                             .frame(width: 5, height: 5)
-                        Text(entry.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
+                        Text(entry.installationPending == true ? lang.t("Checking…", zh: "检测中…") : entry.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
                             .font(EloTypography.settingsBadge)
                             .foregroundStyle(entry.installed ? palette.ok : palette.secondary)
                             .lineLimit(1)
@@ -397,10 +381,9 @@ struct AgentDefaultsSettingsView: View {
         error = nil
         defer { if scope == connectionKey { loading = false } }
         do {
-            let fetched = try await store.fetchMobileAgentDefaults()
+            let fetched = try await ModelCatalogCache.shared.fetchDefaults(store: store)
             guard !Task.isCancelled, scope == connectionKey, snapshot != fetched else { return }
             snapshot = fetched
-            AgentDefaultsLocalCache.save(fetched)
         } catch {
             guard !Task.isCancelled, scope == connectionKey else { return }
             self.error = error.localizedDescription
@@ -419,7 +402,7 @@ struct AgentDefaultsSettingsView: View {
             let updated = try await store.saveMobileAgentDefaults(defaultAgent: agentID, defaultWorktreeMode: worktree)
             guard !Task.isCancelled, scope == connectionKey else { return }
             self.snapshot = updated
-            AgentDefaultsLocalCache.save(updated)
+            store.cacheAgentDefaults(updated)
             if let worktree {
                 MoshiHaptics.play(.selection)
                 notice = worktree
@@ -459,7 +442,7 @@ struct AgentDefaultsSettingsView: View {
         )
         guard !Task.isCancelled, scope == connectionKey else { throw CancellationError() }
         snapshot = updated
-        AgentDefaultsLocalCache.save(updated)
+        store.cacheAgentDefaults(updated)
         error = nil
         notice = lang.t("Saved defaults for \(label)", zh: "已保存 \(label) 的默认参数")
     }
@@ -599,7 +582,7 @@ private struct DefaultAgentPickerSheet: View {
                                         Circle()
                                             .fill(agent.installed ? palette.dotOk : palette.dotOff)
                                             .frame(width: 5.5, height: 5.5)
-                                        Text(agent.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
+                                        Text(agent.installationPending == true ? lang.t("Checking…", zh: "检测中…") : agent.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
                                             .font(EloTypography.settingsSubtitle)
                                             .foregroundStyle(agent.installed ? palette.ok : palette.secondary)
                                     }
@@ -759,7 +742,7 @@ private struct AgentDefaultEditorSheet: View {
                                 Circle()
                                     .fill(entry.installed ? palette.dotOk : palette.dotOff)
                                     .frame(width: 5.5, height: 5.5)
-                                Text(entry.installed ? lang.t("Installed on Mac", zh: "已在 Mac 安装") : lang.t("Not installed on Mac", zh: "Mac 未检测到此 CLI"))
+                                Text(entry.installationPending == true ? lang.t("Checking…", zh: "检测中…") : entry.installed ? lang.t("Installed on Mac", zh: "已在 Mac 安装") : lang.t("Not installed on Mac", zh: "Mac 未检测到此 CLI"))
                                     .font(EloTypography.settingsSubtitle)
                                     .foregroundStyle(entry.installed ? palette.ok : palette.secondary)
                             }

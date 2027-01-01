@@ -3,6 +3,65 @@ import Testing
 @testable import MoshiCore
 
 @MainActor struct MobileSettingsBridgeTests {
+    @Test func dailyAndBotDeliverPartialModelsAndRetryOnlyPendingDiscovery() async throws {
+        func row(_ model: String) -> JSONValue {
+            ["driver": "antigravity", "id": .string(model), "providerLabel": "AGY", "label": "AGY",
+             "status": "ready", "binding": [:],
+             "capabilities": ["supportsImages": false, "supportsEffort": false, "supportedEfforts": []]]
+        }
+        let bridge = try MobileBridgeFixture(capabilities: ["daily-chat:models", "mobile:bot-model-options"], replies: [
+            ["models": [row("default")], "discoveryPending": true], ["models": [row("fresh")]],
+            [["id": "default", "discoveryPending": true]], [["id": "fresh"]],
+            ["models": []],
+        ])
+        let store = WorkspaceStore()
+        try await bridge.connect(store)
+        var daily: [String] = []
+        var bots: [String] = []
+        let key = try #require(store.macClient?.pairingCacheKey)
+        let suite = "mobile-catalog-tests-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var instant = Date()
+        let cache = ModelCatalogCache(defaults: defaults, now: { instant })
+        try await cache.readSnapshots(for: key, store: store, refresh: true) { entry in
+            daily += entry.dailyModels.map(\.id)
+            #expect(cache.isFresh(for: key) == (daily.count == 2))
+        }
+        try await store.readBotModelSnapshots { bots += $0.compactMap { $0["id"].string } }
+        instant.addTimeInterval(ModelCatalogCache.defaultTTL)
+        try await cache.readSnapshots(for: key, store: store, refresh: false) { entry in
+            #expect(entry.dailyModels.map(\.id) == ["fresh"])
+        }
+        cache.save(dailyModels: [], agentDefaults: .init(defaultAgent: "codex", defaultWorktreeMode: false, agents: []), for: key)
+        #expect(!cache.isFresh(for: key))
+        #expect(ModelCatalogCache(defaults: defaults).cached(for: key)?.dailyModels.map(\.id) == ["fresh"])
+        #expect(daily == ["default", "fresh"] && bots == daily)
+        let requests = try bridge.commandRequests()
+        #expect(requests.count == 5)
+        #expect(requests[0]["input"]["refresh"].bool && !requests[1]["input"]["refresh"].bool)
+    }
+
+    @Test func catalogRejectsUntypedBindingsAndSecretBearingDisplayText() throws {
+        let suite = "mobile-catalog-tests-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cache = ModelCatalogCache(defaults: defaults)
+        func option(_ binding: JSONValue) -> DailyChatModelOption {
+            .init(id: "model", driver: "codex", providerLabel: "Codex", label: "Model", status: "ready",
+                  unavailableReason: nil, binding: binding, isDefault: true,
+                  capabilities: .init(supportsImages: false, supportsEffort: false, supportedEfforts: []))
+        }
+        let good = option(["kind": "cli", "provider": "codex", "model": "demo"])
+        cache.save(dailyModels: [good], agentDefaults: nil, for: "mac")
+        cache.save(dailyModels: [option(["env": ["TOKEN": "private"]]), option(["accountLabel": "Bearer private"]),
+                                 option(["model": "--key private"]), option(["args": ["private"]])],
+                   agentDefaults: nil, for: "mac")
+        let disk = try #require(defaults.data(forKey: "elo.modelCatalogCache.v1"))
+        #expect(!String(decoding: disk, as: UTF8.self).contains("private"))
+        #expect(ModelCatalogCache(defaults: defaults).cached(for: "mac")?.dailyModels == [good])
+    }
+
     @Test func aiSettingsAndCatalogUseMacPayloadsAndDecodeLegacyFields() async throws {
         let models: JSONValue = ["deepseek": "deepseek-chat", "openai": "gpt-5", "custom": ""]
         let settings: JSONValue = ["enabled": true, "provider": "follow-default", "models": models]
@@ -62,6 +121,41 @@ import Testing
         ])
     }
 
+    @Test func pendingInstallationDoesNotHideUsableAgentDefaults() async throws {
+        let pending: JSONValue = [
+            "defaultAgent": "codex", "defaultWorktreeMode": true,
+            "agents": [["id": "codex", "label": "Codex", "installed": false, "installationPending": true,
+                        "model": "local", "reasoningEffort": "high", "permissionMode": "auto"]],
+        ]
+        let bridge = try MobileBridgeFixture(capabilities: ["mobile:agent-defaults-get"], replies: [pending])
+        let store = WorkspaceStore()
+        try await bridge.connect(store)
+        let defaults = try await store.fetchMobileAgentDefaults()
+        #expect(defaults.awaitingInstallations)
+        #expect(defaults.defaultAgent == "codex" && defaults.defaultWorktreeMode)
+        #expect(defaults.agents.first?.model == "local")
+    }
+
+    @Test func cachedDefaultsNeverCrossMacPairingsOrAcceptUnscopedWrites() throws {
+        let suite = "mobile-defaults-tests-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cache = ModelCatalogCache(defaults: defaults)
+        let entry = MobileAgentDefaultEntry(id: "codex", label: "Codex", installed: true,
+                                            model: "local", reasoningEffort: "", permissionMode: "")
+        let snapshot = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: true, agents: [entry])
+        defaults.set(try JSONEncoder().encode(snapshot), forKey: "moshi.agentDefaults.snapshot")
+        #expect(cache.cached(for: "mac-a") == nil)
+        cache.save(dailyModels: [], agentDefaults: snapshot, for: "mac-a")
+        cache.save(dailyModels: [], agentDefaults: .init(defaultAgent: "", defaultWorktreeMode: false, agents: []), for: "mac-a")
+        cache.save(dailyModels: [], agentDefaults: snapshot, for: "")
+        let restored = ModelCatalogCache(defaults: defaults)
+        #expect(restored.cached(for: "mac-a")?.agentDefaults == snapshot)
+        #expect(!restored.isFresh(for: "mac-a"))
+        #expect(restored.cached(for: "mac-b") == nil && restored.cached(for: "") == nil)
+        #expect(defaults.data(forKey: "moshi.agentDefaults.snapshot") == nil)
+    }
+
     @Test func agentDefaultsPreserveExplicitFalseAndEmptyOverrides() async throws {
         let snapshot: JSONValue = [
             "defaultAgent": "codex", "defaultWorktreeMode": false,
@@ -73,6 +167,7 @@ import Testing
         try await bridge.connect(store)
 
         let defaults = try await store.fetchMobileAgentDefaults()
+        #expect(!defaults.awaitingInstallations)
         #expect(defaults.defaultAgent == "codex" && !defaults.defaultWorktreeMode)
         let agent = try #require(defaults.agents.first)
         #expect(agent.id == "codex" && agent.label == "Codex" && agent.installed)

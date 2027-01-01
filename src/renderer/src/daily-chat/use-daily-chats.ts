@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { z } from "zod";
+import { catalogText, modelVariantsSchema } from "../../../shared/model-catalog-cache";
+import { readCatalogStorage, subscribeModelOptions, writeCatalogStorage, type CatalogBridge } from "../lib/model-catalog-store";
 import { reasoningEfforts, type ReasoningEffort } from "../../../shared/bot-contracts";
 import {
   compareDailyChatSummaries, dailyChatChannels, type DailyChatInvokeContract, type DailyChatModelOption,
@@ -89,7 +92,7 @@ function readDefaults(): DailyChatDefaults {
   try {
     const saved = JSON.parse(window.localStorage.getItem(defaultsKey) ?? "null") as Partial<DailyChatDefaults> | null;
     return {
-      modelId: typeof saved?.modelId === "string" ? saved.modelId : undefined,
+      modelId: catalogText.safeParse(saved?.modelId).data,
       effort: saved?.effort && reasoningEfforts.includes(saved.effort) ? saved.effort : "auto",
     };
   } catch {
@@ -241,11 +244,32 @@ interface ModelState {
   modelsError?: string;
 }
 
-const initialModels: ModelState = { modelsLoading: false };
+const modelKey = "elo.daily-chat-models.v1";
+const cliProvider = z.enum(["codex", "claude", "gemini", "antigravity", "opencode"]);
+const apiProvider = z.enum(["deepseek", "openai", "gemini", "custom"]);
+const dailyModelsSchema = z.array(z.strictObject({
+  id: catalogText, model: catalogText, label: catalogText, labelEn: catalogText.optional(),
+  provider: z.union([cliProvider, apiProvider]), driver: z.union([cliProvider, z.literal("api")]),
+  providerLabel: catalogText, providerLabelEn: catalogText, variants: modelVariantsSchema.optional(),
+  status: z.enum(["ready", "candidate", "unavailable", "unconfigured"]),
+  isDefault: z.boolean().optional(), unavailableReason: catalogText.optional(),
+  binding: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("cli"), provider: cliProvider, accountId: catalogText, accountLabel: catalogText.optional(),
+      model: catalogText.optional(), effort: z.enum(reasoningEfforts).optional() }),
+    z.strictObject({ kind: z.literal("api"), provider: apiProvider, model: catalogText,
+      endpointFingerprint: catalogText, endpointHost: catalogText.regex(/^[a-z0-9.:[\]_-]+$/iu) }),
+  ]),
+  capabilities: z.strictObject({
+    supportsEffort: z.boolean(), supportedEfforts: z.array(z.enum(reasoningEfforts)),
+    supportsImages: z.boolean(), supportsTools: z.boolean(), resumeMode: z.enum(["native", "local-jsonl"]),
+  }),
+}).refine(({ provider, model, driver, binding }) => binding.provider === provider && (binding.model ?? "") === model
+  && driver === (binding.kind === "api" ? "api" : provider)));
 
-function createModelCache(client: DailyChatClient) {
-  let state = initialModels;
+function createModelCache(client: DailyChatClient, bridge?: CatalogBridge) {
+  let state: ModelState = { models: bridge && readCatalogStorage(bridge, modelKey, dailyModelsSchema), modelsLoading: false };
   let pending: { request: Promise<DailyChatModelOption[]>; refresh: boolean } | undefined;
+  let checkedAt: number | undefined;
   let queuedRefresh: Promise<DailyChatModelOption[]> | undefined;
   const listeners = new Set<() => void>();
   const publish = (next: ModelState): void => {
@@ -253,28 +277,55 @@ function createModelCache(client: DailyChatClient) {
     listeners.forEach((listener) => listener());
   };
   const load = (refresh = false): Promise<DailyChatModelOption[]> => {
-    if (pending) {
-      if (!refresh || pending.refresh) return pending.request;
+    if (pending && (!refresh || pending.refresh)) return pending.request;
+    if (pending && !bridge) {
+      // Preserve the sequential refresh contract for injected clients.
       queuedRefresh ??= pending.request.catch(() => {}).then(() => {
         queuedRefresh = undefined;
         return load(true);
       });
       return queuedRefresh;
     }
-    if (state.models && !refresh) return Promise.resolve(state.models);
-    const request = Promise.resolve().then(() => client.models(refresh ? { refresh: true } : undefined)).then((result) => {
-      publish({ models: result.models, modelsLoading: false });
-      return result.models;
-    }, (error: unknown) => {
-      publish({ ...state, modelsLoading: false, modelsError: dailyChatError(error) });
-      throw error;
-    }).finally(() => { pending = undefined; });
+    const age = checkedAt === undefined ? Infinity : Date.now() - checkedAt;
+    if (!refresh && state.models && (!bridge || (age >= 0 && age < 15_000))) return Promise.resolve(state.models);
+    const request: Promise<DailyChatModelOption[]> = Promise.resolve()
+      .then(() => client.models(refresh ? { refresh: true } : undefined)).then((result) => {
+        if (pending?.request !== request) return state.models ?? [];
+        const models = bridge ? dailyModelsSchema.parse(result.models) : result.models;
+        if (bridge && !models.length && state.models?.length) {
+          if (state.modelsLoading) publish({ ...state, modelsLoading: false });
+          return state.models;
+        }
+        checkedAt = Date.now();
+        const changed = JSON.stringify(models) !== JSON.stringify(state.models);
+        if (bridge && changed) writeCatalogStorage(bridge, modelKey, models, dailyModelsSchema);
+        if (changed || state.modelsLoading || state.modelsError) publish({ models, modelsLoading: false });
+        return models;
+      }).catch((error: unknown) => {
+        if (pending?.request !== request) return state.models ?? [];
+        if (!state.models || refresh || state.modelsLoading) {
+          publish({ ...state, modelsLoading: false, modelsError: dailyChatError(error) });
+        }
+        throw error;
+      }).finally(() => { if (pending?.request === request) pending = undefined; });
     pending = { request, refresh };
-    publish({ models: state.models, modelsLoading: true });
+    if (!state.models || refresh) publish({ models: state.models, modelsLoading: true });
     return request;
   };
+  // Main has invalidated its snapshot. Detach older reads immediately, including stalled refreshes.
+  let queuedUpdate = false;
+  const revalidate = (): void => {
+    if (queuedUpdate) return;
+    checkedAt = undefined;
+    pending = undefined;
+    queuedUpdate = true;
+    queueMicrotask(() => {
+      queuedUpdate = false;
+      if (listeners.size) void load().catch(() => undefined);
+    });
+  };
   return {
-    load,
+    load, revalidate,
     getSnapshot: () => state,
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
@@ -283,13 +334,33 @@ function createModelCache(client: DailyChatClient) {
   };
 }
 
+const dailyCaches = new WeakMap<object, ReturnType<typeof createModelCache>>();
+
+function modelCacheFor(client: DailyChatClient, bridge?: CatalogBridge) {
+  if (!bridge) return createModelCache(client);
+  let cache = dailyCaches.get(bridge);
+  if (!cache) {
+    cache = createModelCache(client, bridge);
+    dailyCaches.set(bridge, cache);
+  }
+  return cache;
+}
+
 export function useDailyChats(client: DailyChatClient = dailyChatClient) {
   const [summary, setSummary] = useState(initialSummary);
   const [defaults, setDefaults] = useState(readDefaults);
   const [drafts] = useState(createDrafts);
   const sync = useRef<ReturnType<typeof createSummarySync>>(undefined);
-  const modelCache = useMemo(() => createModelCache(client), [client]);
+  const bridge = client === dailyChatClient && typeof window.moshi?.onModelOptionsUpdated === "function" ? window.moshi : undefined;
+  const modelCache = useMemo(() => modelCacheFor(client, bridge), [client, bridge]);
   const models = useSyncExternalStore(modelCache.subscribe, modelCache.getSnapshot);
+  useEffect(() => {
+    if (!bridge) return;
+    const unsubscribe = subscribeModelOptions(bridge, modelCache.revalidate);
+    const stopInvalidations = bridge.onDailyChatModelsInvalidated?.(modelCache.revalidate);
+    void modelCache.load().catch(() => undefined);
+    return () => { unsubscribe(); stopInvalidations?.(); };
+  }, [bridge, modelCache]);
 
   useEffect(() => {
     const source = createSummarySync(client, setSummary);
@@ -305,7 +376,8 @@ export function useDailyChats(client: DailyChatClient = dailyChatClient) {
 
   const updateDefaults = useCallback((next: DailyChatDefaults): void => {
     setDefaults(next);
-    try { window.localStorage.setItem(defaultsKey, JSON.stringify(next)); } catch { /* Storage is optional. */ }
+    const saved = { modelId: catalogText.safeParse(next.modelId).data, effort: next.effort };
+    try { window.localStorage.setItem(defaultsKey, JSON.stringify(saved)); } catch { /* Storage is optional. */ }
   }, []);
   const reload = useCallback(() => sync.current?.reload() ?? Promise.resolve(), []);
 

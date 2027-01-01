@@ -2,7 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { agentCatalogChannels, normalizeAgentLaunchDefaults, STORED_ENV_VALUE, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
+import { agentCatalogChannels, normalizeAgentLaunchDefaults, STORED_ENV_VALUE, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
 import { botChannels } from "../../../shared/bot-contracts";
 import { ipcChannels, type Language } from "../../../shared/contracts";
 import { CHAT_SETTINGS_STORAGE_KEY, chatSettings, defaultChatSettings, newSessionView, setChatSettings } from "../chat/chat-settings";
@@ -22,6 +22,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   setChatSettings({ ...defaultChatSettings, agents: {} });
   stored.clear();
 });
@@ -331,6 +332,36 @@ describe("设置 › Agent Client (Orca-style overview & detail subpage)", () =>
     await waitFor(() => expect(within(grok).getByRole("combobox", { name: "Grok · 权限" })).toHaveValue("full"));
     expect(effort).toHaveValue("high");
     expect(args).toHaveValue("--verbose");
+  });
+
+  it("keeps settings usable during a cold probe and handles updates ahead of a stalled manual refresh", async () => {
+    let push!: (result: AgentDetection) => void;
+    const mac = { hostId: "mac", checkedAt: "", installed: [] };
+    const invoke = vi.fn(async (channel: string, payload?: { refresh?: boolean }) => {
+      if (channel === agentCatalogChannels.defaultsGet) return { agents: {} };
+      if (channel === ipcChannels.snapshotGet) return { hosts: [{ host: { id: "mac", displayName: "Mac" } }] };
+      if (channel === agentCatalogChannels.detect) return payload?.refresh ? new Promise(() => {}) : { ...mac, pending: true };
+      return [];
+    });
+    vi.stubGlobal("moshi", {
+      invoke,
+      onModelOptionsUpdated: () => vi.fn(),
+      onAgentDetectionUpdated: (listener: typeof push) => { push = listener; return vi.fn(); },
+    });
+    const view = render(<AgentLaunchSettingsPage language="zh-CN" />);
+    expect(await screen.findByRole("status")).toHaveTextContent("正在检测…");
+    expect(screen.getByRole("region", { name: "检测状态未知" })).toBeInTheDocument();
+    act(() => push({ ...mac, installed: ["gemini"] }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(botChannels.modelOptions, { refresh: true }));
+    expect(invoke).toHaveBeenCalledWith(agentCatalogChannels.detect, { hostId: "mac", refresh: true });
+    act(() => push({ ...mac, error: "offline" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("offline");
+    expect(within(screen.getByRole("region", { name: "已安装" })).getByText("Gemini")).toBeInTheDocument();
+    act(() => push({ ...mac, invalidated: true }));
+    expect(screen.getByRole("region", { name: "检测状态未知" })).toBeInTheDocument();
+    view.unmount();
+    window.dispatchEvent(new Event("pagehide"));
   });
 
   it("groups detection by host with pill badges, refreshes, shows failed checks as unknown, and ignores stale host results", async () => {

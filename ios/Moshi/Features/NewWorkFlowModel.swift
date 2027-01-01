@@ -15,6 +15,7 @@ extension NewWorkFlowModel {
         var importing = false
         var loading = false
         var models: [MinimalAgentOption] = []
+        var modelOwner: ObjectIdentifier?
         var modelID = ""
         var effort: MinimalEffortLevel = .auto
         var selected: MinimalAgentOption? { models.first { $0.id == modelID } }
@@ -23,6 +24,7 @@ extension NewWorkFlowModel {
             mode = .terminal
             images = []
             models = []
+            modelOwner = nil
             modelID = ""
             effort = .auto
             loading = false
@@ -38,18 +40,17 @@ extension NewWorkFlowModel {
         let target = env
         let generation = store.connectionGeneration
         guard launch.mode == .chat, supportsChat(in: store) else { return }
-        launch.loading = true
+        let owner = store.client(forHostID: target.hostID).map(ObjectIdentifier.init)
+        if launch.modelOwner != owner {
+            launch.models = []
+            launch.modelOwner = owner
+        }
+        launch.loading = launch.models.isEmpty
         defer { if !Task.isCancelled { launch.loading = false } }
-        do {
-            let options: [MinimalAgentOption]
-            if store.supports(command: "remote-chat:models", forHostID: target.hostID) {
-                let response = try await store.command("remote-chat:models", input: ["refresh": .bool(refresh)],
-                                                       targetHostID: target.hostID, as: RemoteChatModelsResponse.self)
-                options = response.agents.filter(\.available).flatMap { RemoteChatCatalog.options(agent: $0) }
-            } else {
-                options = selectableModels.filter { ["codex", "claude", "antigravity"].contains($0.agentCLI) }
-            }
+        func apply(_ options: [MinimalAgentOption], pending: Bool = false) {
             guard !Task.isCancelled, generation == store.connectionGeneration, target == env, launch.mode == .chat else { return }
+            if pending && options.isEmpty { return }
+            launch.loading = false
             launch.models = options
             if launch.selected == nil {
                 let preferred = options.filter { $0.agentCLI == selectedAgent.agentCLI }
@@ -58,6 +59,16 @@ extension NewWorkFlowModel {
                 launch.effort = selection?.validEffort(effort) ?? .auto
             }
             errorMessage = options.isEmpty ? "此主机没有可用的聊天 Agent。" : nil
+        }
+        do {
+            if store.supports(command: "remote-chat:models", forHostID: target.hostID) {
+                try await store.readRemoteChatModelSnapshots(targetHostID: target.hostID, refresh: refresh) { response in
+                    let options = response.agents.filter(\.available).flatMap { RemoteChatCatalog.options(agent: $0) }
+                    apply(options, pending: response.discoveryPending == true)
+                }
+            } else {
+                apply(selectableModels.filter { ["codex", "claude", "antigravity"].contains($0.agentCLI) })
+            }
         } catch {
             guard !Task.isCancelled, generation == store.connectionGeneration, target == env else { return }
             errorMessage = error.localizedDescription

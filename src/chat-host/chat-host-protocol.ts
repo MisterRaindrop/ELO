@@ -101,7 +101,7 @@ export interface ChatHostResults {
   ping: { version: string; pid: number; nodeVersion: string; chatCount: number; busyCount: number; idleStopMinutes: number };
   subscribe: Ok;
   list: { chats: RemoteChatSummary[] };
-  models: { agents: RemoteChatAgent[] };
+  models: { agents: RemoteChatAgent[]; discoveryPending?: true };
   snapshot: { unchanged: true; chatId: string; version: number } | ({ unchanged: false } & WithChat & StructuredChatSnapshotResult);
   create: Omit<CreateStructuredChatResult, "chat"> & WithChat;
   send: WithChat & { queued?: boolean; deliveryPending?: boolean };

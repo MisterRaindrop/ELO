@@ -164,7 +164,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
         if let cached = modelCache.cached(for: macKey) {
             applyCatalog(cached)
-            if !refresh && modelCache.isFresh(for: macKey) {
+            let needsDefaults = store.capabilities.contains("mobile:agent-defaults-get")
+            if !refresh && modelCache.isFresh(for: macKey, includeAgentDefaults: needsDefaults) {
                 isLoadingModels = false
                 return
             }
@@ -178,11 +179,11 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
             defer {
                 if !Task.isCancelled { self?.isLoadingModels = false }
             }
-            guard !Task.isCancelled, store.connectionGeneration == connection,
-                  let entry = await modelCache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: true),
-                  !Task.isCancelled, store.connectionGeneration == connection,
-                  store.macClient?.pairingCacheKey == macKey else { return }
-            self?.applyCatalog(entry)
+            guard !Task.isCancelled, store.connectionGeneration == connection else { return }
+            _ = await modelCache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: true) { entry in
+                self?.applyCatalog(entry)
+                self?.isLoadingModels = false
+            }
         }
     }
 

@@ -97,7 +97,7 @@ export function createDailyChat({
   return new DailyChatService({
     getLanguage,
     store: dailyChatStore,
-    models: async (req) => ({ models: await dailyModelCatalog.list(req?.refresh) }),
+    models: (req) => dailyModelCatalog.response(req?.refresh),
     generateTitle: (input, target, signal) => target.kind === "api"
       ? apiDailyChatTitle(input, target, signal)
       : cliDailyChatTitle(input, target, signal),

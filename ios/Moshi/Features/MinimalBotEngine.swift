@@ -63,6 +63,7 @@ struct MinimalBotModelChoice: Identifiable, Equatable, Hashable, Sendable {
     private(set) var isSubmitting = false
     var errorMessage: String?
     @ObservationIgnored private var operationID = UUID().uuidString.lowercased()
+    @ObservationIgnored private var modelConnection: UUID?
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var runHostID: String? { selectedHostID.isEmpty ? nil : selectedHostID }
@@ -98,9 +99,16 @@ struct MinimalBotModelChoice: Identifiable, Equatable, Hashable, Sendable {
 
     func loadModelOptions(store: WorkspaceStore) async {
         let currentID = operationID
-        guard store.isRemote, let options = try? await store.command("mobile:bot-model-options"),
-              currentID == operationID, !Task.isCancelled else { return }
-        modelChoices = MinimalBotModelChoice.choices(from: options.array)
+        if modelConnection != store.connectionGeneration {
+            if modelConnection != nil { selectedModelID = "default" }
+            modelConnection = store.connectionGeneration
+            modelChoices = MinimalBotModelChoice.choices(from: [])
+        }
+        guard store.isRemote else { return }
+        try? await store.readBotModelSnapshots { options in
+            guard currentID == operationID, modelConnection == store.connectionGeneration else { return }
+            modelChoices = MinimalBotModelChoice.choices(from: options)
+        }
     }
 
     func buildRemoteDraftPayload() -> [String: JSONValue] {

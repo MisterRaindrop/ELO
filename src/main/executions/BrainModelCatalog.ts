@@ -1,8 +1,13 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { modelOptionSchema, modelOptionsSchema } from "../../shared/model-catalog-cache";
+import { CatalogCacheFile } from "../catalog-cache-file";
 import { NEW_SESSION_EFFORTS } from "../../shared/contracts";
 import { fixedEffortForModel } from "../../shared/agent-launch-selection";
 import { brainProviderLabels, brainProviders, type BrainModelOption, type BrainProvider, type ReasoningEffort } from "../../shared/bot-contracts";
@@ -71,14 +76,12 @@ function antigravityFamilies(rows: BrainModelOption[]): BrainModelOption[] {
   return [...new Set(rows.map((row) => merged.get(row) ?? row))];
 }
 
-async function readAntigravityModels(
+function runAntigravityModels(
   env: NodeJS.ProcessEnv,
   executable: string,
   timeoutMs = ANTIGRAVITY_MODELS_TIMEOUT_MS,
 ): Promise<BrainModelOption[]> {
-  const cached = antigravityCache.get(executable);
-  if (cached && cached.expiresAt > Date.now()) return cached.models;
-  const models = new Promise<BrainModelOption[]>((resolve, reject) => {
+  return new Promise<BrainModelOption[]>((resolve, reject) => {
     execFile(executable, ["models"], { env: withLoopbackNoProxy(env), encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 2_000_000 }, (error, stdout) => {
       if (error) { reject(error); return; }
       resolve(antigravityFamilies(stdout.split(/\r?\n/u).flatMap((line): BrainModelOption[] => {
@@ -91,12 +94,18 @@ async function readAntigravityModels(
       })));
     }).stdin?.end();
   });
+}
+
+async function readAntigravityModels(env: NodeJS.ProcessEnv, executable: string, timeoutMs?: number): Promise<BrainModelOption[]> {
+  const cached = antigravityCache.get(executable);
+  if (cached && cached.expiresAt > Date.now()) return cached.models;
+  const models = runAntigravityModels(env, executable, timeoutMs);
   const entry = { expiresAt: Date.now() + 5 * 60_000, models };
   antigravityCache.set(executable, entry);
   try {
     const rows = await models;
     if (rows.length) {
-      antigravityLastGood.set(executable, rows);
+      if (antigravityCache.get(executable) === entry) antigravityLastGood.set(executable, rows);
       return rows;
     }
     if (antigravityCache.get(executable) === entry) antigravityCache.delete(executable);
@@ -231,8 +240,32 @@ async function openCodeModels(env: NodeJS.ProcessEnv): Promise<BrainModelOption[
   }] : [])];
 }
 
+function antigravityOptions(rows: BrainModelOption[]): BrainModelOption[] {
+  const provider = "antigravity";
+  const labels = brainProviderLabels[provider];
+  const ids = new Set<string>();
+  const options = [defaultOption(provider, "Antigravity（默认）", "Antigravity (default)")];
+  for (const option of rows) {
+    if (!option.id.trim() || ids.has(option.id)) continue;
+    ids.add(option.id);
+    options.push({ ...option, isDefault: false,
+      supportedEfforts: fixedEffortForModel(provider, option.id) ? [] : option.supportedEfforts });
+  }
+  return options.map((option) => ({ ...option, provider, catalogSource: "cli", providerLabel: labels.zh, providerLabelEn: labels.en }));
+}
+
 /** Read-only aggregation: API catalogs stay cache-only; AGY discovery is cached for five minutes. */
 export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promise<BrainModelOption[]> {
+  return aggregate(deps, (env, executable) => deps.readAntigravityModels
+    ? deps.readAntigravityModels(env)
+    : readAntigravityModels(env, executable, deps.antigravityTimeoutMs));
+}
+
+async function aggregate(
+  deps: BrainModelCatalogDeps,
+  discover: (env: NodeJS.ProcessEnv, executable: string) => Promise<BrainModelOption[]>,
+  isCurrent: () => boolean = () => true,
+): Promise<BrainModelOption[]> {
   const [envResult, accountsResult, settingsResult] = await Promise.allSettled([
     Promise.resolve().then(() => (deps.loginEnv ?? loginEnvironment)()),
     Promise.resolve().then(() => deps.providerAccounts?.getSnapshot({ probeSystemCredentials: false })),
@@ -250,7 +283,8 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
     if (!hasKey && !configured) return [];
     const fallback = provider === "deepseek" ? DEEPSEEK_DEFAULT_PLUGIN_MODEL : provider === "openai" ? "gpt-4o-mini" : "";
     let discovered: PluginModelCatalog["models"] = [];
-    if (hasKey) {
+    // A lookup for a different endpoint resets the shared plugin discovery cache.
+    if (hasKey && isCurrent()) {
       try {
         discovered = (await deps.pluginModelCatalog?.get({ provider, refresh: false, ...(provider === "custom" ? { customBaseUrl: endpoint } : {}) }))?.models ?? [];
       } catch { /* Keep configured/default models selectable when discovery is unavailable. */ }
@@ -275,17 +309,7 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
         const env = { ...baseEnv };
         const executable = await (deps.findCli ?? findCli)("agy", env);
         if (!executable) return [];
-        const discovered = await (deps.readAntigravityModels
-          ? deps.readAntigravityModels(env)
-          : readAntigravityModels(env, executable, deps.antigravityTimeoutMs)).catch(() => []);
-        options = [
-          defaultOption(provider, "Antigravity（默认）", "Antigravity (default)"),
-          ...discovered.filter((option) => option.id.trim()).map((option) => ({
-            ...option,
-            isDefault: false,
-            supportedEfforts: fixedEffortForModel(provider, option.id) ? [] : option.supportedEfforts,
-          })),
-        ].map((option) => ({ ...option, catalogSource: "cli" }));
+        return antigravityOptions(await discover(env, executable).catch(() => []));
       } else {
         const env = { ...baseEnv };
         const launch = await deps.providerAccounts?.resolveLaunchEnv(provider);
@@ -333,12 +357,206 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
   });
 }
 
-/** Rebuild on every request so account switches, settings and cached discoveries are reflected. */
+export interface BrainModelCatalogOptions extends BrainModelCatalogDeps {
+  cacheFile?: string;
+  antigravityTtlMs?: number;
+  catalogTtlMs?: number;
+  nonBlockingAntigravity?: boolean;
+  /** Chat hosts may only launch agy models on explicit user requests. */
+  manualAntigravity?: boolean;
+  onUpdated?: (options: BrainModelOption[]) => void;
+  now?: () => number;
+}
+
+const diskSchema = z.strictObject({
+  version: z.literal(1),
+  updatedAt: z.number(),
+  antigravityByExecutable: z.record(z.string().regex(/^[a-f0-9]{64}$/u), z.strictObject({ fetchedAt: z.number(), models: modelOptionsSchema })),
+  catalog: modelOptionsSchema.optional(),
+});
+// Keep executable paths (including user and environment-specific directories) off disk.
+function executableKey(executable: string): string {
+  return createHash("sha256").update(executable).digest("hex");
+}
+
+type Discovery = { fetchedAt: number; models: BrainModelOption[] };
+type Catalog = { fingerprint: string; at: number; options: BrainModelOption[]; executable?: string };
+type Build = { fingerprint: string; refresh: boolean };
+
+function replaceAntigravity(options: BrainModelOption[], rows: BrainModelOption[]): void {
+  const first = options.findIndex((row) => row.provider === "antigravity");
+  const count = options.filter((row) => row.provider === "antigravity").length;
+  if (first >= 0) options.splice(first, count, ...antigravityOptions(rows));
+}
+
 export class BrainModelCatalogService {
-  constructor(private readonly deps: BrainModelCatalogDeps) {}
-  invalidate(): void {
-    antigravityCache.clear();
-    antigravityLastGood.clear();
+  private readonly disk: CatalogCacheFile<z.infer<typeof diskSchema>>;
+  private readonly now: () => number;
+  private readonly nonBlocking: boolean;
+  private readonly discoveries = new Map<string, Discovery>();
+  private readonly refreshing = new Map<string, Promise<void>>();
+  private loading?: Promise<void>;
+  private generation = 0;
+  private pending?: { request: Build; promise: Promise<BrainModelOption[]> };
+  private catalog?: Catalog;
+  private lastOptions?: BrainModelOption[];
+
+  constructor(private readonly deps: BrainModelCatalogOptions) {
+    this.now = deps.now ?? Date.now;
+    this.nonBlocking = deps.nonBlockingAntigravity ?? true;
+    this.disk = new CatalogCacheFile(deps.cacheFile, diskSchema);
   }
-  get(): Promise<BrainModelOption[]> { return buildBrainModelCatalog(this.deps); }
+
+  private async restore(): Promise<void> {
+    const saved = await this.disk.read();
+    if (!saved) return;
+    // Recheck account and plugin availability on restart, even for recent snapshots.
+    this.lastOptions = saved.catalog;
+    for (const [key, entry] of Object.entries(saved.antigravityByExecutable)) {
+      if (entry.models.length && entry.models.every((row) => row.provider === "antigravity" && row.id.trim())) {
+        this.discoveries.set(key, { ...entry, fetchedAt: this.generation ? -1 : entry.fetchedAt });
+      }
+    }
+  }
+
+  invalidate(): void {
+    this.generation++;
+    this.catalog = undefined;
+    this.pending = undefined;
+    this.refreshing.clear();
+    for (const entry of this.discoveries.values()) entry.fetchedAt = -1;
+    // Also expire the disk snapshot if we quit before the next successful probe.
+    void this.disk.update((saved) => {
+      for (const entry of Object.values(saved.antigravityByExecutable)) entry.fetchedAt = -1;
+    });
+  }
+
+  async warmup(): Promise<void> {
+    await this.read(false, true).catch(() => undefined);
+  }
+
+  get({ refresh = false }: { refresh?: boolean } = {}): Promise<BrainModelOption[]> {
+    return this.read(refresh, this.nonBlocking);
+  }
+
+  get discoveryPending(): boolean {
+    return Boolean(this.catalog?.executable && this.refreshing.has(this.catalog.executable));
+  }
+
+  /** Phones do not receive Electron pushes. Preserve the array contract and mark only the AGY default. */
+  async mobileOptions(refresh = false): Promise<(BrainModelOption & { discoveryPending?: true })[]> {
+    const options = await this.get({ refresh });
+    const current = this.catalog ? structuredClone(this.catalog.options) : options;
+    if (!this.discoveryPending) return current;
+    return current.map((row) => row.provider === "antigravity" && row.isDefault ? { ...row, discoveryPending: true } : row);
+  }
+
+  private async read(refresh: boolean, nonBlocking: boolean): Promise<BrainModelOption[]> {
+    if (this.deps.cacheFile) await (this.loading ??= this.restore());
+    let settings: PluginModelSettings;
+    try { settings = readPluginModelSettings(this.deps.pluginModelSettings?.()); }
+    catch { settings = defaultPluginModelSettings; }
+    const fingerprint = JSON.stringify([this.generation, settings]);
+    const cached = this.catalog;
+    if (!refresh && cached?.fingerprint === fingerprint && this.now() >= cached.at && this.now() - cached.at < (this.deps.catalogTtlMs ?? 15_000)) {
+      if (cached.executable && this.shouldDiscover(cached.executable)) void this.discover(cached.executable);
+      return structuredClone(cached.options);
+    }
+    if (this.pending?.request.fingerprint === fingerprint) {
+      this.pending.request.refresh ||= refresh;
+      return structuredClone(await this.pending.promise);
+    }
+    const request = { fingerprint, refresh };
+    const build = { request, promise: this.build(request, settings, nonBlocking) };
+    this.pending = build;
+    try {
+      const options = await build.promise;
+      return structuredClone(options);
+    } finally {
+      if (this.pending === build) this.pending = undefined;
+    }
+  }
+
+  private shouldDiscover(executable: string): boolean {
+    if (this.deps.manualAntigravity) return false;
+    const entry = this.discoveries.get(executableKey(executable));
+    if (!entry || entry.fetchedAt < 0) return true;
+    const age = this.now() - entry.fetchedAt;
+    return age < 0 || age >= (this.deps.antigravityTtlMs ?? 10 * 60_000);
+  }
+
+  private async build(build: Build, settings: PluginModelSettings, nonBlocking: boolean): Promise<BrainModelOption[]> {
+    let source: { executable: string; env: NodeJS.ProcessEnv; entry?: Discovery } | undefined;
+    let waited = false;
+    const raw = await aggregate({ ...this.deps, pluginModelSettings: () => settings }, async (env, executable) => {
+      if (this.pending?.request !== build) return [];
+      if (!nonBlocking && !this.deps.manualAntigravity && !this.discoveries.has(executableKey(executable)) && !build.refresh) {
+        waited = true;
+        await this.discover(executable, env);
+      }
+      source = { executable, env, entry: this.discoveries.get(executableKey(executable)) };
+      return source.entry?.models ?? [];
+    }, () => this.pending?.request === build);
+    // A superseded caller must not deliver a stale configuration to a new renderer.
+    if (this.pending?.request !== build) return this.pending?.promise ?? this.catalog?.options ?? [];
+    const options = raw.flatMap((row) => {
+      const parsed = modelOptionSchema.safeParse(row);
+      return parsed.success ? [parsed.data] : [];
+    });
+    if (!options.length) return this.catalog?.options ?? [];
+    const catalog = { fingerprint: build.fingerprint, at: this.now(), executable: source?.executable, options };
+    // An earlier probe can finish while the other providers are still being read.
+    const latest = source && this.discoveries.get(executableKey(source.executable));
+    if (latest && source?.entry !== latest) replaceAntigravity(options, latest.models);
+    this.catalog = catalog;
+    this.publish(catalog);
+    if (source && !waited && (build.refresh || this.shouldDiscover(source.executable))) {
+      void this.discover(source.executable, source.env);
+    }
+    return options;
+  }
+
+  /** Only the service owns these in-flight probes. Direct buildBrainModelCatalog callers keep their own cache. */
+  private discover(executable: string, env?: NodeJS.ProcessEnv): Promise<void> {
+    const pending = this.refreshing.get(executable);
+    if (pending) return pending;
+    const generation = this.generation;
+    const probe = (async () => {
+      const environment = env ?? await (this.deps.loginEnv ?? loginEnvironment)();
+      if (this.generation !== generation) return;
+      const raw = this.deps.readAntigravityModels
+        ? await this.deps.readAntigravityModels(environment)
+        : await runAntigravityModels(environment, executable, this.deps.antigravityTimeoutMs);
+      if (this.generation !== generation) return;
+      const rows = modelOptionsSchema.parse(raw);
+      if (!rows.length || !rows.every((row) => row.provider === "antigravity" && row.id.trim())) return;
+      this.discoveries.set(executableKey(executable), { fetchedAt: this.now(), models: rows });
+      const current = this.catalog;
+      if (current?.executable !== executable) {
+        this.persist();
+        return;
+      }
+      // Replace just this provider in contract order. No second PATH scan or Keychain lookup.
+      current.options = [...current.options];
+      replaceAntigravity(current.options, rows);
+      this.publish(current, true);
+    })().catch(() => undefined).finally(() => {
+      if (this.refreshing.get(executable) === probe) this.refreshing.delete(executable);
+    });
+    this.refreshing.set(executable, probe);
+    return probe;
+  }
+
+  private persist(): void {
+    void this.disk.write({ version: 1, updatedAt: this.now(),
+      antigravityByExecutable: Object.fromEntries(this.discoveries), catalog: this.lastOptions });
+  }
+
+  private publish(catalog: Catalog, fetched = false): void {
+    const previous = this.lastOptions;
+    const changed = !isDeepStrictEqual(previous, catalog.options);
+    this.lastOptions = catalog.options;
+    if (changed || fetched) this.persist();
+    if (previous && changed) this.deps.onUpdated?.(structuredClone(catalog.options));
+  }
 }

@@ -71,6 +71,8 @@ public struct MobileAgentDefaultEntry: Codable, Equatable, Identifiable, Sendabl
     public let id: String
     public let label: String
     public let installed: Bool
+    /// Absent on older Macs and on authoritative installation results.
+    public var installationPending: Bool?
     public var model: String
     public var reasoningEffort: String
     public var permissionMode: String
@@ -80,6 +82,7 @@ public struct MobileAgentDefaultsSnapshot: Codable, Equatable, Sendable {
     public var defaultAgent: String
     public var defaultWorktreeMode: Bool
     public var agents: [MobileAgentDefaultEntry]
+    public var awaitingInstallations: Bool { agents.contains { $0.installationPending == true } }
 }
 
 public struct MobileWorktreeCleanupItem: Codable, Equatable, Identifiable, Sendable {
@@ -188,6 +191,31 @@ public struct MobileNotificationPrefs: Codable, Equatable, Sendable {
 }
 
 extension WorkspaceStore {
+    /// There are no Electron pushes on the phone. Deliver the first snapshot immediately, then
+    /// re-read only while the Mac reports a running probe. Never trigger a second forced discovery.
+    func readModelSnapshots(_ read: (Bool) async throws -> Bool) async throws {
+        let generation = connectionGeneration
+        for delay in [0, 500, 1500, 3000, 6000, 8000, 8000] {
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, generation == connectionGeneration else { return }
+            do {
+                guard try await read(delay == 0) else { return }
+            } catch {
+                if delay == 0 { throw error }
+                return
+            }
+        }
+    }
+
+    public func readBotModelSnapshots(receive: ([JSONValue]) -> Void) async throws {
+        try await readModelSnapshots { _ in
+            let options = try await command("mobile:bot-model-options").array
+            guard !Task.isCancelled else { return false }
+            if !options.isEmpty { receive(options) }
+            return options.contains { $0["discoveryPending"].bool }
+        }
+    }
+
     public func fetchMobileAiSettings() async throws -> MobileAiSettingsSnapshot {
         try await mobileSettingsCommand("mobile:ai-settings-get", feature: "查看 AI 设置")
     }

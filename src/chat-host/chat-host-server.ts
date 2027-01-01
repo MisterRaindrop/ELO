@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Duplex } from "node:stream";
 import { z } from "zod";
 import { findExecutable } from "../main/agents/agent-backend";
-import { buildBrainModelCatalog } from "../main/executions/BrainModelCatalog";
+import { BrainModelCatalogService, type BrainModelCatalogDeps } from "../main/executions/BrainModelCatalog";
 import { loginEnvironment } from "../main/login-environment";
 import { LocalCommandRunner } from "../main/remote/local-runner";
 import { DeliveryUnknownError } from "../main/structured-chat/connection";
@@ -29,7 +29,8 @@ interface HostOptions {
   socketPath?: string;
   roots?: readonly string[];
 }
-type AgentDependencies = Partial<Pick<StructuredChatServiceOptions, "connect" | "findExecutable" | "localEnvironment" | "records">>;
+type AgentDependencies = Partial<Pick<StructuredChatServiceOptions, "connect" | "findExecutable" | "localEnvironment" | "records">>
+  & Pick<BrainModelCatalogDeps, "readAntigravityModels">;
 
 const localHost: HostRecord = {
   id: "local", displayName: "Local", address: "127.0.0.1", sshPort: 22, username: process.env.USER ?? "",
@@ -267,6 +268,8 @@ export class ChatHostServer {
   private readonly pendingSummaries = new Set<string>();
   private readonly heads = new Map<string, PublishedHead>();
   private readonly liveModels = new Map<string, NonNullable<RemoteChatAgent["models"]>>();
+  private readonly readAntigravityModels: BrainModelCatalogDeps["readAntigravityModels"];
+  private modelCatalog?: { paths: string; service: BrainModelCatalogService };
   private readonly revisions = new Map<string, number>();
   private imports = Promise.resolve();
   private listener?: Server;
@@ -306,6 +309,7 @@ export class ChatHostServer {
     this.executable = deps.findExecutable ?? (agent => findExecutable(terminalAgent(agent).launch[0],
       home => [join(home, ".local/bin"), join(home, ".npm-global/bin"), join(home, ".volta/bin")]));
     this.environment = deps.localEnvironment ?? loginEnvironment;
+    this.readAntigravityModels = deps.readAntigravityModels;
     this.service = new HostChatService({
       store: this.store, ledger: this.ledger,
       host: async id => id === localHost.id ? localHost : undefined,
@@ -428,24 +432,29 @@ export class ChatHostServer {
   private async models(refresh = false): Promise<ChatHostResults["models"]> {
     const paths = new Map(await Promise.all(MODEL_AGENTS.map(async agent =>
       [terminalAgent(agent).launch[0], await this.executable(agent)] as const)));
-    // Use the same local catalogs as desktop. Only an explicit refresh may launch "agy models".
-    const catalog = await buildBrainModelCatalog({
-      loginEnv: this.environment,
-      findCli: async name => paths.get(name),
-      ...(!refresh ? { readAntigravityModels: async () => [] } : {}),
-      antigravityTimeoutMs: 5_000,
-    });
+    // Keep probes local to this host and these executables. A replaced CLI must
+    // never receive the previous binary's late discovery result.
+    const key = JSON.stringify([...paths]);
+    if (this.modelCatalog?.paths !== key) {
+      this.modelCatalog = { paths: key, service: new BrainModelCatalogService({
+        loginEnv: this.environment,
+        findCli: async name => paths.get(name),
+        readAntigravityModels: this.readAntigravityModels,
+        manualAntigravity: true,
+        antigravityTimeoutMs: 5_000,
+      }) };
+    }
+    const catalog = await this.modelCatalog.service.mobileOptions(refresh);
     const agents = MODEL_AGENTS.map(id => {
       const spec = terminalAgent(id);
       const available = !!paths.get(spec.launch[0]);
       const rows = catalog.filter(row => row.provider === id && row.id);
       const defaultModel = rows.find(row => row.isDefault)?.id;
       const options = rows.map(({ id, label, supportedEfforts }) => ({ id, label, supportedEfforts: [...supportedEfforts] }));
-      if (id === "antigravity" && options.length) this.liveModels.set(id, options);
       const models = this.liveModels.get(id) ?? options;
       return { id, available, label: spec.label, ...(defaultModel ? { defaultModel } : {}), ...(models.length ? { models } : {}) };
     });
-    return { agents };
+    return catalog.some(row => row.discoveryPending) ? { agents, discoveryPending: true } : { agents };
   }
 
   private async importChats(chats: ImportedChat[]): Promise<ChatHostResults["import"]> {

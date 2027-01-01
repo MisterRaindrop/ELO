@@ -22,6 +22,7 @@ struct MinimalNewWorkView: View {
     @State private var launch = NewWorkFlowModel.Launch()
     @State private var pickingPhotos = false
     @State private var modelRefreshID = 0
+    @State private var lastModelRefreshID = 0
     @State private var showDirPicker = false
     @State private var activeSheet: NewWorkSheet? = nil
     @State private var envSheetPage: EnvSheetPage = .root
@@ -42,6 +43,18 @@ struct MinimalNewWorkView: View {
 
     private var isCloudAgent: Bool { flow.env.cloudProvider != nil }
     private var chatting: Bool { launch.mode == .chat && flow.supportsChat(in: store) }
+    private struct ChatModelRequest: Equatable {
+        let chatting: Bool
+        let hostID: String
+        let owner: ObjectIdentifier?
+        let generation: UUID
+        let refresh: Int
+    }
+    private var chatModelRequest: ChatModelRequest {
+        ChatModelRequest(chatting: chatting, hostID: flow.env.hostID,
+                         owner: store.client(forHostID: flow.env.hostID).map(ObjectIdentifier.init),
+                         generation: store.connectionGeneration, refresh: modelRefreshID)
+    }
     private var canSubmit: Bool {
         if launch.mode == .terminal { return flow.canSubmit }
         return chatting && launch.selected != nil && !launch.importing && !flow.isSubmitting &&
@@ -131,9 +144,11 @@ struct MinimalNewWorkView: View {
         .onChange(of: flow.supportsChat(in: store)) { _, supported in
             if !supported { launch.reset() }
         }
-        .task(id: "\(chatting)-\(flow.env.hostID)-\(modelRefreshID)") {
+        .task(id: chatModelRequest) {
             guard chatting else { return }
-            await flow.loadChatModels(launch, store: store, refresh: modelRefreshID > 0)
+            let force = lastModelRefreshID != modelRefreshID
+            lastModelRefreshID = modelRefreshID
+            await flow.loadChatModels(launch, store: store, refresh: force)
         }
         .modifier(RemoteChatPhotos(isPresented: $pickingPhotos, images: $launch.images,
                                    importing: $launch.importing, error: $flow.errorMessage))

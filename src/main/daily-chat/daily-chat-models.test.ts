@@ -54,6 +54,39 @@ function setup() {
 }
 
 describe("DailyChatModelCatalogService", () => {
+  it("tells a phone to reread if discovery finishes while other providers are being read", async () => {
+    const { service } = setup();
+    const pending = service.response();
+    service.invalidateLocalOnly();
+    expect((await pending).discoveryPending).toBe(true);
+    expect((await service.response()).discoveryPending).toBeUndefined();
+  });
+
+  it("invalidates its own snapshot on a model push without invalidating discovery again", async () => {
+    const { service, get, invalidate } = setup();
+    await service.list();
+    get.mockResolvedValue([{ provider: "antigravity", id: "new", label: "New", supportedEfforts: [] }]);
+    service.invalidateLocalOnly();
+    expect((await service.list()).some((entry) => entry.model === "new")).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  it("rechecks an expired catalog for a mobile-only caller even without a desktop push", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(100);
+    try {
+      const { service, get, invalidate } = setup();
+      await service.list();
+      now.mockReturnValue(15_099);
+      await service.list();
+      expect(get).toHaveBeenCalledOnce();
+      now.mockReturnValue(15_100);
+      await Promise.all([service.list(), service.list()]);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(invalidate).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
+  });
+
   it("leaves system and managed credentials untouched when loading and refreshing models", async () => {
     const root = await mkdtemp(join(tmpdir(), "elo-daily-chat-"));
     const home = join(root, "third-party");

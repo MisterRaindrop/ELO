@@ -1218,6 +1218,29 @@ describe("BotWorkspace", () => {
     await act(async () => resolve([]));
   });
 
+  it("updates an open menu from a push and rechecks after expiry even if the first IPC never returned", async () => {
+    let push!: (options: BrainModelOption[]) => void;
+    const invoke = vi.fn().mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValue(providerModels().filter((row) => row.provider === "gemini"));
+    const catalogBridge = {
+      invoke, onModelOptionsUpdated: (listener: typeof push) => { push = listener; return vi.fn(); },
+    } as unknown as Window["moshi"];
+    await renderWorkspace(Object.assign(localBotClient(), { catalogBridge }));
+    const menu = openModelMenu();
+    act(() => push(providerModels()));
+    expect(within(menu).getByRole("group", { name: "DeepSeek" })).toBeTruthy();
+    expect(invoke).toHaveBeenCalledOnce();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16_000);
+    try {
+      fireEvent(window, new Event("focus"));
+      await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      expect(within(menu).queryByRole("group", { name: "DeepSeek" })).toBeNull();
+      expect(within(menu).getByRole("group", { name: "Gemini" })).toBeTruthy();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("keeps the last catalogue after a failed refresh and retries on reopening", async () => {
     const fetchModels = vi.fn().mockResolvedValueOnce(providerModels()).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(providerModels());
     await renderWorkspace(localBotClient(undefined, { [botChannels.modelOptions]: fetchModels }));

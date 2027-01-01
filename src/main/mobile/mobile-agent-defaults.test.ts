@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { terminalAgents, type TerminalAgentId } from "../../shared/agent-catalog";
+import type { HostRecord } from "../../shared/contracts";
+import { AgentDetectionService } from "../agent-catalog/AgentDetectionService";
 import { AgentLaunchDefaultsStore } from "../agent-catalog/AgentLaunchDefaultsStore";
 import { WorktreeSettingsStore } from "../worktrees/worktree-settings-store";
 import { createMobileAgentDefaultsHandlers } from "./mobile-agent-defaults";
@@ -20,12 +22,38 @@ function fixture(installed: TerminalAgentId[] = ["codex"]) {
   };
   const agentLaunchDefaults = new AgentLaunchDefaultsStore({ dataDirectory: directory, secrets });
   const worktreeSettings = new WorktreeSettingsStore({ dataDirectory: directory });
-  const detectInstalledAgents = vi.fn(async () => installed);
+  const detectInstalledAgents = vi.fn(async () => ({ installed }));
   const handlers = createMobileAgentDefaultsHandlers({ agentLaunchDefaults, worktreeSettings, detectInstalledAgents });
   return { handlers, agentLaunchDefaults, worktreeSettings, detectInstalledAgents, secrets, credentials };
 }
 
 describe("mobile agent defaults", () => {
+  it("serves reads and saves before the first probe finishes and distinguishes unknown from absent", async () => {
+    const { agentLaunchDefaults, worktreeSettings } = fixture();
+    let finish!: () => void;
+    const run = vi.fn(() => new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+      finish = () => resolve({ stdout: "FOUND codex\n__MOSHI_AGENTS_DONE__", stderr: "", exitCode: 0 });
+    }));
+    const service = new AgentDetectionService({ runner: { run }, host: async () => ({ id: "local" }) as HostRecord });
+    const mobile = createMobileAgentDefaultsHandlers({
+      agentLaunchDefaults, worktreeSettings,
+      detectInstalledAgents: () => service.mobileSnapshot("local"),
+    });
+    expect((await mobile.get()).agents.every((entry) => entry.installationPending)).toBe(true);
+    expect((await mobile.save({ defaultAgent: "codex" })).defaultAgent).toBe("codex");
+    expect(run).toHaveBeenCalledOnce();
+    finish();
+    await service.detect("local");
+    const ready = await mobile.get();
+    expect(ready.agents.some((entry) => entry.installationPending)).toBe(false);
+    expect(ready.agents.find((entry) => entry.id === "codex")?.installed).toBe(true);
+    await service.mobileSnapshot("local", true);
+    const stale = await mobile.get();
+    expect(stale.agents.find((entry) => entry.id === "codex")).toMatchObject({ installed: true, installationPending: true });
+    finish();
+    await service.detect("local", true);
+  });
+
   it("returns the exact wire shape for every known agent, with installation flags", async () => {
     const { handlers, detectInstalledAgents } = fixture(["codex", "qwen-code"]);
     expect(await handlers.get()).toEqual({
@@ -36,7 +64,7 @@ describe("mobile agent defaults", () => {
         model: "", reasoningEffort: "", permissionMode: "",
       })),
     });
-    detectInstalledAgents.mockResolvedValueOnce(["claude"]);
+    detectInstalledAgents.mockResolvedValueOnce({ installed: ["claude"] });
     expect((await handlers.get()).agents.filter((agent) => agent.installed).map(({ id }) => id)).toEqual(["claude"]);
   });
 
@@ -144,6 +172,13 @@ describe("mobile agent defaults", () => {
     expect(await handlers.save({ agentId: "codex" })).toEqual(initial);
     expect(agentWrite).not.toHaveBeenCalled();
     expect(worktreeWrite).not.toHaveBeenCalled();
+  });
+
+  it("does not copy a credential pasted in a model field to a phone's defaults cache", async () => {
+    const { handlers, agentLaunchDefaults } = fixture();
+    await agentLaunchDefaults.setMasked({ agents: { codex: { model: "sk-proj-private" } } });
+    expect((await handlers.get()).agents.find((entry) => entry.id === "codex")?.model).toBe("");
+    await expect(handlers.save({ agentId: "codex", model: "sk-proj-private" })).rejects.toThrow("Invalid model");
   });
 
   it.each([

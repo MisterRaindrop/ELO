@@ -317,6 +317,29 @@ describe("chat host v1", () => {
     expect((await snapshot(chatId)).snapshot.queuedMessages?.[0].text).toBe("later");
   });
 
+  it("returns a snapshot while an explicitly requested AGY discovery is pending", async () => {
+    await host.close();
+    let finish!: () => void;
+    const readAntigravityModels = vi.fn(async () => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return [{ provider: "antigravity" as const, id: "demo", label: "Demo", supportedEfforts: [] }];
+    });
+    host = await ChatHostServer.open({ dataDir, roots: [root] }, { ...deps, readAntigravityModels });
+    expect((await call("models")).discoveryPending).toBeUndefined();
+    expect(readAntigravityModels).not.toHaveBeenCalled();
+    expect((await call("models", { refresh: true })).discoveryPending).toBe(true);
+    expect((await call("models")).discoveryPending).toBe(true);
+    expect((await call("models", { refresh: true })).discoveryPending).toBe(true);
+    expect(readAntigravityModels).toHaveBeenCalledTimes(1);
+    finish();
+    await vi.waitFor(async () => {
+      const result = await call("models");
+      expect(result.discoveryPending).toBeUndefined();
+      expect(result.agents.find(agent => agent.id === "antigravity")?.models).toMatchObject([{ id: "demo" }]);
+    });
+    expect(readAntigravityModels).toHaveBeenCalledTimes(1);
+  });
+
   it("detects available agents and reports their advertised model options", async () => {
     await call("create", { directory: root, agent: "codex" });
     const model = { id: "tiny", label: "Tiny", supportedEfforts: ["high" as const] };

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentDetection } from "../../../shared/agent-launch-defaults";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
 import type { ChatFeed, ChatSnapshot } from "./chat-feed";
 import { ChatView } from "./ChatView";
@@ -333,6 +334,45 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     } finally {
       Object.defineProperty(window, "moshi", { configurable: true, value: prevMoshi });
     }
+  });
+
+  it.each(["structured", "terminal"])("keeps stale %s choices during a hanging load and receives model and host pushes", async (kind) => {
+    const models: BrainModelOption[] = [
+      { provider: "codex", id: "local", label: "Cached local", supportedEfforts: ["low"] },
+      { provider: "antigravity", id: "carbon", label: "Cached carbon", supportedEfforts: [] },
+    ];
+    const saved = new Map([
+      ["elo.model-catalog-cache.v1", JSON.stringify(models)],
+      ["elo.agent-detection-cache.v1", JSON.stringify([{ hostId: "h1", installed: ["antigravity"], checkedAt: "" }])],
+    ]);
+    vi.stubGlobal("localStorage", { getItem: (key: string) => saved.get(key) ?? null, setItem: vi.fn() });
+    let update!: (value: BrainModelOption[]) => void;
+    let detect!: (value: AgentDetection) => void;
+    const invoke = vi.fn(() => new Promise(() => {}));
+    vi.stubGlobal("moshi", {
+      invoke,
+      onModelOptionsUpdated: (fn: typeof update) => { update = fn; return vi.fn(); },
+      onAgentDetectionUpdated: (fn: typeof detect) => { detect = fn; return vi.fn(); },
+    });
+    try {
+      const chat = { id: "stale", hostId: "h1", cwd: "/repo", agent: "codex" as const, model: "local" };
+      const { feed } = makeFeed({ agent: "codex", model: "local", status: "idle", events: [], hasEarlier: false });
+      const view = render(kind === "structured"
+        ? <StructuredChatComposerControls chat={chat} feed={feed} language="zh-CN" gitBranch="main" />
+        : <TerminalChatComposerControls hostId="h1" onOpenTerminal={vi.fn()} onSwitchOptions={vi.fn()} feed={feed} language="zh-CN" />);
+      const trigger = screen.getByRole("button", { name: "选择模型或切换 Agent" });
+      expect(trigger.textContent).toContain("Cached local");
+      fireEvent.click(trigger);
+      expect(screen.getByRole("menuitemradio", { name: /Cached carbon/ })).toBeTruthy();
+      await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      act(() => update([{ ...models[0], label: "Pushed local" }, models[1]]));
+      expect(trigger.textContent).toContain("Pushed local");
+      act(() => detect({ hostId: "other", installed: ["claude"], checkedAt: "" }));
+      expect(screen.queryByText("Cached carbon")).toBeTruthy();
+      act(() => detect({ hostId: "h1", installed: ["claude"], checkedAt: "" }));
+      expect(screen.queryByText("Cached carbon")).toBeNull();
+      view.unmount();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("never fabricates xhigh/max efforts beyond what the live agent or selected model supports", async () => {

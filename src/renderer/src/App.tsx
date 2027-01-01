@@ -205,7 +205,8 @@ import { useSessionDirectories } from "./session/use-session-directories";
 import { StatusBar, useHookStatuses } from "./shell/StatusBar";
 import { SidebarFooter } from "./shell/SidebarFooter";
 import { agentOfProcess, inferAgentFromSessionName, isTerminalAgentId, type TerminalAgentId, type TerminalAgentSpec } from "../../shared/agent-catalog";
-import { agentCatalogChannels, type AgentDetection, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import type { AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import { getCachedAgentDetection, loadAgentDetection, loadLaunchDefaults, subscribeAgentDetection } from "./lib/model-catalog-store";
 import { rateLimitChannels, type RateLimitsSnapshot } from "../../shared/rate-limits";
 import { buildPromptLink } from "../../shared/prompt-links";
 import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
@@ -4096,29 +4097,20 @@ const AppWorkspace = memo(function AppWorkspace({
   }, [bridgeInvoke]);
 
   useEffect(() => {
-    if (!bridgeInvoke || displaySettingsOpen) return;
+    if (!window.moshi || displaySettingsOpen) return;
     let active = true;
-    void bridgeInvoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet)
+    void loadLaunchDefaults(window.moshi)
       .then((value) => {
         if (active && value && typeof value === "object" && "agents" in value) setAgentLaunchDefaults(value);
       })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [bridgeInvoke, displaySettingsOpen]);
+  }, [displaySettingsOpen]);
 
-  const probeInstalledAgents = useCallback(async (hostIds: readonly string[], refresh = false): Promise<void> => {
-    if (!bridgeInvoke) return;
-    await Promise.all(hostIds.map(async (hostId) => {
-      try {
-        const result = await bridgeInvoke<AgentDetection>(agentCatalogChannels.detect, { hostId, refresh });
-        if (result && Array.isArray(result.installed)) {
-          setDetectedByHost((current) => ({ ...current, [hostId]: result.installed }));
-        }
-      } catch {
-        // Ignore transient host detection failures in the status bar.
-      }
-    }));
-  }, [bridgeInvoke]);
+  const probeInstalledAgents = useCallback((hostIds: readonly string[], refresh = false): void => {
+    if (!window.moshi) return;
+    for (const id of hostIds) void loadAgentDetection(window.moshi, id, { refresh }).catch(() => undefined);
+  }, []);
 
   const onlineAgentHostsKey = useMemo(() => snapshot.hosts
     .filter((entry) => entry.runtimeState === "online")
@@ -4145,11 +4137,19 @@ const AppWorkspace = memo(function AppWorkspace({
   useEffect(() => {
     const live = new Set(allHostIdsKey ? allHostIdsKey.split("\u0000") : []);
     for (const id of [...detectedHostsRef.current]) if (!live.has(id)) detectedHostsRef.current.delete(id);
-    setDetectedByHost((current) => {
-      const keys = Object.keys(current);
-      if (keys.every((id) => live.has(id))) return current;
-      return Object.fromEntries(Object.entries(current).filter(([id]) => live.has(id)));
-    });
+    const bridge = window.moshi;
+    if (!bridge) return;
+    const update = () => {
+      const installed: Record<string, readonly TerminalAgentId[]> = {};
+      for (const id of live) {
+        const result = getCachedAgentDetection(bridge, id);
+        if (result) installed[id] = result.installed;
+      }
+      setDetectedByHost(installed);
+    };
+    const stops = [...live].map((id) => subscribeAgentDetection(bridge, id, update));
+    update();
+    return () => { for (const stop of stops) stop(); };
   }, [allHostIdsKey]);
 
   const installedAgents = useMemo<TerminalAgentId[] | undefined>(() => {

@@ -15,7 +15,8 @@ import {
 } from "../shared/autopilot-contracts";
 import { hookChannels, hookEventChannels, type HostHookStatus } from "../shared/hook-contracts";
 import { executionChannels } from "../shared/execution-contracts";
-import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
+import { agentCatalogEventChannels, type AgentDetection } from "../shared/agent-launch-defaults";
+import { botChangedChannel, botChannels, botFocusChannel, botModelOptionsUpdatedChannel, type BrainModelOption, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
 import { updaterChangedChannel, updaterChannels, type UpdateState } from "../shared/updater-contracts";
 import {
   agentCliUpdateEventChannels,
@@ -476,6 +477,16 @@ const bridge = {
     }
     return () => { if (browserConsumer === listener) browserConsumer = undefined; };
   },
+  onModelOptionsUpdated: (listener: (options: BrainModelOption[]) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, options: BrainModelOption[]): void => listener(options);
+    ipcRenderer.on(botModelOptionsUpdatedChannel, handler);
+    return () => ipcRenderer.removeListener(botModelOptionsUpdatedChannel, handler);
+  },
+  onAgentDetectionUpdated: (listener: (detection: AgentDetection) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, detection: AgentDetection): void => listener(detection);
+    ipcRenderer.on(agentCatalogEventChannels.detectionUpdated, handler);
+    return () => ipcRenderer.removeListener(agentCatalogEventChannels.detectionUpdated, handler);
+  },
   onBotChanged: (listener: (event: BotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: BotChangedEvent): void => listener(payload);
     ipcRenderer.on(botChangedChannel, handler);
@@ -584,6 +595,11 @@ const bridge = {
     const handler = (_event: Electron.IpcRendererEvent, patch: StructuredChatPatch): void => listener(patch);
     ipcRenderer.on(ipcChannels.structuredChatChanged, handler);
     return () => ipcRenderer.removeListener(ipcChannels.structuredChatChanged, handler);
+  },
+  onDailyChatModelsInvalidated: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on(dailyChatEventChannels.modelsInvalidated, handler);
+    return () => ipcRenderer.removeListener(dailyChatEventChannels.modelsInvalidated, handler);
   },
   onDailyChatSummaryPatch: (listener: (patch: DailyChatSummaryPatch) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, patch: DailyChatSummaryPatch): void => listener(patch);

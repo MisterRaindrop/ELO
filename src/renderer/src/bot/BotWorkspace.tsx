@@ -1,3 +1,4 @@
+import { getCachedModelOptions, loadModelOptions, subscribeModelOptions } from "../lib/model-catalog-store";
 import { findModelOption } from "../../../shared/agent-launch-selection";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { botRunsOnBackends } from "./bot-runs-on";
@@ -440,7 +441,7 @@ export function BotWorkspace({
   const [conversationListElement, setConversationListElement] = useState<HTMLDivElement | null>(null);
   const [effortOptions, setEffortOptions] = useState<string[]>();
   const [modelLabel, setModelLabel] = useState("Codex");
-  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>(() => getCachedModelOptions(client.catalogBridge) ?? []);
   const modelOptionsLoader = useMemo(() => ({ active: false, pending: undefined as Promise<void> | undefined }), [client]);
   const [hostSearch, setHostSearch] = useState("");
   // The takeover picker shows the Bot's default hosts (or attached hosts) unless "all hosts" is chosen.
@@ -616,6 +617,13 @@ export function BotWorkspace({
   }, [client]);
 
   const refreshModelOptions = useCallback((): Promise<void> => {
+    // A main-process push can supersede a stalled IPC call in the shared store.
+    if (client.catalogBridge) {
+      const bridge = client.catalogBridge;
+      return loadModelOptions(bridge).then((options) => {
+        if (modelOptionsLoader.active) setModelOptions(getCachedModelOptions(bridge) ?? options);
+      }).catch(() => undefined);
+    }
     if (modelOptionsLoader.pending) return modelOptionsLoader.pending;
     const pending = client.invoke<BrainModelOption[]>(botChannels.modelOptions)
       .then((options) => {
@@ -632,6 +640,7 @@ export function BotWorkspace({
 
   useEffect(() => {
     modelOptionsLoader.active = true;
+    const unsubscribeModels = client.catalogBridge && subscribeModelOptions(client.catalogBridge, setModelOptions);
     const refresh = (): void => { void refreshModelOptions(); };
     refresh();
     window.addEventListener("focus", refresh);
@@ -640,9 +649,10 @@ export function BotWorkspace({
     return () => {
       window.removeEventListener("focus", refresh);
       unsubscribeAccounts?.();
+      unsubscribeModels?.();
       modelOptionsLoader.active = false;
     };
-  }, [modelOptionsLoader, refreshModelOptions]);
+  }, [client, modelOptionsLoader, refreshModelOptions]);
 
   useEffect(() => {
     if (composerChoiceMenu === "model" || botEditorOpen) void refreshModelOptions();

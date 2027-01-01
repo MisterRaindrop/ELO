@@ -6,14 +6,17 @@ import {
   terminalAgent,
   type StructuredChatAgentId,
 } from "../../../shared/agent-catalog";
-import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
+import type { BrainModelOption } from "../../../shared/bot-contracts";
 import {
   ipcChannels,
   type Language,
   type NewSessionEffort,
   type RemoteGitStatus,
 } from "../../../shared/contracts";
-import { agentCatalogChannels, type AgentDetection } from "../../../shared/agent-launch-defaults";
+import {
+  getCachedAgentDetection, getCachedModelOptions, loadAgentDetection, loadModelOptions,
+  subscribeAgentDetection, subscribeModelOptions,
+} from "../lib/model-catalog-store";
 import {
   evaluateCrossAgentPermission,
   structuredAgentCapability,
@@ -127,8 +130,6 @@ const COPY = {
 
 const ALL_EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const CONSERVATIVE_FALLBACK_EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high"];
-const MODEL_OPTIONS_TTL_MS = 60_000;
-const DETECT_TTL_MS = 60_000;
 const GIT_BRANCH_TTL_MS = 15_000;
 
 interface CacheEntry<T> {
@@ -137,10 +138,6 @@ interface CacheEntry<T> {
 }
 
 interface ControlsBridgeCache {
-  models?: CacheEntry<readonly BrainModelOption[]>;
-  modelsInflight?: Promise<readonly BrainModelOption[] | undefined>;
-  installed: Map<string, CacheEntry<readonly string[]>>;
-  installedInflight: Map<string, Promise<readonly string[] | undefined>>;
   gitBranch: Map<string, CacheEntry<string | undefined>>;
   gitBranchInflight: Map<string, Promise<string | undefined>>;
 }
@@ -152,8 +149,6 @@ function getControlsCache(bridge: object | undefined): ControlsBridgeCache | und
   let cache = controlsCacheByBridge.get(bridge);
   if (!cache) {
     cache = {
-      installed: new Map(),
-      installedInflight: new Map(),
       gitBranch: new Map(),
       gitBranchInflight: new Map(),
     };
@@ -165,6 +160,27 @@ function getControlsCache(bridge: object | undefined): ControlsBridgeCache | und
 function readFresh<T>(entry: CacheEntry<T> | undefined): { hit: true; value: T } | { hit: false } {
   if (entry && entry.expiresAt > Date.now()) return { hit: true, value: entry.value };
   return { hit: false };
+}
+
+function useComposerCatalog(
+  hostId: string | undefined, enabled: boolean, open: boolean,
+  injectedModels?: readonly BrainModelOption[], injectedAgents?: readonly string[],
+) {
+  const models = enabled && !injectedModels ? window.moshi : undefined;
+  const agents = enabled && hostId && !injectedAgents ? window.moshi : undefined;
+  const cachedModels = useSyncExternalStore(
+    useCallback((notify) => models ? subscribeModelOptions(models, notify) : () => {}, [models]),
+    () => getCachedModelOptions(models),
+  );
+  const detection = useSyncExternalStore(
+    useCallback((notify) => agents && hostId ? subscribeAgentDetection(agents, hostId, notify) : () => {}, [agents, hostId]),
+    () => getCachedAgentDetection(agents, hostId),
+  );
+  useEffect(() => {
+    if (models) void loadModelOptions(models).catch(() => undefined);
+    if (agents && hostId) void loadAgentDetection(agents, hostId).catch(() => undefined);
+  }, [models, agents, hostId, open]);
+  return { discoveredModels: injectedModels ?? cachedModels ?? [], installedAgents: injectedAgents ?? detection?.installed ?? [] };
 }
 
 interface ModelChoice {
@@ -294,16 +310,6 @@ export function StructuredChatComposerControls({
   const bridge = window.moshi;
   const cache = getControlsCache(bridge);
   const gitCacheKey = `${chat.hostId}\0${chat.cwd}`;
-  const [discoveredModels, setDiscoveredModels] = useState<readonly BrainModelOption[]>(() => {
-    if (injectedModels) return injectedModels;
-    const cached = readFresh(cache?.models);
-    return cached.hit ? cached.value : [];
-  });
-  const [installedAgents, setInstalledAgents] = useState<readonly string[]>(() => {
-    if (injectedAgents) return injectedAgents;
-    const cached = readFresh(cache?.installed.get(chat.hostId));
-    return cached.hit ? cached.value : [];
-  });
   const [gitBranch, setGitBranch] = useState<string | undefined>(() => {
     if (injectedBranch !== undefined) return injectedBranch;
     const cached = readFresh(cache?.gitBranch.get(gitCacheKey));
@@ -338,64 +344,7 @@ export function StructuredChatComposerControls({
   const modelPlacement = useMenuPlacement(openMenu === "model", modelTriggerRef, modelMenuRef);
   const effortPlacement = useMenuPlacement(openMenu === "effort", effortTriggerRef, effortMenuRef);
 
-  useEffect(() => {
-    if (injectedModels) {
-      setDiscoveredModels(injectedModels);
-      return;
-    }
-    const currentBridge = window.moshi;
-    const currentCache = getControlsCache(currentBridge);
-    const cached = readFresh(currentCache?.models);
-    if (cached.hit) {
-      setDiscoveredModels(cached.value);
-      return;
-    }
-    if (!currentBridge || !currentCache) return;
-    let active = true;
-    const req = currentCache.modelsInflight ?? (currentCache.modelsInflight = currentBridge
-      .invoke<BrainModelOption[]>(botChannels.modelOptions)
-      .then((list) => {
-        if (!Array.isArray(list)) return undefined;
-        currentCache.models = { value: list, expiresAt: Date.now() + MODEL_OPTIONS_TTL_MS };
-        return list;
-      })
-      .catch(() => undefined)
-      .finally(() => { currentCache.modelsInflight = undefined; }));
-    void req.then((list) => { if (active && list) setDiscoveredModels(list); });
-    return () => { active = false; };
-  }, [injectedModels]);
-
-  useEffect(() => {
-    if (injectedAgents) {
-      setInstalledAgents(injectedAgents);
-      return;
-    }
-    const currentBridge = window.moshi;
-    const currentCache = getControlsCache(currentBridge);
-    const cached = readFresh(currentCache?.installed.get(chat.hostId));
-    if (cached.hit) {
-      setInstalledAgents(cached.value);
-      return;
-    }
-    if (!currentBridge || !currentCache) return;
-    let active = true;
-    const existing = currentCache.installedInflight.get(chat.hostId);
-    const req = existing ?? (() => {
-      const promise = currentBridge
-        .invoke<AgentDetection>(agentCatalogChannels.detect, { hostId: chat.hostId })
-        .then((res) => {
-          if (!Array.isArray(res?.installed)) return undefined;
-          currentCache.installed.set(chat.hostId, { value: res.installed, expiresAt: Date.now() + DETECT_TTL_MS });
-          return res.installed;
-        })
-        .catch(() => undefined)
-        .finally(() => { currentCache.installedInflight.delete(chat.hostId); });
-      currentCache.installedInflight.set(chat.hostId, promise);
-      return promise;
-    })();
-    void req.then((list) => { if (active && list) setInstalledAgents(list); });
-    return () => { active = false; };
-  }, [chat.hostId, injectedAgents]);
+  const { discoveredModels, installedAgents } = useComposerCatalog(chat.hostId, true, openMenu === "model", injectedModels, injectedAgents);
 
   useEffect(() => {
     if (injectedBranch !== undefined) {
@@ -778,8 +727,6 @@ export function TerminalChatComposerControls({
 }): React.JSX.Element {
   const t = COPY[language];
   const snapshot = useFeedSnapshot(feed);
-  const [discoveredModels, setDiscoveredModels] = useState<readonly BrainModelOption[]>(injectedModels ?? []);
-  const [installedAgents, setInstalledAgents] = useState<readonly string[]>(injectedAgents ?? []);
   const [openMenu, setOpenMenu] = useState<"model" | "effort" | null>(null);
   const [customModel, setCustomModel] = useState("");
   const [busy, setBusy] = useState(false);
@@ -809,31 +756,7 @@ export function TerminalChatComposerControls({
   const modelPlacement = useMenuPlacement(switchable && openMenu === "model", modelTriggerRef, modelMenuRef);
   const effortPlacement = useMenuPlacement(switchable && openMenu === "effort", effortTriggerRef, effortMenuRef);
 
-  useEffect(() => {
-    if (!switchable) return;
-    if (injectedModels) {
-      setDiscoveredModels(injectedModels);
-      return;
-    }
-    let active = true;
-    void window.moshi?.invoke<BrainModelOption[]>(botChannels.modelOptions)
-      .then((list) => { if (active && Array.isArray(list)) setDiscoveredModels(list); })
-      .catch(() => undefined);
-    return () => { active = false; };
-  }, [injectedModels, switchable]);
-
-  useEffect(() => {
-    if (!switchable) return;
-    if (injectedAgents) {
-      setInstalledAgents(injectedAgents);
-      return;
-    }
-    let active = true;
-    void window.moshi?.invoke<AgentDetection>(agentCatalogChannels.detect, { ...(hostId ? { hostId } : {}) })
-      .then((res) => { if (active && Array.isArray(res?.installed)) setInstalledAgents(res.installed); })
-      .catch(() => undefined);
-    return () => { active = false; };
-  }, [hostId, injectedAgents, switchable]);
+  const { discoveredModels, installedAgents } = useComposerCatalog(hostId, switchable, openMenu === "model", injectedModels, injectedAgents);
 
   useEffect(() => {
     if (!openMenu) return;

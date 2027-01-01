@@ -115,7 +115,12 @@ export class PluginModelCatalogService {
   private readonly endpoints = new Map<PluginModelProvider, { url: string }>();
   private readonly revisions = new Map<string, number>();
 
-  constructor(private readonly dependencies: { apiKey(id: string): Promise<string | null>; fetch: typeof fetch; timeoutMs?: number }) {}
+  constructor(private readonly dependencies: {
+    apiKey(id: string): Promise<string | null>;
+    fetch: typeof fetch;
+    timeoutMs?: number;
+    onUpdated?(provider: PluginModelProvider, endpoint: string): void;
+  }) {}
 
   invalidateSecret(secretId: string): void {
     this.revisions.set(secretId, (this.revisions.get(secretId) ?? 0) + 1);
@@ -195,7 +200,10 @@ export class PluginModelCatalogService {
         interrupted,
       ]);
       if (this.entries.get(provider) !== entry) return fallback(provider);
+      if (!result.models.length && entry.result?.models.length) throw new CatalogFailure("bad-response");
+      const changed = JSON.stringify(entry.result?.models) !== JSON.stringify(result.models);
       entry.result = result;
+      if (changed && result.models.length) this.dependencies.onUpdated?.(provider, endpoint);
       return result;
     } catch (error) {
       if (this.entries.get(provider) !== entry) return fallback(provider);

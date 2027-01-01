@@ -131,6 +131,7 @@ export const dailyChatChannels = {
 export const dailyChatInvokeChannels: readonly (typeof dailyChatChannels)[keyof typeof dailyChatChannels][] = Object.values(dailyChatChannels);
 
 export const dailyChatEventChannels = {
+  modelsInvalidated: "daily-chat:models-invalidated",
   summaryPatch: "daily-chat:summary-patch",
   snapshotPatch: "daily-chat:snapshot-patch",
 } as const;
@@ -144,6 +145,8 @@ export interface DailyChatListResponse {
 export type DailyChatModelsRequest = { refresh?: boolean } | undefined;
 export interface DailyChatModelsResponse {
   models: DailyChatModelOption[];
+  /** Mobile can re-read the snapshot while main is still discovering models. */
+  discoveryPending?: true;
 }
 
 export interface DailyChatSnapshotRequest {

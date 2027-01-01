@@ -495,7 +495,7 @@ struct MinimalNewBotView: View {
         }
         .background(palette.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .task {
+        .task(id: store.connectionGeneration) {
             await form.loadModelOptions(store: store)
         }
         .sheet(item: $activeSheet) { sheet in
