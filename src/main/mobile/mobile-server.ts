@@ -51,6 +51,7 @@ import { MobileEnvDoctor, mobileEnvDoctorBridgeCommand, type MobileEnvDoctorBrid
 import { MOBILE_FILE_WRITE_BYTES, MobileFileConflictError, MobileFileEditor } from "./mobile-file-editor";
 import { MobileFileSearch } from "./mobile-file-search";
 import { MobileGitActions } from "./mobile-git-actions";
+import { stageSessionImages } from "./mobile-session-images";
 import { MobileGlobalSearch } from "./mobile-global-search";
 import { guestRequestKind, handleGuestLinksRequest, MobileGuestLinksManager } from "./mobile-guest-links";
 import { MobileHandoff, MobileThreadRequestError } from "./mobile-handoff";
@@ -72,6 +73,9 @@ export const mobileGuestLinkSecretsCommand = "internal:guest-link-provider-secre
 const scopedSessionReads = new Set(["mobile:session-chat", "mobile:session-chat-prompt", "mobile:session-approval", "tmux:capture-history"]);
 const scopedTaskCommands = new Set(["mobile:task-read", "mobile:task-edit", "mobile:task-create"]);
 const scopedFileReads = new Set(["remote-file:read", "remote-directory:list"]);
+const largeBodyCommands = new Set([
+  "remote-file:write", "mobile:session-start", "remote-chat:create", "remote-chat:send", "daily-chat:send",
+]);
 export type MobileDirectEndpoint = { url: string; fingerprint: string; kind: "lan" | "tailscale" };
 export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat" | "remote-chat"; chatId?: string; revision?: number; ts?: number };
 export interface MobileTerminal {
@@ -448,13 +452,18 @@ async function registerMobileHostCommands(
     if (!session) throw new Error("The new agent session was not recorded in the workspace.");
     return session;
   });
-  const startMobileSession = async (start: StartSessionInput, label?: string) => {
+  const startMobileSession = async (start: StartSessionInput, { label, images }: { label?: string; images?: unknown } = {}) => {
     // Cloud metadata and account identity must never pass through external session:create.
     const create = start.cloud ? services.createInternalSession : saveLocalSession ?? services.createInternalSession;
     if (!backends || !createTerminal || !create) throw new Error("Launching an agent session is unavailable.");
     if (start.cloud?.projectId && !services.cloudProjects) throw new Error("云端项目存储不可用 / Cloud project store unavailable");
     const hostEntry = snapshot().hosts.find(({ host }) => host.id === start.hostId);
     if (!hostEntry) throw new Error("Session host not found.");
+    if (images != null) {
+      start = await stageSessionImages(start, images, {
+        host: hostEntry.host, local: isLocalHost(hostEntry.host, localUser), runner, directory: services.localImageDirectory,
+      });
+    }
     return startNewSession({
       backends: {
         listAllSessions: (host) => backends.listAllSessions(host),
@@ -506,7 +515,7 @@ async function registerMobileHostCommands(
       if (!isTerminalAgentId(agent)) throw new Error("Unknown terminal agent.");
       const start = parseStartSessionInput({ hostId, directory, agent, prompt: initialPrompt });
       if (!start.directory) throw new Error("The session needs a working directory.");
-      const outcome = await startMobileSession(start, name);
+      const outcome = await startMobileSession(start, { label: name });
       const launchError = outcome.launchError ?? (outcome.launch !== "sent" ? "The agent launch did not send the first message." : undefined);
       return { sessionId: outcome.session.id, ...(launchError ? { launchError } : {}) };
     },
@@ -546,14 +555,14 @@ async function registerMobileHostCommands(
           ? "antigravity"
           : agent;
       // Translate the phone's worktree options before applying desktop validation.
+      if (worktreeBase !== undefined && typeof worktreeBase !== "string") throw new Error("新建会话的 worktreeBase 无效");
       const start = parseStartSessionInput({
         ...input,
         hostId,
         agent: normalizedAgent,
         taskName: input.worktreeTask ?? input.taskName,
         branchName: input.worktreeBranch ?? input.branchName,
-        baseRef: typeof worktreeBase === "string" && worktreeBase && !worktreeBase.startsWith("refs/")
-          ? `refs/heads/${worktreeBase}` : worktreeBase ?? input.baseRef,
+        baseRef: worktreeBase || input.baseRef,
       });
       if (isTerminalAgentId(start.agent)) {
         const selection = resolveLaunchSelection(start.agent, { model: start.model, effort: start.effort });
@@ -561,7 +570,7 @@ async function registerMobileHostCommands(
         start.model = selection.model;
         start.effort = selection.effort;
       }
-      const outcome = await startMobileSession(start);
+      const outcome = await startMobileSession(start, { images: input.images });
       return {
         sessionId: outcome.session.id,
         hostId: start.hostId,
@@ -1185,7 +1194,7 @@ export class MobileServer {
   }
   private async body(req: IncomingMessage): Promise<Record<string, unknown>> {
     if (!req.headers["content-type"]?.startsWith("application/json")) throw new RequestError(415, "需要 JSON 请求");
-    // JSON can escape each byte of a quick edit as six characters (e.g. \\u0001).
+    // Quick edits can expand sixfold in JSON. The same ceiling fits eight compressed phone photos.
     const limit = req.url === "/v1/command" ? 6 * MOBILE_FILE_WRITE_BYTES + 32 * 1024 : 1_000_000;
     const chunks: Buffer[] = []; let size = 0;
     for await (const data of req) {
@@ -1196,7 +1205,9 @@ export class MobileServer {
     let parsed: Record<string, unknown>;
     try { parsed = object(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
     catch { throw new RequestError(400, "请求格式无效"); }
-    if (size > 1_000_000 && parsed.command !== "remote-file:write") throw new RequestError(413, "请求过大");
+    if (size > 1_000_000 && (typeof parsed.command !== "string" || !largeBodyCommands.has(parsed.command))) {
+      throw new RequestError(413, "请求过大");
+    }
     return parsed;
   }
   private authenticate(req: IncomingMessage, transport: MobileTransport): Device {

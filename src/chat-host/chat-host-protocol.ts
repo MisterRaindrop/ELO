@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { structuredChatAgentIds } from "../shared/agent-catalog";
+import { isStructuredChatAgentId, structuredChatAgentIds, terminalAgent, type StructuredChatAgentId } from "../shared/agent-catalog";
 import type { ChatAttachmentPayload } from "../shared/attachments";
+import type { BrainModelOption } from "../shared/bot-contracts";
 import { NEW_SESSION_EFFORTS, type NewSessionPermission } from "../shared/contracts";
 import type {
   ChatImage, ChatInteractionAnswer, ChatPrompt, ChatTargetSelection, CreateStructuredChatResult,
@@ -10,7 +11,7 @@ import type {
 import { AGENT_SESSION_ID } from "../main/structured-chat/structured-chat-store";
 
 export const CHAT_HOST_VERSION = "1";
-export const MODEL_AGENTS = ["antigravity", "claude", "codex"] as const;
+export const MODEL_AGENTS = ["antigravity", "claude", "codex", "gemini", "opencode"] as const;
 
 export interface RemoteChatSummary extends StructuredChatSummary {
   archived: boolean;
@@ -19,11 +20,27 @@ export interface RemoteChatSummary extends StructuredChatSummary {
 }
 
 export interface RemoteChatAgent {
-  id: typeof MODEL_AGENTS[number];
+  id: StructuredChatAgentId;
   available: boolean;
   label: string;
   defaultModel?: string;
-  models?: Array<{ id: string; label: string; supportedEfforts?: string[] }>;
+  models?: Array<{ id: string; label: string; supportedEfforts?: string[]; variants?: Record<string, string> }>;
+}
+
+/** Use the same CLI defaults and effort variants on the Mac and in the standalone chat host. */
+export function remoteChatAgents(installed: readonly string[], catalog: readonly BrainModelOption[]): RemoteChatAgent[] {
+  const ids = new Set<StructuredChatAgentId>(MODEL_AGENTS);
+  for (const id of installed) {
+    if (isStructuredChatAgentId(id)) ids.add(id);
+  }
+  return Array.from(ids, (id) => {
+    const rows = catalog.filter((row) => row.provider === id);
+    const defaultModel = rows.find((row) => row.isDefault && row.id)?.id;
+    const models = rows.map(({ id, label, supportedEfforts, variants }) => ({
+      id, label, supportedEfforts: [...supportedEfforts], ...(variants ? { variants: { ...variants } } : {}),
+    }));
+    return { id, label: terminalAgent(id).label, available: installed.includes(id), ...(defaultModel ? { defaultModel } : {}), models };
+  });
 }
 
 const singleLine = z.string().trim().min(1).max(200).regex(/^[^\0\r\n]+$/u);

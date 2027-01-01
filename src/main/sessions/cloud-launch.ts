@@ -14,6 +14,7 @@ import type { NewSessionEffort } from "../../shared/contracts";
 import { buildConfiguredProxyEnv } from "../../shared/network/network-proxy";
 import { currentAiProxySettings, loginEnvironment } from "../login-environment";
 import { resolveRuntimeProfile, resolveTestProfileId, testProfileRoot } from "../runtime-profile";
+import { localImageDirectory } from "../terminal/image-files";
 import { launchPrompt, shellWord, type TerminalAgentLaunch } from "./agent-launch";
 
 export const CLOUD_RECOVERY_COMMAND = ["/usr/bin/false", "elo-cloud-session"] as const;
@@ -130,7 +131,6 @@ export function agyCloudLaunchFlags(
 
 async function defaultImageDirectory(): Promise<string> {
   // IPC normally supplies the bootstrapped profile's path. Keep the fallback isolated by profile too.
-  const { localImageDirectory } = await import("../terminal/paste-image");
   const { app } = await import("electron");
   const root = testProfileRoot();
   const profile = resolveRuntimeProfile(
@@ -143,27 +143,28 @@ async function defaultImageDirectory(): Promise<string> {
 }
 
 export async function validateCodexCloudImagePaths(
-  imagePaths: readonly string[], options: { imageDirectory?: string } = {},
+  imagePaths: readonly string[], options: { imageDirectory?: string; additionalBase64Bytes?: number } = {},
 ): Promise<string[]> {
-  const invalid = new Error("仅支持 ELO 暂存的 PNG 或 JPG 图片 / Expected a staged ELO PNG or JPG image");
+  const invalid = new Error("仅支持 ELO 暂存的 PNG、JPG、GIF 或 WebP 图片 / Expected a staged ELO image");
   if (!Array.isArray(imagePaths)) throw invalid;
+  // Include validated mobile uploads in the budget before writing any of them.
+  let encodedSize = options.additionalBase64Bytes ?? 0;
+  const tooLarge = () => new Error("Codex 云端图片经 Base64 编码后合计不能超过 4 MiB / Codex Cloud images exceed 4 MiB total after Base64 encoding");
+  if (encodedSize > CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES) throw tooLarge();
   if (!imagePaths.length) return [];
   const directory = await realpath(options.imageDirectory ?? await defaultImageDirectory()).catch(() => undefined);
   if (!directory) throw invalid;
-  let encodedSize = 0;
   const validated: string[] = [];
   for (const path of imagePaths) {
     if (typeof path !== "string" || CONTROL.test(path)) throw invalid;
     const file = await realpath(path).catch(() => undefined);
-    if (!file || CONTROL.test(file) || dirname(file) !== directory || !/^image-[0-9a-f-]+\.(?:png|jpg)$/iu.test(basename(file))) {
+    if (!file || CONTROL.test(file) || dirname(file) !== directory || !/^image-[0-9a-f-]+\.(?:png|jpg|gif|webp)$/iu.test(basename(file))) {
       throw invalid;
     }
     const info = await stat(file).catch(() => undefined);
     if (!info?.isFile()) throw invalid;
     encodedSize += estimateBase64Bytes(info.size);
-    if (encodedSize > CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES) {
-      throw new Error("Codex 云端图片经 Base64 编码后合计不能超过 4 MiB / Codex Cloud images exceed 4 MiB total after Base64 encoding");
-    }
+    if (encodedSize > CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES) throw tooLarge();
     validated.push(file);
   }
   return validated;

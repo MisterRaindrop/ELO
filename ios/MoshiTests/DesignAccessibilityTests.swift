@@ -147,4 +147,25 @@ extension DesignAccessibilityTests {
         XCTAssertEqual(photoTaps, 1)
         XCTAssertTrue(MinimalCapsuleComposerCallbacks().available(in: .work).isEmpty)
     }
+
+    func testPlusMenuKeepsActionsInRowsWithAtMostOneMediaItem() {
+        let menus: [[PendingPlusAction]] = [
+            [.photos, .voice, .permission], [.photos], [.camera, .voice], [.files], [.voice, .permission], []
+        ]
+        for actions in menus {
+            let menu = MinimalCapsuleComposerCallbacks.splitPlusMenu(actions)
+            XCTAssertTrue(menu.mediaTiles.isEmpty, "\(actions)")
+            XCTAssertEqual(menu.rows, actions)
+        }
+    }
+
+    func testPlusMenuGroupsTwoOrThreeMediaItemsAboveOtherRows() {
+        let pair = MinimalCapsuleComposerCallbacks.splitPlusMenu([.photos, .files, .voice])
+        XCTAssertEqual(pair.mediaTiles, [.photos, .files])
+        XCTAssertEqual(pair.rows, [.voice])
+
+        let trio = MinimalCapsuleComposerCallbacks.splitPlusMenu([.camera, .photos, .files, .voice])
+        XCTAssertEqual(trio.mediaTiles, [.camera, .photos, .files])
+        XCTAssertEqual(trio.rows, [.voice])
+    }
 }

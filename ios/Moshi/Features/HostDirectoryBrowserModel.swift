@@ -464,8 +464,11 @@ enum DirectoryPathHelpers {
     }
 
     func confirmBookmark(_ bookmark: MinimalDirBookmark) -> WorkDirSelection {
-        .init(name: bookmark.isRootShortcut ? DirectoryPathHelpers.folderName(of: bookmark.path) : bookmark.label,
-              path: resolvedPath(bookmark.path), isGit: bookmark.isGit, branch: bookmark.branch)
+        let path = resolvedPath(DirectoryPathHelpers.cleaned(bookmark.path))
+        let isCurrent = hasLoadedDirectory && path == resolvedPath(currentPath)
+        return .init(name: bookmark.isRootShortcut ? DirectoryPathHelpers.folderName(of: bookmark.path) : bookmark.label,
+                     path: path, isGit: isCurrent ? currentIsGit : bookmark.isGit,
+                     branch: isCurrent ? currentGitBranch : bookmark.branch)
     }
 
     // Keep ~ in the browser. The Mac requires absolute paths for session and branch commands.

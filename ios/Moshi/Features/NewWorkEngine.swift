@@ -78,7 +78,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     @ObservationIgnored private var cloudTask: Task<Void, Never>?
     @ObservationIgnored private var projectsTask: Task<Void, Never>?
     @ObservationIgnored private var modelsTask: Task<Void, Never>?
-    @ObservationIgnored private var modelMacKey: String?
+    @ObservationIgnored private var modelSourceKey: String?
     @ObservationIgnored private var userPickedModel = false
     @ObservationIgnored private var cloudVMs: [MobileCloudVmSummary] = []
 
@@ -140,22 +140,28 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         }
         if let prompt = prefill?.prompt, !prompt.isEmpty { draftText = prompt }
         let path = prefill?.directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        loadModels(store: store)
         loadCloudEnvironments(store: store)
         selectEnvironment(next, store: store, directory: path.isEmpty ? nil : path)
+        loadModels(store: store)
     }
 
     func loadModels(store: WorkspaceStore, refresh: Bool = false) {
         modelsTask?.cancel()
         modelsTask = nil
-        let macKey = store.isFederated ? "" : store.macClient?.credentials.pairingCacheKey ?? ""
-        if let modelMacKey, modelMacKey != macKey {
+        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        let sourceKey = store.isFederated ? "federated:\(env.hostID)" : macKey
+        if let modelSourceKey, modelSourceKey != sourceKey {
             userPickedModel = false
             localAgentID = MinimalAgentOption.defaults[0].id
             cloudAgentIDByProvider.removeAll()
             effortsByAgent.removeAll()
+            availableModels = MinimalAgentOption.defaults
         }
-        modelMacKey = macKey
+        modelSourceKey = sourceKey
+        if store.isFederated {
+            loadFederatedModels(store: store, refresh: refresh)
+            return
+        }
         guard store.isRemote, !macKey.isEmpty else {
             isLoadingModels = false
             applyModels(MinimalAgentOption.defaults, defaults: nil)
@@ -184,6 +190,33 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
                 self?.applyCatalog(entry)
                 self?.isLoadingModels = false
             }
+        }
+    }
+
+    private func loadFederatedModels(store: WorkspaceStore, refresh: Bool) {
+        let target = env
+        let connection = store.connectionGeneration
+        guard target.cloudProvider == nil, !target.hostID.isEmpty,
+              store.supports(command: "remote-chat:models", forHostID: target.hostID) else {
+            isLoadingModels = false
+            applyModels(MinimalAgentOption.defaults, defaults: nil)
+            return
+        }
+        isLoadingModels = true
+        modelsTask = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.isLoadingModels = false } }
+            guard !Task.isCancelled, connection == store.connectionGeneration, self?.env == target else { return }
+            var receivedModels = false
+            try? await store.readRemoteChatModelSnapshots(targetHostID: target.hostID, refresh: refresh) { response in
+                guard let self, !Task.isCancelled, connection == store.connectionGeneration, self.env == target else { return }
+                let models = RemoteChatCatalog.options(from: response)
+                guard !models.isEmpty else { return }
+                receivedModels = true
+                self.applyModels(models, defaults: nil)
+                self.isLoadingModels = false
+            }
+            guard !receivedModels, !Task.isCancelled, connection == store.connectionGeneration, self?.env == target else { return }
+            self?.applyModels(MinimalAgentOption.defaults, defaults: nil)
         }
     }
 
@@ -257,7 +290,9 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     }
 
     func selectEnvironment(_ next: WorkEnvSelection, store: WorkspaceStore) {
+        let changed = env != next
         selectEnvironment(next, store: store, directory: nil)
+        if store.isFederated && changed { loadModels(store: store) }
     }
 
     private func selectEnvironment(_ next: WorkEnvSelection, store: WorkspaceStore, directory: String?) {
@@ -295,40 +330,46 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         let cloudRepo = next.kind == .cloud && worktree == nil && directory == nil
         let initialBranch = hint ?? (cloudRepo ? "main" : nil)
         let selected = WorkDirSelection(name: name, path: path, isGit: initialBranch != nil, branch: initialBranch)
-
-        // Topology can infer "main" for an ordinary folder. Verify it before showing the chip.
-        guard store.isRemote, next.kind != .cloud, path.hasPrefix("/"), path != "/",
-              store.supports(command: "remote-git:inspect", forHostID: next.hostID) else {
-            applySelectedDirectory(selected, store: store)
-            return
-        }
-        applySelectedDirectory(WorkDirSelection(name: name, path: path, isGit: false, branch: nil), store: store)
-        let connection = store.connectionGeneration
-        directoryTask = Task { [weak self] in
-            guard !Task.isCancelled, store.connectionGeneration == connection else { return }
-            let context = try? await ProjectScriptsClient.gitContext(store: store, hostID: next.hostID, directory: path)
-            guard let self, !Task.isCancelled, store.connectionGeneration == connection,
-                  env == next, dir.path == path else { return }
-            var verified = selected
-            if let context {
-                guard let branch = context.branch, !branch.isEmpty else { return }
-                verified.isGit = true
-                verified.branch = branch
-            }
-            setDirectory(verified)
-            await refreshBranches(store: store)
-        }
+        applySelectedDirectory(selected, store: store, fromTopology: true)
     }
 
-    func applySelectedDirectory(_ selected: WorkDirSelection, store: WorkspaceStore) {
+    func applySelectedDirectory(_ selected: WorkDirSelection, store: WorkspaceStore, fromTopology: Bool = false) {
         directoryTask?.cancel()
         errorMessage = nil
         createdSession = nil
-        setDirectory(selected, preserveNewWorktree: branch == Self.newWorktree && selected.isGit)
-        if selected.isGit {
-            directoryTask = Task { [weak self] in
-                await self?.refreshBranches(store: store)
+        let target = env
+        let connection = store.connectionGeneration
+        let inspect = store.isRemote && target.kind != .cloud && selected.path.hasPrefix("/") && selected.path != "/" &&
+            store.supports(command: "remote-git:inspect", forHostID: target.hostID)
+        let preserveNewWorktree = branch == Self.newWorktree
+        // A topology hint can name a deleted branch or even an ordinary folder. Until inspection
+        // succeeds, a worktree started from a bookmark must use the host's HEAD.
+        var initial = selected
+        if inspect {
+            initial.branch = nil
+            if fromTopology { initial.isGit = false }
+        }
+        setDirectory(initial, preserveNewWorktree: preserveNewWorktree && initial.isGit)
+        guard inspect || selected.isGit else { return }
+        let initialChoice = branch
+        directoryTask = Task { [weak self] in
+            guard !Task.isCancelled, store.connectionGeneration == connection else { return }
+            if inspect {
+                let context = try? await ProjectScriptsClient.gitContext(store: store, hostID: target.hostID,
+                                                                          directory: selected.path)
+                guard let self, !Task.isCancelled, store.connectionGeneration == connection,
+                      env == target, dir.path == selected.path else { return }
+                var verified = selected
+                let liveBranch = context?.branch.flatMap { $0.isEmpty ? nil : $0 }
+                if let context {
+                    verified.isGit = context.repositoryPath?.isEmpty == false || liveBranch != nil
+                }
+                verified.branch = context?.detached == true ? nil : liveBranch
+                let userChoice = branch != initialChoice ? branch : nil
+                setDirectory(verified, preserveNewWorktree: preserveNewWorktree && verified.isGit)
+                if verified.isGit, let userChoice { branch = userChoice }
             }
+            await self?.refreshBranches(store: store)
         }
     }
 
@@ -344,15 +385,17 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
               store.supports(command: "remote-git:branches", forHostID: env.hostID), !Task.isCancelled else { return }
         let target = env
         let directory = dir
+        let connection = store.connectionGeneration
         guard let result = try? await RemoteGitActionsClient.fetchBranches(
             store: store, hostID: target.hostID, path: directory.path
-        ), !Task.isCancelled, env == target, dir == directory else { return }
+        ), !Task.isCancelled, connection == store.connectionGeneration, env == target, dir == directory else { return }
 
         let previous = directory.branch ?? "main"
-        let current = result.current.isEmpty ? previous : result.current
+        // "main" is a display fallback. A detached checkout should still start from HEAD.
+        if !result.current.isEmpty { dir.branch = result.current }
+        let current = dir.branch ?? "main"
         // Preserve a choice made while the branch list was loading.
         if branch == previous { branch = current }
-        dir.branch = current
         var choices = [current, Self.newWorktree]
         var seen = Set(choices)
         for item in result.branches where !item.name.isEmpty && seen.insert(item.name).inserted {
@@ -397,9 +440,13 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         store.preferences.manualSessionWorktrees = links
     }
 
-    func submit(store: WorkspaceStore) async -> TerminalSession? {
+    func submit(store: WorkspaceStore, images: [DailyChatImage] = []) async -> TerminalSession? {
+        guard !isSubmitting, canSubmit || !images.isEmpty else { return nil }
         createdSession = nil
-        guard canSubmit else { return nil }
+        if env.cloudProvider == .agy && !images.isEmpty {
+            errorMessage = "AGY 云端暂不支持启动时附带图片附件。"
+            return nil
+        }
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
@@ -441,7 +488,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
                 effort: variant == nil ? resolvedEffort : "",
                 permission: cloud == nil ? resolvedPermission : "",
                 prompt: trimmed,
-                cloud: cloud
+                cloud: cloud,
+                images: images
             )
             if cloud == nil, !session.id.isEmpty {
                 Self.recordWorktree(for: session, result: result, hostID: hostID, directory: directory,

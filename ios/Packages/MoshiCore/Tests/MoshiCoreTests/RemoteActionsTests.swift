@@ -144,6 +144,24 @@ import Testing
         ])
     }
 
+    @Test func startSessionSendsPhotosWithoutRequiringAPrompt() async throws {
+        let bridge = try MobileBridgeFixture(
+            capabilities: ["mobile:session-start"], replies: [["sessionId": "saved"]], sessions: [daemon]
+        )
+        let store = WorkspaceStore()
+        try await bridge.connect(store)
+        let images = [
+            DailyChatImage(name: "one.jpg", mimeType: "image/jpeg", data: "/9j/"),
+            DailyChatImage(name: "two.png", mimeType: "image/png", data: "iVBORw0KGgo=")
+        ]
+        try await store.startSession(hostID: "mac", agent: "codex", images: images)
+        let requests = try bridge.commandRequests()
+        try #require(requests.count == 1)
+        #expect(requests[0]["input"] == [
+            "hostId": "mac", "agent": "codex", "checkout": "current", "images": .array(images.map(\.payload))
+        ])
+    }
+
     @Test(arguments: ["", "keeper"])
     func startSessionSendsWorktreeOptionsAndDecodesLaunchDetails(name: String) async throws {
         let reply: JSONValue = [

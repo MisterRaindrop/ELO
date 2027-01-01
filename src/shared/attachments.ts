@@ -28,6 +28,15 @@ export const ATTACHMENT_LARGE_FOLDER_BYTES = 200 * 1024 * 1024;
 export const ATTACHMENT_LARGE_FOLDER_ENTRIES = 2_000;
 export const REMOTE_ATTACHMENT_DIR_RELATIVE = ".moshi/attachments";
 
+/**
+ * A file path as a shell word for pasting: as it is when it holds only safe characters (a remote
+ * upload's `/tmp/image-….png`), else with each space and shell character backslash-escaped, the
+ * way macOS Terminal pastes a dropped file, which Claude Code and Codex read back as the path.
+ */
+export function shellEscapePath(path: string): string {
+  return path.replace(/[^\p{L}\p{N}\p{M}_./:@%+,=-]/gu, (character) => `\\${character}`);
+}
+
 export const attachmentChannels = {
   pick: "attachment:pick",
   inspect: "attachment:inspect",

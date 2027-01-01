@@ -251,7 +251,8 @@ extension WorkspaceStore {
         effort: String = "",
         permission: String = "",
         prompt: String = "",
-        cloud: CloudLaunchTarget? = nil
+        cloud: CloudLaunchTarget? = nil,
+        images: [DailyChatImage] = []
     ) async throws -> (session: TerminalSession, result: MobileSessionStartResult) {
         if !isRemote {
             guard cloud == nil else { throw MacError.disconnected }
@@ -287,6 +288,7 @@ extension WorkspaceStore {
         for (key, value) in fields where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             input[key] = .string(value)
         }
+        if !images.isEmpty { input["images"] = .array(images.map(\.payload)) }
         let result = try await command("mobile:session-start", input: .object(input), as: MobileSessionStartResult.self)
         return try await resolveLaunch(result, on: hostID)
     }

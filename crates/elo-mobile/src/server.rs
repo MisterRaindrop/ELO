@@ -1411,6 +1411,37 @@ fn with_etag(mut response: Response, etag: &str) -> Response {
     response
 }
 
+fn command_limit(command: &str) -> usize {
+    match command {
+        "remote-file:write"
+        | "mobile:session-start"
+        | "remote-chat:create"
+        | "remote-chat:send"
+        | "daily-chat:send" => COMMAND_LIMIT,
+        _ => JSON_LIMIT,
+    }
+}
+
+#[test]
+fn only_file_writes_and_image_commands_get_the_large_body_limit() {
+    for command in [
+        "remote-file:write",
+        "mobile:session-start",
+        "remote-chat:create",
+        "remote-chat:send",
+        "daily-chat:send",
+    ] {
+        assert_eq!(command_limit(command), COMMAND_LIMIT);
+    }
+    for command in [
+        "session:create",
+        "remote-chat:list",
+        "mobile:session-handoff",
+    ] {
+        assert_eq!(command_limit(command), JSON_LIMIT);
+    }
+}
+
 async fn command(
     State(state): State<MobileServer>,
     Extension(auth): Extension<Authorized>,
@@ -1420,7 +1451,7 @@ async fn command(
     let bytes = bounded(body, COMMAND_LIMIT).await?;
     let command: CommandRequest = serde_json::from_slice(&bytes)
         .map_err(|_| CoreError::invalid_argument("invalid mobile command JSON"))?;
-    if command.command != "remote-file:write" && bytes.len() > JSON_LIMIT {
+    if bytes.len() > command_limit(&command.command) {
         return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
     }
     let response = state.run_command(auth.device, auth.relay, command).await?;

@@ -154,7 +154,7 @@ import { buildConfiguredProxyEnv, normalizeProxyUrl } from "../shared/network/ne
 import { fetchWithAiHttpClient, fetchWithMainHttpClient } from "./network/http-client";
 import { createProxiedChatSocketFactory } from "./network/proxied-websocket";
 import { isProxySessionApplicationReady } from "./network/proxy-settings";
-import { MODEL_AGENTS } from "../chat-host/chat-host-protocol";
+import { remoteChatAgents } from "../chat-host/chat-host-protocol";
 import { RemoteChatTransport } from "./hosts/remote-chat-transport";
 import { RemoteChatRouter } from "./structured-chat/remote-chat-router";
 import type { StructuredChatSummary } from "../shared/structured-chat";
@@ -2371,16 +2371,15 @@ app.whenReady().then(async () => {
     models: async (hostId, refresh) => {
       const host = await hostStore.get(hostId);
       if (!host) throw new Error("找不到这台主机");
+      const local = isLocalHost(host, localUser);
       const [detection, catalog] = await Promise.all([
-        agentDetection.mobileSnapshot(hostId, refresh), isLocalHost(host, localUser) ? brainModelCatalog.mobileOptions(refresh) : [],
+        agentDetection.mobileSnapshot(hostId, refresh), local ? brainModelCatalog.mobileOptions(refresh) : [],
       ]);
       const pending = detection.pending || catalog.some((row) => row.discoveryPending);
-      return { ...(pending ? { discoveryPending: true as const } : {}), agents: MODEL_AGENTS.map((id) => {
-        const rows = catalog.filter((row) => row.provider === id && row.id);
-        const models = rows.map(({ id, label, supportedEfforts }) => ({ id, label, supportedEfforts: [...supportedEfforts] }));
-        return { id, label: terminalAgent(id).label, available: detection.installed.includes(id),
-          defaultModel: rows.find((row) => row.isDefault)?.id, models };
-      }) };
+      return {
+        agents: remoteChatAgents(detection.installed, catalog),
+        ...(pending ? { discoveryPending: true as const } : {}),
+      };
     },
     renamed: async (id, title) => { await sessionTitles.setCustomTitle("chat:" + id, title); },
     changed: refreshChats,

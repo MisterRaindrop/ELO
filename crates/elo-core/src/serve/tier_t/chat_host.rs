@@ -28,6 +28,7 @@ use super::{HostHandlers, PushWake, Transcript, WakeEvent, random_id};
 const SCRIPT: &str = "elo-chat-host.mjs";
 const LIST_TIMEOUT: Duration = Duration::from_millis(450);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CREATE_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
 
 fn unavailable(reason: &str) -> CoreError {
@@ -48,15 +49,34 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn bundled_script_path(executable: &Path) -> Option<PathBuf> {
+    let dir = executable.parent()?;
+    let adjacent = dir.join(SCRIPT);
+    if adjacent.is_file() {
+        return Some(adjacent);
+    }
+    // macOS bundles place elo-core in Resources/bin and the sidecar in Resources/chat-host.
+    let sibling = dir.parent()?.join("chat-host").join(SCRIPT);
+    sibling.is_file().then_some(sibling)
+}
+
 fn script_path(home: &Path) -> Option<PathBuf> {
     [
         env_path("ELO_CHAT_HOST_SCRIPT"),
         Some(home.join(".moshi/bin").join(SCRIPT)),
-        env::current_exe().ok().map(|p| p.with_file_name(SCRIPT)),
     ]
     .into_iter()
     .flatten()
     .find(|p| p.is_file())
+    .or_else(|| bundled_script_path(&env::current_exe().ok()?))
+}
+
+fn rpc_timeout(method: &str) -> Duration {
+    if method == "create" {
+        CREATE_RPC_TIMEOUT
+    } else {
+        RPC_TIMEOUT
+    }
 }
 
 fn has_saved_chats(path: &Path) -> bool {
@@ -458,7 +478,7 @@ impl ChatHost {
     }
 
     async fn rpc(&self, method: &str, params: &Value) -> CoreResult<Value> {
-        timeout(RPC_TIMEOUT, async {
+        timeout(rpc_timeout(method), async {
             let mut stream = self
                 .socket
                 .connect()
@@ -754,6 +774,30 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn finds_bundled_chat_host_after_checking_next_to_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = dir.path().join("ELO.app/Contents/Resources");
+        let executable = resources.join("bin/elo-core");
+        let adjacent = executable.with_file_name(SCRIPT);
+        let sibling = resources.join("chat-host").join(SCRIPT);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        assert_eq!(bundled_script_path(&executable), None);
+        fs::write(&sibling, "").unwrap();
+        assert_eq!(bundled_script_path(&executable), Some(sibling));
+        fs::write(&adjacent, "").unwrap();
+        assert_eq!(bundled_script_path(&executable), Some(adjacent));
+    }
+
+    #[test]
+    fn only_create_allows_extra_time_for_worktree_setup() {
+        assert_eq!(rpc_timeout("create"), Duration::from_secs(120));
+        for method in ["models", "send", "snapshot"] {
+            assert_eq!(rpc_timeout(method), Duration::from_secs(30));
+        }
+    }
 
     #[tokio::test]
     async fn node_selection_checks_versions_and_launches_with_literal_roots() {
