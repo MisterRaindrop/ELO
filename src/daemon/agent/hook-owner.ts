@@ -1,6 +1,7 @@
 // Hook ownership is determined from the live ancestry, never from inherited MOSHI_PANE alone.
 import { execFile } from 'node:child_process'
-import { commandAgent } from '../terminal/agent-command'
+import { basename, commandAgent, commandWords, sharedCodexServer, SHELLS } from '../terminal/agent-command'
+import { stateForEvent } from './agent-state'
 
 type ProcessRow = { ppid: number; command: string }
 let pendingTable: Promise<Map<number, ProcessRow>> | undefined
@@ -8,7 +9,7 @@ let pendingTable: Promise<Map<number, ProcessRow>> | undefined
 export function processTable(): Promise<Map<number, ProcessRow>> {
   // Parallel tool hooks share one live probe, without caching exited/reused PIDs.
   return pendingTable ??= new Promise<Map<number, ProcessRow>>((resolve) => {
-    execFile('ps', ['-A', '-o', 'pid=,ppid=,command='], { maxBuffer: 16 * 1024 * 1024, timeout: 1_000 }, (error, stdout) => {
+    execFile('ps', ['-A', '-ww', '-o', 'pid=,ppid=,command='], { maxBuffer: 16 * 1024 * 1024, timeout: 1_000 }, (error, stdout) => {
       const rows = new Map<number, ProcessRow>()
       if (!error) {
         for (const line of stdout.split('\n')) {
@@ -47,6 +48,15 @@ function hookProcess(command: string) {
   const identity = commandAgent(command)
   const agent = !identity.hint && identity.agent && ['claude', 'codex', 'antigravity'].includes(identity.agent) ? identity.agent
     : ['claude', 'codex', 'antigravity'].find(name => runsAgent(command, name))
+  // A hook wrapper can be "sh <script> [event] app-server". Never search
+  // through shell -c bodies or exec prompts for the server name.
+  if ((!agent || agent === 'codex') && command.includes('app-server')) {
+    const words = commandWords(command)
+    const program = basename(words[0])
+    if (words[1] && !words[1].startsWith('-') && (SHELLS.has(program) || program === 'fish')) {
+      return { ...identity, agent, served: sharedCodexServer(words, stateForEvent(words[2]) ? 3 : 2) }
+    }
+  }
   return { ...identity, agent }
 }
 

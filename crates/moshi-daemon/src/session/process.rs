@@ -433,6 +433,24 @@ pub fn runs_agent(command: &str, agent: &str) -> bool {
     })
 }
 
+// Only the first subcommand can name a server. Later words may be an exec prompt.
+fn shared_codex_server<'a>(mut args: impl Iterator<Item = &'a str> + Clone) -> bool {
+    if args.clone().any(|word| word == "--stdio") {
+        return false;
+    }
+    while let Some(word) = args.next() {
+        match word {
+            "-c" | "--config" | "-p" | "--profile" | "-C" | "--cd" | "-m" | "--model" | "-s"
+            | "--sandbox" | "-a" | "--ask-for-approval" | "--enable" | "--disable" => {
+                args.next();
+            }
+            flag if flag.starts_with('-') => continue,
+            subcommand => return subcommand == "app-server",
+        }
+    }
+    false
+}
+
 // Hook ownership also recognizes shell scripts and npm launchers. A router
 // is a process-tree hint only, never the owner of a hook.
 fn hook_process(command: &str) -> Option<AgentProcess> {
@@ -442,14 +460,29 @@ fn hook_process(command: &str) -> Option<AgentProcess> {
     {
         return Some(identity);
     }
-    let agent = AGENTS
-        .into_iter()
-        .find(|agent| runs_agent(command, agent))?;
+    let agent = AGENTS.into_iter().find(|agent| runs_agent(command, agent));
+    // A shell wrapper can pass the hook event before the server subcommand.
+    // Only inspect script arguments, never a shell -c body or an exec prompt.
+    let mut words = command.split_whitespace();
+    let mut served = false;
+    if matches!(agent, None | Some("codex"))
+        && words.next().is_some_and(|word| is_shell(base(word)))
+        && words.next().is_some_and(|word| !word.starts_with('-'))
+    {
+        if words
+            .clone()
+            .next()
+            .is_some_and(crate::agent::hook::known_event)
+        {
+            words.next();
+        }
+        served = shared_codex_server(words);
+    }
     Some(AgentProcess {
-        agent,
+        agent: if served { "codex" } else { agent? },
         wrapper: false,
         package_runner: false,
-        served: false,
+        served,
         hint: None,
     })
 }
@@ -636,38 +669,11 @@ fn identify_process(command: &str) -> Option<AgentProcess> {
             });
         }
         let agent = named_process(words[index])?;
-        let mut remaining = words[index + 1..].iter();
-        let mut subcommand = None;
-        while let Some(word) = remaining.next() {
-            if matches!(
-                *word,
-                "-c" | "--config"
-                    | "-p"
-                    | "--profile"
-                    | "-C"
-                    | "--cd"
-                    | "-m"
-                    | "--model"
-                    | "-s"
-                    | "--sandbox"
-                    | "-a"
-                    | "--ask-for-approval"
-                    | "--enable"
-                    | "--disable"
-            ) {
-                remaining.next();
-            } else if !word.starts_with('-') {
-                subcommand = Some(*word);
-                break;
-            }
-        }
         Some(AgentProcess {
             agent,
             wrapper,
             package_runner,
-            served: agent == "codex"
-                && subcommand == Some("app-server")
-                && !words[index + 1..].contains(&"--stdio"),
+            served: agent == "codex" && shared_codex_server(words[index + 1..].iter().copied()),
             hint: None,
         })
     };
@@ -893,6 +899,37 @@ mod agent_tests {
                 nested_agents(&rows, 100),
                 [json!({"pid":103, "agent":"codex", "command":command})]
             );
+        }
+    }
+
+    #[test]
+    fn shell_server_hooks_follow_bindings_except_for_exec_and_dedicated_stdio() {
+        for command in [
+            "sh /tmp/codex SessionStart app-server",
+            "/bin/sh /tmp/codex UserPromptSubmit app-server",
+            "bash /tmp/codex Stop app-server",
+            "sh /tmp/codex -c model=x app-server --listen stdio://",
+            "sh /tmp/server-wrapper.sh app-server",
+            "sh /tmp/daemon-server.sh Stop app-server",
+        ] {
+            let rows = chain(&["zsh", command, "sh -c hook"]);
+            for root in [100, 101, 999] {
+                let hook = walk(&rows, 102, Some(root), "codex");
+                assert!(hook.served && !hook.inside, "{command}");
+            }
+        }
+        for command in [
+            "codex exec review app-server",
+            "sh /tmp/codex Stop app-server --stdio",
+            "sh /tmp/codex exec app-server",
+            "sh /tmp/codex -c model=x exec review app-server",
+            "sh /tmp/server.sh exec review app-server",
+            "sh -c echo app-server",
+            "echo app-server",
+        ] {
+            let rows = chain(&["zsh", command, "sh -c hook"]);
+            let hook = walk(&rows, 102, Some(100), "codex");
+            assert!(hook.inside && !hook.served, "{command}");
         }
     }
 

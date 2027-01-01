@@ -229,26 +229,28 @@ describe("moshi-hook script for tmux panes", () => {
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
-  it("recognizes a shared Codex daemon even when it is the pane root", () => {
-    const output = execFileSync("sh", ["-c", `
-      ps() { printf 'codex app-server'; }
-      panepid=100; p=100; served=0; tmp=unused
-      ${HOOK_ROOT_AGENT_FILTER}
-      printf '%s:%s' "$served" "$p"
-    `], { encoding: "utf8" });
-    expect(output).toBe("1:");
+  const rootFilter = (command: string) => execFileSync("sh", ["-c", `
+    ps() { printf '%s' "$command"; }
+    command=$1; panepid=100; p=100; served=0; tmp=unused
+    ${HOOK_ROOT_AGENT_FILTER}
+    printf '%s:%s' "$served" "$p"
+  `, "sh", command], { encoding: "utf8" });
+
+  it.each([
+    "codex app-server", "codex -c model=x app-server --listen stdio://", "node /opt/codex.js app-server",
+    "sh /tmp/server-wrapper.sh app-server", "/bin/sh /tmp/daemon-server.sh UserPromptSubmit app-server",
+    "sh /tmp/codex Stop app-server", "sh /tmp/codex -c model=x app-server --listen stdio://",
+  ])("recognizes a shared Codex server at the pane root for %s", command => {
+    expect(rootFilter(command)).toBe("1:");
   });
 
-  it.each(["codex app-server --stdio", "codex -c model=x app-server --stdio", "codex exec app-server", "echo app-server"])
-    ("keeps %s in its original pane", command => {
-      const output = execFileSync("sh", ["-c", `
-        ps() { printf '%s' "$command"; }
-        command=$1; panepid=100; p=100; served=0; tmp=unused
-        ${HOOK_ROOT_AGENT_FILTER}
-        printf '%s:%s' "$served" "$p"
-      `, "sh", command], { encoding: "utf8" });
-      expect(output).toBe("0:100");
-    });
+  it.each([
+    "codex app-server --stdio", "codex -c model=x app-server --stdio", "codex exec app-server", "echo app-server",
+    "codex exec review app-server", "sh /tmp/codex Stop app-server --stdio", "sh /tmp/codex exec app-server",
+    "sh /tmp/server.sh exec review app-server", "sh -c echo app-server", "sh /tmp/codex -c model=x exec review app-server",
+  ])("keeps %s in its original pane", command => {
+    expect(rootFilter(command)).toBe("0:100");
+  });
 
   it("tracks concurrent native children separately from parent options and transcript", () => {
     const home = mkdtempSync(join(tmpdir(), "moshi-tmux-roster-"));
@@ -375,16 +377,17 @@ esac
     expect(output).toBe("");
   });
 
-  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v18) and this hash together", () => {
-    expect(HOOK_SCRIPT).toContain("agent hook v18.");
-    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("70f7a1f374fa6382171d56fd415c8318742e2d97d7229261e77e0bc63780350f");
+  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v19) and this hash together", () => {
+    expect(HOOK_SCRIPT).toContain("agent hook v19.");
+    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("1743e843a64e96e749548aa8333a67c875b0f997c5ddc8845bf9b9875033768f");
   });
 
   it("is the v11 tmux script plus only its Moshi daemon and Antigravity parts", () => {
     // v12 added the MOSHI_PANE hand-off; v13 the session binding across tmux panes and daemon
-    // terminals; v15 Antigravity stdout/events/toolCall detail; v17 its transcript events, v18 the tmux child roster.
+    // terminals; v15 Antigravity stdout/events/toolCall detail; v17 its transcript events, v18 the tmux child roster,
+    // v19 shared app-server shell wrappers.
     // Strip those parts and restore the old version line to get the v11 script byte for byte.
-    let v11 = HOOK_SCRIPT.replace("agent hook v18. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
+    let v11 = HOOK_SCRIPT.replace("agent hook v19. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
     v11 = v11.replace(HOOK_ROOT_AGENT_FILTER, "")
       .replace(HOOK_NESTED_AGENT_FILTER + HOOK_SHARED_CODEX_FILTER + '    [ "$served" = 1 ] && break\n',
         '    case "$(ps -o command= -p "$p" 2>/dev/null)" in *" app-server"*) served=1; p=""; break ;; esac\n' + HOOK_NESTED_AGENT_FILTER)

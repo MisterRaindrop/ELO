@@ -2,7 +2,7 @@
 import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
 
 /** Bumped whenever the script body changes so status checks can offer an update. */
-export const HOOK_SCRIPT_VERSION = 18;
+export const HOOK_SCRIPT_VERSION = 19;
 
 export const HOOK_RELATIVE_PATH = MOSHI_HOME_RELATIVE.hookScript;
 export const HOOK_STATE_RELATIVE_DIR = MOSHI_HOME_RELATIVE.state;
@@ -145,7 +145,7 @@ fi
 `;
 
 /** Inspect argv[0]/argv[1], allowing adjacent native/npm wrappers for one invocation. */
-export const HOOK_NESTED_AGENT_FILTER = String.raw`    moshi_command=$(ps -o command= -p "$p" 2>/dev/null)
+export const HOOK_NESTED_AGENT_FILTER = String.raw`    moshi_command=$(ps -ww -o command= -p "$p" 2>/dev/null)
     moshi_kind=$(printf '%s\n' "$moshi_command" | awk '{for(i=1;i<=(( $1 ~ /(^|\/)(node|nodejs|bun|deno|npm|npx|sh|bash|zsh|dash|ksh|fish)$/ ) ? 2 : 1);i++){v=$i;sub(/^.*\//,"",v);if(v=="agy"||v=="antigravity") {print "antigravity";exit} if(v=="claude"||$i~/claude-code\/cli/||$i~/(^|\/)claude\/versions\/[0-9]+\.[0-9]+\.[0-9]+$/) {print "claude";exit} if(v=="codex"||v=="codex.js"||$i~/@openai\/codex\//) {print "codex";exit}}}')
     case "$moshi_command" in node\ *|*/node\ *|nodejs\ *|*/nodejs\ *|bun\ *|*/bun\ *|deno\ *|*/deno\ *|npm\ *|*/npm\ *|npx\ *|*/npx\ *) moshi_wrapper=1 ;; *) moshi_wrapper=0 ;; esac
     if [ -n "$moshi_kind" ]; then
@@ -157,16 +157,23 @@ export const HOOK_NESTED_AGENT_FILTER = String.raw`    moshi_command=$(ps -o com
     moshi_previous=$moshi_kind
 `;
 
-export const HOOK_SHARED_CODEX_FILTER = String.raw`    if [ "$moshi_kind" = codex ] && printf '%s\n' "$moshi_command" | awk '
-      { for (i=($1 ~ /(^|\/)(codex|codex.js)$/ ? 2 : 3); i<=NF; i++) {
-          if ($i ~ /^(-c|--config|-p|--profile|-C|--cd|-m|--model|-s|--sandbox|-a|--ask-for-approval|--enable|--disable)$/) { i++; continue }
-          if ($i ~ /^-/) continue
-          if ($i != "app-server") exit 1
-          for (i++; i<=NF; i++) if ($i == "--stdio") exit 1
-          exit 0
-        }
-        exit 1
-      }'; then served=1; p=""; fi
+/** A shell wrapper may pass the hook event before app-server, even when the script has another name. */
+export const HOOK_SHARED_CODEX_FILTER = String.raw`    case "$moshi_command" in *" app-server"*)
+      if printf '%s\n' "$moshi_command" | awk -v kind="$moshi_kind" '
+        {
+          script = ($1 ~ /(^|\/)(sh|bash|zsh|dash|ksh|fish)$/ && $2 !~ /^-/)
+          if (kind != "codex" && !(script && kind == "")) exit 1
+          for (i=2; i<=NF; i++) if ($i == "--stdio") exit 1
+          i = ($1 ~ /(^|\/)(codex|codex\.js)$/ ? 2 : 3)
+          if (script && $i ~ /^(SessionStart|UserPromptSubmit|PreInvocation|PostInvocation|PreToolUse|PostToolUse|PostToolUseFailure|PermissionRequest|Stop|Interrupt|SessionEnd)$/) i++
+          for (; i<=NF; i++) {
+            if ($i ~ /^(-c|--config|-p|--profile|-C|--cd|-m|--model|-s|--sandbox|-a|--ask-for-approval|--enable|--disable)$/) { i++; continue }
+            if ($i ~ /^-/) continue
+            exit ($i != "app-server")
+          }
+          exit 1
+        }'; then served=1; p=""; fi ;;
+    esac
 `;
 
 export const HOOK_ROOT_AGENT_FILTER = String.raw`  if [ -n "$panepid" ] && [ "$p" = "$panepid" ]; then

@@ -26,6 +26,18 @@ function namedAgent(word: string): string | undefined {
   return AGENT_PACKAGES.find(([, pattern]) => pattern.test(word))?.[0]
 }
 
+const CODEX_VALUE_FLAGS = new Set(['-c', '--config', '-p', '--profile', '-C', '--cd', '-m', '--model', '-s', '--sandbox', '-a', '--ask-for-approval', '--enable', '--disable'])
+
+// Only the first subcommand can name a server. Later words may be an exec prompt.
+export function sharedCodexServer(words: readonly string[], start: number): boolean {
+  for (let n = start; n < words.length; n++) {
+    if (CODEX_VALUE_FLAGS.has(words[n])) { n++; continue }
+    if (words[n].startsWith('-')) continue
+    return words[n] === 'app-server' && !words.includes('--stdio', start)
+  }
+  return false
+}
+
 export function commandAgent(command: string): { agent?: string; wrapper: boolean; served?: boolean; hint?: string } {
   const words = commandWords(command)
   const identity = (agent: string | undefined, wrapper: boolean, index: number) => {
@@ -41,15 +53,7 @@ export function commandAgent(command: string): { agent?: string; wrapper: boolea
         break
       }
     }
-    // The first subcommand identifies Codex's shared server, not words in an exec prompt.
-    const valueFlags = new Set(['-c', '--config', '-p', '--profile', '-C', '--cd', '-m', '--model', '-s', '--sandbox', '-a', '--ask-for-approval', '--enable', '--disable'])
-    let subcommand: string | undefined
-    for (let n = index + 1; n < words.length; n++) {
-      if (valueFlags.has(words[n])) { n++; continue }
-      if (words[n].startsWith('-')) continue
-      subcommand = words[n]; break
-    }
-    return { agent, wrapper, served: agent === 'codex' && subcommand === 'app-server' && !words.slice(index + 1).includes('--stdio') }
+    return { agent, wrapper, served: agent === 'codex' && sharedCodexServer(words, index + 1) }
   }
   const program = basename(words[0] ?? '')
   const direct = namedAgent(words[0] ?? '')
