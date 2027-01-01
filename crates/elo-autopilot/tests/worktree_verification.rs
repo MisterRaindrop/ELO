@@ -47,6 +47,86 @@ async fn assert_no_worktrees(repo: &Path, root: &Path) {
 }
 
 #[tokio::test]
+async fn failed_setup_preserves_new_commits() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let root = temp.path().join("worktrees");
+    std::fs::create_dir(&repo).unwrap();
+    init_git(&repo).await;
+    let runtime = WorktreeRuntime::new(Arc::new(LocalRunner), root.to_str().unwrap());
+    for (index, (run, prefix)) in [("attached", ""), ("detached", "git checkout --detach && ")]
+        .into_iter()
+        .enumerate()
+    {
+        let config = workspace(
+            &repo,
+            WorkspaceSettings {
+                setup_commands: Some(vec![format!(
+                    "{prefix}git -c user.name=Test -c user.email=test@example.org commit --allow-empty -qm {run} && exit 9"
+                )]),
+                ..WorkspaceSettings::default()
+            },
+        );
+        let error = runtime
+            .prepare(&config, run, false, &Cancellation::default())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("setup command"), "{error}");
+        let log = git(&repo, &["log", "--all", "--format=%s"]).await;
+        assert!(
+            log.lines().any(|line| line == run),
+            "lost {run} setup commit: {log}"
+        );
+        assert_eq!(
+            git(&repo, &["branch", "--list", "moshi/ap-*"])
+                .await
+                .lines()
+                .count(),
+            index + 1
+        );
+        assert_eq!(
+            git(&repo, &["for-each-ref", "refs/moshi/autopilot"])
+                .await
+                .lines()
+                .count(),
+            index + 1
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), index + 1);
+    }
+
+    let worktree = runtime
+        .prepare(
+            &workspace(&repo, WorkspaceSettings::default()),
+            "retry",
+            false,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    let path = Path::new(&worktree.work_path);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "agent",
+        ],
+    )
+    .await;
+    for _ in 0..2 {
+        let error = runtime.rollback(&worktree).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!error.retryable);
+        assert_eq!(git(path, &["log", "-1", "--format=%s"]).await, "agent");
+    }
+}
+
+#[tokio::test]
 async fn copy_and_setup_failures_remove_real_worktree_and_git_refs() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

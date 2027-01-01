@@ -13,6 +13,15 @@ use crate::{checkpoints::ShadowCheckpointsService, pr_review::PrReviewStateServi
 use crate::{command, command_stdout, host_id, protocol_error};
 
 const GIT_TIMEOUT: u64 = 30_000;
+const PROBE_DIRECTORY: &str = r#"
+import os, stat, sys
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except FileNotFoundError:
+    print("missing")
+else:
+    print("directory" if stat.S_ISDIR(mode) else "other")
+"#;
 static MUTATION: Mutex<()> = Mutex::const_new(());
 
 /// Cleanup, reuse and Bot bindings in this process share this lock. A Bot that
@@ -623,7 +632,7 @@ impl WorktreeRegistry {
             .runner
             .list_directory(host, &parent, false, None, None)
             .await;
-        let (entries, complete) = match listing {
+        let (entries, truncated) = match listing {
             Ok(listing) => listing,
             Err(error) if error.code == ErrorCode::NotFound => {
                 return Ok(CheckoutState::StaleMissing);
@@ -633,20 +642,39 @@ impl WorktreeRegistry {
         let path = path_key(&entry.path);
         let found = entries.iter().find(|child| path_key(&child.path) == path);
         match found {
-            None if complete => Ok(CheckoutState::StaleMissing),
-            Some(child) if child.is_dir && !entry.prunable => Ok(CheckoutState::Present),
-            Some(child) if child.is_dir => {
-                let (entries, complete) = self
-                    .runner
-                    .list_directory(host, &entry.path, false, None, Some(1))
-                    .await?;
-                if complete && entries.is_empty() {
-                    Ok(CheckoutState::StaleEmpty)
-                } else {
-                    Err(conflict("Prunable worktree directory still holds files"))
+            Some(child) if !child.is_dir => {
+                return Err(conflict("Worktree path is not a directory"));
+            }
+            None if !truncated => return Ok(CheckoutState::StaleMissing),
+            None => {
+                let probe = command(
+                    host,
+                    "python3",
+                    ["-I", "-B", "-c", PROBE_DIRECTORY, &entry.path],
+                    GIT_TIMEOUT,
+                );
+                let output = self.runner.exec_command(probe).await?;
+                match single_line(command_stdout(output, "Could not probe worktree path")?)?
+                    .as_str()
+                {
+                    "missing" => return Ok(CheckoutState::StaleMissing),
+                    "directory" => {}
+                    _ => return Err(conflict("Could not establish the worktree directory state")),
                 }
             }
-            _ => Err(conflict("Could not establish the worktree directory state")),
+            Some(_) => {}
+        }
+        if !entry.prunable {
+            return Ok(CheckoutState::Present);
+        }
+        let (entries, truncated) = self
+            .runner
+            .list_directory(host, &entry.path, false, None, Some(1))
+            .await?;
+        if !truncated && entries.is_empty() {
+            Ok(CheckoutState::StaleEmpty)
+        } else {
+            Err(conflict("Prunable worktree directory still holds files"))
         }
     }
 

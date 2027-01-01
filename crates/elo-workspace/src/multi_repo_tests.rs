@@ -6,6 +6,19 @@ use tokio::io::AsyncWriteExt;
 
 use super::*;
 
+struct Clear;
+
+#[async_trait]
+impl crate::worktrees::CleanupGuard for Clear {
+    async fn prepare_sessions(&self, _: &str, _: &str, _: bool) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn ensure_unreferenced(&self, _: &str, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
 struct LocalRunner;
 
 #[async_trait]
@@ -247,10 +260,30 @@ fn checkout(root: &Path) -> MultiRepoWorktreeRequest {
 }
 
 #[tokio::test]
+async fn removal_requires_a_cleanup_guard() {
+    let (_temp, root) = root();
+    let request = checkout(&root);
+    let registry = WorktreeRegistry::new(Arc::new(LocalRunner));
+    create_multi_repo_worktree(&registry, request.clone())
+        .await
+        .unwrap();
+    let mut request = request;
+    // LocalRunner rejects any host command with this ID, including the removal plan.
+    request.host_id = "must-not-execute".into();
+    let error = remove_multi_repo_worktree(&registry, request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(Path::new(&request.target_root).exists());
+}
+
+#[tokio::test]
 async fn creates_status_and_removes_all_worktrees_through_rpc() {
     let (_temp, root) = root();
     let request = checkout(&root);
-    let module = WorktreesModule(WorktreeRegistry::new(Arc::new(LocalRunner)));
+    let module = WorktreesModule(
+        WorktreeRegistry::new(Arc::new(LocalRunner)).with_cleanup_guard(Arc::new(Clear)),
+    );
     let created = module
         .handle_rpc(RpcRequest {
             id: "test".into(),
@@ -387,7 +420,7 @@ async fn creates_and_removes_root_with_a_nested_submodule_worktree() {
         branch_name: "feature".into(),
         base_branch: None,
     };
-    let registry = WorktreeRegistry::new(Arc::new(LocalRunner));
+    let registry = WorktreeRegistry::new(Arc::new(LocalRunner)).with_cleanup_guard(Arc::new(Clear));
     let result = create_multi_repo_worktree(&registry, request.clone())
         .await
         .unwrap();

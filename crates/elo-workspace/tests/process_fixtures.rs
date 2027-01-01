@@ -89,14 +89,18 @@ impl RemoteCommandRunnerApi for FixtureRunner {
         limit: Option<usize>,
     ) -> CoreResult<(Vec<RemoteEntry>, bool)> {
         assert!(!recursive);
-        let mut complete = true;
+        let mut truncated = false;
         let mut entries = Vec::new();
-        for child in std::fs::read_dir(path).map_err(runner_error)? {
-            if limit.is_some_and(|limit| entries.len() == limit) {
-                complete = false;
+        let mut children = std::fs::read_dir(path)
+            .map_err(runner_error)?
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(runner_error)?;
+        children.sort_by_key(|child| child.file_name());
+        for child in children {
+            if entries.len() == limit.unwrap_or(5000) {
+                truncated = true;
                 break;
             }
-            let child = child.map_err(runner_error)?;
             entries.push(RemoteEntry {
                 path: child.path().to_string_lossy().into(),
                 size: 0,
@@ -105,7 +109,7 @@ impl RemoteCommandRunnerApi for FixtureRunner {
                 is_dir: child.file_type().map_err(runner_error)?.is_dir(),
             });
         }
-        Ok((entries, complete))
+        Ok((entries, truncated))
     }
 
     async fn read_file_chunk(
@@ -162,6 +166,68 @@ impl CleanupGuard for Clear {
     async fn ensure_unreferenced(&self, _: &str, _: &str) -> CoreResult<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn truncated_parent_does_not_hide_a_live_checkout() {
+    if !available("git") || !available("python3") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let linked = base.join("worktree");
+    git(&base, &["init", "-q", "-b", "main"]);
+    git(
+        &base,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "initial",
+            "--allow-empty",
+        ],
+    );
+    git(
+        &base,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "moshi/task",
+            linked.to_str().unwrap(),
+        ],
+    );
+    for i in 0..5001 {
+        std::fs::File::create(base.join(i.to_string())).unwrap();
+    }
+    let registry = WorktreeRegistry::new(Arc::new(FixtureRunner { home: base.clone() }));
+    let target = CleanupRequest {
+        host_id: "local".into(),
+        repository: base.to_str().unwrap().into(),
+        path: linked.to_str().unwrap().into(),
+    };
+    assert_eq!(
+        registry.plan_cleanup(&target).await.unwrap().state,
+        CheckoutState::Present
+    );
+    std::fs::remove_dir_all(&linked).unwrap();
+    assert_eq!(
+        registry.plan_cleanup(&target).await.unwrap().state,
+        CheckoutState::StaleMissing
+    );
+    std::os::unix::fs::symlink(&base, &linked).unwrap();
+    assert!(registry.plan_cleanup(&target).await.is_err());
+    std::fs::remove_file(&linked).unwrap();
+    for i in 0..10 {
+        std::fs::remove_file(base.join(i.to_string())).unwrap();
+    }
+    assert_eq!(
+        registry.plan_cleanup(&target).await.unwrap().state,
+        CheckoutState::StaleMissing
+    );
 }
 
 #[tokio::test]

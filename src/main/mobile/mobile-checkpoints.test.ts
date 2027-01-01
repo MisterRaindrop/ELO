@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -42,6 +42,61 @@ async function repository(committed = true) {
 }
 
 describe.skipIf(process.platform === "win32")("mobile shadow checkpoints", () => {
+  it.each([false, true])("rejects reused worktree paths (legacy=%s)", async (legacy) => {
+    const f = await repository();
+    const directory = join(f.root, "linked");
+    await f.git("worktree", "add", "-qb", "linked", directory);
+    const input = { ...f.input, directory };
+    const { checkpoint } = await f.checkpoints.create(input);
+    if (legacy) {
+      await writeFile(join(f.store, "checkpoints.json"), JSON.stringify([{ ...checkpoint, workspaceId: undefined, createdAt: 1000 }]));
+    }
+    await f.git("worktree", "remove", directory);
+    await f.git("worktree", "add", directory, "linked");
+    const file = join(directory, "modified.txt");
+    await writeFile(file, "replacement");
+    const request = { checkpointId: checkpoint.id };
+    await expect(f.checkpoints.restore(request)).rejects.toThrow(/workspace/u);
+    await expect(f.checkpoints.diff(request)).rejects.toThrow(/workspace/u);
+    expect(await readFile(file, "utf8")).toBe("replacement");
+    expect((await f.checkpoints.list(input)).checkpoints).toHaveLength(1);
+    await writeFile(file, "original\n");
+    expect((await f.checkpoints.create(input)).checkpoint.id).not.toBe(checkpoint.id);
+    await expect(f.checkpoints.restore(request)).rejects.toThrow(/workspace/u);
+  });
+
+  it("refuses missing and invalid workspace ids without repairing them", async () => {
+    const f = await repository();
+    const { checkpoint } = await f.checkpoints.create(f.input);
+    const request = { checkpointId: checkpoint.id };
+    await f.remove(".git/moshi-workspace-id");
+    await expect(f.checkpoints.diff(request)).rejects.toThrow(/workspace/u);
+    await expect(f.checkpoints.restore(request)).rejects.toThrow(/workspace/u);
+    await expect(f.read(".git/moshi-workspace-id")).rejects.toMatchObject({ code: "ENOENT" });
+    await f.write(".git/moshi-workspace-id", "invalid");
+    await expect(f.checkpoints.create(f.input)).rejects.toThrow(/workspace/u);
+    expect(await f.read(".git/moshi-workspace-id")).toBe("invalid");
+  });
+
+  it("accepts an older linked checkout without stamping legacy history", async () => {
+    const f = await repository();
+    const directory = join(f.root, "linked");
+    await f.git("worktree", "add", "-qb", "linked", directory);
+    const input = { ...f.input, directory };
+    const { checkpoint } = await f.checkpoints.create(input);
+    await writeFile(join(f.store, "checkpoints.json"), JSON.stringify([{ ...checkpoint, workspaceId: undefined, createdAt: Date.now() }]));
+    const file = ".git/worktrees/linked/moshi-workspace-id";
+    await f.remove(file);
+    const request = { checkpointId: checkpoint.id };
+    await f.checkpoints.diff(request);
+    const { safetyBackup } = await f.checkpoints.restore(request);
+    expect(safetyBackup).not.toHaveProperty("workspaceId");
+    await expect(f.read(file)).rejects.toMatchObject({ code: "ENOENT" });
+    const current = (await f.checkpoints.create(input)).checkpoint;
+    expect(current.id).not.toBe(safetyBackup.id);
+    expect((await f.checkpoints.restore(request)).safetyBackup.workspaceId).toBe(current.workspaceId);
+  });
+
   it("deduplicates concurrent requests, persists the list and pins Git objects across GC", async () => {
     const f = await repository();
     await mkdir(join(f.directory, "subdir"));
@@ -49,6 +104,10 @@ describe.skipIf(process.platform === "win32")("mobile shadow checkpoints", () =>
     const input = { ...f.input, directory: join(f.directory, "subdir"), label: "Before editing" };
     const [{ checkpoint }, duplicate] = await Promise.all([f.checkpoints.create(input), f.checkpoints.create(input)]);
     expect(duplicate.checkpoint).toEqual(checkpoint);
+    const workspaceId = (await f.read(".git/moshi-workspace-id")).trim();
+    expect(checkpoint).toMatchObject({ workspaceId });
+    const files = await readdir(join(f.directory, ".git"));
+    expect(files.filter((name) => name.startsWith("moshi-workspace-id"))).toEqual(["moshi-workspace-id"]);
     expect(checkpoint).toMatchObject({ ...input, branch: "main", createdAt: 42, summary: "1 file modified" });
     const backup = join(f.directory, ".git", "moshi-checkpoints");
     expect(await f.git("for-each-ref", "refs/moshi/checkpoints")).toBe("");

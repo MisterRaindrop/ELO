@@ -40,6 +40,42 @@ unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0
 umask 077
 "#;
+// Keep the host protocol in sync with mobile-checkpoints.ts.
+const WORKSPACE: &str = r#"
+candidate=$1
+legacy=$2
+shift 2
+"$@" rev-parse --show-toplevel
+admin=$("$@" rev-parse --absolute-git-dir)
+file="$admin/moshi-workspace-id"
+fail() { echo "Cannot verify checkpoint workspace identity" >&2; exit 1; }
+[ ! -L "$file" ] || fail
+if [ -n "$candidate" ] && [ ! -e "$file" ]; then
+  tmp=$(mktemp "$file.XXXXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' "$candidate" > "$tmp"
+  # The first writer wins. mv covers filesystems without hard links.
+  ln "$tmp" "$file" 2>/dev/null || [ -e "$file" ] || mv -n "$tmp" "$file"
+  rm -f "$tmp"
+  trap - EXIT
+fi
+id=
+if [ -e "$file" ]; then
+  [ -f "$file" ] || fail
+  id=$(cat "$file")
+  [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || fail
+elif [ -n "$candidate" ]; then
+  fail
+fi
+mtime=main
+marker="$admin/commondir"
+# Only linked worktrees have commondir, written once when Git creates them.
+if [ "$legacy" = yes ] && [ -e "$marker" ]; then
+  mtime=$(stat -c %Y "$marker" 2>/dev/null || stat -f %m "$marker") || fail
+  [[ "$mtime" =~ ^[0-9]+$ ]] || fail
+fi
+printf '%s\n%s\n' "$id" "$mtime"
+"#;
 const TEMP_INDEX: &str = r#"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/moshi-checkpoint.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -133,6 +169,10 @@ pub struct CheckpointRecord {
     pub host_id: String,
     pub directory: String,
     pub repository_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
     pub label: String,
     pub created_at: i64,
     pub tree_hash: String,
@@ -212,8 +252,8 @@ impl ShadowCheckpointsService {
         let _worktrees = lock_worktree_mutations().await;
         let _history = self.lock_history().await?;
         let history = self.load()?;
-        let root = self
-            .git_path(&input.host_id, &input.directory, "--show-toplevel")
+        let (root, workspace_id) = self
+            .workspace(&input.host_id, &input.directory, None)
             .await?;
         let tree = self.capture(&input.host_id, &root).await?;
         if let Some(latest) = history.iter().find(|entry| {
@@ -221,11 +261,13 @@ impl ShadowCheckpointsService {
                 && entry.host_id == input.host_id
                 && entry.directory == input.directory
         }) && latest.tree_hash == tree.hash
+            && latest.workspace_id == workspace_id
         {
             self.pin(latest).await?;
             return Ok(latest.clone());
         }
-        self.save(history, input, root, tree, None).await
+        self.save(history, input, root, workspace_id, tree, None)
+            .await
     }
 
     pub fn list(&self, input: CheckpointListInput) -> CoreResult<Vec<CheckpointRecord>> {
@@ -312,7 +354,7 @@ impl ShadowCheckpointsService {
         let history = self.load()?;
         let restored = lookup(&history, &input)?.clone();
         let (host, root) = (&restored.host_id, &restored.repository_root);
-        self.verify_repository(&restored).await?;
+        let workspace_id = self.verify_repository(&restored).await?;
         let store = self.pin(&restored).await?;
         let current = self.capture(host, root).await?;
         let safety_backup = self
@@ -325,6 +367,7 @@ impl ShadowCheckpointsService {
                     label: SAFETY_LABEL.into(),
                 },
                 root.clone(),
+                workspace_id,
                 current,
                 Some(&restored.id),
             )
@@ -397,6 +440,7 @@ impl ShadowCheckpointsService {
         mut history: Vec<CheckpointRecord>,
         input: CheckpointCreateInput,
         root: String,
+        workspace_id: Option<String>,
         tree: TreeSnapshot,
         protected: Option<&str>,
     ) -> CoreResult<CheckpointRecord> {
@@ -406,6 +450,8 @@ impl ShadowCheckpointsService {
             host_id: input.host_id,
             directory: input.directory,
             repository_root: root,
+            workspace_id,
+            extra: Default::default(),
             label: input.label,
             created_at: (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
             tree_hash: tree.hash,
@@ -452,9 +498,62 @@ impl ShadowCheckpointsService {
         })
     }
 
-    async fn verify_repository(&self, record: &CheckpointRecord) -> CoreResult<()> {
-        let root = self
-            .git_path(&record.host_id, &record.repository_root, "--show-toplevel")
+    async fn workspace(
+        &self,
+        host: &str,
+        directory: &str,
+        record: Option<&CheckpointRecord>,
+    ) -> CoreResult<(String, Option<String>)> {
+        let candidate = if record.is_none() {
+            state_id()
+        } else {
+            String::new()
+        };
+        let legacy = record.is_some_and(|r| r.workspace_id.is_none());
+        let bytes = self
+            .run(
+                host,
+                directory,
+                WORKSPACE,
+                &[&candidate, if legacy { "yes" } else { "no" }],
+                2,
+            )
+            .await?;
+        let invalid = || crate::protocol_error("Invalid checkpoint workspace identity");
+        let output = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let mut lines = output.lines();
+        let root = lines.next().ok_or_else(invalid)?;
+        validate_directory(root)?;
+        let workspace_id = lines.next().ok_or_else(invalid)?;
+        let modified = lines.next().ok_or_else(invalid)?;
+        if lines.next().is_some() || (record.is_none() && workspace_id.is_empty()) {
+            return Err(invalid());
+        }
+        let workspace_id = (!workspace_id.is_empty()).then(|| workspace_id.to_owned());
+        if let Some(record) = record {
+            if record.workspace_id.is_some() && record.workspace_id != workspace_id {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "Checkpoint workspace identity is missing or different",
+                ));
+            }
+            if legacy
+                && modified != "main"
+                && modified.parse::<i64>().map_err(|_| invalid())?
+                    > record.created_at.div_euclid(1000)
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The workspace was created after this checkpoint",
+                ));
+            }
+        }
+        Ok((root.into(), workspace_id))
+    }
+
+    async fn verify_repository(&self, record: &CheckpointRecord) -> CoreResult<Option<String>> {
+        let (root, workspace_id) = self
+            .workspace(&record.host_id, &record.repository_root, Some(record))
             .await?;
         if root != record.repository_root {
             return Err(CoreError::new(
@@ -462,7 +561,7 @@ impl ShadowCheckpointsService {
                 "Checkpoint repository is no longer at its original path",
             ));
         }
-        Ok(())
+        Ok(workspace_id)
     }
 
     async fn git_path(&self, host: &str, directory: &str, field: &str) -> CoreResult<String> {

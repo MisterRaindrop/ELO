@@ -11,6 +11,8 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Autopilot no longer drops Git's records of other worktrees whose directories are temporarily missing when it deletes one of its own.
 - Worktree cleanup now names submodules that were deinitialized but still have a repository in the worktree's Git directory, so their unpushed commits are confirmed before deletion.
 - Worktree cleanup refuses to delete a detached checkout when the last branch or tag holding its commits is removed after confirmation.
+- Checkpoints can no longer be restored over a different worktree that was later created at the same path.
+- The Rust engine keeps commits made during a failed Autopilot setup, no longer mistakes an existing worktree in a very large directory for a missing one, and refuses multi-repository removal when it cannot check for active sessions.
 
 ## [0.28.2] - 2026-12-30
 

@@ -163,7 +163,7 @@ impl RemoteCommandRunnerApi for Replay {
                 .get(path)
                 .unwrap_or_else(|| panic!("unexpected directory: {path}"))
                 .clone(),
-            true,
+            false,
         ))
     }
 
