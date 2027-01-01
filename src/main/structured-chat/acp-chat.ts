@@ -790,7 +790,8 @@ export class AcpChat implements ChatConnection {
   private sessionId = "";
   private supportsFork = false;
   private nativeSession = false;
-  private readyPromise: Promise<void>;
+  /** Resolves true only for a successful session/load, false for session/new including optional resume fallback. */
+  readonly sessionLoaded: Promise<boolean>;
   private closing = false;
   private finished = false;
   private readonly exitWaiters: Array<() => void> = [];
@@ -862,7 +863,7 @@ export class AcpChat implements ChatConnection {
     this.process = AgentProcess.start(processLaunch, launch.process);
     this.process.on("line", (line: FramedLine) => this.onLine(line));
     this.process.once("exit", (exit: AgentExit) => this.finish(exit));
-    this.readyPromise = this.bootstrap().catch((error: unknown) => {
+    this.sessionLoaded = this.bootstrap().catch((error: unknown) => {
       if (!this.finished && !this.closing) {
         this.failure = error instanceof Error ? error.message : String(error);
         this.process.stop(1_000);
@@ -870,7 +871,7 @@ export class AcpChat implements ChatConnection {
       throw error;
     });
     // Prevent unhandled rejection when caller awaits send() later or ignores startup failure.
-    this.readyPromise.catch(() => undefined);
+    this.sessionLoaded.catch(() => undefined);
   }
 
   get ended(): boolean {
@@ -991,7 +992,7 @@ export class AcpChat implements ChatConnection {
     this.activeThinkingText = "";
   }
 
-  private async bootstrap(): Promise<void> {
+  private async bootstrap(): Promise<boolean> {
     const initResult = await this.rpcCall<Record<string, unknown>>("initialize", {
       protocolVersion: 1,
       clientCapabilities: { elicitation: { form: {} } },
@@ -1095,6 +1096,7 @@ export class AcpChat implements ChatConnection {
     }
 
     if (!this.finished && !this.closing) this.sink.activity("idle");
+    return loaded;
   }
 
   private captureSessionMeta(meta: Record<string, unknown> | undefined): void {
@@ -1284,7 +1286,7 @@ export class AcpChat implements ChatConnection {
     effortError?: Error;
     optionState?: ChatOptionState;
   }> {
-    await this.readyPromise;
+    await this.sessionLoaded;
     return this.applyOptionsInternal(options);
   }
 
@@ -1400,7 +1402,7 @@ export class AcpChat implements ChatConnection {
    */
   async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void> {
     if (this.finished || this.closing) throw new Error("连接已关闭");
-    await this.readyPromise;
+    await this.sessionLoaded;
     if (this.finished || this.closing || !this.sessionId) throw new Error("连接已关闭");
     if (this.turnInFlight) throw new Error("Agent 正在处理上一条消息，请等待完成后再发");
 
@@ -1482,7 +1484,7 @@ export class AcpChat implements ChatConnection {
 
   async forkAtTurn(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<{ sessionId: string } | undefined> {
     try {
-      await this.readyPromise;
+      await this.sessionLoaded;
       if (!this.supportsFork || !this.nativeSession || !this.sessionId) return undefined;
       const result = await this.rpcCall<{ sessionId?: string }>("session/fork", {
         sessionId: this.sessionId,

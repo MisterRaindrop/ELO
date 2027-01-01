@@ -1,6 +1,5 @@
 import type {
   DailyChatAdapterContract, DailyChatAdapterOutcome, DailyChatAdapterTurn, DailyChatAdapterUpdate, DailyChatTargetBinding,
-  DailyChatTranscriptUserEntry,
 } from "../../../shared/daily-chat";
 import { pluginModelNameProblem, type PluginModelSettings } from "../../../shared/plugins/plugin-model-settings";
 import type { ChatEvent, ChatImage } from "../../../shared/structured-chat";
@@ -8,9 +7,8 @@ import { fetchWithAiHttpClient } from "../../network/http-client";
 import { parseStreamData, readSseLines } from "../../network/sse-stream";
 import { dailyChatReplyLanguage, type LocalizedDailyChatTurn } from "../daily-chat-language";
 import { dailyChatApiEndpoint, dailyChatApiProviderInfo, dailyChatEnvApiKey } from "../daily-chat-models";
-
-const MAX_HISTORY_TURNS = 40;
-const MAX_HISTORY_CHARS = 120_000;
+import { materializeAttachmentContext, type InlineMediaPart } from "./attachment-context";
+import { priorDailyChatTurns } from "./conversation-history";
 
 export interface ApiDailyChatAdapterOptions {
   binding: Extract<DailyChatTargetBinding, { kind: "api" }>;
@@ -22,7 +20,7 @@ export interface ApiDailyChatAdapterOptions {
 
 type UserContent = string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
 type Message = { role: "user"; content: UserContent } | { role: "assistant"; content: string };
-type GeminiPart = { text: string } | { inlineData: { mimeType: string; data: string } };
+type GeminiPart = { text: string } | InlineMediaPart;
 type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
 type GeminiChunk = {
   promptFeedback?: { blockReason?: string };
@@ -36,47 +34,6 @@ function userContent(text: string, images: readonly ChatImage[] = []): UserConte
     { type: "text", text },
     ...images.map((image) => ({ type: "image_url" as const, image_url: { url: `data:${image.mimeType};base64,${image.data}` } })),
   ];
-}
-
-export function priorDailyChatTurns(
-  turn: DailyChatAdapterTurn,
-  measure: (user: DailyChatTranscriptUserEntry, answer: string) => number,
-): Array<{ user: DailyChatTranscriptUserEntry; answer: string }> {
-  const history = new Map<string, {
-    user: DailyChatTranscriptUserEntry;
-    attempt: number;
-    reply: Map<string, string>;
-  }>();
-  for (const entry of turn.history) {
-    if (entry.turnId === turn.turnId || entry.clientMessageId === turn.clientMessageId) continue;
-    const row = history.get(entry.turnId);
-    if (!row) {
-      if (entry.kind === "user") history.set(entry.turnId, { user: entry, attempt: entry.attempt, reply: new Map() });
-      continue;
-    }
-    if (entry.attempt < row.attempt) continue;
-    if (entry.attempt > row.attempt) {
-      row.attempt = entry.attempt;
-      row.reply.clear();
-    }
-    if (entry.kind === "assistant") {
-      for (const event of entry.events) {
-        if (event.kind === "assistant") row.reply.set(event.id, event.text);
-      }
-    }
-  }
-
-  const prior: Array<{ user: DailyChatTranscriptUserEntry; answer: string }> = [];
-  let remaining = MAX_HISTORY_CHARS;
-  // Build a contiguous suffix of prior turns and keep the current message in full.
-  for (const { user, reply } of [...history.values()].slice(-MAX_HISTORY_TURNS).reverse()) {
-    const answer = [...reply.values()].filter(Boolean).join("\n\n");
-    const size = measure(user, answer);
-    if (size > remaining) break;
-    remaining -= size;
-    prior.push({ user, answer });
-  }
-  return prior.reverse();
 }
 
 function apiHistory(turn: DailyChatAdapterTurn) {
@@ -95,7 +52,7 @@ function messagesForTurn(turn: DailyChatAdapterTurn): Message[] {
   return messages;
 }
 
-function geminiContentsForTurn(turn: DailyChatAdapterTurn): GeminiContent[] {
+function geminiContentsForTurn(turn: DailyChatAdapterTurn, inlineMediaParts: InlineMediaPart[]): GeminiContent[] {
   const userMessage = (text: string, images: readonly ChatImage[] = []): GeminiContent => ({
     role: "user",
     parts: [{ text }, ...images.map(({ mimeType, data }) => ({ inlineData: { mimeType, data } }))],
@@ -105,7 +62,9 @@ function geminiContentsForTurn(turn: DailyChatAdapterTurn): GeminiContent[] {
     contents.push(userMessage(user.text, user.images));
     if (answer) contents.push({ role: "model", parts: [{ text: answer }] });
   }
-  contents.push(userMessage(turn.text, turn.images));
+  const current = userMessage(turn.text, turn.images);
+  current.parts.push(...inlineMediaParts);
+  contents.push(current);
   return contents;
 }
 
@@ -174,6 +133,9 @@ export class ApiDailyChatAdapter implements DailyChatAdapterContract {
     if (!key) return { state: "failed", error: `尚未配置 ${keyLabel}。` };
 
     const gemini = provider === "gemini";
+    const { text, inlineMediaParts } = await materializeAttachmentContext(turn, gemini, signal);
+    signal.throwIfAborted();
+    const current = { ...turn, text };
     const instruction = dailyChatReplyLanguage(turn.language);
     const url = gemini
       ? `${endpoint.baseUrl}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(key)}`
@@ -184,12 +146,12 @@ export class ApiDailyChatAdapter implements DailyChatAdapterContract {
       signal,
       headers: gemini ? { "content-type": "application/json" } : { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify(gemini ? {
-        contents: geminiContentsForTurn(turn),
+        contents: geminiContentsForTurn(current, inlineMediaParts),
         ...(instruction ? { systemInstruction: { parts: [{ text: instruction }] } } : {}),
       } : {
         model, stream: true, messages: [
           ...(instruction ? [{ role: "system", content: instruction }] : []),
-          ...messagesForTurn(turn),
+          ...messagesForTurn(current),
         ],
       }),
     });

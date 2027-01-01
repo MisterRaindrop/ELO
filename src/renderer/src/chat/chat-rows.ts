@@ -251,7 +251,7 @@ export function extractActiveTurnTools(
     } else {
       for (let i = events.length - 1; i >= 0; i--) {
         const event = events[i]!;
-        if (event.kind === "user" && event.text.trim()) {
+        if (event.kind === "user" && hasMessageContent(event)) {
           startIndex = i + 1;
           break;
         }
@@ -260,7 +260,7 @@ export function extractActiveTurnTools(
   } else {
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i]!;
-      if (event.kind === "user" && event.text.trim()) {
+      if (event.kind === "user" && hasMessageContent(event)) {
         startIndex = i + 1;
         break;
       }
@@ -462,6 +462,10 @@ export function projectTurnProcess(id: string, rawItems: ProcessItem[], options:
   };
 }
 
+export function hasMessageContent(event: ChatEvent): boolean {
+  return !!event.text.trim() || (event.kind === "user" && !!event.attachments?.length);
+}
+
 // Pair forwards within a user turn. A later call can never capture an earlier orphan result.
 function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): ChatRow[] {
   const calls = new Map<string, ToolChatRow>();
@@ -469,7 +473,7 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
   const latest = new Map<string, ArtifactChatRow>();
   let userId: string | undefined;
   for (const event of events) {
-    if (event.kind === "user" && event.text.trim()) {
+    if (event.kind === "user" && hasMessageContent(event)) {
       calls.clear();
       userId = event.id;
     }
@@ -498,7 +502,7 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
       }
     }
     if (event.kind === "assistant" || event.kind === "user") {
-      if (event.text.trim() || event.artifacts?.length) raw.push({ kind: "message", event });
+      if (hasMessageContent(event) || event.artifacts?.length) raw.push({ kind: "message", event });
     } else raw.push({ kind: event.kind, event });
   }
 
@@ -571,7 +575,7 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
       }
       atStart = false;
       anchor = row.kind === "message" ? row.event.id : undefined;
-      if (row.kind !== "message" || row.event.text.trim()) rows.push(row);
+      if (row.kind !== "message" || hasMessageContent(row.event)) rows.push(row);
       if (row.kind === "message" && row.event.kind === "assistant") appendCards(row.event);
     }
   }
@@ -598,7 +602,7 @@ export function projectChatRows(events: readonly ChatEvent[], options: Projectio
     let placeholderId: string | undefined;
     if (!preceding && status === "working") {
       placeholderId = activeTurn?.id;
-    } else if (preceding?.kind === "user" && preceding.text.trim()
+    } else if (preceding?.kind === "user" && hasMessageContent(preceding)
       && (!activeTurn?.userEventId || activeTurn.userEventId === preceding.id)) {
       placeholderId = preceding.id;
     }
@@ -623,7 +627,7 @@ export function projectChatRows(events: readonly ChatEvent[], options: Projectio
     historyRows.set(events, history);
   }
   const tail = last.kind === "notice" ? { kind: "notice" as const, event: last }
-    : last.text.trim() ? { kind: "message" as const, event: last } : undefined;
+    : hasMessageContent(last) ? { kind: "message" as const, event: last } : undefined;
   return { history, tail };
 }
 

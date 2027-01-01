@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { resolveLaunchSelection } from "../../../shared/agent-launch-selection";
 import { brainProviderLabels } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import type {
@@ -13,7 +12,8 @@ import { killTree, parseBrainJson } from "../../executions/BotBrain";
 import { withLoopbackNoProxy } from "../../login-environment";
 import { JsonLineFramer } from "../../structured-chat/json-lines";
 import { dailyChatReplyLanguage, type LocalizedDailyChatTurn } from "../daily-chat-language";
-import { priorDailyChatTurns } from "./api-adapter";
+import { materializeAttachmentContext } from "./attachment-context";
+import { priorDailyChatTurns } from "./conversation-history";
 
 const TIMEOUT_MS = 240_000;
 const MAX_OUTPUT_BYTES = 2_000_000;
@@ -147,7 +147,7 @@ async function isolateTools(provider: DailyChatHeadlessCliDriver, directory: str
 }
 
 function invocation(binding: Binding, prompt: string, language?: Language): { args: string[]; input: string } {
-  const { provider, model, effort } = binding;
+  const { provider, model } = binding;
   const modelArgs = model ? ["--model", model] : [];
   switch (provider) {
     case "gemini":
@@ -158,27 +158,7 @@ function invocation(binding: Binding, prompt: string, language?: Language): { ar
       };
     case "opencode":
       return { args: ["run", "--pure", "--format", "json", ...modelArgs], input: prompt };
-    case "antigravity": {
-      const selection = resolveLaunchSelection("antigravity", { model, effort });
-      if (!selection.ok) throw new Error(selection.error);
-      return {
-        args: ["--input-format", "stream-json", "--output-format", "stream-json",
-          "--disable-slash-commands", "--mode", "plan", "--sandbox",
-          ...(selection.model ? ["--model", selection.model] : []),
-          ...(selection.effort ? ["--effort", selection.effort] : [])],
-        input: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
-      };
-    }
   }
-}
-
-function antigravityText(event: Record<string, unknown>): string {
-  const content = isObject(event.message) ? event.message.content : event.content;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content.map((part) => isObject(part) && part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
-  }
-  return typeof event.text === "string" ? event.text : "";
 }
 
 export class HeadlessCliDailyChatAdapter implements DailyChatAdapterContract {
@@ -247,7 +227,8 @@ export class HeadlessCliDailyChatAdapter implements DailyChatAdapterContract {
       await mkdir(cwd, { mode: 0o700 });
       await isolateTools(provider, directory, env);
       signal.throwIfAborted();
-      const { args, input } = invocation(this.binding, conversationPrompt(turn), turn.language);
+      const { text } = await materializeAttachmentContext(turn, false, signal);
+      const { args, input } = invocation(this.binding, conversationPrompt({ ...turn, text }), turn.language);
       await this.runProcess({ executable: launch.executable, env }, args, input, cwd, signal, publish);
       signal.throwIfAborted();
       return answer.trim() ? { state: "completed" } : { state: "failed", error: `${name} CLI 没有返回回答，请检查模型和登录状态。` };
@@ -272,50 +253,36 @@ export class HeadlessCliDailyChatAdapter implements DailyChatAdapterContract {
       let bytes = 0;
       const output: Buffer[] = [];
       let answer = "";
-      let terminal: "completed" | "failed" | undefined;
-      const terminate = (state: "completed" | "failed") => {
-        terminal ??= state;
+      let failed = false;
+      const terminate = () => {
+        failed = true;
         killTree(child);
       };
       const framer = new JsonLineFramer((line) => {
-        if (terminal || signal.aborted || line.kind !== "frame") return;
+        if (failed || signal.aborted || line.kind !== "frame") return;
         const event = line.value;
-        if (provider === "opencode") {
-          if (event.type === "error") terminate("failed");
-          if (event.type === "text" && isObject(event.part) && typeof event.part.text === "string") {
-            answer += event.part.text;
-            publish(answer);
-          }
-        } else if (event.event === "result") {
-          const result = event.result;
-          if (isObject(result) && result.status === "SUCCESS" && !result.error && typeof result.response === "string") {
-            publish(result.response);
-            terminate("completed");
-          } else {
-            terminate("failed");
-          }
-        } else if (event.event === "assistant") {
-          // Full assistant snapshots replace earlier snapshots. Deltas extend the current text.
-          answer = typeof event.delta === "string" ? answer + event.delta : antigravityText(event);
+        if (event.type === "error") terminate();
+        if (event.type === "text" && isObject(event.part) && typeof event.part.text === "string") {
+          answer += event.part.text;
           publish(answer);
         }
       }, MAX_OUTPUT_BYTES);
       const abort = () => killTree(child);
       signal.addEventListener("abort", abort, { once: true });
       child.stdout.on("data", (chunk: Buffer) => {
-        if (terminal || signal.aborted) return;
+        if (failed || signal.aborted) return;
         bytes += chunk.length;
-        if (bytes > MAX_OUTPUT_BYTES) return terminate("failed");
+        if (bytes > MAX_OUTPUT_BYTES) return terminate();
         try {
           if (provider === "gemini") output.push(chunk);
           else framer.push(chunk);
         } catch {
-          terminate("failed");
+          terminate();
         }
       });
       child.stderr.resume();
       child.stdin.on("error", () => {}); // Early exits can close the pipe before Node finishes writing.
-      child.on("error", () => terminate("failed"));
+      child.on("error", () => terminate());
       child.on("exit", () => killTree(child)); // A wrapper's helpers may still be holding its stdio open.
       child.on("close", (code) => {
         signal.removeEventListener("abort", abort);
@@ -323,7 +290,7 @@ export class HeadlessCliDailyChatAdapter implements DailyChatAdapterContract {
         try {
           signal.throwIfAborted();
           if (provider !== "gemini") framer.end();
-          if (terminal === "failed" || (terminal !== "completed" && (code !== 0 || provider === "antigravity"))) {
+          if (failed || code !== 0) {
             throw new Error("CLI exited without a usable result");
           }
           if (provider === "gemini") {

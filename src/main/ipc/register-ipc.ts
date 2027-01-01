@@ -2673,20 +2673,20 @@ function registerDailyChatHandlers(chats: DailyChatOperations, handle: (channel:
     if (includeImages !== undefined && typeof includeImages !== "boolean") throw new Error("图片选项无效。");
     return { chatId: dailyChatId(chatId), beforeCursor, limit, ...(includeImages === undefined ? {} : { includeImages }) };
   });
-  request("createAndSend", ({ draftId, clientMessageId, binding, permission, text, images }) => {
+  request("createAndSend", ({ draftId, clientMessageId, binding, permission, text, images, attachments }) => {
     if (permission !== undefined && permission !== "read-only" && permission !== "approve-each" && permission !== "full") throw new Error("日常 Chat 权限无效。");
     return {
       draftId: dailyChatKey(draftId), clientMessageId: dailyChatKey(clientMessageId),
-      binding: dailyChatBinding(binding), permission, ...checkChatMessage(text, images),
+      binding: dailyChatBinding(binding), permission, ...checkChatMessage(text, images, attachments),
     };
   });
-  request("send", ({ chatId, clientMessageId, binding, permission, text, images }) => {
+  request("send", ({ chatId, clientMessageId, binding, permission, text, images, attachments }) => {
     if (permission !== undefined && permission !== "read-only" && permission !== "approve-each" && permission !== "full") throw new Error("日常 Chat 权限无效。");
     return {
       chatId: dailyChatId(chatId), clientMessageId: dailyChatKey(clientMessageId),
       ...(binding !== undefined ? { binding: dailyChatBinding(binding) } : {}),
       ...(permission !== undefined ? { permission } : {}),
-      ...checkChatMessage(text, images),
+      ...checkChatMessage(text, images, attachments),
     };
   });
   request("stop", ({ chatId, turnId }) => ({ chatId: dailyChatId(chatId), turnId: turnId === undefined ? undefined : dailyChatKey(turnId) }));

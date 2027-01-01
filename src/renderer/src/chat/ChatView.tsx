@@ -588,7 +588,7 @@ export function ChatView({
     : undefined;
   const turns = useMemo(() => {
     let next: ChatTurnNode[] | undefined;
-    if (tailUserEvent && !tailUserEvent.approvalReceipt && tailUserEvent.text.trim()) {
+    if (tailUserEvent && !tailUserEvent.approvalReceipt) {
       const added = deriveChatTurns([tailUserEvent], eventToRowKey)[0];
       if (added) {
         next = [...historyTurns, { ...added, ordinal: historyTurns.length + 1 }];

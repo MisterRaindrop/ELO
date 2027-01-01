@@ -65,7 +65,8 @@ function isTranscriptEntry(value: unknown): value is DailyChatTranscriptEntry {
   if (!object(value) || typeof value.turnId !== "string" || typeof value.clientMessageId !== "string" ||
     !Number.isSafeInteger(value.attempt) || typeof value.at !== "string") return false;
   if (value.kind === "user") {
-    return value.state === "accepted" && typeof value.text === "string" && (value.images === undefined || Array.isArray(value.images));
+    return value.state === "accepted" && typeof value.text === "string" && (value.images === undefined || Array.isArray(value.images))
+      && (value.attachments === undefined || Array.isArray(value.attachments));
   }
   if (["completed", "stopped", "failed", "interrupted"].includes(String(value.state))) {
     return value.kind === "turn-meta" || (value.kind === "assistant" && Array.isArray(value.events));

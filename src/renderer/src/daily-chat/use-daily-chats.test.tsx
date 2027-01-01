@@ -170,6 +170,31 @@ describe("useDailyChats", () => {
     expect(client.models.mock.calls).toEqual([[undefined], [{ refresh: true }]]);
   });
 
+  it("uses ACP capabilities on cached Antigravity rows while discovery is pending", async () => {
+    const model: DailyChatModelOption = {
+      id: "neon", label: "Neon", model: "neon", providerLabel: "Antigravity", providerLabelEn: "Antigravity",
+      provider: "antigravity", driver: "antigravity", status: "ready",
+      binding: { kind: "cli", provider: "antigravity", model: "neon", accountId: "system" },
+      capabilities: { supportsEffort: true, supportedEfforts: ["high"], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+    };
+    localStorage.setItem("elo.daily-chat-models.v1", JSON.stringify([model]));
+    const capabilities = { ...model.capabilities, supportsImages: true, supportsTools: true, resumeMode: "native" };
+    const models = vi.fn().mockResolvedValueOnce({ models: [], discoveryPending: true })
+      .mockResolvedValue({ models: [{ ...model, capabilities, label: "Gemini Neon" }] });
+    let invalidate!: () => void;
+    vi.stubGlobal("moshi", {
+      invoke: async (channel: string) => channel === dailyChatChannels.models ? models() : { summaryVersion: 0, chats: [] },
+      onModelOptionsUpdated: () => vi.fn(),
+      onDailyChatModelsInvalidated: (fn: () => void) => { invalidate = fn; return vi.fn(); },
+    });
+    const { result } = renderHook(() => useDailyChats());
+    expect(result.current.models?.[0]).toMatchObject({ label: "Neon", capabilities });
+    await act(async () => { await result.current.loadModels(); });
+    expect(result.current.models?.[0]?.capabilities).toEqual(capabilities);
+    act(() => invalidate());
+    await waitFor(() => expect(result.current.models?.[0]).toMatchObject({ label: "Gemini Neon", capabilities }));
+  });
+
   it("shows a persistent default catalog during reload and re-reads a pushed change without a forced refresh", async () => {
     const model: DailyChatModelOption = {
       id: "m", label: "Cached", model: binding.model, providerLabel: "OpenAI", providerLabelEn: "OpenAI",

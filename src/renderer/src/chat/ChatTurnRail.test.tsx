@@ -61,6 +61,18 @@ describe("deriveChatTurns", () => {
     expect(deriveChatTurns(events.slice(0, 3), anchors, { status: "working" })[1]?.state).toBe("working");
   });
 
+  it("anchors attachment-only turns on their own row and previews the filename without its host path", () => {
+    const [first, second] = deriveChatTurns([
+      ...events.slice(0, 2),
+      { id: "b", kind: "user", text: "", attachments: [
+        { id: "doc", kind: "document", category: "pdf", name: "report.pdf", hostPath: "/private/report.pdf", sizeBytes: 32 },
+      ] },
+      { id: "reply-2", kind: "assistant", text: "Reviewed" },
+    ], anchors, { status: "working" });
+    expect(first).toMatchObject({ assistantSummary: "Answer", state: "complete" });
+    expect(second).toMatchObject({ anchorRowKey: "rb", userSummary: "report.pdf", assistantSummary: "Reviewed", state: "working" });
+  });
+
   it("only previews plain message text, suppressing receipts, tools and fenced payloads", () => {
     const [turn] = deriveChatTurns([
       events[0]!, events[1]!,

@@ -80,7 +80,7 @@ function cliModels(
   provider: DailyChatCliProvider, models: BrainModelOption[], state: ProviderAccountState | undefined, installed: boolean,
 ): DailyChatModelOption[] {
   const native = isNativeDailyChatDriver(provider);
-  if (!native && !installed) return [];
+  if (provider !== "codex" && provider !== "claude" && !installed) return [];
   const labels = brainProviderLabels[provider];
   const accounts = [
     { id: SYSTEM_ACCOUNT_ID, label: "系统默认", authenticated: provider === "antigravity" || (state?.systemAuthenticated ?? false) },
@@ -96,7 +96,7 @@ function cliModels(
       choices.unshift({ provider, id: "", label: `${labels.zh}（默认）`, labelEn: `${labels.en} (default)`, isDefault: true, supportedEfforts: [] });
     }
     return choices.map((model): DailyChatModelOption => {
-      const supportedEfforts = native || provider === "antigravity" ? [...model.supportedEfforts] : [];
+      const supportedEfforts = native ? [...model.supportedEfforts] : [];
       return {
         id: JSON.stringify([provider, account.id, model.id]),
         driver: provider, provider, providerLabel: labels.zh, providerLabelEn: labels.en,

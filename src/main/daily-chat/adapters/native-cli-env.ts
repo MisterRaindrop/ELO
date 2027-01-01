@@ -1,11 +1,12 @@
 import { constants } from "node:fs";
 import { access, lstat, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import type { DailyChatNativeDriver } from "../../../shared/daily-chat";
 import { providerAccountSpec, SYSTEM_ACCOUNT_ID } from "../../../shared/provider-accounts";
 import { claudeChatEnvironment } from "../../structured-chat/claude-chat";
 import { withoutTerminalVariables } from "../../structured-chat/connection";
 
-export type NativeProvider = "codex" | "claude";
+export type NativeProvider = DailyChatNativeDriver;
 
 export interface ResolvedDailyCliLaunch {
   executable: string;
@@ -15,7 +16,7 @@ export interface ResolvedDailyCliLaunch {
   unset?: readonly string[];
 }
 
-type NativeCliLaunchResolver = (provider: NativeProvider, accountId: string) =>
+type NativeCliLaunchResolver<P extends NativeProvider> = (provider: P, accountId: string) =>
   ResolvedDailyCliLaunch | undefined | Promise<ResolvedDailyCliLaunch | undefined>;
 
 export const ACCOUNT_UNAVAILABLE = "原账号已移除或不可用，请重新登录或新建对话。";
@@ -25,13 +26,15 @@ const managedCredentialOverrides: Record<NativeProvider, readonly string[]> = {
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
   ],
+  antigravity: [],
   codex: ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
 };
 
-export async function resolveIsolatedNativeCliLaunch(
-  provider: NativeProvider, accountId: string, resolveCliLaunch: NativeCliLaunchResolver,
+export async function resolveIsolatedNativeCliLaunch<P extends NativeProvider>(
+  provider: P, accountId: string, resolveCliLaunch: NativeCliLaunchResolver<P>,
 ): Promise<ResolvedDailyCliLaunch> {
   const managed = accountId !== SYSTEM_ACCOUNT_ID;
+  if (managed && provider === "antigravity") throw new Error(ACCOUNT_UNAVAILABLE);
   const unavailable = new Error(managed ? ACCOUNT_UNAVAILABLE : CLI_UNAVAILABLE);
   try {
     const resolved = await resolveCliLaunch(provider, accountId);

@@ -61,6 +61,23 @@ describe("chat rows", () => {
     expect(findActiveStreamingAssistantId(events, true)).toBeUndefined();
   });
 
+  it("keeps attachment-only user rows visible and starts a new turn even without text", () => {
+    const file: ChatEvent = { ...user, text: "", attachments: [
+      { id: "doc", name: "file.pdf", kind: "document", category: "pdf", sizeBytes: 20 },
+    ] };
+    expect(chatRows([file])).toEqual([{ kind: "message", event: file }]);
+    const blank: ChatEvent = { id: "a", kind: "assistant", text: " " };
+    expect(chatRows([file, blank], working)).toEqual(chatRows([file], working));
+    expect(chatRows([file], working)).toMatchObject([{ event: file }, { id: "process:u", placeholder: true }]);
+    const result: ChatEvent = { id: "r", kind: "result", text: "output", callID: "x" };
+    expect(chatRows([tool, file, result]).map(rowKey)).toEqual(["process:t", "u", "r"]);
+    const running: ChatEvent = { ...tool, toolStatus: "running" };
+    expect(extractActiveTurnTools([running, file])).toEqual([]);
+    expect(extractActiveTurnTools([running, file], { ...working.activeTurn, userEventId: "missing" })).toEqual([]);
+    expect(chatRows([file, { id: "a", kind: "assistant", text: "Done" }]).map(rowKey)).toEqual(["u", "a"]);
+    expect(chatRows([{ ...file, attachments: [] }])).toEqual([]);
+  });
+
   it("uses explicit lifecycle before partial results and isolates reused call IDs", () => {
     const result: ChatEvent = { id: "r", kind: "result", text: "partial", callID: "x" };
     expect(chatRows([tool, { ...user }, result])).toMatchObject([{ items: [{ running: false }] }, { kind: "message" }, { kind: "result" }]);

@@ -3,8 +3,9 @@ import { randomBytes } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { HostRecord, Language } from "../../shared/contracts";
-import { dailyChatEventChannels, isNativeDailyChatDriver, type DailyChatCliProvider } from "../../shared/daily-chat";
+import { dailyChatEventChannels, type DailyChatCliProvider } from "../../shared/daily-chat";
 import { providerAccountSpec, SYSTEM_ACCOUNT_ID } from "../../shared/provider-accounts";
+import { AntigravityDailyChatAdapter } from "../daily-chat/adapters/antigravity-adapter";
 import { ApiDailyChatAdapter } from "../daily-chat/adapters/api-adapter";
 import { ClaudeDailyChatAdapter } from "../daily-chat/adapters/claude-adapter";
 import { CodexDailyChatAdapter, type NativeDailyChatAdapterDependencies } from "../daily-chat/adapters/codex-adapter";
@@ -114,8 +115,8 @@ export function createDailyChat({
           });
         case "codex": return new CodexDailyChatAdapter(record, nativeDailyChat);
         case "claude": return new ClaudeDailyChatAdapter(record, nativeDailyChat);
+        case "antigravity": return new AntigravityDailyChatAdapter(record, nativeDailyChat);
         case "gemini":
-        case "antigravity":
         case "opencode":
           if (record.binding.kind !== "cli" || record.binding.provider !== driver) throw new Error("模型绑定无效。");
           return new HeadlessCliDailyChatAdapter({
@@ -125,7 +126,7 @@ export function createDailyChat({
     },
     readNativeHistory: async (record, { beforeCursor, limit }) => {
       const provider = record.driver;
-      if (!isNativeDailyChatDriver(provider) || record.binding.kind !== "cli" || !record.nativeSessionId || !record.scratchCwd) return undefined;
+      if ((provider !== "codex" && provider !== "claude") || record.binding.kind !== "cli" || !record.nativeSessionId || !record.scratchCwd) return undefined;
       const { accountId } = record.binding;
       const account = await resolveDailyChatAccount(provider, accountId);
       if (!account) return undefined;

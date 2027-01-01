@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { z } from "zod";
+import type { ComposerAttachment } from "../../../shared/attachments";
 import { catalogText, modelVariantsSchema } from "../../../shared/model-catalog-cache";
-import { readCatalogStorage, subscribeModelOptions, writeCatalogStorage, type CatalogBridge } from "../lib/model-catalog-store";
 import { reasoningEfforts, type ReasoningEffort } from "../../../shared/bot-contracts";
 import {
   compareDailyChatSummaries, dailyChatChannels, type DailyChatInvokeContract, type DailyChatModelOption,
   type DailyChatPermission, type DailyChatSnapshotPatch, type DailyChatSummary, type DailyChatSummaryPatch,
 } from "../../../shared/daily-chat";
+import { revokeOwnedAttachmentPreview } from "../attachments/attachment-client";
+import { readCatalogStorage, subscribeModelOptions, writeCatalogStorage, type CatalogBridge } from "../lib/model-catalog-store";
 
 type Channel = keyof DailyChatInvokeContract;
 type Listener<Patch> = (listener: (patch: Patch) => void) => () => void;
@@ -102,7 +104,8 @@ function readDefaults(): DailyChatDefaults {
 
 export interface DailyChatDraft {
   draftText: string;
-  images: readonly { id: string; file: File }[];
+  images: readonly { id: string; file: File; previewUrl?: string }[];
+  attachments: readonly ComposerAttachment[];
   modelId?: string;
   effort: ReasoningEffort;
   permission: DailyChatPermission;
@@ -117,8 +120,17 @@ function createDrafts() {
   return {
     get: (id: string) => drafts.get(id),
     set(id: string, draft?: DailyChatDraft): void {
+      const previous = drafts.get(id);
+      if (previous && previous.images !== draft?.images) {
+        for (const image of previous.images) {
+          if (!draft?.images.includes(image)) revokeOwnedAttachmentPreview({ ...image, ownsPreviewUrl: true });
+        }
+      }
       if (draft) drafts.set(id, draft);
-      else drafts.delete(id);
+      else {
+        previous?.attachments.forEach(revokeOwnedAttachmentPreview);
+        drafts.delete(id);
+      }
       listeners.forEach((listener) => listener());
     },
     subscribe(listener: () => void): () => void {
@@ -267,7 +279,14 @@ const dailyModelsSchema = z.array(z.strictObject({
   && driver === (binding.kind === "api" ? "api" : provider)));
 
 function createModelCache(client: DailyChatClient, bridge?: CatalogBridge) {
-  let state: ModelState = { models: bridge && readCatalogStorage(bridge, modelKey, dailyModelsSchema), modelsLoading: false };
+  const restored = bridge && readCatalogStorage(bridge, modelKey, dailyModelsSchema);
+  // A catalog saved before the ACP migration still marks agy as a text-only CLI.
+  for (const model of restored ?? []) {
+    if (model.driver === "antigravity" && model.capabilities.resumeMode === "local-jsonl") {
+      model.capabilities = { ...model.capabilities, supportsImages: true, supportsTools: true, resumeMode: "native" };
+    }
+  }
+  let state: ModelState = { models: restored, modelsLoading: false };
   let pending: { request: Promise<DailyChatModelOption[]>; refresh: boolean } | undefined;
   let checkedAt: number | undefined;
   let queuedRefresh: Promise<DailyChatModelOption[]> | undefined;

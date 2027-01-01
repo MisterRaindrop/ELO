@@ -5,6 +5,7 @@ import type { ReasoningEffort } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import { isNativeDailyChatDriver, type DailyChatModelOption, type DailyChatTargetBinding } from "../../../shared/daily-chat";
 import { workspaceHistoryState } from "../app/workspace-helpers";
+import { MessageAttachments } from "../attachments";
 import { RichText } from "../bot/ExecutionViews";
 import { ChatInteractionDock } from "../chat/ChatInteractionDock";
 import { ChatMarkdownContent } from "../chat/ChatMarkdownContent";
@@ -219,7 +220,10 @@ const FloatingMessages = memo(function FloatingMessages({ language, first, snaps
           const text = first && event === firstUser && event.text === first.prefix + first.prompt ? first.prompt : event.text;
           return (
             <div key={event.id} className="floating-chat__msg--user">
-              <div className="floating-chat__bubble-user"><RichText text={text} /></div>
+              <div className="floating-chat__bubble-user">
+                {text ? <RichText text={text} /> : null}
+                {event.attachments?.length ? <MessageAttachments attachments={event.attachments} language={language} /> : null}
+              </div>
             </div>
           );
         }
