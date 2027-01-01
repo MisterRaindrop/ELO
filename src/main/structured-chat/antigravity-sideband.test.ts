@@ -82,6 +82,67 @@ describe("restricted local Antigravity Brain sideband", () => {
     expect(monitor.list(turn).items).toHaveLength(1);
   });
 
+  it("tracks parent and child full logs without exposing encoded commands or thinking", async () => {
+    const full = main.replace("transcript.jsonl", "transcript_full.jsonl");
+    const subFull = sub.replace("transcript.jsonl", "transcript_full.jsonl");
+    await writeFile(full, planner(1, "run_command") + task(2));
+    const position = await monitor.position(root, parent);
+    monitor.start(turn, root, changed, now, position);
+    const calls = line(225, "PLANNER_RESPONSE", {
+      tool_calls: [{ name: "call_mcp_tool" }, { name: "run_command", args: { CommandLine: "python3 - <<'PY'\nPRIVATE\nPY" } },
+        { name: "invoke_subagent" }], thinking: "x".repeat(80_000),
+    });
+    await appendFile(full, calls + line(226, "GENERIC", {}) + notice(227, parent, "progress")
+      + line(228, "CHECKPOINT", { source: "SYSTEM" }) + task(229) + childResult);
+    await writeFile(subFull, notice(0, parent, "PRIVATE") + planner(1, "read_file"));
+    await monitor.onTurnEnded(turn.chatId);
+    const items = monitor.list(turn).items;
+    expect(items.map(item => item.id)).toEqual(["task-229", child]);
+    expect(JSON.stringify(items)).not.toMatch(/PRIVATE|python3|xxxx/u);
+    await appendFile(full, notice(231, parent + "/task-229", "Background command is still running."));
+    await monitor.poll();
+    expect(monitor.list(turn).items[0].status).toBe("running");
+    await appendFile(full, completion(229, "finished with result:\nDuration: 3s\nCommand exited with code 2.") + notice(235, child, "done"));
+    await monitor.poll();
+    expect(monitor.list(turn).items.map(item => item.status)).toEqual(["failed", "completed"]);
+    expect(monitor.isActive(turn.chatId)).toBe(false);
+  });
+
+  it("waits for a trailing run_command result after the ACP turn has ended", async () => {
+    await writeFile(main, planner(228, "run_command"));
+    await monitor.onTurnEnded(turn.chatId);
+    expect(monitor.isActive(turn.chatId)).toBe(true);
+    await appendFile(main, task(229));
+    await monitor.poll();
+    expect(monitor.list(turn).items).toMatchObject([{ id: "task-229", status: "running" }]);
+  });
+
+  it("keeps polling across a final burst and a torn task record", async () => {
+    const body = task(229);
+    await writeFile(main, line(1, "GENERIC", { content: "x".repeat(300_000) }) + planner(228, "run_command") + body.slice(0, -6));
+    await monitor.onTurnEnded(turn.chatId);
+    expect(monitor.isActive(turn.chatId)).toBe(true);
+    await monitor.poll();
+    expect(monitor.isActive(turn.chatId)).toBe(true);
+    await appendFile(main, body.slice(-6));
+    await monitor.poll();
+    expect(monitor.list(turn).items).toMatchObject([{ id: "task-229", status: "running" }]);
+    await appendFile(main, completion(229, "was canceled."));
+    await monitor.poll();
+    expect(monitor.isActive(turn.chatId)).toBe(false);
+  });
+
+  it("does not let 64 completed tasks hide the next one", async () => {
+    const body = Array.from({ length: 64 }, (_, i) => {
+      const n = i * 10 + 1;
+      return planner(n, "run_command") + task(n + 1) + completion(n + 1, "was canceled.");
+    }).join("");
+    await writeFile(main, body + planner(650, "run_command") + task(651));
+    await monitor.onTurnEnded(turn.chatId);
+    expect(monitor.list(turn).items).toHaveLength(64);
+    expect(monitor.list(turn).items.at(-1)).toMatchObject({ id: "task-651", status: "running" });
+  });
+
   it("ends empty and daemon-only turns immediately without a timer, preserving mixed call indices", async () => {
     const calls = (flags: (string | boolean)[]) => line(228, "PLANNER_RESPONSE", {
       tool_calls: flags.map(IsDaemon => ({ name: "run_command", args: { IsDaemon } })),

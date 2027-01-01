@@ -193,7 +193,7 @@ describe("idle Antigravity terminal tasks", () => {
       expect(await info()).toMatchObject({ nestedAgents: [{ pid: 120, command: "task-9", agent: "antigravity" }] });
       expect(probe).toHaveBeenLastCalledWith(100, scope);
       expect(processQuery).toHaveBeenCalledTimes(4); // Two tree queries share a single ps per request.
-      expect(processQuery).toHaveBeenLastCalledWith("ps", ["-A", "-o", "pid=,ppid=,stat=,etime=,args="], expect.anything());
+      expect(processQuery).toHaveBeenLastCalledWith("ps", ["-A", "-ww", "-o", "pid=,ppid=,stat=,etime=,args="], expect.anything());
       await appendFile(transcript, complete("was cancelled."));
       expect(await info()).not.toHaveProperty("nestedAgents");
       processQuery.mockResolvedValueOnce({ stdout: tree + "125 110 S 00:26 codex app-server --stdio" });
@@ -202,6 +202,29 @@ describe("idle Antigravity terminal tasks", () => {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
     }
+  });
+
+  it.each(["/opt/tools/agy", "sh /bin/agy", "node /pkg/antigravity-cli/dist/index.js", "npx -y antigravity-cli"])
+    ("locates the actual agy parent through %s", async launcher => {
+      const ps = tree.replace("/opt/homebrew/bin/agy", launcher);
+      expect(await discover(ps + child)).toHaveLength(1);
+      if (!launcher.startsWith("/")) {
+        expect(await discover(ps + "115 110 S 00:50 /bin/agy\n120 115 S 00:30 sleep 600")).toEqual([
+          { pid: 120, agent: "antigravity", command: "task-9" },
+        ]);
+      }
+    });
+
+  it("keeps a tmux pane identity separate from a daemon terminal and still requires its live root", async () => {
+    scope = { ...scope, terminalId: "%7", tmux: true };
+    expect(await discover()).toEqual([]);
+    const paneMeta = join(hookStateDir(scope.homeDir), "pane-7.transcript.json");
+    await writeFile(paneMeta, metadata({ panePid: 101 }));
+    expect(await discover()).toEqual([]);
+    await writeFile(paneMeta, metadata({ payload: { conversationId: session, transcriptPath: transcript } }));
+    expect(await discover()).toEqual([{ agent: "antigravity", pid: 120, command: "task-9" }]);
+    scope.terminalId = "%../7";
+    expect(await discover()).toEqual([]);
   });
 
   it("preserves agent discovery on an older ps without attributing shell tasks from untimed rows", async () => {
@@ -224,6 +247,13 @@ describe("idle Antigravity terminal tasks", () => {
     expect(await discover()).toEqual([]);
     await writeFile(transcript, start() + complete("was canceled with result:"));
     expect(await discover()).toEqual([]);
+  });
+
+  it("keeps nested CLI arguments private before and after the parent Stop", async () => {
+    const rows = parseDetailedPsRows(tree + "120 110 S 00:30 codex exec token=privatevalue /private/log", now);
+    for (const brain of [undefined, scope]) {
+      expect(await terminalAgents(rows, 100, brain, now)).toEqual([{ pid: 120, agent: "codex", command: "codex" }]);
+    }
   });
 
   it.each(["npm run build", "/bin/zsh -lc 'npm run build'", "node /tools/npm-cli.js run build"])
@@ -267,6 +297,11 @@ describe("idle Antigravity terminal tasks", () => {
     expect(await discover()).toEqual([]);
   });
 
+  it("does not forward prompt arguments when a nested CLI wins over Brain evidence", async () => {
+    expect(await discover(tree + "120 110 S 00:30 codex exec token=privatevalue /private/log"))
+      .toEqual([{ pid: 120, agent: "codex", command: "codex" }]);
+  });
+
   it("excludes MCP helpers even on a command match and never duplicates a nested agent", async () => {
     for (const command of ["node /tools/mcp-stdio", "node /tools/daemon-entry.js", "npx gemini-api-docs", "moshi-mcp-stdio"]) {
       await writeFile(transcript, start(command));
@@ -305,8 +340,102 @@ describe("idle Antigravity terminal tasks", () => {
     expect(await discover()).toEqual([]);
   });
 
+  it("accepts CLI 1.6.7 metadata, prefers compact logs and falls back only on absence", async () => {
+    const full = join(dirname(transcript), "transcript_full.jsonl");
+    const payload = { conversationId: session, rootConversationId: session, transcriptPath: full };
+    await writeFile(meta, metadata({ payload }));
+    await writeFile(full, start("sleep 600", true));
+    expect(await discover()).toEqual([{ agent: "antigravity", pid: 120, command: "task-9" }]);
+    await rm(transcript);
+    await writeFile(full, start());
+    expect(await discover()).toHaveLength(1);
+    await symlink(full, transcript);
+    expect(await discover()).toEqual([]);
+    await rm(transcript);
+    await link(full, transcript);
+    expect(await discover()).toEqual([]);
+    await rm(transcript);
+    await link(full, full + ".link");
+    expect(await discover()).toEqual([]);
+    await rm(full + ".link");
+    for (const fields of [
+      { conversationId: "../" + session }, { session_id: other }, { rootConversationId: other },
+      { transcriptPath: full.replace("/logs/", "/logs/./") }, { transcriptPath: "file://" + full },
+      { transcript_path: "file://" + full }, { transcriptPath: full + ".old" },
+    ]) {
+      await writeFile(meta, metadata({ payload: { ...payload, ...fields } }));
+      expect(await discover()).toEqual([]);
+    }
+    await writeFile(meta, metadata({ payload: { session_id: session, transcriptPath: transcript } }));
+    expect(await discover()).toHaveLength(1);
+    await rename(full, full + ".real");
+    await symlink(full + ".real", full);
+    expect(await discover()).toEqual([]);
+  });
+
+  it("matches long JSON-encoded heredocs, macOS ps escapes and literal backslashes without disclosing arguments", async () => {
+    const command = "python3 - <<'PY'\n\tprint('token=privatevalue\\\\012')\r\n#" + "x".repeat(6000) + "\nPY";
+    const escaped = command.replaceAll("\\", "\\\\").replaceAll("\n", "\\012").replaceAll("\t", "\\011").replaceAll("\r", "\\015");
+    await writeFile(transcript, start(JSON.stringify(command)));
+    const expected = [{ pid: 120, agent: "antigravity", command: "task-9" }];
+    expect(await discover(tree + "120 110 S 00:30 /bin/zsh -c " + escaped)).toEqual(expected);
+    const rows = parseDetailedPsRows(tree + child, now);
+    rows[2].command = "bash -lc " + command;
+    expect(await terminalAgents(rows, 100, scope, now)).toEqual(expected);
+    for (const suffix of ["\0", "\x1b", "\u202e", "\u200b", "\x7f", "a".repeat(65_536)]) {
+      const body = "sleep 600" + suffix;
+      await writeFile(transcript, start(JSON.stringify(body)));
+      expect(await discover(tree + "120 110 S 00:30 zsh -c " + body)).toEqual([]);
+    }
+  });
+
+  it.each([
+    "cargo test -p elo-connectors-mcp", "vitest run mcp.test.ts", "echo agent-router daemon-entry.js",
+    '" /path with spaces/foo" "bar"', '"/usr/bin/foo" "bar"',
+    "cd ios && FOO=1 xcodebuild -destination 'generic/platform=iOS' 2>&1 | tail -n 50",
+    "(cd ios && env FOO=1 xcodebuild) | tail -50",
+  ])("keeps the entire shell body %s", async command => {
+    for (const encoded of [command, JSON.stringify(command)]) {
+      await writeFile(transcript, start(encoded));
+      expect(await discover(tree + "120 110 S 00:30 /bin/zsh -lc " + command)).toEqual([
+        { pid: 120, agent: "antigravity", command: "task-9" },
+      ]);
+      expect(await discover(tree + "120 110 S 00:30 /bin/zsh -lc " + command + " && true")).toEqual([]);
+    }
+  });
+
+  it("preserves parallel tool slots across checkpoint and system rows, time bounds and daemon flags", async () => {
+    const task = (index: number) => record(index, { type: "GENERIC", status: "RUNNING",
+      content: "Tool is running as a background task with task id: " + session + "/task-" + index });
+    const command = (CommandLine: string, IsDaemon: unknown, WaitMsBeforeAsync?: unknown) =>
+      ({ name: "run_command", args: { CommandLine, IsDaemon, WaitMsBeforeAsync } });
+    for (const wait of ["10000", 10000]) {
+      const planner = record(2, { type: "PLANNER_RESPONSE", tool_calls: [{ name: "call_mcp_tool" },
+        command("sleep 100", true), command("sleep 600", null, wait), command("sleep 900", "false")] });
+      await writeFile(transcript, planner + record(3, { type: "GENERIC", status: "DONE" })
+        + record(4, { type: "SYSTEM_MESSAGE", source: "SYSTEM" }) + task(5)
+        + record(6, { type: "CHECKPOINT", source: "SYSTEM" }) + task(7) + task(8));
+      const ps = tree + "120 110 S 00:43 sleep 600\n121 110 S 00:30 sleep 100\n122 110 S 00:30 sleep 900";
+      expect(await discover(ps)).toEqual([
+        { agent: "antigravity", pid: 120, command: "task-7" }, { agent: "antigravity", pid: 122, command: "task-8" },
+      ]);
+      for (const elapsed of ["00:44", "00:26"]) expect(await discover(tree + child.replace("00:30", elapsed))).toEqual([]);
+    }
+    await writeFile(transcript, record(5, { type: "PLANNER_RESPONSE", tool_calls: [command("sleep 600", false)] }) + task(9));
+    expect(await discover()).toHaveLength(1);
+    await writeFile(transcript, record(5, { type: "PLANNER_RESPONSE", tool_calls: [command("sleep 600", false), command("sleep 60", true)] }) + task(9));
+    expect(await discover()).toEqual([]);
+  });
+
+  it("backfills a large output and still respects later completion and cancellation", async () => {
+    await writeFile(transcript, start() + record(10, { type: "GENERIC", content: "x".repeat(280_000) }) + record(11, { type: "PLANNER_RESPONSE" }));
+    expect(await discover()).toHaveLength(1);
+    await appendFile(transcript, complete("was cancelled."));
+    expect(await discover()).toEqual([]);
+  });
+
   it("looks only at the bounded tail and skips a cut first row", async () => {
-    const large = record(44, { content: "x".repeat(280_000) });
+    const large = record(44, { content: "x".repeat(1_100_000) });
     await writeFile(transcript, start() + large);
     expect(await discover()).toEqual([]);
     await writeFile(transcript, large + start());

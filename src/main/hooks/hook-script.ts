@@ -2,7 +2,7 @@
 import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
 
 /** Bumped whenever the script body changes so status checks can offer an update. */
-export const HOOK_SCRIPT_VERSION = 17;
+export const HOOK_SCRIPT_VERSION = 18;
 
 export const HOOK_RELATIVE_PATH = MOSHI_HOME_RELATIVE.hookScript;
 export const HOOK_STATE_RELATIVE_DIR = MOSHI_HOME_RELATIVE.state;
@@ -95,9 +95,20 @@ export const ANTIGRAVITY_TOOL_DETAIL = String.raw`
     [ -n "$detail" ] || detail=$(tr '\n' ' ' < "$tmp" | sed -n 's/.*"toolCall"[[:space:]]*:[[:space:]]*{[^}]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | cut -c1-120)`;
 
 /** Child conversations share the terminal environment but never own its turn. */
-export const HOOK_SUBAGENT_FILTER = String.raw`if awk '
-  function child(field) {
-    return field ~ /^[[:space:]]*"agent_id"[[:space:]]*:[[:space:]]*"[^"]*[^"[:space:]][^"]*"[[:space:]]*$/ || field ~ /^[[:space:]]*"subagent"[[:space:]]*:[[:space:]]*true[[:space:]]*$/
+export const HOOK_SUBAGENT_FILTER = String.raw`moshi_child=$(awk '
+  function child(field,    key, value) {
+    if (field ~ /^[[:space:]]*"subagent"[[:space:]]*:[[:space:]]*true[[:space:]]*$/) return 1
+    if (field !~ /^[[:space:]]*"(agent_id|subagent_id|conversationId|rootConversationId)"[[:space:]]*:[[:space:]]*"[^"]+"[[:space:]]*$/) return 0
+    split(field, parts, "\"")
+    key = parts[2]; value = parts[4]
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+    if (key == "conversationId") conversation = value
+    else if (key == "rootConversationId") root = value
+    else if (value != "") {
+      if (!id || key == "agent_id") id = value
+      return 1
+    }
+    return 0
   }
   { text = text $0 "\n" }
   END {
@@ -120,9 +131,15 @@ export const HOOK_SUBAGENT_FILTER = String.raw`if awk '
       if (c == "," && depth == 1) { if (child(field)) found = 1; field = ""; continue }
       if (depth >= 1) field = field c
     }
-    exit !found
+    if (conversation != "" && root != "" && conversation != root) {
+      found = 1
+      if (id == "") id = conversation
+    }
+    if (found) print (id ~ /^[[:alnum:]_.-]+$/ && length(id) <= 80 ? id : "!")
   }
-' "$tmp"; then
+' "$tmp") || { rm -f "$tmp"; exit 0; }
+case "$event" in SubagentStart|SubagentStop) [ -n "$moshi_child" ] || moshi_child="!" ;; esac
+if [ -n "$moshi_child" ] && { [ -z "$TMUX_PANE" ] || [ "$moshi_child" = "!" ]; }; then
   rm -f "$tmp"; exit 0
 fi
 `;
@@ -140,11 +157,43 @@ export const HOOK_NESTED_AGENT_FILTER = String.raw`    moshi_command=$(ps -o com
     moshi_previous=$moshi_kind
 `;
 
+export const HOOK_SHARED_CODEX_FILTER = String.raw`    if [ "$moshi_kind" = codex ] && printf '%s\n' "$moshi_command" | awk '
+      { for (i=($1 ~ /(^|\/)(codex|codex.js)$/ ? 2 : 3); i<=NF; i++) {
+          if ($i ~ /^(-c|--config|-p|--profile|-C|--cd|-m|--model|-s|--sandbox|-a|--ask-for-approval|--enable|--disable)$/) { i++; continue }
+          if ($i ~ /^-/) continue
+          if ($i != "app-server") exit 1
+          for (i++; i<=NF; i++) if ($i == "--stdio") exit 1
+          exit 0
+        }
+        exit 1
+      }'; then served=1; p=""; fi
+`;
+
 export const HOOK_ROOT_AGENT_FILTER = String.raw`  if [ -n "$panepid" ] && [ "$p" = "$panepid" ]; then
-${HOOK_NESTED_AGENT_FILTER}    if [ "$moshi_kind" = codex ]; then
-      case "$moshi_command" in *" app-server"|*" app-server "*) served=1; p="" ;; esac
-    fi
+${HOOK_NESTED_AGENT_FILTER}${HOOK_SHARED_CODEX_FILTER}
   fi
+`;
+
+/** Only the child identity, state and timestamp cross tmux. Never increment the parent turn sequence. */
+export const TMUX_CHILD_UPDATE = String.raw`if [ -n "$moshi_child" ]; then
+  [ "$held" = 1 ] || exit 0
+  case "$event" in
+    Stop|Interrupt|SessionEnd|SubagentStop) child_state="" ;;
+    PermissionRequest) child_state=waiting ;;
+    *) child_state=working ;;
+  esac
+  children=$(tmux display-message -p -t "$TMUX_PANE" '#{@moshi_children}' 2>/dev/null |
+    awk -v key="$agent:$moshi_child" -v state="$child_state" -v now="$now" '
+      BEGIN { if (state != "") { printf "%s:%s:%s ", key, state, now; n++ } }
+      { for (i=1; i<=NF && n<64; i++) {
+          split($i, v, ":")
+          if (v[1] ":" v[2] != key && v[4]+1800 > now) { printf "%s ", $i; n++ }
+      } }')
+  tmux set-option -p -t "$TMUX_PANE" @moshi_children "$children" >/dev/null 2>&1
+  [ "$(readlink "$lock" 2>/dev/null)" = "$$" ] && rm -f "$lock" 2>/dev/null
+  exit 0
+fi
+case "$event" in SessionStart|SessionEnd) tmux set-option -pu -t "$TMUX_PANE" @moshi_children >/dev/null 2>&1 ;; esac
 `;
 
 /**
@@ -208,6 +257,7 @@ case "$event" in
   PermissionRequest) state=waiting_permission ;;
   Stop|Interrupt) state=idle ;;
   SessionEnd) state=ended ;;
+  SubagentStart|SubagentStop) state=child ;;
   *) cat >/dev/null 2>&1; exit 0 ;;
 esac
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -227,12 +277,13 @@ if [ "$MOSHI_HOOK_ANY_PROCESS" != 1 ]; then
   p=$PPID
   n=0
   while [ -n "$p" ] && [ "$p" != "$panepid" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 30 ]; do
-    case "$(ps -o command= -p "$p" 2>/dev/null)" in *" app-server"*) served=1; p=""; break ;; esac
-${HOOK_NESTED_AGENT_FILTER}    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+${HOOK_NESTED_AGENT_FILTER}${HOOK_SHARED_CODEX_FILTER}    [ "$served" = 1 ] && break
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
     n=$((n + 1))
   done
 ${HOOK_ROOT_AGENT_FILTER}  if [ -z "$panepid" ] || [ "$p" != "$panepid" ]; then
     TMUX_PANE=""
+    [ -z "$moshi_child" ] || { rm -f "$tmp"; exit 0; }
     if [ "$served" = 1 ] && [ "$agent" = codex ]; then
       sid=$(tr '\n' ' ' < "$tmp" | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
       if [ -n "$sid" ]; then
@@ -269,6 +320,7 @@ fi
 ${DAEMON_HANDOFF}if [ -z "$TMUX_PANE" ]; then rm -f "$tmp"; exit 0; fi
 pane=$(printf '%s' "$TMUX_PANE" | tr -cd '0-9')
 base="$dir/pane-$pane"
+if [ -z "$moshi_child" ]; then
 # Keep the native transcript identity with the pane process that produced it.
 # Atomic rename means the reader never observes half a hook payload. A reused
 # tmux pane id cannot inherit the previous process's transcript.
@@ -294,6 +346,9 @@ case "$event" in
   SessionStart) mv -f "$tmp" "$base.start.json" 2>/dev/null ;;
   *) rm -f "$tmp" ;;
 esac
+else
+  rm -f "$tmp"
+fi
 now=$(date +%s)
 # Only the read-modify-write of the counter runs under the lock; keep it short.
 lock="$base.lock"
@@ -320,7 +375,7 @@ while [ "$tries" -lt 40 ]; do
   fi
   sleep 0.02 2>/dev/null || break
 done
-current=$(tmux display-message -p -t "$TMUX_PANE" '#{@moshi_seq}|#{@moshi_permseq}|#{@moshi_detail}' 2>/dev/null)
+${TMUX_CHILD_UPDATE}current=$(tmux display-message -p -t "$TMUX_PANE" '#{@moshi_seq}|#{@moshi_permseq}|#{@moshi_detail}' 2>/dev/null)
 seq=$${''}{current%%|*}
 rest=$${''}{current#*|}
 permseq=$${''}{rest%%|*}

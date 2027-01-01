@@ -375,7 +375,7 @@ export class Session {
     }
   }
 
-  private clearSubagents(): void {
+  clearSubagents(): void {
     const changed = this.subagents.clear()
     this.updateSubagentPruneTimer()
     if (changed) this.onSubagents?.([])

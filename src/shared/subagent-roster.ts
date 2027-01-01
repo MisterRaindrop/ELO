@@ -134,10 +134,8 @@ export function mergeSessionSubagents(
   const hookPids = new Set<number>();
 
   for (const item of candidates) {
-    if (!item.id || !isActiveSubagent(item)) continue;
-    if (item.source !== "process-tree" && typeof item.pid === "number" && item.pid > 0) {
-      hookPids.add(item.pid);
-    }
+    // A newer completion for the same ID must retire an older active observation.
+    if (!item.id) continue;
     const existing = byId.get(item.id);
     if (!existing) {
       byId.set(item.id, item);
@@ -153,8 +151,12 @@ export function mergeSessionSubagents(
     }
   }
 
+  const active = [...byId.values()].filter(isActiveSubagent);
+  for (const item of active) {
+    if (item.source !== "process-tree" && typeof item.pid === "number" && item.pid > 0) hookPids.add(item.pid);
+  }
   const merged: SessionSubagent[] = [];
-  for (const item of byId.values()) {
+  for (const item of active) {
     // When a nested CLI agent already reported via hook for the same PID, don't duplicate it with a process-tree row.
     if (item.source === "process-tree" && typeof item.pid === "number" && hookPids.has(item.pid)) {
       continue;

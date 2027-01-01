@@ -1,3 +1,9 @@
+import { homedir } from "node:os";
+import { antigravityBrainRoot } from "../../daemon/terminal/antigravity-tasks";
+import { nestedAgentsInProcessTree } from "../../daemon/terminal/process-info";
+import { isLocalHost } from "../../shared/session-keeper";
+import { mergeSessionSubagents } from "../../shared/subagent-roster";
+import { currentLocalUser } from "../local-user";
 import type { HostRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import type { ChoiceKey, ChoicePaneState, PasteResult, SendResult, StartAgentResult, TypeCommandResult } from "../executions/AgentTerminal";
@@ -43,7 +49,10 @@ export class TmuxBackend implements SessionBackend {
   listSessions(host: HostRecord, signal?: AbortSignal): Promise<BackendSessionInfo[]> { return this.service.list(host, signal); }
   async listSessionsAndPanes(host: HostRecord, signal?: AbortSignal): Promise<TmuxHostProbe> {
     const probe = await this.service.listWithPanes(host, signal);
-    if (probe.panes) this.probedPanes.set(host.id, probe.panes);
+    if (probe.panes) {
+      await this.discoverChildren(host, probe.panes, signal);
+      this.probedPanes.set(host.id, probe.panes);
+    }
     else this.forgetPanes(host.id);
     return probe;
   }
@@ -52,8 +61,25 @@ export class TmuxBackend implements SessionBackend {
   sessionName(host: HostRecord, target: string): Promise<string> { return this.service.sessionName(host, target); }
 
   // Terminals and their hook state
+  // Both tmux list paths use the same coalesced local ps snapshot. Never
+  // match remote PIDs or hook identities against this machine's processes.
+  private async discoverChildren(host: HostRecord, panes: PaneHookState[], signal?: AbortSignal): Promise<void> {
+    if (!isLocalHost(host, currentLocalUser())) return;
+    const brainRoot = antigravityBrainRoot(process.env);
+    await Promise.all(panes.map(async pane => {
+      if (pane.state !== "idle" || !pane.agent || !pane.panePid || !this.isTerminalId(pane.paneId)) return;
+      const scope = pane.agent === "antigravity" && brainRoot ? {
+        homeDir: homedir(), brainRoot, terminalId: pane.paneId, tmux: true, createdAtMs: pane.createdAtMs ?? 0,
+      } : undefined;
+      const nested = await nestedAgentsInProcessTree(pane.panePid, scope).catch(() => []);
+      if (nested.length) pane.subagents = mergeSessionSubagents(pane.subagents, undefined, nested);
+    }));
+    signal?.throwIfAborted();
+  }
+
   async panes(host: HostRecord, signal?: AbortSignal): Promise<PaneHookState[]> {
     const panes = await this.hookStates.refresh(host, signal);
+    await this.discoverChildren(host, panes, signal);
     this.probedPanes.set(host.id, panes);
     return panes;
   }

@@ -204,3 +204,16 @@ it.each(["agy", "antigravity", "sh /custom-launcher.sh"])("accepts an owning hoo
   expect(options.get("@moshi_ts")).toBe("10.375");
   expect(context.broadcastOptions).toHaveBeenCalledOnce();
 });
+
+it.each(["SessionStart", "SessionEnd"])("clears orphaned native children at parent %s, never on a parent Stop", async event => {
+  const session = { id: "d1", isAlive: true, hookPayloads: new Map(), getOption: () => "1",
+    clearSubagents: vi.fn(), setOptions: vi.fn(), applySubagentHook: vi.fn(() => true) };
+  const context = { broadcastOptions: vi.fn(), broadcastSubagents: vi.fn() };
+  const request = { id: "d1", agent: "antigravity" as const, event, detail: "", nowSec: 11 };
+  await hookEvent(context as never, session as never, { ...request, event: "Stop" });
+  await hookEvent(context as never, session as never, { ...request, payload: JSON.stringify({ conversationId: "c", rootConversationId: "r" }) });
+  expect(session.clearSubagents).not.toHaveBeenCalled();
+  expect(session.applySubagentHook).toHaveBeenCalledOnce();
+  await hookEvent(context as never, session as never, request);
+  expect(session.clearSubagents).toHaveBeenCalledOnce();
+});

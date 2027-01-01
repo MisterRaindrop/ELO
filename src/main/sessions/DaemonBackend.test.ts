@@ -18,6 +18,7 @@ import { SnapshotCoordinator, startHostPolling } from "../application/snapshot-c
 import { SessionBackends } from "./SessionBackends";
 import { sessionBackendId, SessionNameTakenError } from "./session-backend";
 import { TmuxBackend } from "./TmuxBackend";
+import * as processInfo from "../../daemon/terminal/process-info";
 import { createSplitSession } from "./terminal-split";
 
 // The operations themselves are tested in daemon-agent-ops.test.ts and, against a real daemon,
@@ -714,7 +715,85 @@ it("restarts only the selected host's daemon client", async () => {
   expect(localRestart).not.toHaveBeenCalled();
 });
 
+it("enriches both local tmux list paths and never probes a remote pane against local PIDs", async () => {
+  const tmux = new TmuxBackend({} as RemoteCommandRunner);
+  const pane = { paneId: "%5", panePid: 900, sessionName: "a", windowIndex: 0, paneIndex: 0, active: true, windowActive: true,
+    currentCommand: "agy", currentPath: "/tmp", seq: 1, agent: "antigravity" as const, state: "idle" as const };
+  vi.spyOn(tmux.service, "listWithPanes").mockResolvedValue({ sessions: [], panes: [{ ...pane }] });
+  vi.spyOn(tmux.hookStates, "refresh").mockImplementation(async () => [{ ...pane }]);
+  const probe = vi.spyOn(processInfo, "nestedAgentsInProcessTree").mockResolvedValueOnce([{ pid: 901, agent: "antigravity", command: "task-4" }])
+    .mockResolvedValue([]);
+  try {
+    expect((await tmux.listSessionsAndPanes(local)).panes?.[0].subagents).toMatchObject([{ pid: 901, detail: "task-4" }]);
+    expect(probe).toHaveBeenCalledWith(900, expect.objectContaining({ tmux: true, terminalId: "%5" }));
+    expect((await tmux.panes(local))[0].subagents).toBeUndefined();
+    expect(tmux.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+    await tmux.panes(remote);
+    expect(probe).toHaveBeenCalledTimes(2);
+  } finally { vi.restoreAllMocks(); }
+});
+
 describe("daemon live snapshot delivery", () => {
+  it.each(["options", "subagents", "list"])("retries a late task after %s and stops polling once it drains", async via => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle", "@moshi_event": "Stop", "@moshi_seq": "3" };
+    const count = () => daemon.calls.filter(([type]) => type === "processInfo").length;
+    try {
+      daemon.terminals = [terminal({ options: { ...options, "@moshi_state": via === "subagents" ? "idle" : "working", "@moshi_event": "PreInvocation" } })];
+      await live.panes(local);
+      daemon.terminals = [terminal({ options })];
+      if (via === "list") await live.panes(local);
+      else if (via === "options") daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options });
+      else daemon.emit({ type: "event", event: "subagents", sessionId: terminal().id, subagents: [] });
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(count()).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(count()).toBe(3);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: [{ pid: 5100, agent: "antigravity", command: "task-9" }] };
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(count()).toBe(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toMatchObject([{ state: "working", detail: "task-9" }]);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(count()).toBe(5);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
+  it("limits empty Stop probes and cancels retries on a new working turn", async () => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle", "@moshi_event": "Stop" };
+    try {
+      daemon.terminals = [terminal({ options })];
+      await live.panes(local);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(daemon.calls).toHaveLength(3);
+      daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options });
+      await vi.advanceTimersByTimeAsync(25);
+      daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options: { ...options, "@moshi_state": "working" } });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(daemon.calls).toHaveLength(5);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each(["claude", "codex"])("drains a process-only child under idle %s without a new hook", async agent => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    try {
+      daemon.terminals = [terminal({ options: { "@moshi_agent": agent, "@moshi_state": "idle" } })];
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: [{ pid: 12, agent: "codex" }] };
+      expect((await live.panes(local))[0].subagents).toHaveLength(1);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
   it.each(["finished", "unavailable", "forgotten"])("refreshes only a live idle Antigravity roster until %s", async outcome => {
     vi.useFakeTimers();
     const changed = vi.fn();

@@ -196,6 +196,26 @@ describe("FlatProjectList runtime subscriptions", () => {
 });
 
 describe("FlatProjectList", () => {
+  it("shows one working dot for a stopped parent, prioritizes waiting, and removes the dot on drain", () => {
+    const input = props();
+    const renderRow = (state?: "working" | "waiting" | "done") => {
+      const current: SessionRecord = { ...working, runtimeState: "idle", agentType: "antigravity",
+        hookState: { paneId: "%1", state: "idle", event: "Stop", seq: 3 },
+        subagents: state ? [{ id: "proc:antigravity:1", source: "process-tree", agent: "antigravity", detail: "task-9", state, updatedAtMs: 3 }] : [] };
+      const folders = deriveFolders([machine(hostId, "mac", [current])], {}, []);
+      const groups = buildFlatProjectGroups({ folders: groupWorktrees(folders, {}, {}), localUser: "me", sessionNamesById: new Map(), language: "en" });
+      return <FlatProjectList {...input} groups={groups} />;
+    };
+    const { rerender } = render(renderRow("working"));
+    expect(within(row("Build")).getByLabelText("Working")).toHaveClass("elo-status-dot--working");
+    rerender(renderRow("waiting"));
+    expect(within(row("Build")).getByLabelText("Waiting")).toHaveClass("elo-status-dot--waiting");
+    rerender(renderRow("done"));
+    expect(row("Build").querySelector(".elo-status-dot")).toBeNull();
+    rerender(renderRow());
+    expect(row("Build").querySelector(".elo-status-dot")).toBeNull();
+  });
+
   it("disambiguates identical repos, flattens nested worktrees and renders only the appropriate status dot", () => {
     const input = props();
     const { container, rerender } = render(<FlatProjectList {...input} selectedSessionId="run" />);

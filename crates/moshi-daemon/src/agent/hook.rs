@@ -3,7 +3,7 @@ use crate::protocol::{Error, Result, now_ms};
 use crate::session::{Session, process};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 const STATE: &str = "@moshi_state";
@@ -279,8 +279,14 @@ pub fn apply(
         .unwrap_or(now_ms() as f64 / 1000.0);
     let mut detail = detail.replace(['\r', '\n'], " ");
     if let Some(origin) = origin {
-        result.roster_changed =
-            subagent(session, agent, event, detail, (now * 1000.0) as u64, origin);
+        result.roster_changed = subagent(
+            &mut session.subagents,
+            agent,
+            event,
+            detail,
+            (now * 1000.0) as u64,
+            origin,
+        );
         return Ok(result);
     }
     // A temporary Codex thread can still be reported as a turn, but cannot
@@ -356,7 +362,7 @@ pub fn apply(
     Ok(Applied {
         reply: json!({"applied": true, "seq": seq}),
         options_changed: true,
-        roster_changed: false,
+        roster_changed: reset_roster(&mut session.subagents, event),
     })
 }
 
@@ -364,8 +370,18 @@ fn tool_event(event: &str) -> bool {
     matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure")
 }
 
+// A parent Stop may leave children working. Only a session boundary
+// invalidates native children which have no PID to prune on exit.
+fn reset_roster(entries: &mut BTreeMap<String, Value>, event: &str) -> bool {
+    if entries.is_empty() || !matches!(event, "SessionStart" | "SessionEnd") {
+        return false;
+    }
+    entries.clear();
+    true
+}
+
 fn subagent(
-    session: &mut Session,
+    entries: &mut BTreeMap<String, Value>,
     agent: &str,
     event: &str,
     mut detail: String,
@@ -373,12 +389,12 @@ fn subagent(
     origin: Origin,
 ) -> bool {
     if matches!(event, "Stop" | "Interrupt" | "SessionEnd" | "SubagentStop") {
-        return session.subagents.remove(&origin.id).is_some();
+        return entries.remove(&origin.id).is_some();
     }
     if event != "SubagentStart" && state(event).is_none() {
         return false;
     }
-    let previous = session.subagents.get(&origin.id).unwrap_or(&Value::Null);
+    let previous = entries.get(&origin.id).unwrap_or(&Value::Null);
     let mut attention = match (event, detail.as_str()) {
         ("PermissionRequest", _) => Some("permission"),
         ("PreToolUse", "AskUserQuestion" | "request_user_input" | "ask_question") => {
@@ -419,16 +435,87 @@ fn subagent(
         next["detail"] = json!(detail);
     }
     let changed = &next != previous;
-    if session.subagents.len() == 64 && !session.subagents.contains_key(&origin.id) {
-        let oldest = session
-            .subagents
+    if entries.len() == 64 && !entries.contains_key(&origin.id) {
+        let oldest = entries
             .iter()
             .min_by_key(|(_, v)| v["updatedAtMs"].as_u64())
             .map(|(key, _)| key.clone());
         if let Some(oldest) = oldest {
-            session.subagents.remove(&oldest);
+            entries.remove(&oldest);
         }
     }
-    session.subagents.insert(origin.id, next);
+    entries.insert(origin.id, next);
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_hooks_do_not_complete_a_parent_or_a_sibling() {
+        let mut entries = BTreeMap::new();
+        let root = json!({"conversationId":"root","rootConversationId":"root"});
+        assert!(payload_origin("antigravity", "PreInvocation", &root).is_none());
+        let children = [
+            (
+                "antigravity",
+                "PreInvocation",
+                "Stop",
+                json!({"conversationId":"child","rootConversationId":"root"}),
+            ),
+            (
+                "claude",
+                "SubagentStart",
+                "SubagentStop",
+                json!({"agent_id":"reviewer","agent_type":"Explore"}),
+            ),
+            (
+                "codex",
+                "PreToolUse",
+                "Interrupt",
+                json!({"subagent_id":"worker"}),
+            ),
+        ];
+        for (agent, start, _, payload) in &children {
+            let origin = payload_origin(agent, start, payload).unwrap();
+            assert!(subagent(
+                &mut entries,
+                agent,
+                start,
+                String::new(),
+                100,
+                origin
+            ));
+        }
+        assert_eq!(entries.len(), 3);
+        assert!(!reset_roster(&mut entries, "Stop"));
+        assert_eq!(entries["subagent:antigravity:child"]["state"], "working");
+        for (agent, _, stop, payload) in &children {
+            let origin = payload_origin(agent, stop, payload).unwrap();
+            assert!(subagent(
+                &mut entries,
+                agent,
+                stop,
+                String::new(),
+                200,
+                origin
+            ));
+        }
+        assert!(entries.is_empty());
+        for boundary in ["SessionEnd", "SessionStart"] {
+            let origin = Origin::nested("codex", 123);
+            assert!(subagent(
+                &mut entries,
+                "codex",
+                "PermissionRequest",
+                String::new(),
+                300,
+                origin
+            ));
+            assert_eq!(entries["nested:codex:123"]["state"], "waiting");
+            assert!(reset_roster(&mut entries, boundary));
+            assert!(entries.is_empty());
+        }
+    }
 }

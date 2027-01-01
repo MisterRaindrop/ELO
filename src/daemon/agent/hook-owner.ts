@@ -1,5 +1,6 @@
 // Hook ownership is determined from the live ancestry, never from inherited MOSHI_PANE alone.
 import { execFile } from 'node:child_process'
+import { commandAgent } from '../terminal/agent-command'
 
 type ProcessRow = { ppid: number; command: string }
 let pendingTable: Promise<Map<number, ProcessRow>> | undefined
@@ -42,8 +43,11 @@ export function runsAgent(command: string, agent: string): boolean {
   })
 }
 
-function sharedCodexServer(command: string): boolean {
-  return runsAgent(command, 'codex') && /\sapp-server(?:\s|$)/u.test(command) && !/\s--stdio(?:\s|$)/u.test(command)
+function hookProcess(command: string) {
+  const identity = commandAgent(command)
+  const agent = !identity.hint && identity.agent && ['claude', 'codex', 'antigravity'].includes(identity.agent) ? identity.agent
+    : ['claude', 'codex', 'antigravity'].find(name => runsAgent(command, name))
+  return { ...identity, agent }
 }
 
 /**
@@ -66,15 +70,19 @@ export function walkToRoot(
   let nested = false
   for (let n = 0; p !== undefined && p !== rootPid && p > 1 && n < 30; n += 1) {
     const row = rows.get(p)
-    if (row && sharedCodexServer(row.command)) {
+    const identity = row && hookProcess(row.command)
+    if (identity?.served) {
       return { inside: false, served: true }
     }
-    const activeAgent = row && ['claude', 'codex', 'antigravity'].find((name) => runsAgent(row.command, name))
+    const activeAgent = identity?.agent
     if (agentName && activeAgent && activeAgent !== agentName) nested = true
-    const launcher = /^(?:.*\/)?(?:node|nodejs|bun|deno|npm|npx)\s/u.test(row?.command ?? '')
+    const launcher = identity?.wrapper
     if (nearest !== undefined && activeAgent && (activeAgent !== agentName || previousAgent !== activeAgent || !launcher)) nested = true
     if (nearest === undefined && agentName && activeAgent === agentName) nearest = p
-    previousAgent = activeAgent
+    // A package manager inserts a shell between its launcher and the binary.
+    const packageShell = row && !activeAgent && /^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh)\s/u.test(row.command)
+      && /^(?:\S*\/)?(?:npm|npx)\s/u.test(rows.get(row.ppid)?.command ?? '')
+    if (!packageShell) previousAgent = activeAgent
     below = p
     p = row?.ppid
   }
@@ -83,9 +91,10 @@ export function walkToRoot(
     return { inside, served: false }
   }
   const root = rootPid === undefined ? undefined : rows.get(rootPid)
-  if (root && sharedCodexServer(root.command)) return { inside: false, served: true }
-  const rootAgent = root && ['claude', 'codex', 'antigravity'].find((name) => runsAgent(root.command, name))
-  if (rootAgent && (rootAgent !== agentName || (nearest !== undefined && !/^(?:.*\/)?(?:node|nodejs|bun|deno|npm|npx)\s/u.test(root!.command)))) nested = true
+  const identity = root && hookProcess(root.command)
+  if (identity?.served) return { inside: false, served: true }
+  const rootAgent = identity?.agent
+  if (rootAgent && (rootAgent !== agentName || (nearest !== undefined && !identity.wrapper))) nested = true
   const top = below ?? (rootAgent ? rootPid : undefined)
   const owner = nearest ?? (rootAgent === agentName ? rootPid : below)
   return { inside, served: false, ...(top !== undefined ? { top } : {}), ...(agentName && owner !== undefined ? { agent: owner } : {}), ...(nested ? { nested: true } : {}) }

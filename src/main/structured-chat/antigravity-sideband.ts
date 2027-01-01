@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, realpath, type FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
-import { brainMessage, isDaemonCommand, taskOutcome } from "../../daemon/terminal/antigravity-tasks";
+import { BrainCalls, brainMessage, isDaemonCommand, taskOutcome, transcriptName } from "../../daemon/terminal/antigravity-tasks";
 import type {
   ChatRunningItem, ChatRunningItemStep, ChatRunningSummary,
   StructuredChatRunningItemDetail, StructuredChatRunningItemsResult,
@@ -17,7 +17,8 @@ const MAX_LINES = 200;
 const CHILD_GRACE_MS = 15_000;
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const TASK = /^task-\d{1,10}$/u;
-const TRANSCRIPT = [".system_generated", "logs", "transcript.jsonl"];
+const LOGS = [".system_generated", "logs"];
+const MAX_RECORD = 4 * BYTES;
 const unavailable = () => new Error("运行项已失效或暂时无法读取");
 type Fields = Record<string, unknown>;
 
@@ -51,7 +52,8 @@ interface Watch {
   root: string;
   main: Cursor;
   since: number;
-  calls: Map<number, string>;
+  calls: BrainCalls<string>;
+  catchingUp?: boolean;
   items: Map<string, Item>;
   revision: number;
   signature: string;
@@ -109,13 +111,13 @@ async function consume(handle: FileHandle, size: number, cursor: Cursor, visit: 
   for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
     const line = data.subarray(start, end);
     start = end + 1;
-    if (cursor.skip || line.length > BYTES) { cursor.skip = false; continue; }
+    if (cursor.skip || line.length > MAX_RECORD) { cursor.skip = false; continue; }
     try {
       const row: unknown = JSON.parse(line.toString("utf8"));
       if (object(row) && Number.isSafeInteger(row.step_index) && (row.step_index as number) >= 0) visit(row);
     } catch { /* Skip corrupt records without exposing their contents. */ }
   }
-  if (data.length - start > BYTES) cursor.skip = true;
+  if (data.length - start > MAX_RECORD) cursor.skip = true;
   cursor.pending = !cursor.skip && start < data.length ? Buffer.from(data.subarray(start)) : undefined;
 }
 
@@ -139,17 +141,19 @@ export class AntigravitySideband {
   }
 
   private async file<T>(root: string, parts: string[],
-    read: (handle: FileHandle, size: number, identity: string) => Promise<T>): Promise<T> {
+    read: (handle: FileHandle, size: number, identity: string) => Promise<T>, transcript = false): Promise<T> {
     const key = join(root, ...parts);
     if (this.busy.size >= 6 || this.busy.has(key)) throw unavailable();
     this.busy.add(key);
     try {
       if (!(await lstat(root)).isDirectory()) throw unavailable();
       const canonical = await realpath(root);
-      const path = join(canonical, ...parts);
+      const base = join(canonical, ...parts);
+      const path = transcript ? join(base, await transcriptName(base)) : base;
       // Fixed components only. Reject links even to another session within the same Brain.
       const expected = await lstat(path);
-      if (!expected.isFile() || expected.nlink !== 1 || await resolveContainedPath(canonical, path) !== path) throw unavailable();
+      if (!expected.isFile() || expected.nlink !== 1 || (process.getuid && expected.uid !== process.getuid())
+        || await resolveContainedPath(canonical, path) !== path) throw unavailable();
       const handle = await openContainedFile(canonical, path, expected);
       try {
         if (await resolveContainedPath(canonical, path) !== path) throw unavailable();
@@ -160,6 +164,11 @@ export class AntigravitySideband {
     } finally { this.busy.delete(key); }
   }
 
+  private async transcript<T>(root: string, id: string,
+    read: (handle: FileHandle, size: number, identity: string) => Promise<T>): Promise<T> {
+    return this.file(root, [id, ...LOGS], read, true);
+  }
+
   /** Capture EOF before session/prompt. A missing transcript will be discovered during polling. */
   async position(root: string, id: string): Promise<Cursor | undefined> {
     if (!UUID.test(id)) return;
@@ -167,7 +176,7 @@ export class AntigravitySideband {
     try {
       // A slow or unavailable Brain must not block delivery or set up an unbounded file queue.
       return await Promise.race([
-        this.file(root, [id, ...TRANSCRIPT], async (_handle, offset, identity) => ({ offset, identity })),
+        this.transcript(root, id, async (_handle, offset, identity) => ({ offset, identity })),
         new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 75); }),
       ]);
     } catch { return undefined; }
@@ -180,7 +189,7 @@ export class AntigravitySideband {
     if (!UUID.test(turn.agentSessionId) || !isAbsolute(root) || basename(root) !== "brain") return;
     this.watches.set(turn.chatId, {
       turn: { ...turn }, root, main: position ? { ...position } : { offset: 0 }, changed, since: Math.floor(since / 1000) * 1000,
-      calls: new Map(), items: new Map(), signature: "[]", revision: 0, active: true, nextChild: 0,
+      calls: new BrainCalls(), items: new Map(), signature: "[]", revision: 0, active: true, nextChild: 0,
       turnEnded: false, lastProgressAt: this.now(), finished,
     });
     this.schedule();
@@ -251,7 +260,8 @@ export class AntigravitySideband {
           for (const [id, item] of watch.items) {
             if (!item.verified && now - item.info.startedAt! >= CHILD_GRACE_MS) watch.items.delete(id);
           }
-          if (![...watch.items.values()].some(item => item.info.status === "running")) {
+          const awaitingResult = watch.calls.pending && now - watch.lastProgressAt < CHILD_GRACE_MS;
+          if (!watch.catchingUp && !awaitingResult && ![...watch.items.values()].some(item => item.info.status === "running")) {
             // finish publishes the final statuses and rotated inspection IDs together.
             this.finish(watch.turn.chatId);
             continue;
@@ -273,7 +283,7 @@ export class AntigravitySideband {
 
   private async readWatch(watch: Watch): Promise<void> {
     const main = watch.main;
-    await this.file(watch.root, [watch.turn.agentSessionId, ...TRANSCRIPT], async (file, size, identity) => {
+    await this.transcript(watch.root, watch.turn.agentSessionId, async (file, size, identity) => {
       if (!watch.active) return;
       if (main.identity !== identity || main.offset > size) {
         // On rotation forget untrusted pending bytes and every authorization from the old file.
@@ -288,6 +298,9 @@ export class AntigravitySideband {
       for (let i = 0; watch.active && i < (watch.turnEnded ? 4 : 1) && main.offset < size; i++) {
         await consume(file, size, main, row => { if (watch.active) this.discover(watch, row); });
       }
+      // ACP may end while a large burst is still being drained, or between
+      // two writes of a JSON line. Keep the scheduler alive until EOF or timeout.
+      watch.catchingUp = main.offset < size || !!main.pending;
       if (main.offset > before) watch.lastProgressAt = this.now();
     });
     const children = [...watch.items.values()].filter(item => item.child && (item.info.status === "running" || !item.verified));
@@ -297,11 +310,22 @@ export class AntigravitySideband {
     }
   }
 
+  // Completed rows must not permanently block task 65 in a long turn.
+  private reserveItem(watch: Watch, id: string): boolean {
+    if (watch.items.has(id)) return false;
+    if (watch.items.size < MAX_ITEMS) return true;
+    const finished = [...watch.items.values()].find(item => item.info.status !== "running");
+    if (!finished) return false;
+    watch.items.delete(finished.info.id);
+    return true;
+  }
+
   private discover(watch: Watch, row: Fields): void {
     const index = row.step_index as number;
     const parent = watch.turn.agentSessionId;
     const at = time(row);
     if (at === undefined || at < watch.since) return;
+    if (row.type === "CHECKPOINT" || (row.type === "SYSTEM_MESSAGE" && row.source === "SYSTEM")) watch.calls.skip(index);
     const notice = brainMessage(row);
     if (notice) {
       const child = watch.items.get(notice.sender);
@@ -320,25 +344,24 @@ export class AntigravitySideband {
       return;
     }
     if (row.source !== "MODEL") return;
-    if (row.type === "PLANNER_RESPONSE" && Array.isArray(row.tool_calls)) {
-      watch.calls.clear();
-      row.tool_calls.slice(0, MAX_ITEMS).forEach((call, i) => {
-        if (object(call) && (call.name === "run_command" || call.name === "invoke_subagent")) {
-          if (call.name === "run_command" && isDaemonCommand(call.args)) return;
-          watch.calls.set(index + i + 1, call.name);
-        }
-      });
+    if (row.type === "PLANNER_RESPONSE") {
+      if (!Array.isArray(row.tool_calls) || row.tool_calls.length > MAX_ITEMS) { watch.calls.clear(); return; }
+      watch.calls.plan(index, row.tool_calls.map(call => {
+        if (!object(call)) return;
+        if (call.name === "invoke_subagent") return call.name;
+        if (call.name === "run_command" && !isDaemonCommand(call.args)) return call.name;
+      }));
       return;
     }
-    if (row.type !== "GENERIC" || watch.items.size >= MAX_ITEMS || typeof row.content !== "string") return;
-    const call = watch.calls.get(index);
-    watch.calls.delete(index);
+    if (row.type !== "GENERIC") return;
+    const call = watch.calls.take(index);
+    if (typeof row.content !== "string") return;
     const body = row.content.replace(/^Created At: [\dT:.+Z-]+\r?\n(?:Completed At: [\dT:.+Z-]+\r?\n)?/u, "");
     if (call === "run_command" && row.status === "RUNNING") {
       const id = "task-" + index;
       const [heading, ...lines] = body.split("\n", MAX_LINES + 1);
       if (!TASK.test(id) || heading.trimEnd() !==
-        "Tool is running as a background task with task id: " + parent + "/" + id || watch.items.has(id)) return;
+        "Tool is running as a background task with task id: " + parent + "/" + id || !this.reserveItem(watch, id)) return;
       const detail = taskDescription(lines);
       watch.items.set(id, {
         verified: true, steps: [],
@@ -355,7 +378,7 @@ export class AntigravitySideband {
       const child: unknown = JSON.parse(encoded[1]);
       if (!object(child) || typeof child.conversationId !== "string") return;
       const id = child.conversationId;
-      if (!UUID.test(id) || id === parent || watch.items.has(id)) return;
+      if (!UUID.test(id) || id === parent || !this.reserveItem(watch, id)) return;
       watch.items.set(id, {
         verified: false, steps: [], child: { offset: 0 },
         info: { id, inspectId: randomUUID(), kind: "subagent", title: clean("Subagent " + id.slice(0, 8)), status: "running", startedAt: at },
@@ -366,7 +389,7 @@ export class AntigravitySideband {
   private async readChild(watch: Watch, item: Item): Promise<void> {
     const cursor = item.child!;
     const info = item.info;
-    await this.file(watch.root, [info.id, ...TRANSCRIPT], async (file, size, identity) => {
+    await this.transcript(watch.root, info.id, async (file, size, identity) => {
       if (!watch.active) return;
       if (cursor.identity !== identity || cursor.offset > size) {
         item.verified = false;
