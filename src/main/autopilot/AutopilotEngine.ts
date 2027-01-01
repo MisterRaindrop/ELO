@@ -39,6 +39,7 @@ import {
 } from "../agents/agent-backend";
 import { pathsOutside } from "../executions/risk";
 import { formatCaptureForPrompt } from "./AutopilotBrowserHost";
+import { holdWorktree, isWorktreeDeleting, WORKTREE_DELETING } from "../worktrees/worktree-guard";
 import { localized, type AutopilotLanguageOptions } from "./language";
 import { autopilotClassifyRisk, autopilotReadOnlyCommandVerdict, autopilotReadOnlyNote } from "./read-only-policy";
 import type {
@@ -593,6 +594,7 @@ export class AutopilotEngine {
     if (!project) {
       throw new Error(`Autopilot project not found: ${input.projectId}`);
     }
+    this.requireNotDeleting(project);
 
     const settings = this.deps.store.getSettings();
     const kind = input.kind ?? "general";
@@ -664,6 +666,7 @@ export class AutopilotEngine {
     if (this.activeRuns.has(runId)) {
       throw new Error(`Run ${runId} is currently executing; pause it before sending a follow-up`);
     }
+    this.requireNotDeleting(this.requireProject(run.projectId), run);
 
     const parts: string[] = [];
     if (captures && captures.length > 0) {
@@ -818,6 +821,7 @@ export class AutopilotEngine {
     if (run.state === "queued" || this.activeRuns.has(runId)) {
       return run;
     }
+    this.requireNotDeleting(this.requireProject(run.projectId), run);
 
     this.clearRateLimitTimer(runId);
     this.clearLockBackoff(runId);
@@ -1780,6 +1784,10 @@ export class AutopilotEngine {
     project: AutopilotProject,
     worktree: ManagedRunWorktree,
   ): Promise<boolean> {
+    if (this.isDeleting(project, worktree.rootPath ?? worktree.workPath)) {
+      this.recordEvent(runId, "state", this.copyWithEnglishDefault("The worktree is already being deleted", "工作树正在删除，不再回滚"), worktree.rootPath);
+      return false;
+    }
     try {
       const result = await this.deps.worktrees.rollback(project, worktree);
       if (this.stopTimedOut) return false;
@@ -1941,6 +1949,23 @@ export class AutopilotEngine {
     }
   }
 
+  /** Asked before a run is queued: one that failed later would roll its worktree back with a removal of its own. */
+  private requireNotDeleting(project: AutopilotProject, run?: AutopilotRun): void {
+    if ([project.path, run?.worktree?.cleaned ? undefined : run?.worktree?.workPath].some((path) => this.isDeleting(project, path))) {
+      throw new Error(this.copy("This worktree is being deleted. Nothing new can start in it.", WORKTREE_DELETING));
+    }
+  }
+
+  private isDeleting(project: AutopilotProject, path: string | undefined): boolean {
+    const host = this.workspaceHost(project);
+    return host !== "gone" && isWorktreeDeleting(host, path);
+  }
+
+  /** Undefined: this Mac. A host that is gone has its own error, once a run looks for it. */
+  private workspaceHost(project: AutopilotProject): HostRecord | undefined | "gone" {
+    return project.location.kind === "local" ? undefined : this.deps.hosts?.get(project.location.hostId) ?? "gone";
+  }
+
   /** Ensures a prepared worktree still belongs to the project's current host and repository path. */
   private assertWorktreeBinding(run: AutopilotRun, project: AutopilotProject): void {
     const wt = run.worktree;
@@ -1966,7 +1991,20 @@ export class AutopilotEngine {
     }
   }
 
+  /** Nothing deletes the run's directories while it is going. */
   private async executeRun(runId: string, controller: AbortController): Promise<void> {
+    const held: Array<() => void> = [];
+    try {
+      await this.executeHeldRun(runId, controller, (project, path) => {
+        const host = this.workspaceHost(project);
+        if (host !== "gone") held.push(holdWorktree(host, path));
+      });
+    } finally {
+      for (const release of held) release();
+    }
+  }
+
+  private async executeHeldRun(runId: string, controller: AbortController, hold: (project: AutopilotProject, path: string) => void): Promise<void> {
     let project: AutopilotProject | undefined;
     let worktree: ManagedRunWorktree | undefined;
     let grant: AutopilotControlGrant | undefined;
@@ -1982,6 +2020,10 @@ export class AutopilotEngine {
       const location = this.resolveLocation(project);
       const backend = this.deps.backends.get(run.backend);
 
+      // It may have waited in the queue since it was asked for.
+      this.requireNotDeleting(project, run);
+      hold(project, project.path);
+      if (run.worktree && !run.worktree.cleaned) hold(project, run.worktree.workPath);
       if (!backend) {
         throw new Error(`Agent backend not registered: ${run.backend}`);
       }
@@ -2021,6 +2063,7 @@ export class AutopilotEngine {
         });
         if (this.stopTimedOut) return;
         worktree = { ...prepared, location: prepared.location ?? project.location };
+        hold(project, worktree.workPath);
         if (project.isolation === "direct_lock" && !run.readOnly) {
           lockHeldByThisRun = true;
         }

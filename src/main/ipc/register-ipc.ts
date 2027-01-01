@@ -158,9 +158,9 @@ import { rateLimitInvokeChannels } from "../../shared/rate-limits";
 import { registerRateLimitsIpc, type RateLimitsIpcService } from "../rate-limits";
 import { sessionSearchInvokeChannels } from "../../shared/session-search";
 import { sessionSearchIpcHandlers, type SessionSearchService } from "../session-search";
-import { worktreeCleanupChannels } from "../../shared/worktree-cleanup";
+import { worktreeCleanupChannels, worktreeCleanupJobChanged } from "../../shared/worktree-cleanup";
 import { worktreeChannels } from "../../shared/worktrees";
-import type { WorktreeCleanupService } from "../worktree-cleanup";
+import type { WorktreeCleanupJobs, WorktreeCleanupService } from "../worktree-cleanup";
 import type { WorktreeOverviewService } from "../worktrees/worktree-overview";
 import type { WorktreeSettingsStore } from "../worktrees/worktree-settings-store";
 import { detectLocalOpenInApps, openWorktreeInApp } from "../worktrees/worktree-open-in";
@@ -285,7 +285,9 @@ export interface IpcDependencies {
   /** 对话搜索 across this Mac's and the hosts' Agent conversations; without it its calls say it is missing. */
   sessionSearch?: SessionSearchService;
   /** Worktree cleanup (scans hosts' git worktrees, deletes the ones the user confirmed); without it its channels are not handled. */
-  worktreeCleanup?: Pick<WorktreeCleanupService, "hosts" | "scan" | "inspect" | "sizes" | "remove" | "ignore" | "restore" | "ignored">;
+  worktreeCleanup?: Pick<WorktreeCleanupService, "hosts" | "scan" | "inspect" | "sizes" | "ignore" | "restore" | "ignored">;
+  /** Its deletions; with `worktreeCleanup` or not at all. */
+  worktreeCleanupJobs?: Pick<WorktreeCleanupJobs, "remove" | "list" | "seen" | "subscribe">;
   /** The sidebar's worktrees on each host; without it the sidebar shows directories only. */
   worktreeOverview?: Pick<WorktreeOverviewService, "overview" | "forget">;
   /** Each repository's shared directories and setup script; without them new worktrees get neither. */
@@ -2050,7 +2052,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     startSession,
   });
   const cleanup = dependencies.worktreeCleanup;
-  if (cleanup) {
+  const cleanupJobs = dependencies.worktreeCleanupJobs;
+  if (cleanup && cleanupJobs) {
     handle(worktreeCleanupChannels.hosts, () => cleanup.hosts());
     handle(worktreeCleanupChannels.scan, (_event, value: unknown) => cleanup.scan(value));
     handle(worktreeCleanupChannels.inspect, (_event, value: unknown) => cleanup.inspect(value));
@@ -2058,24 +2061,25 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     handle(worktreeCleanupChannels.ignore, (_event, value: unknown) => cleanup.ignore(value));
     handle(worktreeCleanupChannels.restore, (_event, value: unknown) => cleanup.restore(value));
     handle(worktreeCleanupChannels.ignored, () => cleanup.ignored());
-    handle(worktreeCleanupChannels.remove, async (_event, value: unknown) => {
-      const result = await cleanup.remove(value, {
-        endSession: async (sessionId) => { await endSession(sessionId); },
-        closeChat: async (chatId) => {
-          if (!chats) throw new Error("这个版本不能结束聊天");
-          await chats.close({ chatId, waitExit: true });
-        },
-        forgetChat: async (chatId) => {
-          if (!chats) return;
-          await chats.close({ chatId, forget: true });
-        },
-      });
-      // The sidebar's next look at that host reads its worktrees again.
-      const hostId = typeof value === "object" && value !== null && typeof (value as { hostId?: unknown }).hostId === "string" ? (value as { hostId: string }).hostId : undefined;
-      if (result.ok && hostId) dependencies.worktreeOverview?.forget(hostId);
-      return result;
-    });
+    handle(worktreeCleanupChannels.jobs, () => cleanupJobs.list());
+    handle(worktreeCleanupChannels.jobsSeen, (_event, value: unknown) => cleanupJobs.seen(value));
+    handle(worktreeCleanupChannels.remove, (_event, value: unknown) => cleanupJobs.remove(value, {
+      endSession: async (sessionId) => { await endSession(sessionId); },
+      closeChat: async (chatId) => {
+        if (!chats) throw new Error("这个版本不能结束聊天");
+        await chats.close({ chatId, waitExit: true });
+      },
+      forgetChat: async (chatId) => {
+        if (!chats) return;
+        await chats.close({ chatId, forget: true });
+      },
+    }));
   }
+  const unsubscribeCleanup = cleanupJobs?.subscribe((job) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(worktreeCleanupJobChanged, job);
+    }
+  });
   registerWorktreesIpc(handle, {
     ...(dependencies.worktreeOverview ? { overview: dependencies.worktreeOverview } : {}),
     ...(dependencies.worktreeSettings ? { settings: dependencies.worktreeSettings } : {}),
@@ -2147,6 +2151,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     dependencies.commandRegistry?.delete("mobile:task-read");
     unsubscribeSnapshot();
     unsubscribeChats?.();
+    unsubscribeCleanup?.();
     unsubscribeTerminalData();
     unsubscribeTerminalExit();
     for (const owner of rendererSubscriptions.values()) owner.dispose();

@@ -1272,9 +1272,15 @@ describe("IPC handlers", () => {
     values.manualSessionStore = { list: vi.fn().mockResolvedValue([]) } as unknown as IpcDependencies["manualSessionStore"];
     const close = vi.fn(async () => undefined);
     values.structuredChats = { close, subscribe: () => () => undefined } as unknown as IpcDependencies["structuredChats"];
+    let tell: ((job: unknown) => void) | undefined;
+    const unsubscribe = vi.fn();
     const cleanup = {
       hosts: vi.fn(() => []), scan: vi.fn(async () => ({})), sizes: vi.fn(async () => ({})), ignore: vi.fn(async () => ({})),
       restore: vi.fn(async () => []), ignored: vi.fn(async () => []),
+    };
+    const jobs = {
+      list: vi.fn(() => []), seen: vi.fn(),
+      subscribe: vi.fn((listener: (job: unknown) => void) => { tell = listener; return unsubscribe; }),
       remove: vi.fn(async (_value: unknown, actions: { endSession(id: string): Promise<void>; closeChat(id: string): Promise<void>; forgetChat?(id: string): Promise<void> }) => {
         await actions.endSession("kept");
         await actions.closeChat("chat-1");
@@ -1283,7 +1289,8 @@ describe("IPC handlers", () => {
       }),
     };
     values.worktreeCleanup = cleanup as unknown as IpcDependencies["worktreeCleanup"];
-    registerIpcHandlers(values);
+    values.worktreeCleanupJobs = jobs as unknown as IpcDependencies["worktreeCleanupJobs"];
+    const dispose = registerIpcHandlers(values);
     for (const channel of Object.values(worktreeCleanupChannels)) {
       expect(electron.handlers.has(channel)).toBe(true);
       expect(commands.has(channel)).toBe(false);
@@ -1295,6 +1302,14 @@ describe("IPC handlers", () => {
     expect(killSession).toHaveBeenCalledWith(host, "work");
     expect(close).toHaveBeenNthCalledWith(1, { chatId: "chat-1", waitExit: true });
     expect(close).toHaveBeenNthCalledWith(2, { chatId: "chat-1", forget: true });
+    const windows = [1, 2].map(() => ({ isDestroyed: () => false, webContents: { send: vi.fn() }, setBackgroundColor: vi.fn() }));
+    electron.windows.push(...windows);
+    const job = { operationId: "op-1", state: "removing" };
+    tell?.(job);
+    for (const window of windows) expect(window.webContents.send).toHaveBeenCalledWith("worktree-cleanup:job-changed", job);
+    electron.windows.length = 0;
+    dispose();
+    expect(unsubscribe).toHaveBeenCalledOnce();
     // Without the service its channels are not handled at all.
     electron.handlers.clear();
     registerIpcHandlers(dependencies());

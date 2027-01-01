@@ -367,6 +367,10 @@ describe.concurrent("worktree cleanup host script: remove", { timeout: 30_000 },
     expect(await fixture.run(removeRequest(byName(worktrees, "wt-untagged"), { tmux: true }), { path: untagged })).toMatchObject({ ok: false, code: "changed", error: "detached" });
     const moved = during(`git -C '${wt("wt-moved")}' commit --allow-empty -m later`);
     expect(await fixture.run(removeRequest(byName(worktrees, "wt-moved"), { tmux: true }), { path: moved })).toMatchObject({ ok: false, code: "changed", error: "head" });
+    // A file saved meanwhile, where --force would take it along.
+    const saved = during(`echo work > '${join(wt("wt-dirty"), "just-saved.txt")}'`);
+    expect(await fixture.run(removeRequest(byName(worktrees, "wt-dirty"), { tmux: true, force: true }), { path: saved })).toMatchObject({ ok: false, code: "changed", error: "status" });
+    expect(existsSync(join(wt("wt-dirty"), "just-saved.txt"))).toBe(true);
     for (const name of ["wt-untagged", "wt-moved"]) expect(existsSync(wt(name)), name).toBe(true);
   });
 

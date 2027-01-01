@@ -1,5 +1,6 @@
 import type { CreateSessionInput, HostRecord, SessionRecord } from "../../shared/contracts";
 import { listedSessionTarget, savedSessionNames } from "../../shared/session-keeper";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import { sessionBackendId, sessionTarget, type BackendSessionInfo, type CreateBackendSessionInput, type SessionBackend } from "./session-backend";
 
 /** What a split needs of a session backend. */
@@ -82,7 +83,7 @@ export async function createSplitSession(
   const name = nextSplitName(tmuxNameBase(base), taken);
   const create = (path?: string) => {
     const input = { hostId: host.id, name, ...(path ? { cwd: path } : {}) };
-    return dependencies.createKeeperSession?.(backend, host, input) ?? backend.createSession(host, input);
+    return startInWorktree(host, path, () => dependencies.createKeeperSession?.(backend, host, input) ?? backend.createSession(host, input));
   };
   const created = await create(directory)
     // A directory that went away since is no reason not to open the pane.

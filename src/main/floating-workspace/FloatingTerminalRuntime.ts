@@ -3,6 +3,7 @@ import type { DaemonManager } from "../daemon/daemon-manager";
 import { TerminalManager } from "../terminal/TerminalManager";
 import { openDaemonPty } from "../terminal/daemon-pty";
 import type { TerminalOpenResult, PtyLike } from "../terminal/types";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import type { FloatingWorkspaceStore } from "./FloatingWorkspaceStore";
 
 /** The local daemon owns processes/history. This manager owns only detachable renderer views. */
@@ -32,14 +33,15 @@ export class FloatingTerminalRuntime {
         const name = `moshi-floating-${tab.id}`;
         const existing = (await daemon.listTerminals()).find((t) => t.name === name);
         const proxyEnv = localTerminalProxyEnv?.() ?? {};
-        const terminal = existing ?? await daemon.createTerminal({
+        const cwd = existing ? undefined : await store.resolveTerminalDirectory();
+        const terminal = existing ?? await startInWorktree(undefined, cwd, () => daemon.createTerminal({
           name,
           cols,
           rows,
-          cwd: await store.resolveTerminalDirectory(),
+          cwd,
           ...(Object.keys(proxyEnv).length > 0 ? { env: proxyEnv } : {}),
           ...(tab.agent ? { command: tab.agent } : {}),
-        });
+        }));
         return openPty(daemon, terminal.id, cols, rows);
       },
     });

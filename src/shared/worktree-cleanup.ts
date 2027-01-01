@@ -39,7 +39,14 @@ export const worktreeCleanupChannels = {
   ignore: "worktree-cleanup:ignore",
   restore: "worktree-cleanup:restore",
   ignored: "worktree-cleanup:ignored",
+  /** Deletions under way, and ended ones no window has taken note of yet: WorktreeCleanupJob[]. */
+  jobs: "worktree-cleanup:jobs",
+  /** A window took note of ended deletions: { operationIds }. They are not listed again. */
+  jobsSeen: "worktree-cleanup:jobs-seen",
 } as const;
+
+/** Main process to windows: a WorktreeCleanupJob, each time it changes. */
+export const worktreeCleanupJobChanged = "worktree-cleanup:job-changed";
 
 /** Bump when what goes into a fingerprint changes: older ignores then stop matching. */
 export const WORKTREE_CLEANUP_CLASSIFIER_VERSION = 1;
@@ -273,6 +280,44 @@ export interface WorktreeCleanupRemoveResult {
   removedChats?: string[];
   branch?: { name: string; outcome: "deleted" | "kept"; reason?: string };
 }
+
+/** `remove`'s answer once the deletion runs in the background: its jobs tell how it goes. */
+export interface WorktreeCleanupAccepted {
+  id: string;
+  accepted: true;
+  operationId: string;
+}
+
+/** With background deletion off, or a request refused at once, the answer is the result itself. */
+export type WorktreeCleanupRemoveAnswer = WorktreeCleanupRemoveResult | WorktreeCleanupAccepted;
+
+export const isWorktreeCleanupAccepted = (answer: WorktreeCleanupRemoveAnswer): answer is WorktreeCleanupAccepted => "accepted" in answer;
+
+/**
+ * pending → checking → removing → completed or failed. `unknown`: the host went away while it was
+ * removing; the worktree is looked for once the host answers again, and never removed a second time.
+ */
+export type WorktreeCleanupJobState = "pending" | "checking" | "removing" | "unknown" | "completed" | "failed";
+
+export interface WorktreeCleanupJob {
+  operationId: string;
+  /** The cleanup row it was started from. */
+  id: string;
+  hostId: string;
+  /** The repository's main checkout. */
+  repo: string;
+  path: string;
+  name: string;
+  branch?: string;
+  state: WorktreeCleanupJobState;
+  startedAt: number;
+  /** Once completed or failed. */
+  result?: WorktreeCleanupRemoveResult;
+  /** Whoever asked waits for the result itself (a phone, the CLI): no window has to say how it ended. */
+  answered?: true;
+}
+
+export const isWorktreeCleanupJobActive = (job: Pick<WorktreeCleanupJob, "state">): boolean => job.state !== "completed" && job.state !== "failed";
 
 export interface WorktreeCleanupIgnoreEntry {
   hostId: string;

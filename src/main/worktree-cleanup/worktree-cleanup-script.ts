@@ -48,6 +48,8 @@
  *   when every commit is in the base branch or on a remote ref, compare-and-delete on its OID.
  *   `git worktree prune` is never run: it drops the records of every worktree whose directory is
  *   missing, not only the one the user chose.
+ * - `settle`: what became of a removal whose answer was lost. It changes nothing: a branch that is
+ *   still there may be a new one of the same name, so it is only reported.
  * - `sizes`: `du -sk` of the given worktrees.
  */
 export const worktreeCleanupScript = String.raw`
@@ -726,6 +728,18 @@ def op_remove():
     if os.path.islink(path) or protected(real(path)): return refuse("protected")
     others=[real(p) for p in (path_arg(v) for v in (req.get("others") or [])[:5000]) if p is not None]
     all_reals=[real(e["path"]) for e in entries]+others
+    found=nested_repository(path,common)
+    stage("nested")
+    if found is not None:
+        kind,where=found
+        if kind=="unknown": return refuse("nested-unknown")
+        return refuse(kind,u(where))
+    # The panes the user was shown (by server, session and pane), and no other.
+    allowed=set(x for x in (req.get("allowPanes") or []) if isinstance(x,str))
+    panes=tmux_panes([real(path)])
+    if panes is None: return refuse("tmux")
+    if any(p["session"]+"\t"+p["pane"] not in allowed for p in panes): return refuse("running")
+    # The files last: the walk can take minutes, and --force would take along what was saved meanwhile.
     bases=base_refs(common)
     ev=evidence(entry,common,main,bases,all_reals)
     status=ev.get("status") or {}
@@ -738,17 +752,6 @@ def op_remove():
     if ignored.get("digest")!=expect.get("ignored"): return refuse("changed","ignored")
     if ev.get("nested"): return refuse("nested")
     stage("evidence")
-    found=nested_repository(path,common)
-    stage("nested")
-    if found is not None:
-        kind,where=found
-        if kind=="unknown": return refuse("nested-unknown")
-        return refuse(kind,u(where))
-    # The panes the user was shown (by server, session and pane), and no other.
-    allowed=set(x for x in (req.get("allowPanes") or []) if isinstance(x,str))
-    panes=tmux_panes([real(path)])
-    if panes is None: return refuse("tmux")
-    if any(p["session"]+"\t"+p["pane"] not in allowed for p in panes): return refuse("running")
     unseen=unseen_loss(common,path,expect)
     if unseen is not None: return refuse("changed",unseen)
     stage("recheck")
@@ -791,6 +794,20 @@ def keep_reason(common,branch,head):
     git(b"--git-dir="+common,b"config",b"--remove-section",b"branch."+branch,timeout=15)
     return None
 
+def op_settle():
+    common=path_arg(req.get("common")); path=path_arg(req.get("path")); branch=req.get("branch")
+    if common is None or path is None: return refuse("request")
+    entries,error=list_worktrees(common)
+    if entries is None: return refuse("git",error)
+    listed=any(entry["path"]==path for entry in entries)
+    if listed or os.path.lexists(path): return out({"v":1,"ok":True,"removed":False,"listed":listed})
+    result={"v":1,"ok":True,"removed":True}
+    if isinstance(branch,str):
+        wanted=req.get("deleteBranch") is True
+        gone=wanted and resolve(common,b"refs/heads/"+fsb(branch)) is None
+        result["branch"]={"name":branch,"outcome":"deleted"} if gone else {"name":branch,"outcome":"kept","reason":"interrupted" if wanted else "option"}
+    out(result)
+
 def op_sizes():
     sizes={}
     for value in (req.get("paths") or [])[:2000]:
@@ -805,6 +822,7 @@ def op_sizes():
 op=req.get("op")
 if op=="scan": op_scan()
 elif op=="remove": op_remove()
+elif op=="settle": op_settle()
 elif op=="sizes": op_sizes()
 else: out({"v":1,"error":"request"})
 `;

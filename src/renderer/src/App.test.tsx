@@ -39,7 +39,7 @@ import { chatSettings, defaultChatSettings, newSessionView, setAgentSurface, set
 import { agentCatalogChannels } from "../../shared/agent-launch-defaults";
 import { handoffChannels } from "../../shared/handoff";
 import { worktreeChannels, type WorktreeOverview } from "../../shared/worktrees";
-import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../shared/worktree-cleanup";
+import { worktreeCleanupChannels, type WorktreeCleanupJob, type WorktreeCleanupCandidate } from "../../shared/worktree-cleanup";
 import { TerminalLayoutStore } from "../../main/sessions/TerminalLayoutStore";
 import type { MonacoCodeSurfaceProps } from "./workbench/surfaces/MonacoCodeSurface";
 
@@ -6324,7 +6324,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     expect(screen.queryByAltText("draft.png")).toBeNull();
   });
 
-  it("discards active worktree sessions and falls back to the parent repo on Home when a worktree is deleted", async () => {
+  it.each(["immediate", "background"])("discards active worktree sessions and falls back to the parent repo on Home when a worktree is deleted (%s)", async (mode) => {
     const REPO = "/Users/dev/ELO";
     const WT = "/Users/dev/.moshi/worktrees/ELO-25b8f153";
     const BRANCH = "moshi/25b8f153";
@@ -6395,6 +6395,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
       flags: [],
       fingerprint: "fp-1",
     };
+    let push!: (job: WorktreeCleanupJob) => void;
     let deleted = false;
     window.sessionStorage.setItem(NEW_SESSION_DRAFT_KEY, JSON.stringify({ hostId: "host-1", directory: WT }));
 
@@ -6405,8 +6406,11 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
       if (channel === worktreeChannels.overview) {
         return deleted ? { ...overview, repos: [{ path: REPO, worktrees: [overview.repos[0]!.worktrees[0]!] }] } : overview;
       }
+      if (channel === worktreeCleanupChannels.jobs) return [];
+      if (channel === worktreeCleanupChannels.jobsSeen) return;
       if (channel === worktreeCleanupChannels.inspect) return inspectCandidate;
       if (channel === worktreeCleanupChannels.remove) {
+        if (mode === "background") return { id: inspectCandidate.id, accepted: true, operationId: "background" };
         deleted = true;
         return { id: "cand-wt", ok: true, endedSessions: ["session-wt"], branch: { name: BRANCH, outcome: "deleted" } };
       }
@@ -6421,6 +6425,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
       return baseImpl(channel, payload);
     });
 
+    window.moshi.onWorktreeCleanupJob = (listener) => { push = listener; return vi.fn(); };
     render(<App />);
     await sidebar().findByText(`⎇ ${BRANCH}`);
     fireEvent.click(await findSidebarSession("ELO task"));
@@ -6433,6 +6438,18 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     const dialog = await screen.findByRole("dialog", { name: `删除 worktree「${BRANCH}」？` });
     const removeButton = await within(dialog).findByRole("button", { name: "删除 worktree" });
     await act(async () => { fireEvent.click(removeButton); });
+
+    if (mode === "background") {
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByText("connection-session-wt")).toBeTruthy();
+      const job: WorktreeCleanupJob = {
+        ...inspectCandidate, operationId: "background", state: "completed", startedAt: 1,
+        result: { id: inspectCandidate.id, ok: true, endedSessions: ["session-wt"] },
+      };
+      deleted = true;
+      act(() => { push(job); push(job); });
+      expect(invoke.mock.calls.filter(([channel]) => channel === worktreeCleanupChannels.jobsSeen)).toHaveLength(1);
+    }
 
     // The active terminal is discarded, returning cleanly to Home on the parent repo ELO with no Git failure.
     const home = await screen.findByRole("region", { name: "新建会话" });

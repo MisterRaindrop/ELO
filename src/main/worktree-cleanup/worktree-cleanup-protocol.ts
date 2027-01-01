@@ -49,6 +49,9 @@ export interface ScriptRemove {
   stages?: Record<string, number>;
 }
 
+/** What a removal nobody saw the end of came to: gone, or still there (`listed`: git still has its record). */
+export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"] } | { removed: false; listed: boolean };
+
 /** What op_remove times, and every reason it gives not to remove: nothing else a host says is logged. */
 const REMOVE_STAGES = ["evidence", "nested", "recheck", "gitRemove", "branch"] as const;
 export const REMOVE_REFUSALS: ReadonlySet<string> = new Set([
@@ -174,6 +177,14 @@ export function parseRemoveAnswer(stdout: string): ScriptRemove {
   const times = isRecord(answer.stages) ? answer.stages : undefined;
   const stages = times && Object.fromEntries(REMOVE_STAGES.flatMap((name) => count(times[name]) === null ? [] : [[name, count(times[name])!]]));
   return { ok: true, ...(branch ? { branch } : {}), ...(stages ? { stages } : {}) };
+}
+
+export function parseSettleAnswer(stdout: string): ScriptSettle {
+  const answer = lastJsonLine(stdout);
+  if (answer?.ok !== true || typeof answer.removed !== "boolean") throw new Error(text(answer?.error) ?? "主机返回的结果无法读取");
+  if (!answer.removed) return { removed: false, listed: answer.listed !== false };
+  const { branch } = parseRemoveAnswer(stdout);
+  return { removed: true, ...(branch ? { branch } : {}) };
 }
 
 export function parseSizesAnswer(stdout: string): Record<string, number | null> {

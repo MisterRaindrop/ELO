@@ -1,0 +1,57 @@
+/* The list scrolls, so it clips: its padding leaves the cards' shadows room. */
+.worktree-notices {
+  position: fixed;
+  z-index: 149;
+  right: 0;
+  bottom: 20px;
+  width: min(440px, 100vw);
+  max-height: 60vh;
+  display: grid;
+  gap: 10px;
+  padding: 24px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  pointer-events: none;
+}
+
+.worktree-notices .toast__card {
+  border-radius: 18px;
+  corner-shape: squircle;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 14%);
+  pointer-events: auto;
+}
+
+.worktree-notices .toast__card button {
+  border-radius: 999px;
+}
+
+.worktree-notices .toast__text button {
+  margin: 6px 0 0;
+}
+
+.worktree-deleting {
+  opacity: 0.62;
+}
+
+.worktree-deletion-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--mac-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.worktree-deletion-state .wtc-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worktree-notices .toast__card {
+    animation: none;
+    transition: none;
+  }
+}

@@ -4,7 +4,8 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { worktreeCleanupChannels, type WorktreeCleanupHost, type WorktreeCleanupHostScan, type WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
+import { worktreeCleanupChannels, type WorktreeCleanupHost, type WorktreeCleanupHostScan, type WorktreeCleanupRemoveResult, type WorktreeCleanupRemoveAnswer, type WorktreeCleanupJob } from "../../../shared/worktree-cleanup";
+import { WorktreeJobs, WorktreeJobsContext } from "./worktree-jobs";
 import { WorktreeCleanupDialog } from "./WorktreeCleanupDialog";
 import { candidate, hostScan } from "./worktree-cleanup-fixtures";
 
@@ -13,7 +14,7 @@ afterEach(() => cleanup());
 interface Backend {
   hosts?: WorktreeCleanupHost[];
   scans?: Record<string, WorktreeCleanupHostScan | Promise<WorktreeCleanupHostScan> | Error>;
-  remove?: (input: Record<string, unknown>) => WorktreeCleanupRemoveResult | Promise<WorktreeCleanupRemoveResult>;
+  remove?: (input: Record<string, unknown>) => WorktreeCleanupRemoveAnswer | Promise<WorktreeCleanupRemoveAnswer>;
 }
 
 function backend(options: Backend = {}) {
@@ -344,4 +345,56 @@ describe("WorktreeCleanupDialog", () => {
     fireEvent.click(within(screen.getByRole("listitem", { name: "clean" })).getByRole("button", { name: "Remove clean" }));
     expect(screen.getByText("This permanently deletes their local files. You can't undo this.")).toBeInTheDocument();
   });
+});
+
+it.each([false, true])("submits a batch, tracks only its own outcomes, and allows closing (inline=%s)", async (inline) => {
+  const complete = vi.fn();
+  const notify = vi.fn();
+  const jobs = new WorktreeJobs(complete, notify);
+  const job = (name: string, state: WorktreeCleanupJob["state"]): WorktreeCleanupJob => ({
+    ...candidate(name), operationId: name, state, startedAt: 1,
+    result: { id: candidate(name).id, ok: state === "completed", endedSessions: [], error: "busy", stale: true },
+  });
+  const invoke = backend({
+    scans: { h1: hostScan([candidate("longer"), candidate("other"), candidate("old")]) },
+    remove: ({ id }) => {
+      if (id === "id-longer") jobs.receive(job("longer", "completed"));
+      return { id: String(id), accepted: true, operationId: String(id).slice(3) };
+    },
+  });
+  vi.stubGlobal("moshi", { invoke: vi.fn().mockResolvedValue(undefined) });
+  try {
+    jobs.receive(job("old", "unknown"));
+    const view = render(<WorktreeJobsContext.Provider value={jobs}>
+      <WorktreeCleanupDialog inline={inline} language="zh-CN" onClose={vi.fn()} invoke={invoke} />
+    </WorktreeJobsContext.Provider>);
+    await screen.findByRole("listitem", { name: "old" });
+    expect(within(row("old")).getByText("等待主机…")).toBeVisible();
+    expect(within(row("old")).queryByRole("checkbox")).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择全部 2 个已通过安全检查的 worktree" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（2）" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => expect(removeCalls(invoke)).toHaveLength(2));
+    expect(within(row("other")).getByText("正在删除…")).toBeVisible();
+    expect(removeCalls(invoke).map((input) => input.id)).toEqual(["id-longer", "id-other"]);
+    expect(screen.queryByRole("listitem", { name: "longer" })).toBeNull();
+    expect(within(row("other")).queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByText(/不要关闭/)).toBeNull();
+    expect(screen.queryByText("已删除 1 个 worktree。")).toBeNull();
+    if (inline) view.unmount();
+    act(() => jobs.receive(job("other", "failed")));
+    if (inline) expect(notify).toHaveBeenCalledWith(expect.objectContaining({ operationId: "other" }));
+    else {
+      expect(within(row("other")).getByRole("alert")).toHaveTextContent(/busy.*刷新/u);
+      expect(screen.getByText("已删除 1 个 worktree。")).toBeVisible();
+      expect(screen.getByText("1 个 worktree 没有删除，原因见各行。")).toBeVisible();
+      expect(notify).not.toHaveBeenCalled();
+    }
+    act(() => jobs.receive(job("old", "completed")));
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("listitem", { name: "old" })).toBeNull();
+    expect(screen.queryByText("已删除 2 个 worktree。")).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

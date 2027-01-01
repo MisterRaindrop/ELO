@@ -8,7 +8,6 @@ import {
   type Language,
   type SessionRecord,
   type SetHostConnectionInput,
-  type SidebarProjectsState,
 } from "../../../shared/contracts";
 import { FLOATING_LOCAL_HOST_ID } from "../../../shared/floating-workspace";
 import type { PluginSummary } from "../../../shared/plugins/plugin-ipc";
@@ -32,7 +31,6 @@ import type { NewSessionContext } from "../session";
 import { sessionDisplayName } from "../session/labels";
 import type { TerminalNotes } from "../session/projects";
 import { SessionDeleteDialog } from "../session/SessionDeleteDialog";
-import { cleanDeletedWorktreeState } from "../session/worktree-groups";
 import type { useSkinLibrary } from "../skins/useSkinLibrary";
 import { ClosePaneDialog } from "../terminal/ClosePaneDialog";
 import { Toaster } from "../Toasts";
@@ -155,9 +153,6 @@ export interface AppOverlaysProps {
   refreshRateLimits: () => void;
   terminalNotes: TerminalNotes;
   openNewSession: (context?: NewSessionContext) => void;
-  sidebarProjectsRef: MutableRefObject<SidebarProjectsState>;
-  changeSidebarProjects: (nextOrUpdater: SidebarProjectsState | ((current: SidebarProjectsState) => SidebarProjectsState)) => void;
-  refreshWorktrees: (hostId: string) => void;
   onWorktreesDeleted?: (removed: ReadonlyArray<{ hostId: string; path: string }>) => void;
   sessionDeleteRequest?: { name: string; warning: string; remove(): Promise<void> };
   setSessionDeleteRequest: Dispatch<SetStateAction<{ name: string; warning: string; remove(): Promise<void> } | undefined>>;
@@ -231,9 +226,6 @@ export function AppOverlays({
   refreshRateLimits,
   terminalNotes,
   openNewSession,
-  sidebarProjectsRef,
-  changeSidebarProjects,
-  refreshWorktrees,
   onWorktreesDeleted,
   sessionDeleteRequest,
   setSessionDeleteRequest,
@@ -251,20 +243,6 @@ export function AppOverlays({
   const sessionCwds = Object.fromEntries(
     Object.entries(terminalNotes).flatMap(([sessionId, note]) => note.cwd ? [[sessionId, note.cwd]] : []),
   );
-
-  const handleWorktreesRemoved = (removed: ReadonlyArray<{ hostId: string; path: string }>): void => {
-    if (!removed.length) return;
-    const current = sidebarProjectsRef.current;
-    const next = removed.reduce(
-      (state, entry) => cleanDeletedWorktreeState(state, entry.hostId, entry.path),
-      current,
-    );
-    if (next !== current) changeSidebarProjects(next);
-    for (const hostId of new Set(removed.map((entry) => entry.hostId))) {
-      refreshWorktrees(hostId);
-    }
-    onWorktreesDeleted?.(removed);
-  };
 
   return (
     <>
@@ -409,7 +387,7 @@ export function AppOverlays({
               worktreeCleanup={{
                 sessionCwds,
                 onOpenDirectory: (hostId, directory) => { setSettingsOpen(false); openNewSession({ hostId, directory }); },
-                onRemoved: handleWorktreesRemoved,
+                onRemoved: onWorktreesDeleted,
               }}
             />
           </OverlayBoundary>
@@ -499,7 +477,7 @@ export function AppOverlays({
             sessionCwds={sessionCwds}
             onClose={() => { worktreeCleanup.onClosed?.(); setWorktreeCleanup(undefined); }}
             onOpenDirectory={(hostId, directory) => { setSettingsOpen(false); openNewSession({ hostId, directory }); }}
-            onRemoved={handleWorktreesRemoved}
+            onRemoved={onWorktreesDeleted}
           />
         </OverlayBoundary>
       ) : null}

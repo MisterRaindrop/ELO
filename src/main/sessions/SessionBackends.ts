@@ -15,6 +15,7 @@ import { applyTerminalState } from "../hooks/pane-state";
 import { withoutGuessedTurnState } from "../../shared/session-turn-state";
 import { hostSessionKeeper, listedSessionTarget } from "../../shared/session-keeper";
 import { currentLocalUser } from "../local-user";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import { sessionBackendId, SessionNameTakenError, sessionTarget, type BackendSessionInfo, type CreateBackendSessionInput, type SessionBackend, type SessionBackendId } from "./session-backend";
 import type { TmuxHostProbe } from "./TmuxService";
 
@@ -146,7 +147,11 @@ export class SessionBackends implements AgentTerminal {
    * keeps it. A name another backend already uses on the host is refused: two sessions of one name
    * would be told apart only by their backend everywhere the name is shown.
    */
-  async createSession(host: HostRecord, input: CreateBackendSessionInput): Promise<BackendSessionInfo> {
+  createSession(host: HostRecord, input: CreateBackendSessionInput): Promise<BackendSessionInfo> {
+    return startInWorktree(host, input.cwd, () => this.createWith(host, input));
+  }
+
+  private async createWith(host: HostRecord, input: CreateBackendSessionInput): Promise<BackendSessionInfo> {
     const keeper = this.forHost(host);
     const others = this.backends.filter((backend) => backend !== keeper && backend.serves(host));
     const listed = await Promise.allSettled(others.map((backend) => backend.listSessions(host)));

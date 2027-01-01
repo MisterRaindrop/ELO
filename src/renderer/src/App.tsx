@@ -1,3 +1,6 @@
+import { useWindowWorktreeJobs, WorktreeJobsContext } from "./cleanup/worktree-jobs";
+import { WorktreeNotices } from "./cleanup/WorktreeNotices";
+import type { WorktreeCleanupJob, WorktreeCleanupRemoveResult } from "../../shared/worktree-cleanup";
 import { chatDraft, forgetChatDraft, hasChatDraft, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
 import { useChatActions, useMountedChats } from "./app/use-chat-tabs";
 import { lazyPage, PageBoundary } from "./app/PageBoundary";
@@ -2704,6 +2707,10 @@ const AppWorkspace = memo(function AppWorkspace({
     for (const entry of removed) {
       sharedWorktreeState.forgetWorktree?.(entry.hostId, entry.path);
     }
+    const current = sidebarProjectsRef.current;
+    const next = removed.reduce((state, entry) => cleanDeletedWorktreeState(state, entry.hostId, entry.path), current);
+    if (next !== current) changeSidebarProjects(next);
+    for (const hostId of new Set(removed.map((entry) => entry.hostId))) sharedWorktreeState.refresh(hostId);
     forgetRecentDirectories(removed);
 
     const endedSessionIds = new Set(removed.flatMap((entry) => entry.endedSessions ?? []));
@@ -2779,7 +2786,27 @@ const AppWorkspace = memo(function AppWorkspace({
         window.history.replaceState(workspaceHistoryState(nextRoute), "");
       }
     }
-  }, [closeChatTab, discardGoneSession, newSessionDraft, sharedWorktreeState.forgetWorktree, sharedWorktreeState.overviews]);
+  }, [closeChatTab, discardGoneSession, newSessionDraft, changeSidebarProjects, sharedWorktreeState.refresh, sharedWorktreeState.forgetWorktree, sharedWorktreeState.overviews]);
+
+  const handleWorktreeDeleted = (target: DeletedWorktreeEntry, result?: WorktreeCleanupRemoveResult): void => {
+    const { hostId, path, repo } = target;
+    handleWorktreesDeleted([{
+      hostId, path,
+      ...(repo ? { repo } : {}),
+      ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
+      ...(result?.removedChats ? { removedChats: result.removedChats } : {}),
+    }]);
+  };
+  const [worktreeNotices, setWorktreeNotices] = useState<WorktreeCleanupJob[]>([]);
+  const worktreeJobs = useWindowWorktreeJobs(
+    (job) => handleWorktreeDeleted(job, job.result),
+    (job) => {
+      const branch = job.result?.branch;
+      if (job.state === "failed" || (branch?.outcome === "kept" && branch.reason !== "option" && branch.reason !== "gone")) {
+        setWorktreeNotices((current) => [...current, job]);
+      }
+    },
+  );
 
   const deleteHost = useCallback(
     async (host: HostRecord): Promise<void> => {
@@ -4329,6 +4356,7 @@ const AppWorkspace = memo(function AppWorkspace({
   ) : null;
 
   return (
+    <WorktreeJobsContext.Provider value={worktreeJobs}>
     <SessionRuntimeContext.Provider value={runtime}>
     <WorkspaceExposure
       frontConnectionKey={frontConnectionKey}
@@ -4468,13 +4496,7 @@ const AppWorkspace = memo(function AppWorkspace({
           onAddLocalFolder={() => void addLocalFolderToWorkspace()}
           onAddHost={openAddHost}
           onCleanupWorktrees={(scope) => setWorktreeCleanup({ scope })}
-          onWorktreeDeleted={(target, result) => handleWorktreesDeleted([{
-            hostId: target.hostId,
-            path: target.path,
-            repo: target.repo,
-            ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
-            ...(result?.removedChats ? { removedChats: result.removedChats } : {}),
-          }])}
+          onWorktreeDeleted={handleWorktreeDeleted}
           worktrees={sidebarWorktrees}
           worktreeDrivenMode={displaySettings.worktreeDrivenMode}
           onSleepWorktrees={sleepWorktrees}
@@ -5107,14 +5129,7 @@ const AppWorkspace = memo(function AppWorkspace({
                 activeChatId={activeChatId}
                 connectedSessionIds={connectedSessionIds}
                 worktreeInvoke={sidebarWorktrees.invoke}
-                onRefreshWorktrees={sharedWorktreeState.refresh}
-                onWorktreeDeleted={(target, result) => handleWorktreesDeleted([{
-                  hostId: target.hostId,
-                  path: target.path,
-                  repo: target.repo,
-                  ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
-                  ...(result?.removedChats ? { removedChats: result.removedChats } : {}),
-                }])}
+                onWorktreeDeleted={handleWorktreeDeleted}
                 onProjectsChange={changeSidebarProjects}
                 onUpdateProjects={changeSidebarProjects}
                 onOpenSession={selectSession}
@@ -5255,9 +5270,6 @@ const AppWorkspace = memo(function AppWorkspace({
         refreshRateLimits={refreshRateLimits}
         terminalNotes={terminalNotes}
         openNewSession={openNewSession}
-        sidebarProjectsRef={sidebarProjectsRef}
-        changeSidebarProjects={changeSidebarProjects}
-        refreshWorktrees={sharedWorktreeState.refresh}
         onWorktreesDeleted={handleWorktreesDeleted}
         sessionDeleteRequest={sessionDeleteRequest}
         setSessionDeleteRequest={setSessionDeleteRequest}
@@ -5310,7 +5322,17 @@ const AppWorkspace = memo(function AppWorkspace({
           showSkillUpdates
         />
       ) : null}
+      <WorktreeNotices
+        notices={worktreeNotices}
+        language={language}
+        sessionCwds={Object.fromEntries(Object.entries(terminalNotes).flatMap(([id, note]) => note.cwd ? [[id, note.cwd]] : []))}
+        invoke={sidebarWorktrees.invoke}
+        onDismiss={(id) => setWorktreeNotices((current) => current.filter((job) => job.operationId !== id))}
+        onDisableConfirm={() => changeDisplaySettings({ ...displaySettings, confirmDeleteWorktree: false })}
+        onDeleted={handleWorktreeDeleted}
+      />
     </main>
     </SessionRuntimeContext.Provider>
+    </WorktreeJobsContext.Provider>
   );
 });

@@ -7,6 +7,7 @@ import type { ResourceHandle, UplinkLease } from "../../shared/uplink/contracts"
 import { type HostBindingRegistry, mainHostBindings } from "../hosts/host-binding";
 import { reserveTerminalConnection } from "../hosts/uplink-orchestrator";
 import { buildTerminalCommand } from "./command";
+import { assertWorktreeFree } from "../worktrees/worktree-guard";
 import { daemonSnapshotChunk, screenAttachmentObserver, type AuthorityScreen, type ScreenAttachment } from "./terminal-screen-source";
 import type {
   DisposableLike,
@@ -137,6 +138,8 @@ export class TerminalManager {
       const target = await this.resolveTarget(input);
       if (opening.cancelled) throw opening.cancelled;
       if (target.session.provider === "moshi") return await this.openDaemonTerminal(input, target, opening);
+      // A plain shell starts anew with each view; the other sessions are only attached to.
+      if (target.session.provider === "shell") assertWorktreeFree(target.host as HostRecord, target.session.cwd);
       this.bindings.observeTarget(target.host);
       const before = this.bindings.createHandle(target.host.id, randomUUID());
       // Main resolves the full host record. Legacy target resolvers only need the SSH fields.

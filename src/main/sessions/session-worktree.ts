@@ -26,6 +26,7 @@ import {
 import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import { WorktreeTimer } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
+import { assertWorktreeFree } from "../worktrees/worktree-guard";
 
 export interface SessionWorktree {
   /** The repository's top level. */
@@ -471,6 +472,7 @@ export async function prepareSessionWorktree(
   directory: string,
   options: PrepareSessionWorktreeOptions,
 ): Promise<PreparedWorktree> {
+  assertWorktreeFree(host, directory);
   const timer = new WorktreeTimer({ operation: "create", source: "session" }, host);
   let prepared: PreparedWorktree | undefined;
   try {

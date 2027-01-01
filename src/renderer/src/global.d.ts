@@ -13,6 +13,7 @@ import type { BotSkillUpdateSnapshot } from "../../shared/bot-skill-updates";
 import type { LocalVoiceEvent, VoiceLiveEvent } from "../../shared/voice";
 
 interface MoshiBridge {
+  onWorktreeCleanupJob?(listener: (job: import("../../shared/worktree-cleanup").WorktreeCleanupJob) => void): () => void;
   onActivityInboxUpdated?(listener: (update: import("../../shared/activity-inbox").ActivityMarksUpdate) => void): () => void;
   onSecretRequestsChanged?(listener: (requests: import("../../shared/secret-requests").SecretRequestView[]) => void): () => void;
   onFloatingWorkspace?(listener: (event: import("../../shared/floating-workspace").FloatingWorkspaceEvent) => void): () => void;

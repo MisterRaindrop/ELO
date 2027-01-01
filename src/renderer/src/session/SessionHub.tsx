@@ -1,6 +1,7 @@
+import { useDeletingWorktrees, WorktreeJobsContext } from "../cleanup/worktree-jobs";
 import { moveKey, sidebarItems } from "./sidebar-order";
 import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
-import { createContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
 import { cloudProjectLabel } from "../app/WorkspaceTitlebar";
@@ -13,7 +14,7 @@ import { buildFlatProjectGroups, projectSidebarRows, sortFlatProjectItems, type 
 import { SidebarViewSettingsPopover } from "./SidebarViewSettingsPopover";
 import { applySidebarViewSettings, groupSidebarView } from "./sidebar-view";
 import { deleteCleanWorktree } from "./worktree-delete";
-import type { WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
+import { isWorktreeCleanupAccepted, type WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
 import type {
   HostRecord,
   HostSnapshot,
@@ -1457,16 +1458,17 @@ export function SessionHub({
     );
   };
 
-  /** A deleted worktree: read its host again, and forget it where the sidebar kept it. */
-  const worktreeDeleted = (target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void => {
+  const jobs = useContext(WorktreeJobsContext);
+  const deleting = useDeletingWorktrees();
+  const worktreeDeleted = (target: WorktreeDeleteTarget, result: WorktreeCleanupRemoveResult): void => {
+    if (onWorktreeDeleted) return onWorktreeDeleted(target, result);
     worktreeState.forgetWorktree?.(target.hostId, target.path);
     worktreeState.refresh(target.hostId);
     commitProjects((current) => cleanDeletedWorktreeState(current, target.hostId, target.path));
-    onWorktreeDeleted?.(target, result);
   };
-
   const deletingWorktrees = useRef(new Set<string>());
   const requestWorktreeDelete = (target: WorktreeDeleteTarget): void => {
+    if (deleting.has(worktreeKey(target.hostId, target.path))) return;
     const open = (): void => setWorktreeDialog({ kind: "delete", target });
     const tree = worktreeByKey.get(worktreeKey(target.hostId, target.path))?.worktree;
     if (confirmDeleteWorktree || !worktreeTools || tree?.sessions.some((session) => !sessionCapabilities(session).canQuickDeleteWorktree)) {
@@ -1476,8 +1478,9 @@ export function SessionHub({
     const key = projectKey(target.hostId, target.path);
     if (deletingWorktrees.current.has(key)) return;
     deletingWorktrees.current.add(key);
-    void deleteCleanWorktree(worktreeTools.invoke, target, language, sessionCwds).then((result) => {
+    void deleteCleanWorktree(worktreeTools.invoke, target, language, sessionCwds, jobs).then((result) => {
       if (!result) { open(); return; }
+      if (isWorktreeCleanupAccepted(result)) return;
       worktreeDeleted(target, result);
       if (result.branch?.outcome === "kept") setWorktreeDialog({ kind: "delete", target, initialResult: result });
     }).finally(() => deletingWorktrees.current.delete(key));
@@ -1492,7 +1495,7 @@ export function SessionHub({
     || worktree.chats.some((chat) => chat.status !== "stopped" && chat.status !== "unavailable");
 
   const sleepTargets = (targets: readonly SidebarWorktreeView[]): void => {
-    if (!targets.length) return;
+    if (!targets.length || targets.some((item) => deleting.has(item.key))) return;
     const generations = new Map<string, number>();
     for (const item of targets) {
       generations.set(item.key, bumpWorktreeLifecycleGen(item.key));
@@ -1542,7 +1545,7 @@ export function SessionHub({
       .filter((item): item is SidebarWorktreeView => Boolean(item));
     const hasActiveDescendants = descendantViews.some(hasActiveWorkIn);
     const eligibleParents = getEligibleParents(repoWorktrees, projects.worktreeParents, worktree.key);
-    const validParent = worktree.parentKey ? repoWorktrees.find((item) => item.key === worktree.parentKey) : undefined;
+    const validParent = worktree.parentKey && !deleting.has(worktree.parentKey) ? repoWorktrees.find((item) => item.key === worktree.parentKey) : undefined;
     const isUnread = Boolean(worktree.manualUnread || worktree.sessions.some((session) => unreadCompletedSessionIds.has(session.id)));
     const hostRecord = folder.host?.host;
     const isLocal = Boolean(hostRecord && isLocalHost(hostRecord, localUser));
@@ -1673,7 +1676,7 @@ export function SessionHub({
     </button>
   );
   const checkoutActions = (tree?: SidebarWorktreeView): ReactNode =>
-    tree ? relatedMenu("worktree", tree.key, worktreeLabel(tree.entry, tree.details)) : null;
+    tree && !deleting.has(tree.key) ? relatedMenu("worktree", tree.key, worktreeLabel(tree.entry, tree.details)) : null;
 
   /** 移到「…」 for each folder the user made that the item is not in, and 移回 its machine's folder. */
   const moveItems = (item: string, hostId: string): ReactNode => {
@@ -1790,7 +1793,7 @@ export function SessionHub({
       const chatKey = chatBoardKey(chat.hostId, chat.id);
       const chatInBoard = Boolean(projects.workspaceBoardKeys?.includes(chatKey));
       const owningWorktree = chatWorktreeById.get(chat.id);
-      const canDeleteOwningWorktree = Boolean(worktreeTools && owningWorktree && !owningWorktree.entry.main);
+      const canDeleteOwningWorktree = Boolean(worktreeTools && owningWorktree && !deleting.has(owningWorktree.key) && !owningWorktree.entry.main);
       const isSoleInWorktree = Boolean(
         canDeleteOwningWorktree
         && owningWorktree!.sessions.length === 0
@@ -1870,7 +1873,7 @@ export function SessionHub({
         ?? (session.taskId ? tasks.find((task) => task.id === session.taskId) : undefined);
       const owningWorktree = sessionWorktreeById.get(session.id);
       const capabilities = sessionCapabilities(session);
-      const canDeleteOwningWorktree = Boolean(capabilities.canQuickDeleteWorktree && worktreeTools && owningWorktree && !owningWorktree.entry.main);
+      const canDeleteOwningWorktree = Boolean(capabilities.canQuickDeleteWorktree && worktreeTools && owningWorktree && !deleting.has(owningWorktree.key) && !owningWorktree.entry.main);
       const isSoleInWorktree = Boolean(
         canDeleteOwningWorktree
         && !paneParents[session.id]
@@ -1964,7 +1967,7 @@ export function SessionHub({
     }
     if (menu.kind === "worktree") {
       const found = worktreeByKey.get(menu.id);
-      return found ? worktreeMenu(found, run) : null;
+      return found && !deleting.has(menu.id) ? worktreeMenu(found, run) : null;
     }
     if (menu.kind === "directory") {
       const found = directoryByKey.get(menu.id);

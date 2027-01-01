@@ -6,6 +6,7 @@ import { checkpointChannels } from "../../shared/checkpoints";
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandRunner } from "../remote";
 import { HostCommandRunner, outputExcerpt, succeededOrCut } from "../workbench/git-actions/host-command";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import { writeMobileFile } from "./mobile-persistence";
 import { serializeWorkspaceMutation, workspaceForwarder, type RustCoreForwarder } from "../shell/ipc-routing-table";
 
@@ -314,7 +315,7 @@ export class MobileCheckpoints {
     }
     const { hostId, repositoryRoot: directory } = await this.lookup(value);
     const host = this.host(hostId);
-    return this.inRepository(hostId, directory, async () => {
+    return startInWorktree(host, directory, () => this.inRepository(hostId, directory, async () => {
       const restored = await this.lookup(value);
       const { treeHash } = restored;
       const { workspaceId } = await this.workspace(host, directory, restored);
@@ -326,7 +327,7 @@ export class MobileCheckpoints {
           current.treeHash, treeHash, ...gitCommand], { shell: true, store });
       }
       return { restored, safetyBackup };
-    });
+    }));
   }
 
   private host(hostId: string): HostRecord {

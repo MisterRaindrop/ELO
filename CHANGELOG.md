@@ -6,8 +6,15 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Deleting a worktree no longer blocks the window. The deletion runs in the background, its row shows the progress, and a notice appears if it fails or keeps a branch. Deletions in one repository run one at a time.
+- New sessions, chats, Bot turns and Autopilot runs are refused in a worktree that is being deleted, and a worktree in which one is starting or an Autopilot run is active cannot be deleted.
+- If the app closes or the SSH connection drops during a deletion, ELO checks what is left and reports the result. It never repeats the deletion.
+
 ### Fixed
 
+- Worktree cleanup no longer deletes a file that was saved while it was scanning a worktree whose changes were confirmed for deletion.
 - Autopilot no longer drops Git's records of other worktrees whose directories are temporarily missing when it deletes one of its own.
 - Worktree cleanup now names submodules that were deinitialized but still have a repository in the worktree's Git directory, so their unpushed commits are confirmed before deletion.
 - Worktree cleanup refuses to delete a detached checkout when the last branch or tag holding its commits is removed after confirmation.

@@ -4,6 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ipcChannels, type HostSnapshot, type SessionRecord, type SidebarProjectsState } from "../../../shared/contracts";
+import { WorktreeJobsContext, WorktreeJobs } from "../cleanup/worktree-jobs";
 import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../../shared/worktree-cleanup";
 import { worktreeChannels, type WorktreeOverview, type WorktreeOverviewInput } from "../../../shared/worktrees";
 import { canFocusTerminal } from "../focus-scope";
@@ -284,6 +285,23 @@ describe("SessionHub worktrees", () => {
     expect(stored.worktreeStatuses).toEqual({
       [SESSION_KEY]: "completed", [WT_KEY]: "completed", [worktreeKey("host-1", EXTERNAL)]: "completed", [MAIN_KEY]: "completed",
     });
+  });
+
+  it("mutes a deleting checkout and blocks starting, dragging and deleting it only on that host", () => {
+    const jobs = new WorktreeJobs(vi.fn(), vi.fn());
+    jobs.accept(cleanCandidate(), "accepted");
+    const onNewSession = vi.fn();
+    render(<WorktreeJobsContext.Provider value={jobs}>{hub({ ...sameRepoHosts(), onNewSession })}</WorktreeJobsContext.Provider>);
+    const deleting = row(BRANCH, projectGroup("app ☁ host-a"));
+    expect(deleting).toBeDisabled();
+    expect(deleting).toHaveTextContent("正在删除…");
+    expect(deleting).not.toHaveAttribute("draggable", "true");
+    fireEvent.click(deleting);
+    fireEvent.contextMenu(deleting);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(onNewSession).not.toHaveBeenCalled();
+    fireEvent.click(row(BRANCH, projectGroup("app ☁ host-b")));
+    expect(onNewSession).toHaveBeenCalledExactlyOnceWith({ hostId: "host-2", directory: WT, fromWorktree: true });
   });
 
   it("keeps the same repo and branch on two hosts separate and starts sessions in the chosen checkout", () => {
@@ -1327,6 +1345,23 @@ describe("flat row deletion", () => {
     fireEvent.click(menuItem(openSessionWorktree(), "删除工作树"));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(worktreeCleanupChannels.remove, expect.objectContaining({ acknowledged: true, endSessions: true, deleteBranch: true })));
     expect(await screen.findByText(/分支 moshi\/1a2b3c4d 保留了/)).toBeInTheDocument();
+  });
+
+  it("does not reopen review or forget a quick deletion on acceptance", async () => {
+    invoke.mockImplementation(async (channel: string) => {
+      if (channel === worktreeChannels.overview) return overview;
+      if (channel === worktreeCleanupChannels.inspect) return cleanCandidate();
+      if (channel === worktreeCleanupChannels.remove) return { id: "c1", accepted: true, operationId: "op" };
+      return undefined;
+    });
+    const jobs = new WorktreeJobs(vi.fn(), vi.fn());
+    const onWorktreeDeleted = vi.fn();
+    render(<WorktreeJobsContext.Provider value={jobs}>{hub({ confirmDeleteWorktree: false, onWorktreeDeleted })}</WorktreeJobsContext.Provider>);
+    fireEvent.click(menuItem(openSessionWorktree(), "删除工作树"));
+    await screen.findByText("正在删除…");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onWorktreeDeleted).not.toHaveBeenCalled();
+    expect(jobs.snapshot().get(WT_KEY)?.operationId).toBe("op");
   });
 
   it("opens explicit review for dirty worktrees even when confirmations are off", async () => {

@@ -177,7 +177,9 @@ import { currentLocalUser } from "./local-user";
 import { commandsRunHere, hostRoutedRunner, LocalCommandRunner } from "./remote/local-runner";
 import { UsageCounters, UsageStatsService, UsageStatsStore } from "./usage-stats";
 import { SessionSearchService, SessionSearchSettings } from "./session-search";
-import { WorktreeCleanupService, WorktreeCleanupStore } from "./worktree-cleanup";
+import { WorktreeCleanupJobs, WorktreeCleanupJobStore, WorktreeCleanupService, WorktreeCleanupStore } from "./worktree-cleanup";
+import { setWorktreeGuard } from "./worktrees/worktree-guard";
+import { worktreeSwitch } from "./worktrees/worktree-switches";
 import { WorktreeOverviewService } from "./worktrees/worktree-overview";
 import { WorktreeSettingsStore } from "./worktrees/worktree-settings-store";
 import { DaemonPresence, daemonRunning, daemonWanted } from "./sessions/daemon-presence";
@@ -303,6 +305,7 @@ let terminalManager: TerminalManager | undefined;
 let sshRunner: KeychainSshRunner | undefined;
 let disposeUplink: (() => void) | undefined;
 let structuredChats: StructuredChatService | undefined;
+let worktreeCleanupJobs: WorktreeCleanupJobs | undefined;
 let dailyChats: DailyChatService | undefined;
 let fileTransfers: RemoteFileTransferService | undefined;
 let botScheduler: BotScheduler | undefined;
@@ -2397,6 +2400,17 @@ app.whenReady().then(async () => {
     host: (hostId) => hostStore.get(hostId),
     snapshot: () => coordinator.getSnapshot(),
   });
+  const cleanupJobs = worktreeCleanupJobs = new WorktreeCleanupJobs({
+    service: worktreeCleanup,
+    store: new WorktreeCleanupJobStore(core),
+    host: async (hostId) => hostId === coreHostId ? localCleanupHost : hostStore.get(hostId),
+    isLocal: (host) => host.id === coreHostId || isLocalHost(host, localUser),
+    background: () => worktreeSwitch(core, "asyncCleanup"),
+    forgetChat: async (chatId) => { await structuredChats?.close({ chatId, forget: true }); },
+    // The sidebar's next look at that host reads its worktrees again.
+    onRemoved: ({ hostId }) => worktreeOverview.forget(hostId),
+  });
+  setWorktreeGuard(cleanupJobs);
   const mobileWorktreeCleanup = createMobileWorktreeCleanupHandlers({
     getSnapshot: cleanupSnapshot,
     scanProjectWorktrees: async ({ includeSizes, ...input }) => {
@@ -2412,9 +2426,7 @@ app.whenReady().then(async () => {
     },
     removeProjectWorktree: async (input) => {
       const refuseActiveSession = async () => { throw new Error("Close active sessions before deleting the worktree."); };
-      const result = await worktreeCleanup.remove(input, { endSession: refuseActiveSession, closeChat: refuseActiveSession });
-      if (result.ok && input.hostId) worktreeOverview.forget(input.hostId);
-      return result;
+      return cleanupJobs.run(input, { endSession: refuseActiveSession, closeChat: refuseActiveSession });
     },
   });
   commandRegistry.set("mobile:worktree-cleanup-scan", mobileWorktreeCleanup.scan);
@@ -2924,11 +2936,13 @@ app.whenReady().then(async () => {
     dailyChats,
     sessionSearch,
     worktreeCleanup,
+    worktreeCleanupJobs: cleanupJobs,
     worktreeOverview,
     worktreeSettings,
     worktreeCommands: chatCommands,
   });
   disposeIpc = ipc;
+  void cleanupJobs.recover().catch((error) => console.error("核对未完成的 worktree 删除失败", error));
   desktopControlServer = new DesktopControlServer({
     dataDirectory,
     profile: runtimeProfile.userDataDirectoryName,
@@ -3307,6 +3321,8 @@ function shutdownApplication(options?: { keepUpdater?: boolean }): Promise<void>
     const cookieFlush = browserRuntime?.flushBeforeExit(4_000).catch(() => undefined);
     const asyncTeardown = (async () => {
       runtimeStop.abort();
+      // While the hosts and chats a deletion needs are still there.
+      await worktreeCleanupJobs?.stop(5_000);
       await runtimeLoop?.stop().catch((error) => console.error("停止 Bot 运行时循环失败", error));
       if (skillScanTimer) {
         clearTimeout(skillScanTimer);

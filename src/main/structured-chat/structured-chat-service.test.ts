@@ -12,6 +12,7 @@ import { STOPPED_REASON, StructuredChatService, type StructuredChatServiceOption
 import { StructuredChatStore } from "./structured-chat-store";
 import { FakeClaude, FakeCodex, until } from "./structured-chat-test-support";
 import { setNetworkProxySettings } from "../login-environment";
+import { deletingWorktree, heldWorktrees } from "../worktrees/worktree-guard-fixture";
 
 const MAC = { id: "mac", displayName: "Mac", address: "127.0.0.1", sshPort: 22, username: "me" } as HostRecord;
 const BOX = { id: "box", displayName: "Box", address: "10.0.0.2", sshPort: 22, username: "dev" } as HostRecord;
@@ -109,6 +110,45 @@ function applied(patches: StructuredChatPatch[], chatId: string): ChatEvent[] {
 }
 
 describe("structured chats", () => {
+  it("neither starts nor reconnects in a worktree that is being deleted", async () => {
+    const { chats, connections } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/w/gone", agent: "codex" });
+    connections[0].die(undefined);
+    const asked = deletingWorktree("/w/gone");
+    await expect(chats.reconnect({ chatId: chat.id })).rejects.toThrow("正在删除");
+    await expect(chats.create({ hostId: "box", directory: "/w/gone", agent: "codex" })).rejects.toThrow("正在删除");
+    expect(connections).toHaveLength(1);
+    expect(asked.every(([host, directory]) => host?.id === "box" && directory === "/w/gone")).toBe(true);
+    await chats.create({ hostId: "box", directory: "/w/kept", agent: "codex" });
+    expect(connections).toHaveLength(2);
+    await chats.closeAll(50);
+  });
+
+  it("keeps a deletion out of its directory until the chat is listed, and while it connects", async () => {
+    const held = heldWorktrees();
+    const { chats, store, connections } = await service();
+    let listed!: () => void;
+    const list = vi.spyOn(store, "list").mockImplementationOnce(() => new Promise((resolve) => { listed = () => resolve([]); }));
+    const creating = chats.create({ hostId: "box", directory: "/w/a", agent: "codex" });
+    await vi.waitFor(() => expect(list).toHaveBeenCalled());
+    expect(held).toEqual(["/w/a"]);
+    listed();
+    const { chat } = await creating;
+    expect(held).toEqual([]);
+
+    connections[0].die(undefined);
+    let found!: () => void;
+    const defaults = vi.fn(() => new Promise<undefined>((resolve) => { found = () => resolve(undefined); }));
+    Object.assign(chats["options"], { launchDefaults: defaults });
+    const connecting = chats.reconnect({ chatId: chat.id });
+    await vi.waitFor(() => expect(defaults).toHaveBeenCalled());
+    expect(held).toEqual(["/w/a"]);
+    found();
+    await connecting;
+    expect(held).toEqual([]);
+    await chats.closeAll(50);
+  });
+
   it("keeps observed defaults out of reconnect and restart after explicit clears", async () => {
     const { chats, connections, store, make } = await service();
     const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex", model: "custom", effort: "high" });
