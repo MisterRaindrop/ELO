@@ -53,7 +53,7 @@
  * - `sizes`: `du -sk` of the given worktrees.
  */
 export const worktreeCleanupScript = String.raw`
-import os,sys,json,time,hashlib,subprocess,stat,select
+import os,sys,json,time,hashlib,subprocess,stat,select,re
 START=time.time()
 def out(value):
     sys.stdout.buffer.write(json.dumps(value,separators=(",",":")).encode("ascii")+b"\n"); sys.stdout.flush()
@@ -582,6 +582,19 @@ def is_spm_cache_repo(root,target,ignored_cache):
         ignored_cache[cache_root]=(rc==0)
     return ignored_cache[cache_root]
 
+def mount_in(path):
+    """A mount point at or below path by Linux's own list: a directory bound from the same filesystem has its device number."""
+    rp=real(path)
+    try:
+        with open("/proc/self/mountinfo","rb") as handle: lines=handle.read().split(b"\n")
+    except OSError: return None
+    for line in lines:
+        parts=line.split(b" ")
+        if len(parts)<5: continue
+        at=re.sub(br"\\([0-7]{3})",lambda m: bytes([int(m.group(1),8)&255]),parts[4])
+        if inside(at,rp): return at
+    return None
+
 def nested_repository(path,common):
     """What a removal of the worktree would take along besides its own files: ("nested", path) for
     another repository below it (a .git file, directory or link, or a bare repository's HEAD, objects
@@ -591,6 +604,8 @@ def nested_repository(path,common):
     dependency cache, is the worktree's own."""
     try: root_dev=os.lstat(path).st_dev
     except OSError: return ("unknown",None)
+    mounted=mount_in(path)
+    if mounted is not None: return ("mount",mounted)
     submodules=declared_submodules(path)
     ignored_cache={}
     left=3000000; until=min(DEADLINE-30,time.time()+120)

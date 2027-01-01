@@ -19,6 +19,7 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - An Autopilot run whose branch was merged is now marked as merged even if its worktree cannot be deleted, and the result says why the worktree was kept.
 - A failed Autopilot run no longer deletes other repositories or unpushed submodule commits inside its worktree when it is rolled back.
+- Deleting a worktree on Linux no longer empties a directory that is bind-mounted into it from the same file system. The deletion is refused, as for other mounts.
 - Worktree cleanup no longer deletes a file that was saved while it was scanning a worktree whose changes were confirmed for deletion.
 - Autopilot no longer drops Git's records of other worktrees whose directories are temporarily missing when it deletes one of its own.
 - Worktree cleanup now names submodules that were deinitialized but still have a repository in the worktree's Git directory, so their unpushed commits are confirmed before deletion.
