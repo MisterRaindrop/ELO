@@ -122,7 +122,7 @@ start_job() {
 
 finish_phase() {
   local i status failed=0
-  for i in "${!pids[@]}"; do
+  for ((i = 0; i < ${#pids[@]}; i++)); do
     if wait "${pids[$i]}"; then
       echo "[release-mac] ${names[$i]} passed"
     else
@@ -212,13 +212,14 @@ else
   targets=(dmg zip)
 fi
 
+# Bash 3.2 treats an empty extra_args array as unset under set -u.
 npx --no-install electron-builder \
   --mac "${targets[@]}" \
   --arm64 \
   --publish never \
   -c.forceCodeSigning=true -c.mac.notarize=false \
   "-c.publish.releaseType=${release_type}" \
-  "${extra_args[@]}"
+  ${extra_args[@]+"${extra_args[@]}"}
 report_phase packaging
 
 if [[ "$publish_mode" == local ]]; then

@@ -35,7 +35,9 @@ exec /sbin/sha256sum "$@"
   }
   writeFileSync(join(tools, "security"), "#!/bin/sh\necho 'Developer ID Application: fixture'\n", { mode: 0o755 });
   writeFileSync(join(tools, "caffeinate"), '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o755 });
-  writeFileSync(join(tools, "npx"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(tools, "npx"), `#!/bin/sh
+printf '%s\\0' "$@" > "$STUB_NPX_LOG"
+`, { mode: 0o755 });
   writeFileSync(join(tools, "npm"), `#!/bin/sh
 case "$2" in
   build:rust-binaries) mkdir "$ELO_DARWIN_PREBUILT_DIR" ;;
@@ -108,7 +110,7 @@ async function publish(root, env = {}, args = [], script = "scripts/publish-mac-
   const log = join(root, "calls");
   const verifyLog = join(root, "verify");
   const result = await new Promise((resolve, reject) => {
-    execFile("bash", [script, ...args], {
+    execFile(process.platform === "darwin" ? "/bin/bash" : "bash", [script, ...args], {
       cwd: root,
       encoding: "utf8",
       env: {
@@ -127,6 +129,7 @@ async function publish(root, env = {}, args = [], script = "scripts/publish-mac-
         STUB_INSTALL_STATUS: "0",
         ELO_INSTALL_AFTER_VERIFY: "0",
         STUB_LOG: log,
+        STUB_NPX_LOG: join(root, "npx-args"),
         STUB_VERIFY_LOG: verifyLog,
         STUB_VERIFY_FAILURE: "",
         ...env,
@@ -183,6 +186,23 @@ describe.concurrent("macOS release publishing", process.platform === "darwin" ? 
       expect(result.calls.filter((call) => call.startsWith("release upload ")).sort()).toEqual(uploads);
       if (mode !== "draft") expect(result.calls.at(-1)).toContain(`--draft=false --prerelease=${mode === "prerelease"}`);
     }
+  });
+
+  it("runs release-mac never without passing an empty argument when builder overrides are absent", async (context) => {
+    const { root } = createFixture(context);
+    rmSync(join(root, "node_modules/electron/dist"), { recursive: true });
+    const result = await publish(root, {
+      HOME: root, APPLE_API_KEY: "fixture", APPLE_API_KEY_ID: "fixture", APPLE_API_ISSUER: "fixture",
+      MOSHI_RELEASE_OWNER: undefined,
+      MOSHI_RELEASE_REPO: undefined,
+    }, ["never"], "scripts/release-mac.sh");
+    expect(result.stderr).toBe("");
+    expect(result.status, result.stderr).toBe(0);
+    const args = readFileSync(join(root, "npx-args"), "utf8").split("\0").slice(0, -1);
+    expect(args).toEqual([
+      "--no-install", "electron-builder", "--mac", "dmg", "zip", "--arm64", "--publish", "never",
+      "-c.forceCodeSigning=true", "-c.mac.notarize=false", "-c.publish.releaseType=draft",
+    ]);
   });
 
   it("uploads to an existing draft before making it visible", async (context) => {
