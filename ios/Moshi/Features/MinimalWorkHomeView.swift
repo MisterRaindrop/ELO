@@ -64,11 +64,7 @@ struct MinimalWorkHomeView: View {
                     buckets(projection, connection: state.connection, showEmpty: state.canShowEmpty)
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.hidden)
-            .environment(\.defaultMinListRowHeight, 10)
-            .background(palette.background)
+            .workInboxListStyle(background: palette.background)
             .modifier(WorkInboxLoader(cache: cache, key: state.key))
         }
         .background(palette.background.ignoresSafeArea())
@@ -123,18 +119,8 @@ struct MinimalWorkHomeView: View {
     private func rows(_ items: [WorkInboxRowItem], connection: UUID) -> some View {
         ForEach(items) { item in
             WorkInboxCompactRow(item: item, dimmed: false, showBottomDivider: item.id != items.last?.id) {
-                guard item.matches(connection: connection, store: store) else { return }
-                Haptics.select()
-                if item.unread {
-                    Task {
-                        guard item.matches(connection: connection, store: store) else { return }
-                        await inboxStore.toggleRead(item, store: store, silent: true)
-                    }
-                }
-                if case .connectorAccess = item.target {
-                    selectedAccessItem = item.inboxItem
-                } else {
-                    item.open(coordinator: coordinator, connection: connection, store: store)
+                item.activate(coordinator: coordinator, connection: connection, store: store) {
+                    selectedAccessItem = $0
                 }
             }
             .swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -309,14 +295,7 @@ struct WorkArchivedListView: View {
         let state = WorkInboxState(cache: cache, store: store)
         let archived = state.projection?.archived ?? []
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = needle.isEmpty ? archived : archived.filter { row in
-            row.title.localizedCaseInsensitiveContains(needle)
-                || row.summaryText?.localizedCaseInsensitiveContains(needle) == true
-                || row.summaryProgress?.localizedCaseInsensitiveContains(needle) == true
-                || row.projectLabel.localizedCaseInsensitiveContains(needle)
-                || row.hostLabel.localizedCaseInsensitiveContains(needle)
-                || row.statusLabel.localizedCaseInsensitiveContains(needle)
-        }
+        let rows = needle.isEmpty ? archived : archived.filter { $0.matches(search: needle) }
 
         List {
             WorkInboxNotice(state: state, coordinator: coordinator, showsConnectionError: true)
@@ -397,7 +376,33 @@ private struct WorkReadSwipeButton: View {
     }
 }
 
-private extension WorkInboxRowItem {
+extension WorkInboxRowItem {
+    func matches(search: String) -> Bool {
+        title.localizedCaseInsensitiveContains(search)
+            || summaryText?.localizedCaseInsensitiveContains(search) == true
+            || summaryProgress?.localizedCaseInsensitiveContains(search) == true
+            || projectLabel.localizedCaseInsensitiveContains(search)
+            || hostLabel.localizedCaseInsensitiveContains(search)
+            || statusLabel.localizedCaseInsensitiveContains(search)
+    }
+
+    @MainActor func activate(coordinator: NavigationCoordinator, connection: UUID, store: WorkspaceStore,
+                             onAccess: (MobileInboxItem?) -> Void = { _ in }) {
+        guard matches(connection: connection, store: store) else { return }
+        Haptics.select()
+        if unread {
+            Task {
+                guard matches(connection: connection, store: store) else { return }
+                await WorkInboxStore.shared.toggleRead(self, store: store, silent: true)
+            }
+        }
+        if case .connectorAccess = target {
+            onAccess(inboxItem)
+        } else {
+            open(coordinator: coordinator, connection: connection, store: store)
+        }
+    }
+
     @MainActor func matches(connection: UUID, store: WorkspaceStore) -> Bool {
         guard connection == store.connectionGeneration else { return false }
         if case .session(let id) = target, let current = store.session(id) {
@@ -425,10 +430,21 @@ private extension WorkInboxRowItem {
 
 // MARK: - Shared Compact 2-Line Row
 
-private struct WorkInboxCompactRow: View {
+extension View {
+    func workInboxListStyle(background: Color) -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .scrollIndicators(.hidden)
+            .environment(\.defaultMinListRowHeight, 10)
+            .background(background)
+    }
+}
+
+struct WorkInboxCompactRow: View {
     let item: WorkInboxRowItem
     let dimmed: Bool
     let showBottomDivider: Bool
+    var accessibilityIDPrefix = "workHome.row"
     let onTap: () -> Void
 
     @Environment(\.moshiPalette) private var palette
@@ -439,7 +455,7 @@ private struct WorkInboxCompactRow: View {
         }
         .buttonStyle(WorkHomePressOpacityStyle())
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("workHome.row.\(item.id)")
+        .accessibilityIdentifier("\(accessibilityIDPrefix).\(item.id)")
         .overlay(alignment: .bottom) {
             if showBottomDivider {
                 Rectangle().fill(palette.subtleLine).frame(height: 0.5)
@@ -548,7 +564,7 @@ private struct WorkHomeRelativeTimeLabel: View, Equatable {
     }
 }
 
-private struct WorkHomePressOpacityStyle: ButtonStyle {
+struct WorkHomePressOpacityStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.5 : 1.0)
@@ -659,22 +675,25 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
     }
 }
 
-private struct WorkInboxLoader: ViewModifier {
+struct WorkInboxLoader: ViewModifier {
     let cache: WorkProjectionCache
-    let key: WorkInboxProjectionCache.Key
+    // The board shares polling and pull-to-refresh, but prepares its own session rows.
+    var key: WorkInboxProjectionCache.Key?
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
 
     func body(content: Content) -> some View {
         content
             .refreshable { await refreshWorkInbox(store: store) }
-            .task(id: key) { await cache.inbox.prepare(key, cache: cache, store: store) }
+            .task(id: key) {
+                if let key { await cache.inbox.prepare(key, cache: cache, store: store) }
+            }
             .onChange(of: cache.archiveRevision) { _, _ in WorkInboxStore.shared.reloadLocalArchives() }
             .onChange(of: store.federatedInbox, initial: true) { _, value in
                 WorkInboxStore.shared.syncClientIfNeeded(store)
                 if let value { WorkInboxStore.shared.ingestFederated(value, store: store) }
             }
-            .task(id: "\(key.home.workspace.connection)-\(scenePhase == .active)-\(store.isFederated)") {
+            .task(id: "\(store.connectionGeneration)-\(scenePhase == .active)-\(store.isFederated)") {
                 let inbox = WorkInboxStore.shared
                 inbox.syncClientIfNeeded(store)
                 guard scenePhase == .active, store.isRemote, !store.isFederated else { return }

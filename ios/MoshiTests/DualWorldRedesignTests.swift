@@ -779,37 +779,46 @@ import XCTest
         XCTAssertNil(cache.visibleHome(store))
     }
 
-    func testBoardReusesGroupedRowsAcrossColumnSwitchAndUpdatesArchivesAndTopology() async throws {
-        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+    func testBoardReusesGroupedRowsAcrossColumnSwitchAndIgnoresInboxArchives() async throws {
+        let defaults = try isolatedDefaults()
+        let board = WorkBoardStore(defaults: defaults)
+        let cache = WorkProjectionCache(defaults: defaults, boardStore: board)
         var snapshot = makeStore().snapshot
         snapshot.sessions[0].state = "failed"
+        snapshot.sessions[0].title = "Review notes"
         snapshot.hosts[1].online = false
+        snapshot.hosts[2].isLocal = true
         let store = WorkspaceStore(initialSnapshot: snapshot)
         let nav = NavigationCoordinator()
-        let key = cache.workspaceKey(store)
+        let key = cache.boardRowsKey(store)
         await cache.prepareBoard(key, store: store)
-        let board = try XCTUnwrap(cache.board?.value)
-        XCTAssertEqual(board.columns, [.waiting, .running, .paused, .done, .failed, .unavailable])
-        XCTAssertEqual(board.sessionsByColumn[.failed]?.map(\.id), ["notes"])
-        XCTAssertEqual(board.sessionsByColumn[.unavailable]?.map(\.id), ["publish"])
-        let first = try XCTUnwrap(board.sessionsByColumn[.running])
+        XCTAssertEqual(cache.visibleBoard(store)?.addableRows.count, 5)
+        XCTAssertTrue(try XCTUnwrap(cache.visibleBoard(store)).rowsByColumn.isEmpty)
+
+        board.addSessions(["publish", "notes", "check"], toColumn: "todo")
+        let first = try XCTUnwrap(cache.visibleBoard(store)?.rowsByColumn["todo"])
+        XCTAssertEqual(first.compactMap(\.sessionID), ["notes", "publish", "check"])
+        XCTAssertEqual(first.map(\.statusLabel), ["失败", "不可用", "工作中"])
+        XCTAssertEqual(first.first?.title, "Review notes")
+        XCTAssertEqual(first.first?.hostLabel, "本机")
         for column in board.columns {
-            nav.boardColumn = column
-            await cache.prepareBoard(cache.workspaceKey(store), store: store)
-            XCTAssertEqual(cache.board?.key, key)
+            nav.boardColumnID = column.id
+            await cache.prepareBoard(cache.boardRowsKey(store), store: store)
+            XCTAssertEqual(cache.boardRowsKey(store), key)
         }
-        let after = try XCTUnwrap(cache.board?.value.sessionsByColumn[.running])
+        let after = try XCTUnwrap(cache.visibleBoard(store)?.rowsByColumn["todo"])
         first.withUnsafeBufferPointer { left in
             after.withUnsafeBufferPointer { right in XCTAssertEqual(left.baseAddress, right.baseAddress) }
         }
         cache.updateArchive(["notes", "publish"])
-        await cache.prepareBoard(cache.workspaceKey(store), store: store)
-        XCTAssertEqual(cache.board?.value.columns, [.waiting, .running, .paused, .done])
+        await cache.prepareBoard(cache.boardRowsKey(store), store: store)
+        XCTAssertEqual(cache.visibleBoard(store)?.rowsByColumn["todo"]?.compactMap(\.sessionID), ["notes", "publish", "check"])
         store.removeHost("local")
-        await cache.prepareBoard(cache.workspaceKey(store), store: store)
+        await cache.prepareBoard(cache.boardRowsKey(store), store: store)
         await cache.prepareBoard(key, store: store)
-        XCTAssertEqual(cache.board?.value.sessionsByColumn[.unavailable]?.count, 3)
-        XCTAssertNil(cache.board?.value.sessionsByColumn[.running])
+        XCTAssertEqual(cache.visibleBoard(store)?.rowsByColumn["todo"]?.map(\.statusLabel), ["失败", "不可用", "不可用"])
+        store.detach()
+        XCTAssertNil(cache.visibleBoard(store))
     }
 
     func testWorkHomeDistinguishesFirstLoadCacheFailurePartialAndEmptyAfterRecovery() {

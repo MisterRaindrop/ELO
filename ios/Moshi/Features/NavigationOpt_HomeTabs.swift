@@ -69,7 +69,7 @@ struct HomeNavigationShell: View {
 
         return MinimalSidebarDrawerView(
             coordinator: coordinator, dailyChats: dailyChats, quotaModel: quotaModel,
-            cache: workCache, canOpenFromEdge: isCompactRootScreen,
+            cache: workCache, canOpenFromEdge: canOpenDrawerFromEdge,
             protectsListRowSwipes: isWorkHomeRootScreen
         ) {
             Group {
@@ -108,6 +108,12 @@ struct HomeNavigationShell: View {
             MinimalNewWorkView(
                 prefill: coordinator.newWorkPrefill,
                 onCreated: { session in
+                    if let targetColumnID = coordinator.newWorkTargetBoardColumnID {
+                        let board = WorkBoardStore.shared
+                        board.syncScopeIfNeeded(store)
+                        board.addSessions([session.id], toColumn: targetColumnID)
+                        coordinator.newWorkTargetBoardColumnID = nil
+                    }
                     coordinator.showNewWork = false
                     coordinator.newWorkPrefill = nil
                     let siblings = store.topology.siblings(for: session.id).map(\.id)
@@ -116,6 +122,7 @@ struct HomeNavigationShell: View {
                 onDismiss: {
                     coordinator.showNewWork = false
                     coordinator.newWorkPrefill = nil
+                    coordinator.newWorkTargetBoardColumnID = nil
                 }
             )
             .environment(\.moshiPalette, palette)
@@ -138,6 +145,11 @@ struct HomeNavigationShell: View {
                 .environment(\.moshiPalette, palette)
                 .tint(palette.link)
         }
+    }
+
+    private var canOpenDrawerFromEdge: Bool {
+        if coordinator.world == .work && coordinator.workRootPage == .board { return false }
+        return isCompactRootScreen
     }
 
     private var isCompactRootScreen: Bool {
@@ -172,6 +184,7 @@ struct HomeNavigationShell: View {
                     switch coordinator.workRootPage {
                     case .board:
                         MinimalWorkBoardView(coordinator: coordinator)
+                            .id(store.connectionGeneration)
                             .environment(workCache)
                     case .home, .bots:
                         MinimalWorkHomeView(coordinator: coordinator, cache: workCache)

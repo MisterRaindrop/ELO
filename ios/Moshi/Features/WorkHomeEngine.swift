@@ -176,6 +176,14 @@ enum WorkHomePhase: Equatable {
         let isRemote: Bool
         let botRevision: UInt64?
     }
+    struct BoardRowsKey: Equatable, Sendable {
+        let workspace: WorkspaceKey
+        let inboxRevision: UInt64
+    }
+    private struct BoardKey: Equatable, Sendable {
+        let rows: BoardRowsKey
+        let boardRevision: UInt64
+    }
     struct DrawerKey: Equatable, Sendable {
         let workspace: WorkspaceKey
         let groupBy: SidebarGroupBy
@@ -192,12 +200,15 @@ enum WorkHomePhase: Equatable {
     @ObservationIgnored private var archivedIDs: Set<String>
     private(set) var archiveRevision: UInt64 = 0
     private(set) var home: (key: HomeKey, value: WorkHomeProjection)?
-    private(set) var board: (key: WorkspaceKey, value: WorkBoardProjection)?
+    let boardStore: WorkBoardStore
+    private var boardRows: (key: BoardRowsKey, rows: [WorkInboxRowItem])?
+    @ObservationIgnored private var board: (key: BoardKey, value: WorkBoardProjection)?
     private var botCount: (connection: UUID, value: Int)?
     private(set) var drawer: (key: DrawerKey, groups: [SidebarGroupModel], waitingCount: Int)?
     private(set) var chats: (key: ChatsKey, pinned: [DailyChatSummary], recent: [DailyChatSummary])?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, boardStore: WorkBoardStore = .shared) {
+        self.boardStore = boardStore
         preferences = SidebarPreferencesStore(defaults: defaults)
         archivedIDs = SessionArchiveStore.archivedIDs(defaults: defaults)
     }
@@ -276,15 +287,34 @@ enum WorkHomePhase: Equatable {
         }
     }
 
-    func prepareBoard(_ key: WorkspaceKey, store: WorkspaceStore) async {
-        guard board?.key != key, key == workspaceKey(store),
-              let topology = await store.topology(for: key.topologyRevision),
-              key == workspaceKey(store) else { return }
-        let result = await Self.prepare { [archivedIDs] in
-            WorkBoardProjection(sessions: topology.sessions, archivedIDs: archivedIDs)
+    func boardRowsKey(_ store: WorkspaceStore) -> BoardRowsKey {
+        BoardRowsKey(workspace: workspaceKey(store), inboxRevision: WorkInboxStore.shared.revision)
+    }
+
+    // Joining inbox events and sorting runs off the main actor. Local edits only
+    // repartition the prepared rows, so a swipe or picker tap takes effect immediately.
+    func prepareBoard(_ key: BoardRowsKey, store: WorkspaceStore) async {
+        guard boardRows?.key != key, key == boardRowsKey(store),
+              let topology = await store.topology(for: key.workspace.topologyRevision),
+              key == boardRowsKey(store) else { return }
+        let snapshot = WorkInboxStore.shared.activeSnapshot(for: store)
+        let titles = SessionTitleStore.shared.titlesBySessionID
+        let rows = await Self.prepare {
+            WorkHomeEngine.buildBoardRows(topology: topology, inboxSnapshot: snapshot,
+                                          macName: key.workspace.macName, titleOverrides: titles)
         }
-        guard !Task.isCancelled, key == workspaceKey(store) else { return }
-        board = (key, result)
+        guard !Task.isCancelled, key == boardRowsKey(store) else { return }
+        boardRows = (key, rows)
+    }
+
+    func visibleBoard(_ store: WorkspaceStore) -> WorkBoardProjection? {
+        guard let boardRows, boardRows.key.workspace.connection == store.connectionGeneration,
+              boardStore.matchesScope(store) else { return nil }
+        let key = BoardKey(rows: boardRows.key, boardRevision: boardStore.revision)
+        if let board, board.key == key { return board.value }
+        let value = WorkBoardProjection(rows: boardRows.rows, state: boardStore.state)
+        board = (key, value)
+        return value
     }
 
     func prepareDrawer(_ key: DrawerKey, store: WorkspaceStore) async {
@@ -361,6 +391,27 @@ struct WorkInboxRowItem: Identifiable, Equatable, Sendable {
 
     var metaMonoText: String {
         "\(projectLabel) · \(hostLabel)"
+    }
+}
+
+struct WorkBoardProjection: Sendable {
+    let rowsByColumn: [String: [WorkInboxRowItem]]
+    let addableRows: [WorkInboxRowItem]
+
+    init(rows: [WorkInboxRowItem], state: WorkBoardState) {
+        let members = Set(state.boardSessionIDs)
+        var grouped: [String: [WorkInboxRowItem]] = [:]
+        var addable: [WorkInboxRowItem] = []
+        for row in rows {
+            guard let id = row.sessionID else { continue }
+            if members.contains(id) {
+                grouped[state.resolvedColumnID(for: id), default: []].append(row)
+            } else {
+                addable.append(row)
+            }
+        }
+        rowsByColumn = grouped
+        addableRows = addable
     }
 }
 
@@ -466,44 +517,10 @@ extension WorkHomeEngine {
                     return .inbox
                 }()
 
-                let resolvedSession = item.sessionId.flatMap { topology.sessionsByID[$0] }
-                let date = item.timestamp > 0 ? Date(timeIntervalSince1970: item.timestamp / 1_000) : nil
-                let (tone, statusLabel, priorityRank) = presentation(
-                    for: item,
-                    isArchivedBucket: resolvedBucket == .settled
-                )
-
-                let resolvedTitle = [resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }, item.summaryTitle]
-                    .lazy
-                    .compactMap { SessionTitleStore.cleanTitle($0, agentSessionID: resolvedSession?.session.agentSessionID) }
-                    .first ?? item.title
-                var displayed = Set([resolvedTitle])
-                func detail(_ raw: String?) -> String? {
-                    guard let text = raw?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                          !text.isEmpty, displayed.insert(text).inserted else { return nil }
-                    return text
-                }
-
-                let row = WorkInboxRowItem(
-                    id: item.threadKey,
-                    target: target,
-                    title: resolvedTitle,
-                    projectLabel: projectLabel(for: item, resolved: resolvedSession),
-                    hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName,
-                                         host: topology.hosts.first { $0.id == item.hostId }),
-                    tone: tone,
-                    statusLabel: statusLabel,
-                    timeText: relativeTimeLabel(from: date, now: now),
-                    sortDate: date ?? .distantPast,
-                    unread: item.unread,
-                    priorityRank: priorityRank,
-                    canArchive: resolvedBucket == .inbox,
-                    canUnarchive: resolvedBucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
-                    sessionID: item.sessionId,
-                    inboxItem: item,
-                    hostID: item.hostId ?? resolvedSession?.session.hostID,
-                    summaryText: detail(item.summaryText),
-                    summaryProgress: detail(item.summaryProgress)
+                let row = makeInboxRow(
+                    item, target: target, topology: topology,
+                    macName: macName, titleOverrides: titleOverrides, now: now,
+                    bucket: resolvedBucket, isLocallyArchived: isLocallyArchived
                 )
 
                 switch resolvedBucket {
@@ -524,32 +541,6 @@ extension WorkHomeEngine {
             let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
             let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
 
-            let hostText = hostLabel(hostID: session.hostID, hostName: item.host?.name, resolved: item, macName: macName)
-            let projectText = projectLabel(for: item)
-            let time = relativeTimeLabel(from: date, now: now)
-
-            if item.column == .running {
-                working.append(WorkInboxRowItem(
-                    id: key,
-                    target: .session(id: item.id),
-                    title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
-                    projectLabel: projectText,
-                    hostLabel: hostText,
-                    tone: .running,
-                    statusLabel: "工作中",
-                    timeText: time,
-                    sortDate: date ?? .distantPast,
-                    unread: false,
-                    priorityRank: 0,
-                    canArchive: false,
-                    canUnarchive: false,
-                    sessionID: item.id,
-                    inboxItem: nil,
-                    hostID: session.hostID
-                ))
-                continue
-            }
-
             // When live Mac inbox is active, uncovered sessions are typically plain idle terminals
             // or already-settled sessions, except active waiting/failed states.
             let defaultInInbox: Bool = switch item.column {
@@ -558,53 +549,25 @@ extension WorkHomeEngine {
             case .paused, .running: false
             }
 
-            let inInbox: Bool = {
-                if isOptimisticallyArchived { return false }
-                if isOptimisticallyUnarchived { return true }
-                return defaultInInbox && !isLocallyArchived
-            }()
-
-            let (tone, statusLabel, priorityRank): (WorkInboxItemTone, String, Int) = {
-                switch item.column {
-                case .waiting:
-                    let label: String = switch session.attentionType ?? session.programStatusKind {
-                    case "permission": "等批准"
-                    case "plan": "等确认"
-                    case "question": "等回答"
-                    case "choice": "等你选择"
-                    default: "待处理"
-                    }
-                    return (.waiting, inInbox ? label : "已归档", label == "等批准" ? 0 : 1)
-                case .failed:
-                    return (.failed, inInbox ? "失败" : "已归档", 2)
-                case .done:
-                    return (.completed, inInbox ? "已完成" : "已归档", 4)
-                case .unavailable:
-                    return (.failed, inInbox ? "不可用" : "已归档", 2)
-                case .paused, .running:
-                    return (.idle, isLocallyArchived ? "已归档" : "空闲", 6)
-                }
-            }()
-
-            let row = WorkInboxRowItem(
-                id: key,
-                target: .session(id: item.id),
-                title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
-                projectLabel: projectText,
-                hostLabel: hostText,
-                tone: tone,
-                statusLabel: statusLabel,
-                timeText: time,
-                sortDate: date ?? .distantPast,
-                unread: inInbox && (item.column == .waiting || item.column == .failed),
-                priorityRank: priorityRank,
-                canArchive: inInbox,
-                canUnarchive: !inInbox && (isLocallyArchived || defaultInInbox),
-                sessionID: item.id,
-                inboxItem: nil,
-                hostID: session.hostID
+            let bucket: InboxBucket
+            if item.column == .running {
+                bucket = .working
+            } else if !isOptimisticallyArchived && (isOptimisticallyUnarchived || (defaultInInbox && !isLocallyArchived)) {
+                bucket = .inbox
+            } else {
+                bucket = .settled
+            }
+            let row = makeRuntimeRow(
+                item, macName: macName, titleOverrides: titleOverrides, now: now,
+                isArchivedBucket: item.column == .paused ? isLocallyArchived : bucket == .settled,
+                canArchive: bucket == .inbox,
+                canUnarchive: bucket == .settled && (isLocallyArchived || defaultInInbox)
             )
-            if inInbox { inbox.append(row) } else { archived.append(row) }
+            switch bucket {
+            case .inbox: inbox.append(row)
+            case .working: working.append(row)
+            case .settled: archived.append(row)
+            }
         }
 
         // Supplement running/waiting Bots not already present in the live inbox snapshot.
@@ -686,6 +649,108 @@ extension WorkHomeEngine {
         return WorkInboxProjection(inbox: inbox, working: working, archived: archived)
     }
 
+    /// The board and its picker have one row per live session. Inbox-only threads
+    /// and archive decisions never determine membership or hide a runtime status.
+    static func buildBoardRows(
+        topology: WorkspaceTopology, inboxSnapshot: MobileInboxSnapshot?, macName: String,
+        titleOverrides: [String: String] = [:], now: Date = .now
+    ) -> [WorkInboxRowItem] {
+        var events: [String: MobileInboxItem] = [:]
+        if let snapshot = inboxSnapshot, !snapshot.isFallback {
+            for event in snapshot.items {
+                guard case .session(let id) = target(for: event) else { continue }
+                if let previous = events[id], previous.timestamp >= event.timestamp { continue }
+                events[id] = event
+            }
+        }
+        return topology.sessions.map { session in
+            if let event = events[session.id] {
+                return makeInboxRow(event, target: .session(id: session.id), topology: topology,
+                                    macName: macName, titleOverrides: titleOverrides, now: now)
+            }
+            return makeRuntimeRow(session, macName: macName, titleOverrides: titleOverrides, now: now)
+        }.sorted(by: inboxRecentFirst)
+    }
+
+    private static func makeInboxRow(
+        _ item: MobileInboxItem, target: WorkInboxTarget, topology: WorkspaceTopology,
+        macName: String, titleOverrides: [String: String], now: Date,
+        bucket: InboxBucket? = nil, isLocallyArchived: Bool = false
+    ) -> WorkInboxRowItem {
+        let resolvedSession = item.sessionId.flatMap { topology.sessionsByID[$0] }
+        let date = item.timestamp > 0 ? Date(timeIntervalSince1970: item.timestamp / 1_000) : nil
+        let (tone, statusLabel, priorityRank) = presentation(for: item, bucket: bucket)
+
+        let resolvedTitle = [resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }, item.summaryTitle]
+            .lazy
+            .compactMap { SessionTitleStore.cleanTitle($0, agentSessionID: resolvedSession?.session.agentSessionID) }
+            .first ?? item.title
+        var displayed = Set([resolvedTitle])
+        func detail(_ raw: String?) -> String? {
+            guard let text = raw?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                  !text.isEmpty, displayed.insert(text).inserted else { return nil }
+            return text
+        }
+
+        return WorkInboxRowItem(
+            id: item.threadKey,
+            target: target,
+            title: resolvedTitle,
+            projectLabel: projectLabel(for: item, resolved: resolvedSession),
+            hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName,
+                                 host: topology.hosts.first { $0.id == item.hostId }),
+            tone: tone,
+            statusLabel: statusLabel,
+            timeText: relativeTimeLabel(from: date, now: now),
+            sortDate: date ?? .distantPast,
+            unread: item.unread,
+            priorityRank: priorityRank,
+            canArchive: bucket == .inbox,
+            canUnarchive: bucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
+            sessionID: item.sessionId,
+            inboxItem: item,
+            hostID: item.hostId ?? resolvedSession?.session.hostID,
+            summaryText: detail(item.summaryText),
+            summaryProgress: detail(item.summaryProgress)
+        )
+    }
+
+    private static func makeRuntimeRow(
+        _ item: ResolvedSession, macName: String, titleOverrides: [String: String], now: Date,
+        isArchivedBucket: Bool = false, canArchive: Bool = false, canUnarchive: Bool = false
+    ) -> WorkInboxRowItem {
+        let session = item.session
+        let date = session.activityDate ?? item.task?.updatedAt
+        let (tone, label, rank): (WorkInboxItemTone, String, Int)
+        switch item.column {
+        case .waiting:
+            let waiting: String = switch session.attentionType ?? session.programStatusKind {
+            case "permission": "等批准"
+            case "plan": "等确认"
+            case "question": "等回答"
+            case "choice": "等你选择"
+            default: "待处理"
+            }
+            (tone, label, rank) = (.waiting, waiting, waiting == "等批准" ? 0 : 1)
+        case .running: (tone, label, rank) = (.running, "工作中", 0)
+        case .failed: (tone, label, rank) = (.failed, "失败", 2)
+        case .done: (tone, label, rank) = (.completed, "已完成", 4)
+        case .unavailable: (tone, label, rank) = (.failed, "不可用", 2)
+        case .paused: (tone, label, rank) = (.idle, "空闲", 6)
+        }
+        return WorkInboxRowItem(
+            id: "session:\(item.id)", target: .session(id: item.id),
+            title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
+            projectLabel: projectLabel(for: item),
+            hostLabel: hostLabel(hostID: session.hostID, hostName: item.host?.name, resolved: item, macName: macName),
+            tone: tone, statusLabel: isArchivedBucket ? "已归档" : label,
+            timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast,
+            unread: !isArchivedBucket && (item.column == .waiting || item.column == .failed),
+            priorityRank: rank, canArchive: canArchive, canUnarchive: canUnarchive,
+            sessionID: item.id, inboxItem: nil, hostID: session.hostID
+        )
+    }
+
     private static func inboxRecentFirst(_ left: WorkInboxRowItem, _ right: WorkInboxRowItem) -> Bool {
         if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
         if left.title != right.title { return left.title < right.title }
@@ -728,8 +793,9 @@ extension WorkHomeEngine {
 
     private static func presentation(
         for item: MobileInboxItem,
-        isArchivedBucket: Bool
+        bucket: InboxBucket?
     ) -> (tone: WorkInboxItemTone, label: String, rank: Int) {
+        let isArchivedBucket = bucket == .settled
         switch item.state {
         case .waiting:
             let label: String = if item.source == .connectorAccess || item.waitingKind == .permission {
@@ -754,7 +820,9 @@ extension WorkHomeEngine {
         case .running:
             return (.running, "工作中", 0)
         case .idle, .unknown:
-            return (.idle, (item.archived || isArchivedBucket) ? "已归档" : "空闲", 6)
+            // Only Home has inbox buckets. Board rows always show the live state.
+            let archived = isArchivedBucket || (bucket != nil && item.archived)
+            return (.idle, archived ? "已归档" : "空闲", 6)
         }
     }
 
