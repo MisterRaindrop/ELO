@@ -62,6 +62,13 @@ describe("a daemon terminal's environment", () => {
     const env = buildSessionEnv("d0123456789", "/tmp/s.sock", { NO_COLOR: "1" });
     expect(env.NO_COLOR).toBe("1");
   });
+
+  it("isolates the launch ID of the Agent that started the daemon from new terminals", () => {
+    process.env.MOSHI_LAUNCH_ID = "0123456789abcdef";
+    expect(buildSessionEnv("d0123456789", "/tmp/s.sock", undefined).MOSHI_LAUNCH_ID).toBeUndefined();
+    const extra = { MOSHI_LAUNCH_ID: "fedcba9876543210" };
+    expect(buildSessionEnv("d0123456789", "/tmp/s.sock", extra).MOSHI_LAUNCH_ID).toBe(extra.MOSHI_LAUNCH_ID);
+  });
 });
 
 it("launches a Windows command through ComSpec and closes the PTY without a signal", () => {

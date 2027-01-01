@@ -102,6 +102,13 @@ describe("mergeSessionSubagents", () => {
     ]);
   });
 
+  it("lets a newer completion retire only its own active record", () => {
+    const stale = child({ id: "osc:c", source: "program-status" });
+    const updated = child({ id: "review", state: "done", updatedAtMs: 200 });
+    const live = child({ id: "other" });
+    expect(mergeSessionSubagents([stale, live, updated, child({ id: "review" })], report([{ id: "c", state: "done" }]))).toEqual([live]);
+  });
+
   it("sorts waiting before working, then by start time (or update time), then ID", () => {
     const input = [
       child({ id: "work-b", startedAtMs: 10 }), child({ id: "wait-new", state: "waiting", startedAtMs: 30 }),

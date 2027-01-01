@@ -7,6 +7,22 @@ import { daemonStateKey, hookStateDir } from '../agent/hook-files'
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu
 const MAX_AGE_MS = 30 * 60_000
 const MAX_CALLS = 64
+const TAIL_LIMIT = 256 * 1024
+const MAX_COMMAND_BYTES = 64 * 1024
+const TRANSCRIPT = 'transcript.jsonl'
+const FULL_TRANSCRIPT = 'transcript_full.jsonl'
+
+// Only an absent compact file permits fallback. A link, bad owner or changed file
+// must fail the read even when a valid full transcript exists alongside it.
+export async function transcriptName(logs: string): Promise<string> {
+  try {
+    await lstat(join(logs, TRANSCRIPT))
+    return TRANSCRIPT
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return FULL_TRANSCRIPT
+    throw error
+  }
+}
 const reading = new Set<string>()
 type Fields = Record<string, unknown>
 
@@ -42,11 +58,44 @@ export function taskOutcome(notice: { sender: string; body: string }): 'cancelle
 export interface TerminalBrain {
   homeDir: string
   terminalId: string
+  tmux?: boolean
   createdAtMs: number
   brainRoot: string
 }
 
-type Task = { id: string; command: string; startedAt: number }
+type Task = { id: string; command: string; startedAt: number; waitMs: number }
+
+// Results use the tool's ordinal (including unrelated tools). Explicit non-tool
+// steps consume a step index without consuming a call. Never guess between calls.
+export class BrainCalls<T> {
+  private first = 0
+  private calls: (T | undefined)[] = []
+
+  get pending(): boolean { return this.calls.some(call => call !== undefined) }
+
+  clear(): void { this.calls = [] }
+
+  plan(index: number, calls: (T | undefined)[]): void {
+    this.first = index + 1
+    this.calls = calls
+  }
+
+  skip(index: number): void {
+    if (index >= this.first && index < this.first + this.calls.length) {
+      this.calls.splice(0, index - this.first)
+      this.first = index + 1
+    }
+  }
+
+  take(index: number): T | undefined {
+    const offset = index - this.first
+    if (offset < 0) return
+    const call = this.calls.length === 1 && offset <= MAX_CALLS ? this.calls[0] : this.calls[offset]
+    this.calls.splice(0, offset + 1)
+    this.first = index + 1
+    return call
+  }
+}
 
 // Both paths are constructed from trusted roots and validated identifiers. The hook's path
 // is an identity check only. In particular, no URI from a tool result is ever followed.
@@ -57,29 +106,55 @@ async function readBounded(root: string, path: string, limit: number, tail: bool
     || (!tail && expected.size > limit)) return
   const file = await openContainedFile(root, path, expected)
   try {
-    const size = Math.min(expected.size, limit)
-    const buffer = Buffer.alloc(size)
-    const { bytesRead } = await file.read(buffer, 0, size, expected.size - size)
+    // Start with 256 KiB. If a long output hides the planner, backfill at most
+    // three older pages on this same descriptor, including all intervening notices.
+    const pages: Buffer[] = []
+    let offset = expected.size
+    do {
+      const size = Math.min(offset, limit)
+      const page = Buffer.alloc(size)
+      offset -= size
+      const { bytesRead } = await file.read(page, 0, size, offset)
+      if (bytesRead !== size) return
+      pages.unshift(page)
+      // A later unrelated planner alone says nothing about a long-running command.
+      const planner = page.indexOf('PLANNER_RESPONSE', page.indexOf(10) + 1)
+      if (planner >= 0 && page.includes('Tool is running as a background task', planner)) break
+    } while (tail && offset > 0 && pages.length < 4)
+    const previous = Buffer.alloc(1)
+    if (offset && (await file.read(previous, 0, 1, offset - 1)).bytesRead !== 1) return
     const after = await lstat(path)
-    if (bytesRead !== size || expected.dev !== after.dev || expected.ino !== after.ino || after.nlink !== 1
+    if (expected.dev !== after.dev || expected.ino !== after.ino || after.nlink !== 1 || after.uid !== expected.uid
       || expected.size !== after.size || expected.mtimeMs !== after.mtimeMs || await realpath(path) !== path) return
-    if (expected.size === size) return buffer.toString('utf8')
+    const buffer = Buffer.concat(pages)
+    if (!offset || previous[0] === 10) return buffer.toString('utf8')
     const newline = buffer.indexOf(10)
     return newline < 0 ? undefined : buffer.toString('utf8', newline + 1)
   } finally { await file.close() }
 }
 
+export function validTaskCommand(command: string): boolean {
+  return Buffer.byteLength(command) <= MAX_COMMAND_BYTES && !/(?![\n\r\t])[\p{Cc}\p{Cf}]/u.test(command)
+}
+
 function commandLine(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length > 4096) return
-  // Antigravity serializes string arguments individually in some Brain versions.
+  if (typeof value !== 'string') return
+  // The compact transcript encodes strings as JSON. In the full one a quoted
+  // executable followed by arguments is already a raw command.
+  let command = value
   if (value.startsWith('"')) {
-    try { value = JSON.parse(value) } catch { return }
+    try { command = JSON.parse(value) } catch { /* raw shell quoting */ }
   }
-  if (typeof value === 'string' && !/[\p{Cc}\p{Cf}]/u.test(value)) return value.trim()
+  if (validTaskCommand(command)) return command.trim()
+}
+
+function asyncWait(value: unknown): number {
+  const ms = typeof value === 'string' && /^\d{1,5}$/u.test(value) ? Number(value) : value
+  return typeof ms === 'number' && Number.isInteger(ms) && ms > 0 && ms <= 60_000 ? ms : 0
 }
 
 function pendingTasks(text: string, session: string, since: number, now: number): Task[] {
-  const calls = new Map<number, string>()
+  const calls = new BrainCalls<Pick<Task, 'command' | 'waitMs'>>()
   const tasks = new Map<string, Task>()
   const daemonCommands = new Set<string>()
   const lines = text.split('\n', 2049)
@@ -90,6 +165,7 @@ function pendingTasks(text: string, session: string, since: number, now: number)
     const row = JSON.parse(line) as Fields
     if (!Number.isSafeInteger(row?.step_index) || (row.step_index as number) < 0) continue
     const index = row.step_index as number
+    if (row.type === 'CHECKPOINT' || (row.type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM')) calls.skip(index)
     const notice = brainMessage(row)
     if (notice) {
       if (notice.sender.startsWith(session + '/') && taskOutcome(notice)) tasks.delete(notice.sender.slice(session.length + 1))
@@ -97,21 +173,19 @@ function pendingTasks(text: string, session: string, since: number, now: number)
     }
     if (row.source !== 'MODEL') continue
     if (row.type === 'PLANNER_RESPONSE') {
-      calls.clear()
-      if (!Array.isArray(row.tool_calls)) continue
-      row.tool_calls.slice(0, MAX_CALLS).forEach((call, i) => {
+      if (!Array.isArray(row.tool_calls) || row.tool_calls.length > MAX_CALLS) { calls.clear(); continue }
+      calls.plan(index, row.tool_calls.map(call => {
         if (call?.name !== 'run_command') return
         const command = commandLine(call.args?.CommandLine)
         if (!command) return
-        if (isDaemonCommand(call.args)) daemonCommands.add(command)
-        else calls.set(index + i + 1, command)
-      })
+        if (isDaemonCommand(call.args)) { daemonCommands.add(command); return }
+        return { command, waitMs: asyncWait(call.args?.WaitMsBeforeAsync) }
+      }))
       continue
     }
     if (row.type !== 'GENERIC') continue
-    const command = calls.get(index)
-    calls.delete(index)
-    if (!command || row.status !== 'RUNNING' || typeof row.content !== 'string'
+    const call = calls.take(index)
+    if (!call || row.status !== 'RUNNING' || typeof row.content !== 'string'
       || typeof row.created_at !== 'string' || row.created_at.length > 40) continue
     const startedAt = Date.parse(row.created_at)
     if (!(startedAt >= since && startedAt <= now && now - startedAt < MAX_AGE_MS)) continue
@@ -119,7 +193,7 @@ function pendingTasks(text: string, session: string, since: number, now: number)
     const heading = row.content.replace(/^Created At: [\dT:.+Z-]+\r?\n/u, '').split('\n', 1)[0].trimEnd()
     if (heading !== 'Tool is running as a background task with task id: ' + session + '/' + id) continue
     if (tasks.size >= MAX_CALLS || tasks.has(id)) return []
-    tasks.set(id, { id, command, startedAt })
+    tasks.set(id, { id, ...call, startedAt })
   }
   // A daemon launched with the very same command could be the surviving process.
   return [...tasks.values()].filter(task => !daemonCommands.has(task.command))
@@ -129,18 +203,27 @@ async function readTasks(scope: TerminalBrain, rootPid: number, now: number): Pr
   const { homeDir, terminalId, brainRoot } = scope
   if (!isAbsolute(homeDir) || !isAbsolute(brainRoot) || basename(brainRoot) !== 'brain') return []
   const home = await realpath(homeDir)
-  const metaPath = join(hookStateDir(home), daemonStateKey(terminalId) + '.transcript.json')
+  if (scope.tmux && !/^%\d{1,12}$/u.test(terminalId)) return []
+  const key = scope.tmux ? 'pane-' + terminalId.slice(1) : daemonStateKey(terminalId)
+  const metaPath = join(hookStateDir(home), key + '.transcript.json')
   const raw = await readBounded(home, metaPath, 64 * 1024, false)
   if (!raw) return []
   const meta = JSON.parse(raw)
-  const session = meta?.payload?.session_id
+  const payload = meta?.payload
+  const session = payload?.session_id ?? payload?.conversationId
+  const path = payload?.transcript_path ?? payload?.transcriptPath
   if (meta?.panePid !== rootPid || meta?.agent !== 'antigravity' || typeof session !== 'string' || !UUID.test(session)) return []
-  const parts = [session, '.system_generated', 'logs', 'transcript.jsonl']
-  if (meta.payload.transcript_path !== join(brainRoot, ...parts)) return []
+  // Fail closed on conflicting aliases or child-conversation metadata.
+  if (['session_id', 'conversationId', 'rootConversationId'].some(key => key in payload && payload[key] !== session)
+    || ['transcript_path', 'transcriptPath'].some(key => key in payload && payload[key] !== path)) return []
+  const parts = [session, '.system_generated', 'logs']
+  if (path !== join(brainRoot, ...parts, TRANSCRIPT) && path !== join(brainRoot, ...parts, FULL_TRANSCRIPT)) return []
   // Canonicalize the trusted home once (e.g. /var on macOS), reject links below it.
   const root = isWithin(homeDir, brainRoot) ? join(home, relative(homeDir, brainRoot)) : brainRoot
   if ((await realpath(root)) !== root) return []
-  const text = await readBounded(root, join(root, ...parts), 256 * 1024, true)
+  const logs = join(root, ...parts)
+  const text = await readBounded(root, join(logs, await transcriptName(logs)), TAIL_LIMIT, true)
+  if (await readBounded(home, metaPath, 64 * 1024, false) !== raw) return []
   return text ? pendingTasks(text, session, scope.createdAtMs - 1000, now) : []
 }
 

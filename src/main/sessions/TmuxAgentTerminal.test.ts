@@ -28,7 +28,7 @@ describe("tmux pane modes", () => {
     const terminal = new TmuxAgentTerminal({ run }, new HookStateService({ run }));
     const expected = { paneId: "%7", currentCommand: "codex", panePid: 4242, inCopyMode: mode === 1, detail: "detail with tabs" };
     expect(await terminal.panes(host)).toMatchObject([expected]);
-    expect(run).toHaveBeenCalledWith(host, ["sh", "-c", expect.stringContaining("#{pane_pid}\t#{pane_in_mode}\t#{@moshi_detail}")],
+    expect(run).toHaveBeenCalledWith(host, ["sh", "-c", expect.stringContaining("#{pane_pid}\t#{pane_in_mode}\t#{@moshi_children}\t#{@moshi_detail}")],
       expect.objectContaining({ retryableRead: true }));
     const tmux = new TmuxBackend({ run });
     const backends = new SessionBackends([tmux]);

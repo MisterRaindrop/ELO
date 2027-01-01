@@ -834,7 +834,7 @@ fn native_pane_runs_from_the_v16_registry_and_checks_root_pid() {
         Command::new("/bin/bash")
             .args([
                 "-c",
-                "exec -a codex /bin/bash -c 'echo ready; while :; do sleep 0.05; done' app-server",
+                "exec -a 'codex app-server' /bin/bash -c 'echo ready; while :; do sleep 0.05; done'",
             ])
             .stdout(Stdio::piped())
             .spawn()

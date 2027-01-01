@@ -10,8 +10,9 @@ import { execFile } from 'node:child_process'
 import { readlink } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import type { NestedAgentProcess } from '../../shared/subagent-roster'
+import { basename, commandAgent, commandWords, SHELLS } from './agent-command'
 import { parseElapsed } from '../history/history-owner'
-import { terminalBrainTasks, type TerminalBrain } from './antigravity-tasks'
+import { terminalBrainTasks, type TerminalBrain, validTaskCommand } from './antigravity-tasks'
 
 const run = promisify(execFile)
 
@@ -122,7 +123,7 @@ function processRows(): Promise<DetailedPsRow[]> {
   if (process.platform === 'win32') return Promise.resolve([])
   // One snapshot for both processInfo queries, including liveness and launch time.
   const options = { timeout: 3_000, maxBuffer: 16 * 1024 * 1024 }
-  return pendingProcessRows ??= run('ps', ['-A', '-o', 'pid=,ppid=,stat=,etime=,args='], options)
+  return pendingProcessRows ??= run('ps', ['-A', '-ww', '-o', 'pid=,ppid=,stat=,etime=,args='], options)
     .then(({ stdout }) => parseDetailedPsRows(stdout, Date.now()), async (error: { code?: unknown }) => {
       // An older ps may lack the extra columns. Keep normal agent detection in that case.
       if (typeof error.code !== 'number') return []
@@ -151,80 +152,14 @@ export function parseDetailedPsRows(stdout: string, observedAtMs?: number): Deta
   return rows
 }
 
-const RUNTIMES = new Set(['node', 'nodejs', 'bun', 'deno', 'npm', 'npx'])
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
-const AGENT_NAMES = new Set(['claude', 'codex', 'antigravity', 'agy', 'gemini', 'opencode', 'goose', 'aider', 'pi', 'kimi', 'qwen'])
-const AGENT_PACKAGES: [string, RegExp][] = [
-  ['codex', /(?:^|\/)@openai\/codex(?:\/bin\/codex\.js)?$/u],
-  ['antigravity', /(?:^|\/)(?:@[^/]+\/)?antigravity-cli(?:\/(?:bin|dist)\/(?:agy|index|cli)(?:\.js)?)?$/u],
-  ['gemini', /(?:^|\/)@google\/gemini-cli(?:\/dist\/index\.js)?$/u],
-  ['opencode', /(?:^|\/)opencode-ai(?:\/bin\/opencode)?$/u],
-  ['pi', /(?:^|\/)@mariozechner\/pi-coding-agent(?:\/dist\/(?:index|cli)\.js)?$/u],
-  ['qwen', /(?:^|\/)@qwen-code\/qwen-code(?:\/(?:cli\.js|dist\/index\.js))?$/u],
-  ['kimi', /(?:^|\/)kimi-cli(?:\/[^\s]+)?$/u]
-]
-const basename = (word: string): string => word.slice(word.lastIndexOf('/') + 1)
-
-function commandWords(command: string): string[] {
-  return [...command.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/gu)].map((match) => match[1] ?? match[2] ?? match[3])
-}
-
-function namedAgent(word: string): string | undefined {
-  const name = basename(word)
-  if (AGENT_NAMES.has(name)) return name === 'agy' ? 'antigravity' : name
-  if (name === 'codex.js') return 'codex'
-  if (/(?:^|\/)@anthropic-ai\/claude-code(?:\/cli\.js)?$/u.test(word)
-    || /(?:^|\/)claude\/versions\/\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/u.test(word)) return 'claude'
-  return AGENT_PACKAGES.find(([, pattern]) => pattern.test(word))?.[0]
-}
-
-function commandAgent(command: string): { agent?: string; wrapper: boolean; served?: boolean; hint?: string } {
-  const words = commandWords(command)
-  const identity = (agent: string | undefined, wrapper: boolean, index: number) => {
-    if (basename(words[index]) === 'agent-router' && words[index + 1] === 'run') {
-      // Count the launcher until its dedicated agent appears. Never search a later prompt for a target.
-      for (let n = index + 2; n < words.length; n++) {
-        const target = words[n]
-        if (['--session', '--cwd', '-C', '--config', '--model', '--profile'].includes(target)) { n++; continue }
-        if (target.startsWith('-')) continue
-        if (target === 'codex' || target === 'claude') {
-          return { agent: target, wrapper: true, served: false, hint: 'agent-router run ' + target }
-        }
-        break
-      }
-    }
-    // The first subcommand identifies Codex's shared server, not words in an exec prompt.
-    const valueFlags = new Set(['-c', '--config', '-p', '--profile', '-C', '--cd', '-m', '--model', '-s', '--sandbox', '-a', '--ask-for-approval', '--enable', '--disable'])
-    let subcommand: string | undefined
-    for (let n = index + 1; n < words.length; n++) {
-      if (valueFlags.has(words[n])) { n++; continue }
-      if (words[n].startsWith('-')) continue
-      subcommand = words[n]; break
-    }
-    return { agent, wrapper, served: agent === 'codex' && subcommand === 'app-server' && !words.slice(index + 1).includes('--stdio') }
-  }
-  const program = basename(words[0] ?? '')
-  const direct = namedAgent(words[0] ?? '')
-  if (direct || program === 'agent-router') return identity(direct, false, 0)
-  if (!RUNTIMES.has(program)) return { wrapper: false }
-  // Inspect only the executed script/package, never a later prompt or filename argument.
-  for (let index = 1; index < words.length; index += 1) {
-    const word = words[index]
-    const packageRunner = program === 'npm' || program === 'npx'
-    if (['-e', '--eval', '--print'].includes(word) || (word === '-p' && !packageRunner)) break
-    if (['-r', '--require', '--loader', '--import', '--package'].includes(word) || (word === '-p' && packageRunner)) { index += 1; continue }
-    if (word.startsWith('-')) continue
-    if ((program === 'npm' && word === 'exec') || (program === 'bun' && (word === 'x' || word === 'run'))
-      || (program === 'deno' && word === 'run')) continue
-    return identity(namedAgent(word), true, index)
-  }
-  return { wrapper: true }
-}
-
 /** An agent is nested only beneath another logical agent, excluding adjacent runtime launchers. */
 export function findNestedAgents(rows: readonly DetailedPsRow[], rootPid: number): NestedAgentProcess[] {
   return scanAgents(rows, rootPid).nested
 }
+
+const MAX_SKEW_MS = 3000
+const AGY_INFRASTRUCTURE = /^(?:\S*\/)?(?:(?:node|nodejs|bun|deno|npx)\s+(?:-\S+\s+)*(?:\S*\/)?)?(?:[\w.-]*mcp-stdio(?:\.js)?|daemon-entry\.js|gemini-api-docs)(?:\s|$)/iu
+const ROUTER = /^(?:\S*\/)?(?:(?:node|nodejs|bun|deno|npx)\s+(?:-\S+\s+)*(?:\S*\/)?)?agent-router(?:\s|$)/iu
 
 function scanAgents(rows: readonly DetailedPsRow[], rootPid: number) {
   const children = new Map<number, DetailedPsRow[]>()
@@ -252,8 +187,7 @@ function scanAgents(rows: readonly DetailedPsRow[], rootPid: number) {
       continue
     }
     // MCP infrastructure and its descendants are not user work.
-    if (ancestor?.agent === 'antigravity'
-      && /^(?:\S*\/)?(?:(?:node|bun|deno|npx)\s+(?:-\S+\s+)*(?:\S*\/)?)?(?:[\w.-]*mcp-stdio(?:\.js)?|daemon-entry\.js|gemini-api-docs)(?:\s|$)/u.test(row.command)) continue
+    if (ancestor?.agent === 'antigravity' && AGY_INFRASTRUCTURE.test(row.command)) continue
     let next = ancestor
     if (identity.agent) {
       const sameLaunch = ancestor?.chainPid === row.ppid && ancestor.wrapper && ancestor.agent === identity.agent
@@ -276,22 +210,39 @@ function scanAgents(rows: readonly DetailedPsRow[], rootPid: number) {
   return { nested: [...nested.values()].sort((a, b) => a.pid - b.pid), children: parent ? children.get(parent) : undefined }
 }
 
-function taskCommand(command: string): string | undefined {
-  if (command.length > 4096 || /\b(?:mcp|agent-router|daemon-entry\.js|gemini-api-docs)\b/iu.test(command)) return
-  // A shell can exec the command directly or stay as its parent. Match its entire -c argument.
-  const wrapped = /^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh)\s+-[a-z]*c\s+(.+)$/u.exec(command)
-  const actual = (wrapped ? wrapped[1].replace(/^(["'])(.*)\1$/u, '$2') : command).trim()
-  if (!actual || commandAgent(actual).agent) return
-  return actual.replace(/^(?:\S*\/)?node\s+\S*\/npm(?:-cli\.js)?\s+/u, 'npm ')
+// macOS ps uses vis(3) escaping. Consume escaped backslashes in the same pass
+// so a literal "\\012" in a script cannot turn into a line break.
+function taskCommands(command: string): Set<string> {
+  const result = new Set<string>()
+  const decoded = /[\r\n\t]/u.test(command) ? command : command.replace(/\\(\\|012|015|011)/gu, (_, value: string) =>
+    value === '\\' ? '\\' : String.fromCharCode(Number.parseInt(value, 8)))
+  if (!validTaskCommand(decoded)) return result
+  const wrapped = /^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh)\s+-[a-z]*c\s+(.+)$/su.exec(decoded)
+  const body = (wrapped?.[1] ?? decoded).trim()
+  // Quotes around two separate words belong to the command itself.
+  const actual = wrapped ? body.replace(/^(?:"([^"]*)"|'([^']*)')$/u, '$1$2').trim() : body
+  if (!actual || AGY_INFRASTRUCTURE.test(actual) || ROUTER.test(actual) || commandAgent(actual).agent) return result
+  for (const form of [decoded, body, actual]) {
+    const normalized = form.replace(/^(?:\S*\/)?node\s+\S*\/npm(?:-cli\.js)?\s+/u, 'npm ')
+    result.add(normalized)
+    result.add(normalized.replace(/^\/\S*\//u, ''))
+  }
+  return result
 }
 
 export async function terminalAgents(rows: readonly DetailedPsRow[], rootPid: number, scope?: TerminalBrain, now = Date.now()): Promise<NestedAgentProcess[]> {
   const { nested, children } = scanAgents(rows, rootPid)
-  if (!scope || nested.length || !children?.length || children.length > 64) return nested
+  if (nested.length) {
+    // An agent can carry prompts or tokens in argv even before the parent stops
+    // and Brain probing is enabled. Only fixed launcher hints may leave the daemon.
+    return nested.map(({ pid, agent, command }) => ({
+      pid, agent, command: command === 'codex app-server --stdio' || command === 'agent-router run ' + agent ? command : agent
+    }))
+  }
+  if (!scope || !children?.length || children.length > 64) return []
   const candidates = children.flatMap(({ pid, command, startedAtMs }) => {
-    const actual = taskCommand(command)
-    return actual && startedAtMs !== undefined && pid > 1
-      ? [{ pid, actual, short: actual.replace(/^\/\S*\//u, ''), startedAtMs }] : []
+    const commands = taskCommands(command)
+    return commands.size && startedAtMs !== undefined && pid > 1 ? [{ pid, commands, startedAtMs }] : []
   })
   if (!candidates.length) return []
   const tasks = await terminalBrainTasks(scope, rootPid, now)
@@ -299,8 +250,10 @@ export async function terminalAgents(rows: readonly DetailedPsRow[], rootPid: nu
   for (const task of tasks) {
     // A surviving log, an unrelated child or a reused PID cannot establish liveness.
     // ps and Brain report whole seconds. Allow a small skew around command creation.
-    const live = candidates.filter(({ actual, short, startedAtMs }) => Math.abs(startedAtMs - task.startedAt) <= 3000
-      && (actual === task.command || short === task.command))
+    // An async result may be recorded after the child has run for WaitMsBeforeAsync.
+    const live = candidates.filter(({ commands, startedAtMs }) => startedAtMs >= scope.createdAtMs - 1000
+      && startedAtMs >= task.startedAt - task.waitMs - MAX_SKEW_MS && startedAtMs <= task.startedAt + MAX_SKEW_MS
+      && commands.has(task.command))
     // Only one-to-one matches. Never copy a user command, description or output into the roster.
     for (const { pid } of live) {
       matches.set(pid, live.length === 1 && !matches.has(pid) ? { pid, agent: 'antigravity', command: task.id } : undefined)

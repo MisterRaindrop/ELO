@@ -32,6 +32,7 @@ const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
 const PROCESS_INFO_TTL_MS = 15_000;
 const PROCESS_INFO_JITTER_MS = 3_000;
 const BACKGROUND_REFRESH_MS = 1_500;
+const BACKGROUND_RETRIES = 2;
 
 function idleAntigravity(terminal: TerminalInfo): boolean {
   return terminal.options?.["@moshi_agent"] === "antigravity" && terminal.options["@moshi_state"] === "idle";
@@ -88,6 +89,7 @@ type ProcessFacts = {
   expiresAt: number;
   revision?: number;
   refresh?: NodeJS.Timeout;
+  retries?: number;
   pending?: Promise<ProcessInfo | undefined>;
 };
 
@@ -182,7 +184,11 @@ export class DaemonBackend implements SessionBackend {
       this.updateCachedPane(host.id, terminal, entry?.info);
       this.options.onChanged?.(host.id);
       // A hook often accompanies a foreground process change; refresh without delaying status.
-      if (entry) { entry.expiresAt = Number.NEGATIVE_INFINITY; entry.revision = (entry.revision ?? 0) + 1; }
+      if (entry) {
+        entry.expiresAt = Number.NEGATIVE_INFINITY;
+        entry.revision = (entry.revision ?? 0) + 1;
+        if (event.event !== "programStatus") entry.retries = idleAntigravity(terminal) ? BACKGROUND_RETRIES : 0;
+      }
       void this.facts(host.id, client, terminal.id);
     }) ?? (() => {});
     this.subscriptions.set(host.id, { client, dispose });
@@ -358,6 +364,16 @@ export class DaemonBackend implements SessionBackend {
         terminal.observedAtMs = push.event.observedAtMs ?? terminal.observedAtMs;
       }
     }
+    // A reconnect or a missed options push can deliver Stop only in the next list.
+    const previous = this.terminalsByHost.get(host.id);
+    for (const terminal of terminals) {
+      const old = previous?.get(terminal.id);
+      if (old && (old.pid !== terminal.pid || old.createdAtMs !== terminal.createdAtMs
+        || idleAntigravity(terminal) !== idleAntigravity(old)
+        || (idleAntigravity(terminal) && old.options?.["@moshi_seq"] !== terminal.options?.["@moshi_seq"]))) {
+        this.forgetProcess(`${host.id}\0${terminal.id}`);
+      }
+    }
     // Publish the identities before processInfo yields so first-list pushes have a target.
     this.terminalsByHost.set(host.id, byId);
     for (const [id, entry] of this.processFacts) if (entry.hostId === host.id && !live.has(id.slice(host.id.length + 1))) this.forgetProcess(id);
@@ -408,6 +424,25 @@ export class DaemonBackend implements SessionBackend {
       const active = this.processReads.get(key);
       const revision = active?.client === client ? active.revision : entry.revision ?? 0;
       const read = () => this.readProcess(hostId, client, id);
+      const schedule = (delay: number) => {
+        entry.expiresAt = this.now() + delay;
+        entry.refresh = setTimeout(() => {
+          entry.refresh = undefined;
+          if (this.processFacts.get(key) !== entry) return;
+          entry.expiresAt = Number.NEGATIVE_INFINITY;
+          void this.facts(hostId, client, id);
+        }, delay).unref();
+      };
+      // Stop can beat transcript flush, the 500ms native snapshot, or another
+      // terminal's bounded Brain reader. Retry twice, never poll empty panes forever.
+      const retry = (terminal: TerminalInfo | undefined) => {
+        if (!terminal || !idleAntigravity(terminal) || !entry.retries) return false;
+        schedule(BACKGROUND_REFRESH_MS * (BACKGROUND_RETRIES - entry.retries + 1));
+        entry.retries--;
+        return true;
+      };
+      const initial = this.terminalsByHost.get(hostId)?.get(id);
+      if (entry.retries === undefined && initial?.options?.["@moshi_event"] === "Stop" && idleAntigravity(initial)) entry.retries = BACKGROUND_RETRIES;
       entry.pending = read().catch((error: unknown) => {
         if (entry.info || this.processFacts.get(key) !== entry) throw error;
         return read();
@@ -416,7 +451,7 @@ export class DaemonBackend implements SessionBackend {
           if (this.processFacts.get(key) !== entry) return undefined;
           // A push invalidates probes started before it; only the queued fresh read may publish.
           if ((entry.revision ?? 0) !== revision) return entry.info;
-          const changed = entry.info ? (entry.info.foreground !== info.foreground || entry.info.cwd !== info.cwd
+          const changed = entry.info ? (entry.info.pid !== info.pid || entry.info.foreground !== info.foreground || entry.info.cwd !== info.cwd
             || JSON.stringify(entry.info.nestedAgents ?? []) !== JSON.stringify(info.nestedAgents ?? []))
             : this.cache.get(hostId)?.some((pane) => pane.paneId === id);
           entry.info = info;
@@ -426,25 +461,20 @@ export class DaemonBackend implements SessionBackend {
             this.options.onChanged?.(hostId);
           }
           if ((entry.revision ?? 0) !== revision || this.processFacts.get(key) !== entry) return info;
-          // Ordinary shell tasks have no Stop hook of their own. Recheck only an active
-          // background roster until it drains, using the same coalesced, cancellable probe.
-          if (terminal && terminal.pid === info.pid && idleAntigravity(terminal) && info.nestedAgents?.length) {
-            entry.expiresAt = this.now() + BACKGROUND_REFRESH_MS;
-            entry.refresh = setTimeout(() => {
-              entry.refresh = undefined;
-              if (this.processFacts.get(key) !== entry) return;
-              entry.expiresAt = Number.NEGATIVE_INFINITY;
-              void this.facts(hostId, client, id);
-            }, BACKGROUND_REFRESH_MS).unref();
-          } else {
+          // A process-tree child may exit without any hook, including under Claude and Codex.
+          if (terminal && terminal.pid === info.pid && terminal.options?.["@moshi_state"] === "idle" && info.nestedAgents?.length) {
+            entry.retries = 0;
+            schedule(BACKGROUND_REFRESH_MS);
+          } else if (!retry(terminal)) {
             entry.expiresAt = this.now() + PROCESS_INFO_TTL_MS + Math.floor(Math.random() * PROCESS_INFO_JITTER_MS);
           }
           return info;
         },
         () => {
           const terminal = this.terminalsByHost.get(hostId)?.get(id);
-          if (terminal && idleAntigravity(terminal) && entry.info?.nestedAgents?.length
-            && this.processFacts.get(key) === entry && (entry.revision ?? 0) === revision) {
+          if (this.processFacts.get(key) !== entry || (entry.revision ?? 0) !== revision) return entry.info;
+          retry(terminal);
+          if (terminal?.options?.["@moshi_state"] === "idle" && entry.info?.nestedAgents?.length) {
             entry.info = { ...entry.info, nestedAgents: undefined };
             this.updateCachedPane(hostId, terminal, entry.info);
             this.options.onChanged?.(hostId);

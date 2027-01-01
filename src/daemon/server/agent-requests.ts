@@ -324,6 +324,8 @@ export async function hookEvent(
     if (changed) context.broadcastSubagents?.(session)
     return ignored()
   }
+  // A parent Stop may leave children working. A new session cannot inherit them.
+  if (request.event === 'SessionStart' || request.event === 'SessionEnd') session.clearSubagents()
   const seq = applyHookEvent(session, {
     agent: request.agent,
     event: request.event,
