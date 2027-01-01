@@ -6,7 +6,8 @@ import type { HostRecord } from "../../shared/contracts";
  * path, repository, branch or host name.
  */
 export interface WorktreeTiming {
-  operation: "create" | "remove";
+  /** `empty`: the files of a worktree that was removed before. */
+  operation: "create" | "remove" | "empty";
   source: "session" | "autopilot" | "cleanup";
   ok: boolean;
   /** Milliseconds by stage, in the order they ran; a stage that ran twice is summed. */

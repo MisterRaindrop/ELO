@@ -18,7 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, parse, posix, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { waitWithSignal } from "./wait-with-signal";
@@ -177,10 +177,11 @@ import { currentLocalUser } from "./local-user";
 import { commandsRunHere, hostRoutedRunner, LocalCommandRunner } from "./remote/local-runner";
 import { UsageCounters, UsageStatsService, UsageStatsStore } from "./usage-stats";
 import { SessionSearchService, SessionSearchSettings } from "./session-search";
-import { WorktreeCleanupJobs, WorktreeCleanupJobStore, WorktreeCleanupService, WorktreeCleanupStore } from "./worktree-cleanup";
+import { WorktreeCleanupJobs, WorktreeCleanupJobStore, WorktreeCleanupService, WorktreeCleanupStore, WorktreeTrash } from "./worktree-cleanup";
 import { setWorktreeGuard } from "./worktrees/worktree-guard";
 import { setCowCopy } from "./worktrees/cow-copy";
 import { worktreeSwitch } from "./worktrees/worktree-switches";
+import { MOSHI_WORKTREE_ROOT } from "../shared/worktrees";
 import { WorktreeOverviewService } from "./worktrees/worktree-overview";
 import { WorktreeSettingsStore } from "./worktrees/worktree-settings-store";
 import { DaemonPresence, daemonRunning, daemonWanted } from "./sessions/daemon-presence";
@@ -307,6 +308,7 @@ let sshRunner: KeychainSshRunner | undefined;
 let disposeUplink: (() => void) | undefined;
 let structuredChats: StructuredChatService | undefined;
 let worktreeCleanupJobs: WorktreeCleanupJobs | undefined;
+let worktreeTrash: WorktreeTrash | undefined;
 let dailyChats: DailyChatService | undefined;
 let fileTransfers: RemoteFileTransferService | undefined;
 let botScheduler: BotScheduler | undefined;
@@ -2374,6 +2376,14 @@ app.whenReady().then(async () => {
     if (snapshot.hosts.some(({ host }) => host.id === coreHostId || isLocalHost(host, localUser))) return snapshot;
     return { ...snapshot, hosts: [...snapshot.hosts, { host: localCleanupHost, runtimeState: "online" as const, sessions: [] }] };
   };
+  const trash = worktreeTrash = new WorktreeTrash({
+    core,
+    root: join(dataDirectory, "worktree-trash"),
+    managed: [join(homedir(), MOSHI_WORKTREE_ROOT.slice(2)), join(dataDirectory, "worktrees"), join(dataDirectory, "autopilot-worktrees")],
+    enabled: () => worktreeSwitch(core, "stagedTrash"),
+    runner: localCommands,
+    host: localCleanupHost,
+  });
   // Worktree cleanup: this Mac directly, other hosts over ssh, as structured chats reach them.
   const worktreeCleanup = new WorktreeCleanupService({
     store: new WorktreeCleanupStore({ dataDirectory }),
@@ -2384,6 +2394,7 @@ app.whenReady().then(async () => {
     sessionDirectories: (hostId, sessions) => sessionBackends.sessionDirectories(hostId, sessions),
     chats: () => structuredChats ? structuredChats.list() : Promise.resolve([]),
     isLocal: (host) => host.id === coreHostId || isLocalHost(host, localUser),
+    trash,
     botWorktrees: {
       root: join(dataDirectory, "worktrees"),
       unreferenced: async () => {
@@ -2945,7 +2956,7 @@ app.whenReady().then(async () => {
     worktreeCommands: chatCommands,
   });
   disposeIpc = ipc;
-  void cleanupJobs.recover().catch((error) => console.error("核对未完成的 worktree 删除失败", error));
+  void cleanupJobs.recover().catch((error) => console.error("核对未完成的 worktree 删除失败", error)).then(() => trash.resume());
   desktopControlServer = new DesktopControlServer({
     dataDirectory,
     profile: runtimeProfile.userDataDirectoryName,
@@ -3326,6 +3337,7 @@ function shutdownApplication(options?: { keepUpdater?: boolean }): Promise<void>
       runtimeStop.abort();
       // While the hosts and chats a deletion needs are still there.
       await worktreeCleanupJobs?.stop(5_000);
+      worktreeTrash?.stop();
       await runtimeLoop?.stop().catch((error) => console.error("停止 Bot 运行时循环失败", error));
       if (skillScanTimer) {
         clearTimeout(skillScanTimer);

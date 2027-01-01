@@ -47,17 +47,22 @@ export interface ScriptRemove {
   code?: string;
   error?: string;
   branch?: { name: string; outcome: "deleted" | "kept"; reason?: string };
+  /** Its files are not deleted yet: they wait in the trash. */
+  moved?: true;
   /** Milliseconds the host spent in each stage of the removal. */
   stages?: Record<string, number>;
 }
 
-/** What a removal nobody saw the end of came to: gone, or still there (`listed`: git still has its record). */
-export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"] } | { removed: false; listed: boolean };
+/**
+ * What a removal nobody saw the end of came to: gone, or still there (`listed`: git still has its
+ * record; `restored`: all of it is, and the removal is over). `busy`: it is not over yet.
+ */
+export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"]; moved?: true } | { removed: false; listed: boolean; restored?: true } | { busy: true };
 
 /** What op_remove times, and every reason it gives not to remove: nothing else a host says is logged. */
-const REMOVE_STAGES = ["evidence", "nested", "recheck", "gitRemove", "branch"] as const;
+const REMOVE_STAGES = ["evidence", "nested", "recheck", "move", "verify", "gitRemove", "branch"] as const;
 export const REMOVE_REFUSALS: ReadonlySet<string> = new Set([
-  "request", "git", "missing", "main", "locked", "changed", "protected", "too-many", "nested", "nested-unknown", "mount", "tmux", "running",
+  "request", "git", "missing", "main", "locked", "changed", "protected", "too-many", "nested", "nested-unknown", "mount", "tmux", "running", "quarantined",
 ]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -179,15 +184,25 @@ export function parseRemoveAnswer(stdout: string): ScriptRemove {
     : undefined;
   const times = isRecord(answer.stages) ? answer.stages : undefined;
   const stages = times && Object.fromEntries(REMOVE_STAGES.flatMap((name) => count(times[name]) === null ? [] : [[name, count(times[name])!]]));
-  return { ok: true, ...(branch ? { branch } : {}), ...(stages ? { stages } : {}) };
+  return { ok: true, ...(branch ? { branch } : {}), ...(answer.moved === true ? { moved: true } : {}), ...(stages ? { stages } : {}) };
 }
 
 export function parseSettleAnswer(stdout: string): ScriptSettle {
   const answer = lastJsonLine(stdout);
-  if (answer?.ok !== true || typeof answer.removed !== "boolean") throw new Error(text(answer?.error) ?? "主机返回的结果无法读取");
-  if (!answer.removed) return { removed: false, listed: answer.listed !== false };
-  const { branch } = parseRemoveAnswer(stdout);
-  return { removed: true, ...(branch ? { branch } : {}) };
+  if (answer?.ok === true && answer.busy === true) return { busy: true };
+  if (answer?.ok !== true || typeof answer.removed !== "boolean") {
+    throw Object.assign(new Error(text(answer?.error) ?? "主机返回的结果无法读取"), { code: text(answer?.code) });
+  }
+  if (!answer.removed) return { removed: false, listed: answer.listed !== false, ...(answer.restored === true ? { restored: true } : {}) };
+  const { branch, moved } = parseRemoveAnswer(stdout);
+  return { removed: true, ...(branch ? { branch } : {}), ...(moved ? { moved } : {}) };
+}
+
+/** Whether a deletion of files in the trash got to its end; false when it goes on with the next run. */
+export function parseTrashAnswer(stdout: string): boolean | "busy" {
+  const answer = lastJsonLine(stdout);
+  if (answer?.ok !== true) throw new Error(text(answer?.error) ?? "unreadable answer");
+  return answer.busy === true ? "busy" : answer.done === true;
 }
 
 export function parseSizesAnswer(stdout: string): Record<string, number | null> {

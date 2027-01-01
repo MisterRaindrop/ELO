@@ -48,12 +48,17 @@
  *   when every commit is in the base branch or on a remote ref, compare-and-delete on its OID.
  *   `git worktree prune` is never run: it drops the records of every worktree whose directory is
  *   missing, not only the one the user chose.
+ *   With `trash`, a worktree without submodules on the same filesystem is moved there first, looked at
+ *   once more where nothing that knows its path still writes, and only then is git's record of it
+ *   dropped (see Trash). It is gone from its place in a moment; its files are deleted later, by `gc`.
  * - `settle`: what became of a removal whose answer was lost. It changes nothing: a branch that is
- *   still there may be a new one of the same name, so it is only reported.
+ *   still there may be a new one of the same name, so it is only reported. Only a worktree left in the
+ *   trash half-way is put back, or taken on to the end when all of it had been checked by then.
+ * - `gc`: deletes the files of one worktree whose removal is over.
  * - `sizes`: `du -sk` of the given worktrees.
  */
 export const worktreeCleanupScript = String.raw`
-import os,sys,json,time,hashlib,subprocess,stat,select,re
+import os,sys,json,time,hashlib,subprocess,stat,select,fcntl,re,errno
 START=time.time()
 def out(value):
     sys.stdout.buffer.write(json.dumps(value,separators=(",",":")).encode("ascii")+b"\n"); sys.stdout.flush()
@@ -77,10 +82,11 @@ ENV.update({"GIT_OPTIONAL_LOCKS":"0","LC_ALL":"C","LANG":"C","GIT_TERMINAL_PROMP
 # untracked tree must not be read into memory whole. Past the limit the command counts as failed
 # (state unverified). select wakes at end of output, where a timed wait() would poll and sleep.
 OUTPUT_LIMIT=64*1024*1024
-def run(argv,timeout=30):
+def run(argv,timeout=30,keep=()):
+    """keep: open files the command gets too, for a lock that lasts until it ends, also when this process is killed."""
     left=DEADLINE-time.time()
     if left<1: return None,b"",b"deadline"
-    try: proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=ENV)
+    try: proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=ENV,pass_fds=keep)
     except OSError as error: return None,b"",fsb(str(error))
     def stop(why):
         proc.kill(); proc.wait(); proc.stdout.close(); proc.stderr.close(); return None,b"",why
@@ -145,13 +151,15 @@ def list_worktrees(common):
     if cur is not None: entries.append(cur)
     return entries,None
 
-def admin_dir(path):
+def git_link(path):
+    """Where a linked checkout's .git file points, as written there."""
     try:
         with open(os.path.join(path,b".git"),"rb") as handle: text=handle.read(4096)
     except OSError: return None
-    if not text.startswith(b"gitdir:"): return None
-    d=text[7:].strip()
-    return d if os.path.isabs(d) else os.path.join(path,d)
+    return text[7:].strip() if text.startswith(b"gitdir:") else None
+def admin_dir(path):
+    d=git_link(path)
+    return None if d is None else d if os.path.isabs(d) else os.path.join(path,d)
 
 def record_dir(common,path):
     """A listed worktree's git directory by git's own record of it, for one whose directory is missing.
@@ -439,7 +447,7 @@ def mtime(p):
     try: return os.stat(p).st_mtime
     except OSError: return 0
 
-def evidence(entry,common,main,bases,all_reals):
+def evidence(entry,common,main,bases,all_reals,options=()):
     path=entry["path"]; branch=short_branch(entry.get("branch"))
     ev={"path":u(path),"utf8":strict(path),"head":entry.get("head"),"branch":u(branch) if branch is not None else None,
         "detached":branch is None,"locked":lock_reason(entry,common),"missing":not os.path.isdir(path)}
@@ -457,7 +465,7 @@ def evidence(entry,common,main,bases,all_reals):
         ev["activity"]=int(max(times)*1000) or None
         created=mtime(os.path.join(d,b"commondir"))
         ev["created"]=int(created*1000) or None
-    rc,o,e=git(b"-C",path,b"status",b"--porcelain=v2",b"--branch",b"-z",b"--untracked-files=all",b"--ignore-submodules=none",timeout=60)
+    rc,o,e=git(*options,b"-C",path,b"status",b"--porcelain=v2",b"--branch",b"-z",b"--untracked-files=all",b"--ignore-submodules=none",timeout=60)
     if rc!=0:
         ev["status"]={"ok":False,"error":oneline(e) or "git status"}; return ev
     st=parse_status(o)
@@ -742,6 +750,225 @@ def unseen_loss(common,path,expect):
         if "submoduleCommits" in expect and submodule_commits(admin)!=expect["submoduleCommits"]: return "submodules"
     return None
 
+def changed_since(ev,expect):
+    """What is not as the user confirmed it, as refuse() takes it; None when all of it is."""
+    status=ev.get("status") or {}; ignored=ev.get("ignored") or {}
+    if not status.get("ok"): return "changed","status"
+    if status.get("covered") is not True or ignored.get("covered") is not True: return "too-many",""
+    if ev.get("head")!=expect.get("head"): return "changed","head"
+    if "unpushed" in expect and (ev.get("unpushed")!=expect.get("unpushed") or ev.get("landed")!=expect.get("landed")): return "changed","unpushed"
+    if status.get("digest")!=expect.get("status"): return "changed","status"
+    if ignored.get("digest")!=expect.get("ignored"): return "changed","ignored"
+    return None
+
+class Trash:
+    """One deletion's places in the directory that removed worktrees are moved to. <id>.journal is held
+    (flock) by the process at work on it, so that one left by a process that died can be told. Its first
+    line says which worktree it is, by the inodes of its directory and of git's record too; a later one
+    that all of it was seen, once more, to be what the user confirmed ("verified"), or that nothing may
+    touch it any more ("quarantined"). pending/<id> is the worktree while it can still be put back: git's
+    record follows it there, as with git worktree move, so nothing that happens in its old place matters
+    any more. It is ready/<id> from the moment git is asked to drop that record."""
+    def __init__(self,root,name):
+        self.given=root; self.root=real(root); self.fd=None; self.facts=None; self.reason=b"moshi-cleanup:"+name
+        self.journal=os.path.join(self.root,name+b".journal")
+        self.pending=os.path.join(self.root,b"pending",name); self.ready=os.path.join(self.root,b"ready",name)
+
+    def create(self,common,entry,expect):
+        """Whether this deletion can use it: this user's own directories, which no one else can enter, on
+        the worktree's filesystem. A relative link between it and git (worktree.useRelativePaths) leads nowhere from there."""
+        path=entry["path"]; admin=record_dir(common,path); link=git_link(path)
+        try:
+            for d in (self.given,os.path.dirname(self.pending),os.path.dirname(self.ready)):
+                try: os.mkdir(d,0o700)
+                except FileExistsError: pass
+                st=os.lstat(d)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_dev!=os.lstat(path).st_dev: return False
+            if admin is None or link is None or not os.path.isabs(link) or not os.path.samefile(link,admin): return False
+            with open(os.path.join(admin,b"gitdir"),"rb") as handle: gitdir=handle.read(4200)
+            if not os.path.isabs(gitdir) or os.path.lexists(self.pending) or os.path.lexists(self.ready): return False
+            facts={"common":u(common),"path":u(path),"expect":expect,"checkout":inode(path),"admin":u(admin),"record":inode(admin),"gitdir":u(gitdir)}
+            fd=os.open(self.journal,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        except OSError: return False
+        self.fd=fd
+        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); self.note(json.dumps(facts)); self.know(facts)
+        except OSError: self.drop(); return False
+        return True
+
+    def know(self,facts):
+        self.facts=facts; self.common=fsb(facts["common"]); self.path=fsb(facts["path"]); self.admin=fsb(facts["admin"])
+
+    def take(self):
+        """The journal of an earlier process: True when it is ours now, False while that one is still at work, None when there is none."""
+        try: fd=os.open(self.journal,os.O_RDWR|os.O_NOFOLLOW)
+        except FileNotFoundError: return None
+        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError: os.close(fd); return False
+        # Its last holder may have been done with it, and have deleted it, just before.
+        if not os.path.exists(self.journal): os.close(fd); return None
+        self.fd=fd; notes=self.notes()
+        if notes: self.know(json.loads(notes[0]))
+        return True
+
+    def notes(self):
+        os.lseek(self.fd,0,os.SEEK_SET); data=b""
+        while True:
+            more=os.read(self.fd,65536)
+            if not more: return data.decode("utf-8","surrogateescape").split("\n")[:-1]
+            data+=more
+    def note(self,line):
+        os.lseek(self.fd,0,os.SEEK_END); os.write(self.fd,line.encode("ascii")+b"\n"); os.fsync(self.fd)
+    def drop(self):
+        os.unlink(self.journal); os.close(self.fd); self.fd=None
+
+    def worktree(self,*args):
+        """git worktree <args>: the journal stays held until git is done, whatever becomes of this process."""
+        git(b"--git-dir="+self.common,b"worktree",*args,timeout=60,keep=(self.fd,))
+    def locked(self):
+        """Whether git's record has the lock this deletion made; None when it has none."""
+        try:
+            with open(os.path.join(self.admin,b"locked"),"rb") as handle: return handle.read(1000).strip()==self.reason
+        except FileNotFoundError: return None
+    def lock(self):
+        """Keeps git's record from being dropped (git worktree prune) while there is nothing at its path. In
+        that very record: git worktree lock would go by the path, and lock another worktree that has taken
+        it. False when somebody else has it locked."""
+        record=os.open(self.admin,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); new=b"locked."+os.path.basename(self.pending)
+        try:
+            if os.fstat(record).st_ino!=self.facts["record"]: raise OSError(errno.ENOENT,"")
+            fd=os.open(new,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o666,dir_fd=record)
+            try: os.write(fd,self.reason+b"\n")
+            finally: os.close(fd)
+            # Whole or not at all, and never over another one.
+            try: os.link(new,b"locked",src_dir_fd=record,dst_dir_fd=record)
+            except FileExistsError: pass
+            finally: os.unlink(new,dir_fd=record)
+        finally: os.close(record)
+        return self.locked() is True
+    def unlock(self):
+        """Takes back the lock this deletion made, and no other."""
+        if self.locked(): os.unlink(os.path.join(self.admin,b"locked"))
+        try: os.unlink(os.path.join(self.admin,b"locked."+os.path.basename(self.pending)))
+        except FileNotFoundError: pass
+        return self.locked() is None
+    def recorded(self):
+        """Whether git still has the record this deletion began with, and it says what this deletion left there."""
+        if inode(self.admin)!=self.facts["record"]: return False
+        with open(os.path.join(self.admin,b"gitdir"),"rb") as handle: return handle.read(4200) in (self.pending+b"/.git\n",fsb(self.facts["gitdir"]))
+    def point(self,gitdir):
+        """Has git's record say where the worktree is."""
+        new=os.path.join(self.admin,b"gitdir."+os.path.basename(self.pending))
+        with open(new,"wb") as handle: handle.write(gitdir); handle.flush(); os.fsync(handle.fileno())
+        os.rename(new,os.path.join(self.admin,b"gitdir"))
+
+def inode(path):
+    """Which directory it is, whatever its path; None when there is none. Without its device, whose number a restart can change."""
+    try: st=os.lstat(path)
+    except (FileNotFoundError,NotADirectoryError): return None
+    return st.st_ino if stat.S_ISDIR(st.st_mode) else None
+
+def has_gitlinks(path):
+    rc,o,e=git(b"-C",path,b"ls-files",b"--stage",b"-z",timeout=30)
+    return rc!=0 or any(record.startswith(b"160000 ") for record in o.split(b"\x00"))
+
+def trash_arg(value):
+    if not isinstance(value,dict) or not isinstance(value.get("id"),str) or not re.match(r"[0-9a-f-]{36}\Z",value["id"]): return None
+    root=path_arg(value.get("root"))
+    return None if root is None else Trash(root,fsb(value["id"]))
+
+def remove_by_moving(common,entry,expect,trash):
+    """Removes the worktree by way of the trash. False when it cannot be moved there: it is as it was,
+    for the ordinary removal. Otherwise the answer has been given."""
+    global DEADLINE
+    path=entry["path"]
+    # It can take as long again as the looks at it so far did; some of the time is kept for the way back.
+    if DEADLINE-time.time()<90 or has_submodules(path,record_dir(common,path)) or has_gitlinks(path) or not trash.create(common,entry,expect): return False
+    try:
+        if not trash.lock(): trash.drop(); refuse("locked"); return True
+        if inode(path)!=trash.facts["checkout"] or not trash.recorded(): trash.unlock(); trash.drop(); refuse("changed","worktree"); return True
+        os.rename(path,trash.pending)
+    except OSError:
+        if inode(trash.admin)==trash.facts["record"]: trash.unlock()
+        trash.drop()
+        # The ordinary removal is for the worktree the user confirmed, by what was seen of it: not for another one there by now.
+        if inode(path)==trash.facts["checkout"] and inode(trash.admin)==trash.facts["record"]: return False
+        refuse("changed","worktree"); return True
+    stage("move")
+    DEADLINE-=30
+    differs=moved_differs(trash)
+    DEADLINE+=30
+    stage("verify")
+    if differs is not None:
+        if put_back(trash): refuse(*differs)
+        else: quarantine(trash)
+        return True
+    trash.note("verified")
+    if drop_record(trash): finish(common,short_branch(entry.get("branch")),entry.get("head"),req.get("deleteBranch") is True,True)
+    else: quarantine(trash)
+    return True
+
+def moved_differs(trash):
+    """All the looks at a worktree once more, where it is now: what was written while the first ones ran is
+    found here, and a worktree that is not the one they were at. Git's record follows it first."""
+    at=trash.pending; expect=trash.facts["expect"]
+    try:
+        link=git_link(at)
+        if inode(at)!=trash.facts["checkout"] or link is None or not os.path.samefile(link,trash.admin) or not trash.recorded(): return "changed","worktree"
+        trash.point(at+b"/.git\n")
+        found=nested_repository(at,trash.common)
+        if found is not None:
+            kind,where=found
+            return ("nested-unknown","") if where is None else (kind,u(trash.path+where[len(at):]))
+        entries,error=list_worktrees(trash.common)
+    except OSError: return "changed","worktree"
+    entry=next((entry for entry in entries or [] if entry["path"]==at),None)
+    if entry is None: return "changed","worktree"
+    # A file watcher git asks would still be watching the old place.
+    ev=evidence(entry,trash.common,None if entries[0].get("bare") else entries[0]["path"],base_refs(trash.common),[],(b"-c",b"core.fsmonitor=false"))
+    differs=changed_since(ev,expect)
+    if differs is not None: return differs
+    if ev.get("submodules"): return "changed","submodules"
+    unseen=unseen_loss(trash.common,at,expect)
+    return None if unseen is None else ("changed",unseen)
+
+def put_back(trash):
+    """Back to where it was, if git still has its record and nothing has taken the place. One that is not
+    the one confirmed, but was moved in its stead, goes back as it is."""
+    try:
+        if os.path.lexists(trash.path): return False
+        if inode(trash.pending)==trash.facts["checkout"] and (not trash.recorded() or git(b"-C",trash.pending,b"rev-parse",b"--git-dir",timeout=15)[0]!=0): return False
+        os.rename(trash.pending,trash.path)
+    except OSError: return False
+    back_in_place(trash)
+    return True
+
+def back_in_place(trash):
+    # Not caught: the journal is there until all of it is done, and the next look goes on from here.
+    if inode(trash.admin)==trash.facts["record"]:
+        if trash.recorded(): trash.point(fsb(trash.facts["gitdir"]))
+        trash.unlock()
+    trash.drop()
+
+def drop_record(trash):
+    """Has git forget the worktree: by the path in the trash its record names, where there is nothing by
+    then, so git has nothing to delete but the record. False when git still has it."""
+    try:
+        os.rename(trash.pending,trash.ready)
+        if trash.recorded():
+            if trash.unlock(): trash.worktree(b"remove",b"--",trash.pending)
+            if inode(trash.admin)==trash.facts["record"]: return False
+    except OSError: return False
+    stage("gitRemove")
+    return True
+
+def quarantine(trash):
+    """Leaves the worktree in the trash for good: a checkout like any other, if git still has its record, and locked."""
+    trash.note("quarantined")
+    if os.path.lexists(trash.ready): os.rename(trash.ready,trash.pending)
+    try: trash.lock()
+    except OSError: pass
+    refuse("quarantined",u(trash.pending))
+
 def op_remove():
     common=path_arg(req.get("common")); path=path_arg(req.get("path")); expect=req.get("expect")
     if common is None or path is None or not isinstance(expect,dict): return refuse("request")
@@ -792,19 +1019,15 @@ def op_remove():
     # The files last: the walk can take minutes, and --force would take along what was saved meanwhile.
     bases=base_refs(common)
     ev=evidence(entry,common,main,bases,all_reals)
-    status=ev.get("status") or {}
-    if not status.get("ok"): return refuse("changed","status")
-    if status.get("covered") is not True or (ev.get("ignored") or {}).get("covered") is not True: return refuse("too-many")
-    if ev.get("head")!=expect.get("head"): return refuse("changed","head")
-    if "unpushed" in expect and (ev.get("unpushed")!=expect.get("unpushed") or ev.get("landed")!=expect.get("landed")): return refuse("changed","unpushed")
-    if status.get("digest")!=expect.get("status"): return refuse("changed","status")
-    ignored=ev.get("ignored") or {}
-    if ignored.get("digest")!=expect.get("ignored"): return refuse("changed","ignored")
+    differs=changed_since(ev,expect)
+    if differs is not None: return refuse(*differs)
     if ev.get("nested"): return refuse("nested")
     stage("evidence")
     unseen=unseen_loss(common,path,expect)
     if unseen is not None: return refuse("changed",unseen)
     stage("recheck")
+    trash=trash_arg(req.get("trash"))
+    if trash is not None and remove_by_moving(common,entry,expect,trash): return
     args=[b"--git-dir="+common,b"worktree",b"remove"]
     if req.get("force") is True: args.append(b"--force")
     rc,o,e=git(*(args+[b"--",path]),timeout=300)
@@ -812,8 +1035,9 @@ def op_remove():
     if rc!=0: return refuse("git",oneline(e) or "git worktree remove")
     return finish(common,branch,ev.get("head"),req.get("deleteBranch") is True)
 
-def finish(common,branch,head,delete_branch):
+def finish(common,branch,head,delete_branch,moved=False):
     result={"v":1,"ok":True,"removed":True}
+    if moved: result["moved"]=True
     if branch is not None:
         kept=keep_reason(common,branch,head) if delete_branch else "option"
         result["branch"]={"name":u(branch),"outcome":"deleted"} if kept is None else {"name":u(branch),"outcome":"kept","reason":kept}
@@ -844,19 +1068,122 @@ def keep_reason(common,branch,head):
     git(b"--git-dir="+common,b"config",b"--remove-section",b"branch."+branch,timeout=15)
     return None
 
+def settle_trash(trash):
+    """Ends what a process that died left half-way in the trash. "moved": the worktree is gone from git and
+    its files wait there; None: it never got there, or is back in its place; True: the answer has been given."""
+    mine=trash.take()
+    if mine is None: return None
+    if mine is False: out({"v":1,"ok":True,"busy":True}); return True
+    if trash.facts is None: trash.drop(); return None
+    # A repository that is away for now would look like one whose record of it is gone.
+    entries,error=list_worktrees(trash.common)
+    if entries is None: raise OSError(error)
+    notes=trash.notes()
+    if "quarantined" in notes: quarantine(trash); return True
+    if os.path.lexists(trash.ready):
+        if inode(trash.admin)!=trash.facts["record"]: return "moved"
+        os.rename(trash.ready,trash.pending)
+    if not os.path.lexists(trash.pending):
+        # It had not been moved yet, or was back already.
+        if inode(trash.path)==trash.facts["checkout"] and inode(trash.admin)==trash.facts["record"]:
+            back_in_place(trash); out({"v":1,"ok":True,"removed":False,"listed":True,"restored":True}); return True
+        if inode(trash.admin)==trash.facts["record"]: trash.unlock()
+        trash.drop(); return None
+    if "verified" in notes and moved_differs(trash) is None:
+        if drop_record(trash): return "moved"
+    elif put_back(trash): out({"v":1,"ok":True,"removed":False,"listed":True,"restored":True}); return True
+    quarantine(trash); return True
+
 def op_settle():
-    common=path_arg(req.get("common")); path=path_arg(req.get("path")); branch=req.get("branch")
+    common=path_arg(req.get("common")); path=path_arg(req.get("path")); branch=req.get("branch"); trash=trash_arg(req.get("trash"))
     if common is None or path is None: return refuse("request")
-    entries,error=list_worktrees(common)
-    if entries is None: return refuse("git",error)
-    listed=any(entry["path"]==path for entry in entries)
-    if listed or os.path.lexists(path): return out({"v":1,"ok":True,"removed":False,"listed":listed})
+    try:
+        ended=settle_trash(trash) if trash is not None else None
+        if ended is True: return
+        entries,error=list_worktrees(common)
+        if entries is None: raise OSError(error)
+    except OSError as error:
+        left=[at for at in (trash.pending,trash.ready) if os.path.lexists(at)] if trash is not None else []
+        return refuse("quarantined",u(left[0])) if left else refuse("git",str(error))
+    here=any(entry["path"]==path for entry in entries)
+    if ended is None and (here or os.path.lexists(path)): return out({"v":1,"ok":True,"removed":False,"listed":here})
     result={"v":1,"ok":True,"removed":True}
+    if ended=="moved": result["moved"]=True
     if isinstance(branch,str):
         wanted=req.get("deleteBranch") is True
         gone=wanted and resolve(common,b"refs/heads/"+fsb(branch)) is None
         result["branch"]={"name":branch,"outcome":"deleted"} if gone else {"name":branch,"outcome":"kept","reason":"interrupted" if wanted else "option"}
     out(result)
+
+def op_gc():
+    """Deletes the files of a worktree that is gone from git. What is left when the time is up, or cannot
+    be deleted, is there for the next run."""
+    trash=trash_arg(req.get("trash"))
+    if trash is None: return refuse("request")
+    mine=trash.take()
+    if mine is False: return out({"v":1,"ok":True,"busy":True})
+    if mine is None: return refuse("gc","no journal") if os.path.lexists(trash.ready) else out({"v":1,"ok":True,"done":True})
+    notes=trash.notes()
+    if "verified" not in notes or "quarantined" in notes or os.path.lexists(trash.pending) or inode(trash.admin)==trash.facts["record"]: return refuse("gc","not over")
+    try: os.nice(10)
+    except OSError: pass
+    try:
+        if os.path.lexists(trash.ready):
+            if mount_in(trash.ready) is not None: return refuse("gc","mount")
+            if inode(trash.ready)==trash.facts["checkout"]: os.chmod(trash.ready,0o700)
+            top=os.open(trash.ready,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            # By the open directory itself: whatever becomes of the path, this is the one that was checked.
+            if os.fstat(top).st_ino!=trash.facts["checkout"]: return refuse("gc","another directory")
+            if not empty(top): return out({"v":1,"ok":True,"done":False})
+            os.close(top); os.rmdir(trash.ready)
+        trash.drop()
+    except OSError as error: return refuse("gc",os.strerror(error.errno) if error.errno else "error")
+    out({"v":1,"ok":True,"done":True})
+
+def empty(top):
+    """Deletes all there is in the directory open at top; False when the time is up first. It follows no link
+    and enters no other filesystem. A directory inside one of its directories is moved up into it instead of
+    gone down into, so neither depth nor the length of a path is a limit, and a second run goes on where the
+    first one stopped. What cannot be deleted does not keep the rest: the first error is raised at the end."""
+    dev=os.fstat(top).st_dev; deleted=0; moved=0; names=0
+    while True:
+        before=deleted+moved; failed=None
+        for name in entries_now(top):
+            if time.time()>DEADLINE-5:
+                if deleted+moved==0: raise OSError(errno.ETIMEDOUT,"")
+                return False
+            fd=None
+            try:
+                if not open_up(name,top,dev): os.unlink(name,dir_fd=top); deleted+=1; continue
+                fd=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=top); stuck=None
+                for child in map(os.fsencode,os.listdir(fd)):
+                    try:
+                        try: os.unlink(child,dir_fd=fd); deleted+=1
+                        except (IsADirectoryError,PermissionError):
+                            if not open_up(child,fd,dev): raise
+                            names+=1; os.rename(child,b".gc-%d-%d-%d" % (START*1000,os.getpid(),names),src_dir_fd=fd,dst_dir_fd=top); moved+=1
+                    except OSError as error: stuck=stuck or error
+                if stuck is not None: raise stuck
+                os.rmdir(name,dir_fd=top); deleted+=1
+            except OSError as error: failed=failed or error
+            finally:
+                if fd is not None: os.close(fd)
+        if failed is None and not entries_now(top): return True
+        if deleted+moved==before: raise failed or OSError(errno.ENOTEMPTY,"")
+
+def entries_now(top):
+    """Listed by a handle of its own: on Btrfs one that is open already may not show what was moved in since."""
+    fd=os.open(b".",os.O_RDONLY|os.O_DIRECTORY,dir_fd=top)
+    try: return [os.fsencode(name) for name in os.listdir(fd)]
+    finally: os.close(fd)
+
+def open_up(name,at,dev):
+    """Whether the entry is a directory; one of this filesystem is made writable, or nothing in it could be deleted."""
+    st=os.stat(name,dir_fd=at,follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode): return False
+    if st.st_dev!=dev: raise OSError(errno.EXDEV,"")
+    if st.st_mode&0o700!=0o700: os.chmod(name,0o700,dir_fd=at)
+    return True
 
 def op_sizes():
     sizes={}
@@ -873,6 +1200,7 @@ op=req.get("op")
 if op=="scan": op_scan()
 elif op=="remove": op_remove()
 elif op=="settle": op_settle()
+elif op=="gc": op_gc()
 elif op=="sizes": op_sizes()
 else: out({"v":1,"error":"request"})
 `;

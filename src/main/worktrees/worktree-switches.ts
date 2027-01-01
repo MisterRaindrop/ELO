@@ -6,6 +6,8 @@ const DEFAULTS = {
   asyncCleanup: true,
   /** Prefer copy-on-write for shared directories and large ignored files. */
   cowCopy: true,
+  /** Worktrees Moshi made on this Mac are moved out of the way first, and their files deleted after. */
+  stagedTrash: false,
 } as const;
 
 /** A row `worktree.<name>` in the settings table; MOSHI_WORKTREE_SWITCH_ASYNC_CLEANUP=0 and the like go before it. */
