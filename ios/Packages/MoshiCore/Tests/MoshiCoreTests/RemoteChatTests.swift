@@ -183,7 +183,7 @@ struct RemoteChatTests {
         defer { store.detach() }
         var workspace = WorkspaceSnapshot.empty
         workspace.hosts = [.init(id: "wire", name: "A", address: "localhost", username: "", port: 22, online: true, isLocal: true)]
-        let capabilities = ["remote-chat:create", "mobile:server-info", "remote-chat:snapshot",
+        let capabilities = ["remote-chat:create", "mobile:server-info", "remote-chat:snapshot", "remote-chat:models",
                             "remote-chat:rename", "remote-chat:archive"]
         let primary = MacSnapshotResponse(workspace: workspace, name: "Mac", version: "1", protocol: 1, capabilities: capabilities)
         let encoded = String(decoding: try JSONEncoder().encode(workspace), as: UTF8.self)
@@ -203,6 +203,8 @@ struct RemoteChatTests {
 
         let channel = TestPinnedConnection(.scripted([
             reply(#"{"chatHost":{"available":true,"chatCount":2}}"#),
+            reply(#"{"agents":[],"discoveryPending":true}"#),
+            reply(#"{"agents":[{"id":"codex","label":"Codex","available":true}]}"#),
             reply("{\"chat\":\(chatJSON),\"deliveryPending\":true}"),
             scriptedHTTPResponse(body: Data(#"{"result":{"chatId":"abc","version":7,"unchanged":true}}"#.utf8)),
             reply(#"{"chat":{"id":"abc","title":"Updated"}}"#),
@@ -233,6 +235,11 @@ struct RemoteChatTests {
         #expect(!store.supports(command: "remote-chat:create", forHostID: "wire"))
         await store.refreshChatHostHealth(forHostID: "uplink:a")
         #expect(store.chatHostHealth(forHostID: "uplink:a")?.chatCount == 2)
+        var snapshots: [[String]] = []
+        try await store.readRemoteChatModelSnapshots(targetHostID: "uplink:a", refresh: true) { value in
+            snapshots.append(value.agents.map(\.id))
+        }
+        #expect(snapshots == [[], ["codex"]])
         #expect(store.chatHostHealth(forHostID: "uplink:b") == nil)
         #expect(store.chatHostHealth(forHostID: "wire") == nil)
         let (chat, result) = try await store.createRemoteChat(hostID: "uplink:a", input: ["prompt":"Hi","agent":"codex"])
@@ -255,18 +262,22 @@ struct RemoteChatTests {
         try await store.removeRemoteChat(renamed, delete: false)
         #expect(store.session(chat.id) == nil)
         #expect(store.host("uplink:b")?.online == true)
+        var refreshes: [Bool] = []
         for request in channel.sent {
             let header = try #require(request.range(of: Data("\r\n\r\n".utf8)))
             let body = try JSONDecoder().decode(JSONValue.self, from: request[header.upperBound...])
             #expect(body["input"]["hostId"].string == "wire")
             if body["command"] == "remote-chat:snapshot" {
                 #expect(body["resultOnly"].bool && body["input"]["afterVersion"] == 7)
+            } else if body["command"] == "remote-chat:models" {
+                refreshes.append(body["input"]["refresh"].bool)
             } else if body["command"] == "remote-chat:create" {
                 #expect(body["resultOnly"] == .null)
             } else if body["command"] == "remote-chat:archive" {
                 #expect(body["input"]["chatId"] == "abc" && body["input"]["archived"].bool)
             }
         }
-        #expect(channel.sent.count == 6 && hub.sent.count == 1)
+        #expect(refreshes == [true, false])
+        #expect(channel.sent.count == 8 && hub.sent.count == 1)
     }
 }

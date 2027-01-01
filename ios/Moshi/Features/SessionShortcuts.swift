@@ -594,7 +594,7 @@ struct NewSessionSheet: View {
     @State private var creating = false
     @State private var error: String?
     @State private var loaded = false
-    @State private var syncedAgentDefaults: MobileAgentDefaultsSnapshot? = AgentDefaultsLocalCache.snapshot
+    @State private var syncedAgentDefaults: MobileAgentDefaultsSnapshot?
 
     private let agentOptions: [(id: String, title: String)] = [
         ("shell", "仅终端 (Shell)"),
@@ -801,13 +801,15 @@ struct NewSessionSheet: View {
                 }
             }
         }
-        .task {
+        .task(id: store.connectionGeneration) {
+            let generation = store.connectionGeneration
+            syncedAgentDefaults = store.cachedAgentDefaults
             let originalHost = hostID
             let originalDirectory = directory
             let originalWorktree = worktreeID
             guard store.isRemote else { return }
-            if let fresh = try? await store.fetchMobileAgentDefaults() {
-                AgentDefaultsLocalCache.save(fresh)
+            if let fresh = try? await ModelCatalogCache.shared.fetchDefaults(store: store),
+               !Task.isCancelled, generation == store.connectionGeneration {
                 syncedAgentDefaults = fresh
                 if !defaultCreateWorktree, !worktreeTouched, fresh.defaultWorktreeMode, supportsWorktreeCreation,
                    hostID == originalHost, directory == originalDirectory, worktreeID == originalWorktree,

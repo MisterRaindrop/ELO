@@ -14,6 +14,8 @@ import {
 
 /** Renderer-side view of Moshi Core's Bot service. The UI never owns Bot data. */
 export interface BotClient {
+  /** Only the desktop IPC client shares the window's model catalog. */
+  readonly catalogBridge?: Window["moshi"];
   snapshot(): Promise<BotWorkspaceSnapshot>;
   messages(input: MessagePageInput): Promise<BotMessageRecord[]>;
   createBot(draft: BotDraftInput): Promise<{ bot: BotRecord; conversation: BotConversationRecord }>;
@@ -54,6 +56,7 @@ export function importLegacyBotWorkspace(): Promise<boolean> {
 export function ipcBotClient(): BotClient {
   const invoke = <T>(channel: string, payload?: unknown): Promise<T> => window.moshi.invoke<T>(channel, payload);
   return {
+    catalogBridge: window.moshi,
     snapshot: () => invoke(botChannels.snapshot),
     messages: (input) => invoke(botChannels.messages, input),
     createBot: (draft) => invoke(botChannels.createBot, draft),

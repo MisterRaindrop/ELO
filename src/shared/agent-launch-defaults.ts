@@ -17,6 +17,8 @@ export const agentCatalogChannels = {
   defaultsSet: "agent-catalog:defaults-set",
 } as const;
 
+export const agentCatalogEventChannels = { detectionUpdated: "agent-catalog:detection-updated" } as const;
+
 export const agentCatalogInvokeChannels: readonly string[] = Object.values(agentCatalogChannels);
 
 export interface AgentDetection {
@@ -24,6 +26,10 @@ export interface AgentDetection {
   /** Catalog Agents found on the host's PATH (or in the usual install folders). */
   installed: TerminalAgentId[];
   checkedAt: string;
+  /** No successful snapshot yet. The host check continues in the background. */
+  pending?: true;
+  /** The host was removed or its connection identity changed. Drop even a persisted snapshot. */
+  invalidated?: true;
   /** The check failed (host offline, ssh refused); `installed` is then empty, not "none installed". */
   error?: string;
 }

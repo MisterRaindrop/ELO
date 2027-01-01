@@ -393,6 +393,9 @@ struct DailyChatConversationView: View {
     @State private var effort = "auto"
     @State private var permissionOverride: String?
     @State private var loadingModels = false
+    @State private var modelRefresh = 0
+    @State private var lastModelRefresh = 0
+    @State private var modelConnection: UUID?
     @State private var showModels = false
     @State private var showPromote = false
     @State private var promotingNotice: String?
@@ -549,7 +552,10 @@ struct DailyChatConversationView: View {
 
     var body: some View {
         conversationWithSheets
-            .task(id: store.macClient.map(ObjectIdentifier.init)) { await loadModels() }
+            .task(id: ModelRequest(connection: store.connectionGeneration, client: store.macClient.map(ObjectIdentifier.init),
+                                   supported: DailyChatStore.supported(store), refresh: modelRefresh)) {
+                await loadModels()
+            }
             .task(id: PollKey(chatID: id, phase: phase, client: store.macClient.map(ObjectIdentifier.init), instance: store.remoteInstanceID)) {
                 guard phase == .active else { return }
                 while !Task.isCancelled, id != nil, DailyChatStore.supported(store) {
@@ -899,7 +905,7 @@ struct DailyChatConversationView: View {
             hasAttachments: !draft.images.isEmpty,
             canSend: canSend,
             isLoadingModels: loadingModels,
-            onRefreshModels: { Task { await loadModels(refresh: true) } },
+            onRefreshModels: { modelRefresh += 1 },
             isSending: acting, isWorking: running,
             stopAccessibilityID: "dailyChat.interrupt", stopGuard: stopGuard,
             onStop: stopAction,
@@ -980,11 +986,11 @@ struct DailyChatConversationView: View {
             .navigationTitle("模型与权限").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新模型", systemImage: "arrow.clockwise") { Task { await loadModels(refresh: true) } }
+                    Button("刷新模型", systemImage: "arrow.clockwise") { modelRefresh += 1 }
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { showModels = false } }
             }
-            .refreshable { await loadModels(refresh: true) }
+            .refreshable { modelRefresh += 1 }
         }
     }
 
@@ -993,16 +999,39 @@ struct DailyChatConversationView: View {
          "high": "高", "xhigh": "极高", "max": "最高"][value] ?? value
     }
 
-    private struct ModelsPayload: Decodable, Sendable {
-        let models: [DailyChatModelOption]
+    private struct ModelRequest: Equatable {
+        let connection: UUID
+        let client: ObjectIdentifier?
+        let supported: Bool
+        let refresh: Int
     }
 
-    private func loadModels(refresh: Bool = false) async {
-        guard DailyChatStore.supported(store), !loadingModels else { return }
-        loadingModels = true; defer { loadingModels = false }
+    private func loadModels() async {
+        let connection = store.connectionGeneration
+        let force = modelConnection == connection && modelRefresh != lastModelRefresh
+        lastModelRefresh = modelRefresh
+        if modelConnection != connection {
+            models = []
+            modelConnection = connection
+        }
+        guard DailyChatStore.supported(store), let key = store.macClient?.pairingCacheKey else {
+            models = []
+            loadingModels = false
+            return
+        }
+        let cache = ModelCatalogCache.shared
+        if let rows = cache.cached(for: key)?.dailyModels, !rows.isEmpty {
+            models = rows
+            if !force && cache.isFresh(for: key) { loadingModels = false; return }
+        }
+        loadingModels = models.isEmpty
+        defer { if !Task.isCancelled { loadingModels = false } }
         do {
-            let result = try await store.command("daily-chat:models", input: ["refresh": .bool(refresh)], as: ModelsPayload.self)
-            models = result.models
+            try await cache.readSnapshots(for: key, store: store, refresh: force) { entry in
+                guard !entry.dailyModels.isEmpty else { return }
+                models = entry.dailyModels
+                loadingModels = false
+            }
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 

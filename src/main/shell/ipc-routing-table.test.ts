@@ -136,6 +136,10 @@ const mainOnlyAgentHubMethods = new Set<string>([
 ]);
 
 describe("ipc-routing-table", () => {
+  it("keeps per-host detection on the snapshot service when the agents domain uses Rust", () => {
+    expect(getIpcRouteForChannel("agent-catalog:detect")).toMatchObject({ domain: "agents", legacyOnly: true });
+  });
+
   it("reads Mobile connection state and invokes bundled plugins through their owning services", () => {
     expect(getIpcRouteForChannel(mobileSettingsChannels.status)).toBeUndefined();
     expect(getIpcRouteForChannel(pluginChannels.invokeCommand)).toBeUndefined();

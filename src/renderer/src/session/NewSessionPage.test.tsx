@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentDetection } from "../../../shared/agent-launch-defaults";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
 import { cloudChannels, CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES, CODEX_CLOUD_WEB_URL, type AgyCloudStatus, type CloudProjectRecord, type CodexCloudStatus, type SaveCloudProjectInput } from "../../../shared/cloud-sessions";
 import { providerAccountChannels } from "../../../shared/provider-accounts";
@@ -1085,6 +1086,8 @@ describe("NewSessionPage", () => {
     const origin = vi.spyOn(trigger.closest(".fast-composer__inner")!, "getBoundingClientRect").mockReturnValue(new DOMRect(310, 95, 400, 500));
     const rect = vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(new DOMRect(610, 420, 90, 30));
     const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(320);
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(31);
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
     try {
       fireEvent.click(trigger);
       const menu = screen.getByRole("menu", { name: label });
@@ -1104,11 +1107,23 @@ describe("NewSessionPage", () => {
       // With space on both sides, toolbar menus open above and footer menus open below.
       bounds.mockReturnValue(new DOMRect(300, 50, 420, 1000));
       rect.mockReturnValue(new DOMRect(310, 500, 90, 30));
+      frame.mockClear();
+      bounds.mockClear();
       fireEvent.scroll(stage);
+      fireEvent.scroll(stage);
+      expect(bounds).not.toHaveBeenCalled();
+      expect(frame).toHaveBeenCalledOnce();
+      frame.mock.calls[0][0](16);
+      expect(bounds).toHaveBeenCalledOnce();
       const toolbar = trigger.closest(".fast-composer-toolbar");
       expect(reopened.style.top).toBe(toolbar ? "auto" : "441px");
       expect(reopened.style.bottom).toBe(toolbar ? "101px" : "auto");
+      fireEvent.scroll(stage);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(cancel).toHaveBeenCalledWith(31);
     } finally {
+      frame.mockRestore();
+      cancel.mockRestore();
       width.mockRestore();
       rect.mockRestore();
       origin.mockRestore();
@@ -1688,6 +1703,105 @@ describe("NewSessionPage with other catalog Agents", () => {
     { provider: "antigravity", id: "claude-opus-5-5", label: "Opus 5.5", supportedEfforts: ["high"] },
     { provider: "antigravity", id: "gemini-pro-orchestrator", label: "Orchestrator", supportedEfforts: [] },
   ];
+
+  it("does not copy credential-like launch models into last-choice preferences", async () => {
+    const onLaunchDefaults = vi.fn(async () => ({ agents: { claude: { model: "sk-proj-private" } } }));
+    renderPage({ onLaunchDefaults });
+    const menu = within(openAgentMenu());
+    await menu.findByRole("menuitemradio", { name: /sk-proj-private/ });
+    expect(store.get("moshi-hub.new-session.v2")).not.toContain("sk-proj-private");
+  });
+
+  it("coalesces popover resizes and scrolls and cancels the queued frame on close", async () => {
+    const { view } = renderPage();
+    await screen.findByRole("button", { name: gitStatus.branch });
+    const frame = vi.fn(() => 81);
+    const cancel = vi.fn();
+    const disconnect = vi.fn();
+    let resize!: () => void;
+    vi.stubGlobal("requestAnimationFrame", frame);
+    vi.stubGlobal("cancelAnimationFrame", cancel);
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const stage = openAgentMenu().closest(".fast-composer")!;
+    frame.mockClear();
+    resize();
+    fireEvent.scroll(stage);
+    resize();
+    expect(frame).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledWith(81);
+    fireEvent.scroll(stage);
+    expect(frame).toHaveBeenCalledOnce();
+  });
+
+  it("renders persisted models and Agents before IPC, keeps them during recheck and consumes pushes without remounting", async () => {
+    const initial = { hostId: host.id, installed: ["claude", "kimi"], checkedAt: "2026-12-31T00:00:00Z" };
+    const cached = { provider: "claude", id: "cached", label: "Cached local model", supportedEfforts: [] };
+    store.set("elo.model-catalog-cache.v1", JSON.stringify([cached]));
+    store.set("elo.agent-detection-cache.v1", JSON.stringify([initial]));
+    let pushModels!: (options: BrainModelOption[]) => void;
+    let pushDetection!: (detection: AgentDetection) => void;
+    const invoke = vi.fn(async (channel: string, input?: { refresh?: boolean }) => {
+      if (channel === "agent-catalog:detect" && !input?.refresh) return initial;
+      if (channel === "bot:model-options" && !input?.refresh) return [cached];
+      return new Promise(() => {});
+    });
+    vi.stubGlobal("moshi", {
+      invoke,
+      onModelOptionsUpdated: (listener: typeof pushModels) => { pushModels = listener; return vi.fn(); },
+      onAgentDetectionUpdated: (listener: typeof pushDetection) => { pushDetection = listener; return vi.fn(); },
+    });
+    const { view } = renderPage({ onModelOptions: undefined });
+    const menu = within(openAgentMenu());
+    const cachedModel = menu.getByRole("menuitemradio", { name: "Cached local model" });
+    const kimi = menu.getByRole("menuitemradio", { name: /^Kimi/ });
+    expect(menu.queryByText(/正在获取模型列表|正在检测/)).toBeNull();
+    await act(async () => {});
+    fireEvent.click(menu.getByRole("button", { name: "重新检测" }));
+    expect(kimi).toBeInTheDocument();
+    expect(cachedModel).toBeEnabled();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("bot:model-options", { refresh: true }));
+    expect(invoke).toHaveBeenCalledWith("agent-catalog:detect", { hostId: host.id, refresh: true });
+    act(() => pushDetection({ hostId: "other", installed: ["cursor"], checkedAt: "" }));
+    expect(kimi).toBeInTheDocument();
+    act(() => {
+      pushModels([{ provider: "claude", id: "new", label: "New local model", supportedEfforts: ["low"] }]);
+      pushDetection({ hostId: host.id, installed: ["cursor"], checkedAt: "" });
+    });
+    expect(menu.getByRole("menuitemradio", { name: "New local model" })).toBeEnabled();
+    expect(menu.getByRole("menuitemradio", { name: /^Cursor/ })).toBeInTheDocument();
+    expect(kimi).not.toBeInTheDocument();
+    view.unmount();
+    renderPage({ onModelOptions: undefined });
+    const reopened = within(openAgentMenu());
+    expect(reopened.getByRole("menuitemradio", { name: "New local model" })).toBeEnabled();
+    expect(reopened.getByRole("menuitemradio", { name: /^Cursor/ })).toBeInTheDocument();
+  });
+
+  it("keeps injected models and detection private and selectable throughout a manual refresh", async () => {
+    const onModelOptions = vi.fn().mockResolvedValueOnce(liveModels).mockReturnValue(new Promise(() => {}));
+    const onDetectAgents = vi.fn().mockResolvedValueOnce({ hostId: host.id, installed: ["kimi"], checkedAt: "" })
+      .mockReturnValue(new Promise(() => {}));
+    const bridge = { invoke: vi.fn(), onModelOptionsUpdated: vi.fn(), onAgentDetectionUpdated: vi.fn() };
+    vi.stubGlobal("moshi", bridge);
+    renderPage({ onModelOptions, onDetectAgents, onLaunchDefaults: async () => ({ agents: {} }), onCustomAgents: async () => [] });
+    const menu = within(openAgentMenu());
+    const kimi = await menu.findByRole("menuitemradio", { name: /^Kimi/ });
+    const opus = menu.getByRole("menuitemradio", { name: /Claude Opus/ });
+    fireEvent.click(menu.getByRole("button", { name: "重新检测" }));
+    await waitFor(() => expect(onDetectAgents).toHaveBeenCalledWith(host.id, true));
+    expect(kimi).toBeEnabled();
+    fireEvent.click(opus);
+    expect(opus).toHaveAttribute("aria-checked", "true");
+    expect(bridge.onModelOptionsUpdated).not.toHaveBeenCalled();
+    expect(bridge.onAgentDetectionUpdated).not.toHaveBeenCalled();
+    expect(store.has("elo.model-catalog-cache.v1")).toBe(false);
+  });
 
   it("migrates v1 by Agent, honors the embedded tier and clears incompatible state", async () => {
     const old = JSON.stringify({ agent: "claude", models: { antigravity: "gemini-4-neon-xhigh" }, effort: "high" });
@@ -2876,6 +2990,19 @@ it("loads custom agents through window.moshi.invoke when onCustomAgents is not p
     hostId: "host-a",
     agent: "custom:local-cli",
   })));
+});
+
+it("rechecks saved custom agents when reopening a composer that stayed mounted under settings", async () => {
+  const list = vi.fn().mockResolvedValue([{ id: "one", displayName: "Original", protocol: "cli", command: "one", args: [] }]);
+  vi.stubGlobal("moshi", { customAgents: { list } });
+  renderPage();
+  const menu = openAgentMenu();
+  await within(menu).findByRole("menuitemradio", { name: /Original/ });
+  fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
+  list.mockResolvedValue([{ id: "two", displayName: "Replacement", protocol: "cli", command: "two", args: [] }]);
+  const reopened = openAgentMenu();
+  await within(reopened).findByRole("menuitemradio", { name: /Replacement/ });
+  expect(within(reopened).queryByRole("menuitemradio", { name: /Original/ })).toBeNull();
 });
 
 it("loads custom agents through window.moshi.customAgents.list when present", async () => {

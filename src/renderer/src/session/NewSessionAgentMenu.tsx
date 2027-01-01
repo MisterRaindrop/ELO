@@ -50,7 +50,7 @@ export interface NewSessionAgentMenuProps {
   hideEffort?: boolean;
   hostName: string;
   /** The host's installed Agents; `loading` while the check runs. */
-  detection?: { loading: boolean; result?: AgentDetection };
+  detection?: { loading: boolean; result?: AgentDetection; error?: string };
   /** Local providers to show until the chosen host reports which CLIs it has. */
   catalogProviders?: ReadonlySet<string>;
   /** Named models from the live catalog for the chosen Agent. */
@@ -82,6 +82,7 @@ export function NewSessionAgentMenu({
   const [copyError, setCopyError] = useState(false);
   const modelGroup = useRef<HTMLDivElement>(null);
   const known = detection?.result && !detection.result.error ? new Set(detection.result.installed) : undefined;
+  const error = detection?.error ?? detection?.result?.error;
   const available = known ?? catalogProviders;
   const others = terminalAgents.filter((entry) => !isBuiltinAgent(entry.id) && launchDefaults?.agents[entry.id]?.enabled !== false);
   const installed = others.filter((entry) => available?.has(entry.id) || entry.id === agent);
@@ -164,8 +165,8 @@ export function NewSessionAgentMenu({
       <MenuItem checked={agent === "shell"} icon={<AgentMark agent="shell" />} sub={t.shellSub} onSelect={() => onAgent("shell")}>
         {t.shell}
       </MenuItem>
-      {detection?.loading ? <div className="new-session__menu-note">{t.checkingAgents(hostName)}</div> : null}
-      {detection?.result?.error ? <div className="new-session__menu-note new-session__menu-note--error">{detection.result.error}</div> : null}
+      {detection?.loading && !known ? <div className="new-session__menu-note">{t.checkingAgents(hostName)}</div> : null}
+      {error ? <div className="new-session__menu-note new-session__menu-note--error">{error}</div> : null}
       {rest.length ? (
         <MenuItem onSelect={() => setMoreOpen((open) => !open)}>
           {moreOpen ? t.hideMore : known ? t.moreAgents(rest.length) : t.allAgents(rest.length)}

@@ -7,6 +7,9 @@
 // all found), src/main/ipc/command-path/agent-detection-shell-path.ts (the login shell's PATH, since
 // an ssh or daemon PATH misses agents the user's shell has) and
 // src/shared/shell/command-resolution/node-cli-command-resolution.ts (the usual install folders).
+import { z } from "zod";
+import { agentDetectionSchema } from "../../shared/model-catalog-cache";
+import { CatalogCacheFile } from "../catalog-cache-file";
 import { agentsFromCommands, detectionCommands } from "../../shared/agent-catalog";
 import type { AgentDetection } from "../../shared/agent-launch-defaults";
 import type { HostRecord } from "../../shared/contracts";
@@ -63,44 +66,127 @@ export interface AgentDetectionOptions {
   runner: RemoteCommandRunner;
   host(hostId: string): Promise<HostRecord | undefined>;
   now?: () => number;
+  cacheFile?: string;
+  staleWhileRevalidate?: boolean;
+  onUpdated?: (detection: AgentDetection) => void;
+  onForgotten?: (hostId: string) => void;
 }
+
+const detectionCacheSchema = z.strictObject({
+  version: z.literal(1),
+  hosts: z.record(agentDetectionSchema.shape.hostId, z.strictObject({ result: agentDetectionSchema, at: z.number() })),
+});
 
 export class AgentDetectionService {
   private readonly cache = new Map<string, { result: AgentDetection; at: number }>();
   private readonly running = new Map<string, Promise<AgentDetection>>();
+  private readonly disk: CatalogCacheFile<z.infer<typeof detectionCacheSchema>>;
+  private loading?: Promise<void>;
+  private restoring?: Map<string, number>;
+  private readonly failed = new Set<string>();
 
-  constructor(private readonly options: AgentDetectionOptions) {}
+  constructor(private readonly options: AgentDetectionOptions) {
+    this.disk = new CatalogCacheFile(options.cacheFile, detectionCacheSchema);
+  }
 
-  /** The host's installed Agents: cached unless `refresh` or older than ten minutes; one run at a time per host. */
+  private restore(): Promise<void> {
+    const forgotten = this.restoring = new Map<string, number>();
+    return this.disk.read().then((saved) => {
+      if (!saved) return;
+      for (const [id, entry] of Object.entries(saved.hosts)) {
+        if (entry.result.hostId === id && !forgotten.has(id) && !this.cache.has(id)) this.cache.set(id, entry);
+      }
+    }).finally(() => { this.restoring = undefined; });
+  }
+
+  async warmup(hostId: string): Promise<void> {
+    await this.detect(hostId).catch(() => undefined);
+  }
+
+  /** The picker and mobile RPC never join a CLI or SSH probe, even on a forced refresh. */
+  snapshot(hostId: string, refresh = false): Promise<AgentDetection> {
+    return this.read(hostId, refresh, true);
+  }
+
+  /** Mobile has no push channel. Also mark a usable stale result while a new check runs. */
+  async mobileSnapshot(hostId: string, refresh = false): Promise<AgentDetection> {
+    const result = await this.snapshot(hostId, refresh);
+    return this.running.has(hostId) ? { ...result, pending: true } : result;
+  }
+
+  /** Callers that need an actual check (e.g. Bot execution) may wait for it. */
   async detect(hostId: string, refresh = false): Promise<AgentDetection> {
-    const now = this.options.now ?? Date.now;
+    const result = await this.read(hostId, refresh, false);
+    // A host can be removed or repointed during an execution check. Bot callers
+    // treat a successful empty result as proof the requested CLI is absent.
+    return result.pending ? { hostId, installed: [], checkedAt: "", error: "主机信息已变更，请重新检测" } : result;
+  }
+
+  private async read(hostId: string, refresh: boolean, snapshot: boolean): Promise<AgentDetection> {
+    if (this.options.cacheFile && (!this.loading || this.restoring)) {
+      const loading = this.loading ??= this.restore();
+      const restored = this.restoring;
+      const version = restored?.get(hostId);
+      await loading;
+      if (version !== restored?.get(hostId)) return { hostId, installed: [], checkedAt: "", pending: true };
+    }
     const cached = this.cache.get(hostId);
-    if (cached && !refresh && now() - cached.at < FRESH_MS) return cached.result;
-    const pending = this.running.get(hostId);
-    if (pending) return pending;
-    const run = this.run(hostId).finally(() => this.running.delete(hostId));
+    const age = cached && (this.options.now ?? Date.now)() - cached.at;
+    if (cached && !refresh && age !== undefined && age >= 0 && age < FRESH_MS) return structuredClone(cached.result);
+    const pending = this.running.get(hostId) ?? this.start(hostId);
+    if (snapshot || (cached && !refresh && this.options.staleWhileRevalidate)) {
+      void pending.catch(() => undefined);
+      return cached ? structuredClone(cached.result) : { hostId, installed: [], checkedAt: "", pending: true };
+    }
+    return structuredClone(await pending);
+  }
+
+  private start(hostId: string): Promise<AgentDetection> {
+    const run: Promise<AgentDetection> = this.run(hostId).then(async (result): Promise<AgentDetection> => {
+      if (this.running.get(hostId) !== run) return { hostId, installed: [], checkedAt: "", pending: true };
+      if (result.error) {
+        // Do not broadcast runner output, command arguments or connection details.
+        if (this.cache.has(hostId)) this.failed.add(hostId);
+        this.options.onUpdated?.({ hostId, installed: [], checkedAt: result.checkedAt, error: "未能检测这台主机上的 Agent" });
+        return result;
+      }
+      const previous = this.cache.get(hostId)?.result;
+      this.cache.set(hostId, { result, at: (this.options.now ?? Date.now)() });
+      const saved = this.disk.write({ version: 1, hosts: Object.fromEntries(this.cache) });
+      if (this.failed.delete(hostId) || JSON.stringify(previous?.installed) !== JSON.stringify(result.installed)) {
+        this.options.onUpdated?.(structuredClone(result));
+      }
+      await saved;
+      return this.running.get(hostId) === run ? result : { hostId, installed: [], checkedAt: "", pending: true };
+    }).finally(() => {
+      if (this.running.get(hostId) === run) this.running.delete(hostId);
+    });
     this.running.set(hostId, run);
     return run;
   }
 
-  /** Forgets a host's result (it was edited or removed). */
+  /** A probe started against the old machine must not repopulate this host. */
   forget(hostId: string): void {
     this.cache.delete(hostId);
+    this.failed.delete(hostId);
+    this.running.delete(hostId);
+    this.restoring?.set(hostId, (this.restoring.get(hostId) ?? 0) + 1);
+    void this.disk.update((saved) => { delete saved.hosts[hostId]; });
+    this.options.onForgotten?.(hostId);
   }
 
   private async run(hostId: string): Promise<AgentDetection> {
     const now = this.options.now ?? Date.now;
     const checkedAt = new Date(now()).toISOString();
-    const host = await this.options.host(hostId);
+    const host = await this.options.host(hostId).catch(() => undefined);
     if (!host) return { hostId, installed: [], checkedAt, error: "找不到这台主机" };
     const commands = detectionCommands().filter((name) => COMMAND_NAME.test(name));
     try {
       const result = await this.options.runner.run(host, ["sh", "-c", detectionScript, "sh", ...commands], { timeoutMs: 25_000 });
+      if (result.exitCode !== 0) throw new Error("检测命令运行失败");
       const found = parseDetectionOutput(result.stdout);
       if (!found) throw new Error("检测输出不完整");
-      const detection: AgentDetection = { hostId, installed: agentsFromCommands(found), checkedAt };
-      this.cache.set(hostId, { result: detection, at: now() });
-      return detection;
+      return { hostId, installed: agentsFromCommands(found), checkedAt };
     } catch (error) {
       // A failed check is not "nothing installed": it is not cached, and says why.
       return { hostId, installed: [], checkedAt, error: `没能检查 ${host.displayName} 上装了哪些 Agent：${error instanceof Error ? error.message : String(error)}` };

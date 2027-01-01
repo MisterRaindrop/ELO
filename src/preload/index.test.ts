@@ -447,6 +447,39 @@ describe("preload bridge", () => {
     }
   });
 
+  it("forwards model and detection snapshots without exposing IPC events or permitting invokes", async () => {
+    await loadPreload("http://127.0.0.1:5173/", "http://127.0.0.1:5173/");
+    const api = bridge.exposeInMainWorld.mock.calls[0][1] as {
+      invoke(channel: string): unknown;
+      onDailyChatModelsInvalidated(listener: () => void): () => void;
+      onModelOptionsUpdated(listener: (data: unknown) => void): () => void;
+      onAgentDetectionUpdated(listener: (data: unknown) => void): () => void;
+    };
+    const invalidate = vi.fn();
+    const stop = api.onDailyChatModelsInvalidated(invalidate);
+    const [event, handler] = bridge.ipcRenderer.on.mock.calls.at(-1)!;
+    expect(event).toBe(dailyChatEventChannels.modelsInvalidated);
+    expect(() => api.invoke(event)).toThrow();
+    (handler as (event: unknown) => void)({ sender: {} });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith();
+    stop();
+    expect(bridge.ipcRenderer.removeListener).toHaveBeenLastCalledWith(event, handler);
+    for (const [subscribe, channel, data] of [
+      [api.onModelOptionsUpdated, "bot:model-options-updated", []],
+      [api.onAgentDetectionUpdated, "agent-catalog:detection-updated", { hostId: "one", installed: [] }],
+    ] as const) {
+      expect(() => api.invoke(channel)).toThrow();
+      const listener = vi.fn();
+      const stop = subscribe(listener);
+      const [name, handler] = bridge.ipcRenderer.on.mock.calls.at(-1)!;
+      expect(name).toBe(channel);
+      (handler as (e: unknown, p: unknown) => void)({ sender: {} }, data);
+      expect(listener).toHaveBeenCalledExactlyOnceWith(data);
+      stop();
+      expect(bridge.ipcRenderer.removeListener).toHaveBeenLastCalledWith(channel, handler);
+    }
+  });
+
   it("allows Agent CLI update and Bot Skill update invoke and event channels", async () => {
     const { agentCliUpdateInvokeChannels, agentCliUpdateEventChannels } = await import("../shared/agent-cli-update");
     const { botSkillUpdateChannels, botSkillUpdateEventChannels } = await import("../shared/bot-skill-updates");

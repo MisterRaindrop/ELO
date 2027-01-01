@@ -98,6 +98,8 @@ private struct RemoteChatConversation: View {
     @State private var agents: [RemoteChatAgentOption] = []
     @State private var loadingModels = false
     @State private var modelRefresh = 0
+    @State private var lastModelRefresh = 0
+    @State private var modelOwner: ObjectIdentifier?
     @State private var wakeup: AsyncStream<Void>.Continuation?
     @State private var waitingForDelivery = false
 
@@ -398,15 +400,27 @@ private extension RemoteChatConversation {
     }
 
     func loadModels() async {
-        guard online, store.supports(command: "remote-chat:models", forHostID: session.hostID) else { return }
-        loadingModels = true
-        defer { loadingModels = false }
+        if modelOwner != source.owner {
+            modelOwner = source.owner
+            agents = []
+        }
+        let force = lastModelRefresh != modelRefresh
+        lastModelRefresh = modelRefresh
+        guard online, store.supports(command: "remote-chat:models", forHostID: session.hostID) else {
+            loadingModels = false
+            return
+        }
+        loadingModels = agents.isEmpty
+        defer { if !Task.isCancelled { loadingModels = false } }
         do {
-            let result = try await store.command("remote-chat:models", input: ["refresh": .bool(modelRefresh > 0)],
-                                                 targetHostID: session.hostID, as: RemoteChatModelsResponse.self)
-            if !Task.isCancelled, current { agents = result.agents }
+            try await store.readRemoteChatModelSnapshots(targetHostID: session.hostID, refresh: force) { result in
+                guard current, !result.agents.isEmpty else { return }
+                if result.discoveryPending == true && !result.agents.contains(where: \.available) { return }
+                agents = result.agents
+                loadingModels = false
+            }
         } catch {
-            if !Task.isCancelled, modelRefresh > 0 { actionError = error.localizedDescription }
+            if !Task.isCancelled, force { actionError = error.localizedDescription }
         }
     }
 

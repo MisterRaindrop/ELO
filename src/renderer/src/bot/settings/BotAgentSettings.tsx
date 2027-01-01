@@ -1,3 +1,4 @@
+import { getCachedModelOptions, loadModelOptions, subscribeModelOptions } from "../../lib/model-catalog-store";
 import { findModelOption } from "../../../../shared/agent-launch-selection";
 import { useEffect, useState } from "react";
 import { botChannels, type BotRecord, type BrainModelOption, type ReasoningEffort } from "../../../../shared/bot-contracts";
@@ -11,7 +12,7 @@ import type { UpdateBot } from "./BotIdentitySettings";
 
 export function BotAgentSettings({ bot, client, language, update }: { bot: BotRecord; client: BotClient; language?: Language; update: UpdateBot }): React.JSX.Element {
   const t = botSettingsCopy(language);
-  const [models, setModels] = useState<BrainModelOption[]>([]);
+  const [models, setModels] = useState<BrainModelOption[]>(() => getCachedModelOptions(client.catalogBridge) ?? []);
   const [backends, setBackends] = useState<AgentBackendDescription[]>([]);
   const [choice, setChoice] = useState(`${bot.defaultAgent ?? ""}|${bot.model ?? ""}`);
   const [effort, setEffort] = useState(bot.reasoningEffort ?? "");
@@ -19,9 +20,12 @@ export function BotAgentSettings({ bot, client, language, update }: { bot: BotRe
   const [error, setError] = useState("");
   useEffect(() => {
     let live = true;
-    void client.invoke<BrainModelOption[]>(botChannels.modelOptions).then((value) => { if (live && Array.isArray(value)) setModels(value); }, (reason: unknown) => { if (live) setError(String(reason)); });
+    const bridge = client.catalogBridge;
+    const unsubscribe = bridge && subscribeModelOptions(bridge, setModels);
+    const request = bridge ? loadModelOptions(bridge) : client.invoke<BrainModelOption[]>(botChannels.modelOptions);
+    void request.then((value) => { if (live && Array.isArray(value)) setModels(getCachedModelOptions(bridge) ?? value); }, (reason: unknown) => { if (live) setError(String(reason)); });
     void client.invoke<AgentBackendDescription[]>(botChannels.agentBackends).then((value) => { if (live && Array.isArray(value)) setBackends(value); }, (reason: unknown) => { if (live) setError(String(reason)); });
-    return () => { live = false; };
+    return () => { live = false; unsubscribe?.(); };
   }, [client]);
   const options = new Map<string, string>([["|", t.followChat]]);
   const available = botRunsOnBackends(backends, bot.defaultAgent);

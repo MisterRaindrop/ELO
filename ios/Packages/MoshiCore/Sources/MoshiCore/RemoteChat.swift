@@ -138,6 +138,22 @@ public struct RemoteChatAgentOption: Codable, Equatable, Sendable {
 
 public struct RemoteChatModelsResponse: Codable, Equatable, Sendable {
     public let agents: [RemoteChatAgentOption]
+    public var discoveryPending: Bool?
+}
+
+extension WorkspaceStore {
+    public func readRemoteChatModelSnapshots(targetHostID: String, refresh: Bool,
+                                             receive: (RemoteChatModelsResponse) -> Void) async throws {
+        guard let owner = client(forHostID: targetHostID) else { throw WorkspaceError.offlineHost }
+        try await readModelSnapshots { first in
+            guard client(forHostID: targetHostID) === owner else { return false }
+            let value = try await command("remote-chat:models", input: ["refresh": .bool(first && refresh)],
+                                          targetHostID: targetHostID, as: RemoteChatModelsResponse.self)
+            guard !Task.isCancelled else { return false }
+            receive(value)
+            return value.discoveryPending == true
+        }
+    }
 }
 
 extension MacPushEvent {

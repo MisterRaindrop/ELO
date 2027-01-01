@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { delimiter, resolve } from "node:path";
 import { brainProviderLabels, type BrainModelOption } from "../../shared/bot-contracts";
 import { INLINE_AI_PROVIDER_META } from "../../shared/code-editor-settings";
-import { isNativeDailyChatDriver, type DailyChatApiProvider, type DailyChatCliProvider, type DailyChatModelOption } from "../../shared/daily-chat";
+import { isNativeDailyChatDriver, type DailyChatApiProvider, type DailyChatCliProvider, type DailyChatModelOption, type DailyChatModelsResponse } from "../../shared/daily-chat";
 import {
   DEEPSEEK_DEFAULT_PLUGIN_MODEL, normalizePluginModelBaseUrl, pluginModelBaseUrlProblem,
   pluginModelNameProblem, pluginModelProviderInfo, pluginModelProviders,
@@ -28,7 +28,7 @@ export function isDailyChatApiProvider(value: unknown): value is DailyChatApiPro
 }
 
 export interface DailyChatModelCatalogOptions {
-  brainModelCatalog: Pick<BrainModelCatalogService, "get"> & Partial<Pick<BrainModelCatalogService, "invalidate">>;
+  brainModelCatalog: Pick<BrainModelCatalogService, "get"> & Partial<Pick<BrainModelCatalogService, "invalidate" | "discoveryPending">>;
   providerAccounts: Pick<ProviderAccountService, "getSnapshot">;
   settings: () => PluginModelSettings;
   hasSecret: (secretId: string) => Promise<boolean>;
@@ -118,31 +118,47 @@ function cliModels(
 }
 
 export class DailyChatModelCatalogService {
-  private cache?: { promise: Promise<DailyChatModelOption[]>; refreshing: boolean };
+  private cache?: { promise: Promise<DailyChatModelOption[]>; refreshing: boolean; at?: number };
+  private revision = 0;
 
   constructor(private readonly options: DailyChatModelCatalogOptions) {}
 
+  async response(refresh = false): Promise<DailyChatModelsResponse> {
+    const revision = this.revision;
+    const models = await this.list(refresh);
+    // Discovery can also finish while list() is still reading other providers.
+    return this.options.brainModelCatalog.discoveryPending || revision !== this.revision
+      ? { models, discoveryPending: true } : { models };
+  }
+
   async list(refresh = false): Promise<DailyChatModelOption[]> {
-    if (!this.cache || (refresh && !this.cache.refreshing)) {
-      const entry = { promise: this.load(refresh), refreshing: refresh };
+    const age = this.cache?.at === undefined ? 0 : Date.now() - this.cache.at;
+    if (!this.cache || age < 0 || age >= 15_000 || (refresh && !this.cache.refreshing)) {
+      const entry: NonNullable<typeof this.cache> = { promise: this.load(refresh), refreshing: refresh };
       this.cache = entry;
       void entry.promise.then(
         (models) => {
           entry.refreshing = false;
+          entry.at = Date.now();
           // A default alone after a failed AGY discovery must not pin an empty catalog.
           const agy = models.filter((option) => option.driver === "antigravity");
           if (this.cache === entry && agy.some((option) => option.status === "ready") && !agy.some((option) => option.model)) {
             this.cache = undefined;
           }
         },
-        () => { if (this.cache === entry) this.invalidate(); },
+        () => { if (this.cache === entry) this.invalidateLocalOnly(); },
       );
     }
     return structuredClone(await this.cache.promise);
   }
 
-  invalidate(): void {
+  invalidateLocalOnly(): void {
+    this.revision++;
     this.cache = undefined;
+  }
+
+  invalidate(): void {
+    this.invalidateLocalOnly();
     this.options.brainModelCatalog.invalidate?.();
   }
 

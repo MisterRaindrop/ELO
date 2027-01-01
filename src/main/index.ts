@@ -26,7 +26,7 @@ import { isConversationWorkspace } from "./bots/workspaces";
 import { app, dialog, Notification, ipcMain, powerMonitor, powerSaveBlocker, session, shell, BrowserWindow } from "electron";
 import { LanguageStore, SnapshotCoordinator, startHostPolling } from "./application";
 import { applyLaunchAtLogin, releaseOnRendererReset, shouldOpenWindowAtStartup, shouldQuitAfterLastWindowClosed } from "./desktop-lifecycle";
-import { isTrustedRendererUrl } from "./trusted-renderer";
+import { isTrustedRendererUrl, sendToTrustedRenderer } from "./trusted-renderer";
 import { KeychainService, SshAskpassService } from "./hosts";
 import { UplinkHostStore } from "./ipc/uplink-ipc";
 import { registerIpcHandlers } from "./ipc";
@@ -42,6 +42,7 @@ import { registerVoiceIpc } from "./voice/ipc";
 import { SkinStore } from "./skins/SkinStore";
 import { registerSkinIpc } from "./skins/register-skin-ipc";
 import { terminalAgent } from "../shared/agent-catalog";
+import { flushCatalogCaches } from "./catalog-cache-file";
 import { AgentDetectionService } from "./agent-catalog/AgentDetectionService";
 import { AgentLaunchDefaultsStore, createAgentLaunchEnvSecrets } from "./agent-catalog/AgentLaunchDefaultsStore";
 import { registerAgentCatalogIpc } from "./agent-catalog/register-agent-catalog-ipc";
@@ -125,7 +126,7 @@ import { BotMessageQueue } from "./executions/BotMessageQueue";
 import { GeminiBrain, OpenCodeBrain } from "./executions/CliExtraBrains";
 import { BrainModelCatalogService } from "./executions/BrainModelCatalog";
 import { PluginModelCatalogService } from "./plugins/plugin-model-catalog";
-import { pluginModelProviderInfo } from "../shared/plugins/plugin-model-settings";
+import { normalizePluginModelBaseUrl, pluginModelProviderInfo } from "../shared/plugins/plugin-model-settings";
 import { RuntimeBotRepository, type BotSupervisor, type TaskBrief } from "./executions/BotSupervisor";
 import type { AppSnapshot, HostRecord, SessionRecord, TaskRecord } from "../shared/contracts";
 import { localPerformance } from "./health/local-performance";
@@ -161,7 +162,9 @@ import { StructuredChatStore } from "./structured-chat/structured-chat-store";
 import { DailyChatStore } from "./daily-chat/daily-chat-store";
 import { DailyChatModelCatalogService } from "./daily-chat/daily-chat-models";
 import type { DailyChatService } from "./daily-chat/daily-chat-service";
-import { botChannels, botFocusChannel, isBrainProvider, MAX_MESSAGE_TEXT, type ThreadReviewAction } from "../shared/bot-contracts";
+import { dailyChatEventChannels } from "../shared/daily-chat";
+import { agentCatalogEventChannels } from "../shared/agent-launch-defaults";
+import { botChannels, botFocusChannel, botModelOptionsUpdatedChannel, isBrainProvider, MAX_MESSAGE_TEXT, type ThreadReviewAction } from "../shared/bot-contracts";
 import { registerHookIpc } from "./hooks/register-hook-ipc";
 import { HookAutoUpdater } from "./hooks/HookAutoUpdater";
 import { DaemonBackend, ManualSessionStore, SessionBackends, sessionBackendId, sessionTarget, SidebarProjectStore, TerminalLayoutStore, TmuxBackend } from "./sessions";
@@ -763,7 +766,7 @@ app.whenReady().then(async () => {
     onChange: (change) => emitPrReviewEvent({ type: "attribution-updated", ...change }),
   });
   const recentMonacoWrites = new Map<string, number>();
-  let dailyChatModels: DailyChatModelCatalogService | undefined;
+  let invalidateModelCatalog: (() => void) | undefined;
   const browserCaller = new AsyncLocalStorage<{ id: string; isAuthorized?: () => boolean }>();
   surfaceWorkbench = installSurfaceWorkbench({
     dataDirectory,
@@ -785,12 +788,12 @@ app.whenReady().then(async () => {
       get: (secretId) => keychain.getSecret(keychain.referenceForAgent(secretId)),
       set: async (secretId, secret) => {
         await keychain.setSecret(keychain.referenceForAgent(secretId), secret);
-        dailyChatModels?.invalidate();
+        invalidateModelCatalog?.();
         dailyChats?.cancelAutoTitleJobs();
       },
       clear: async (secretId) => {
         await keychain.deleteSecret(keychain.referenceForAgent(secretId));
-        dailyChatModels?.invalidate();
+        invalidateModelCatalog?.();
         dailyChats?.cancelAutoTitleJobs();
       },
     },
@@ -923,9 +926,10 @@ app.whenReady().then(async () => {
     store: providerAccountStore,
     dataDirectory,
     env: loginEnvironment,
+    onProfilesChanged: () => invalidateModelCatalog?.(),
     onChanged: (provider) => {
       if (provider === "codex") invalidateCodexCloudAuthCache();
-      dailyChatModels?.invalidate();
+      invalidateModelCatalog?.();
       dailyChats?.cancelAutoTitleJobs();
       supervisor?.onAccountChanged(provider);
       if (!rateLimits) return;
@@ -1347,6 +1351,12 @@ app.whenReady().then(async () => {
   const pluginModelCatalog = new PluginModelCatalogService({
     apiKey: readPluginModelSecret,
     fetch: fetchWithAiHttpClient,
+    onUpdated: (provider, endpoint) => {
+      // The editor can preview an endpoint before saving it.
+      if (provider !== "custom" || endpoint === normalizePluginModelBaseUrl(pluginModelSettings().customBaseUrl)) {
+        invalidateModelCatalog?.();
+      }
+    },
   });
   const resolveBotAccountEnv = (provider: AccountProviderId) =>
     providerAccounts.resolveLaunchEnv(provider).catch(() => undefined);
@@ -1362,20 +1372,35 @@ app.whenReady().then(async () => {
       : undefined;
     return { env, accountId: state?.activeAccountId ?? SYSTEM_ACCOUNT_ID, ...(active?.label ? { accountLabel: active.label } : {}) };
   };
+  const sendCatalogUpdate = (channel: string, value: unknown): void => {
+    sendToTrustedRenderer(getMainWindow(), rendererEntryUrl(), channel, value);
+  };
   const brainModelCatalog = new BrainModelCatalogService({
+    cacheFile: join(dataDirectory, "model-catalog-cache.json"),
+    nonBlockingAntigravity: true,
+    onUpdated: (models) => {
+      dailyModelCatalog.invalidateLocalOnly();
+      sendCatalogUpdate(botModelOptionsUpdatedChannel, models);
+    },
     providerAccounts,
     pluginModelSettings,
     hasSecret: (secretId) => readPluginModelSecret(secretId).then((value) => Boolean(value?.trim())).catch(() => false),
     pluginModelCatalog,
   });
   const dailyChatEnv = loginEnvironment();
-  const dailyModelCatalog = (dailyChatModels = new DailyChatModelCatalogService({
+  const dailyModelCatalog = new DailyChatModelCatalogService({
     brainModelCatalog,
     providerAccounts,
     settings: pluginModelSettings,
     hasSecret: async (id) => Boolean((await readPluginModelSecret(id))?.trim()),
     env: dailyChatEnv,
-  }));
+  });
+  invalidateModelCatalog = () => {
+    dailyModelCatalog.invalidate();
+    // Daily includes inactive profiles and endpoint bindings even when the active models are unchanged.
+    sendCatalogUpdate(dailyChatEventChannels.modelsInvalidated, undefined);
+    void brainModelCatalog.warmup();
+  };
   const botBrain = (brain = new RoutedBrain({
     resolveAccountEnv: resolveBotAccountEnv,
     antigravity: new AntigravityBrain({ resolveAccountEnv: resolveBotAccountEnv }),
@@ -1393,6 +1418,10 @@ app.whenReady().then(async () => {
     mayRunUpkeep: (botId) => !!supervisor && botUpkeepIdle(botId, executionStore.active(), supervisor.replying()) });
   // ---- Bot computers (bots/bot-computers.ts): this Mac or a host a Bot may use; this Mac's commands run here.
   const agentDetection = new AgentDetectionService({
+    cacheFile: join(dataDirectory, "agent-detection-cache.json"),
+    onForgotten: (hostId) => sendCatalogUpdate(agentCatalogEventChannels.detectionUpdated,
+      { hostId, installed: [], checkedAt: "", invalidated: true }),
+    onUpdated: (result) => sendCatalogUpdate(agentCatalogEventChannels.detectionUpdated, result),
     runner: hostRoutedRunner(sshRunner, localCommands, (host) => host.id === coreHostId || isLocalHost(host, localUser)),
     host: (hostId) => hostId === coreHostId ? localCliHost() : hostStore.get(hostId),
   });
@@ -1724,7 +1753,7 @@ app.whenReady().then(async () => {
     if (nextPluginModelSettings !== lastPluginModelSettings) {
       lastPluginModelSettings = nextPluginModelSettings;
       uplink.scheduleSummaryProvider();
-      dailyModelCatalog.invalidate();
+      invalidateModelCatalog();
       dailyChats?.cancelAutoTitleJobs();
       plugins.notifyKnowledgeStatusChanged();
     }
@@ -1784,7 +1813,8 @@ app.whenReady().then(async () => {
   };
   handlers[botChannels.effortOptions] = () => supportedEfforts();
   handlers[botChannels.modelLabel] = () => configuredModelLabel();
-  handlers[botChannels.modelOptions] = () => brainModelCatalog.get();
+  handlers[botChannels.modelOptions] = (input) =>
+    brainModelCatalog.get({ refresh: (input as { refresh?: unknown } | null)?.refresh === true });
   handlers[botChannels.agentBackends] = () => agentBackends.describe();
   const mcpHandlers = mcpSettingsHandlers(() => moshiMcp);
   Object.assign(handlers, mcpHandlers, agentHubSettingsHandlers(() => agentHub), {
@@ -1801,7 +1831,7 @@ app.whenReady().then(async () => {
   Object.assign(handlers, pluginModelSettingsHandlers({
     keychain,
     availabilityChanged: () => {
-      dailyModelCatalog.invalidate();
+      invalidateModelCatalog();
       dailyChats?.cancelAutoTitleJobs();
       supervisor?.refreshAgentAvailability();
       plugins.notifyKnowledgeStatusChanged();
@@ -2342,9 +2372,10 @@ app.whenReady().then(async () => {
       const host = await hostStore.get(hostId);
       if (!host) throw new Error("找不到这台主机");
       const [detection, catalog] = await Promise.all([
-        agentDetection.detect(hostId, refresh), isLocalHost(host, localUser) ? brainModelCatalog.get() : [],
+        agentDetection.mobileSnapshot(hostId, refresh), isLocalHost(host, localUser) ? brainModelCatalog.mobileOptions(refresh) : [],
       ]);
-      return { agents: MODEL_AGENTS.map((id) => {
+      const pending = detection.pending || catalog.some((row) => row.discoveryPending);
+      return { ...(pending ? { discoveryPending: true as const } : {}), agents: MODEL_AGENTS.map((id) => {
         const rows = catalog.filter((row) => row.provider === id && row.id);
         const models = rows.map(({ id, label, supportedEfforts }) => ({ id, label, supportedEfforts: [...supportedEfforts] }));
         return { id, label: terminalAgent(id).label, available: detection.installed.includes(id),
@@ -2457,7 +2488,7 @@ app.whenReady().then(async () => {
     scheduleStore,
     () => coordinator.getSnapshot(),
     configuredModelLabel,
-    () => brainModelCatalog.get(),
+    () => brainModelCatalog.mobileOptions(),
     botImages,
     botItemsService,
     botCore,
@@ -2531,14 +2562,14 @@ app.whenReady().then(async () => {
   // 新建会话 and 设置 › Agent 启动: which Agent CLIs each host has (this Mac checked here, others
   // over ssh, as structured chats reach them), and each Agent's launch defaults.
   disposeAgentCatalogIpc = registerAgentCatalogIpc(
-    agentDetection,
+    { detect: (hostId, refresh) => agentDetection.snapshot(hostId, refresh) },
     agentLaunchDefaults,
     trustedIpcSender,
   );
   const mobileAgentDefaults = createMobileAgentDefaultsHandlers({
     agentLaunchDefaults,
     worktreeSettings,
-    detectInstalledAgents: async () => (await agentDetection.detect((await localCliHost()).id)).installed,
+    detectInstalledAgents: async () => agentDetection.mobileSnapshot((await localCliHost()).id),
   });
   commandRegistry.set("mobile:agent-defaults-get", mobileAgentDefaults.get);
   commandRegistry.set("mobile:agent-defaults-save", mobileAgentDefaults.save);
@@ -2555,7 +2586,7 @@ app.whenReady().then(async () => {
     launchDefaults: () => agentLaunchDefaults.get(),
     compareVersion: compareSemver,
     onLocalCliUpdated: () => {
-      dailyChatModels?.invalidate();
+      invalidateModelCatalog?.();
     },
   });
   const mobileCliUpdate = mobileCliUpdateBridge(agentCliUpdateService);
@@ -2731,6 +2762,10 @@ app.whenReady().then(async () => {
   const dailyChatStore = new DailyChatStore(dataDirectory);
   void dailyChatStore.initialize().catch((error) => console.error("日常 Chat 存储初始化失败", error));
   const dailyChatHost = await localCliHost();
+  if (!testRoot) {
+    void brainModelCatalog.warmup();
+    void agentDetection.warmup(dailyChatHost.id);
+  }
   const dailyChatChangeListeners = new Set<(chatId?: string) => void>();
   dailyChats = createDailyChat({
     dailyChatStore, dailyChatHost, dailyChatEnv, dailyModelCatalog, providerAccounts, hostStore, localUser,
@@ -2996,10 +3031,12 @@ app.whenReady().then(async () => {
     },
     onHostIdentityChanged: (host) => {
       workspaceChats.disconnectHost(host.id);
+      agentDetection.forget(host.id);
       agentHub?.onHostIdentityChanged(host);
     },
     onHostRemoved: (hostId) => {
       workspaceChats.disconnectHost(hostId);
+      agentDetection.forget(hostId);
       agentHub?.onHostRemoved(hostId);
     },
     coordinator,
@@ -3486,6 +3523,7 @@ function shutdownApplication(options?: { keepUpdater?: boolean }): Promise<void>
         await sshRunner.closeAll().catch((error) => console.error("清理 SSH 连接失败", error));
       }
       sshClosed = true;
+      await flushCatalogCaches();
       await coreBridge?.shutdown().catch((error) => console.error("停止 Rust elo-core 失败", error));
     })();
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;

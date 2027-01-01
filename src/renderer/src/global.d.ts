@@ -36,6 +36,8 @@ interface MoshiBridge {
   onAutopilotChanged(listener: (event: AutopilotChangedEvent) => void): () => void;
   onAutopilotFocus?(listener: (runId: string) => void): () => void;
   onAutopilotBrowserCommand?(listener: (command: AutopilotBrowserCommand) => void): () => void;
+  onModelOptionsUpdated?(listener: (options: import("../../shared/bot-contracts").BrainModelOption[]) => void): () => void;
+  onAgentDetectionUpdated?(listener: (detection: import("../../shared/agent-launch-defaults").AgentDetection) => void): () => void;
   onBotChanged(listener: (event: BotChangedEvent) => void): () => void;
   onBotFocus?(listener: (conversationId: string) => void): () => void;
   onUpdaterChanged?(listener: (state: UpdateState) => void): () => void;
@@ -80,6 +82,7 @@ interface MoshiBridge {
   onStructuredChat?(listener: (patch: import("../../shared/structured-chat").StructuredChatPatch) => void): () => void;
   /** Progress notifications for remote composer attachment uploads (`attachment:progress`). */
   onAttachmentProgress?(listener: (event: import("../../shared/attachments").AttachmentProgressEvent) => void): () => void;
+  onDailyChatModelsInvalidated?(listener: () => void): () => void;
   onDailyChatSummaryPatch(listener: (patch: DailyChatSummaryPatch) => void): () => void;
   onDailyChatSnapshotPatch(listener: (patch: DailyChatSnapshotPatch) => void): () => void;
 }

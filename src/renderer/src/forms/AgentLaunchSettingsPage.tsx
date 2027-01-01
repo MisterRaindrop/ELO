@@ -19,6 +19,10 @@ import {
 } from "../../../shared/agent-launch-defaults";
 import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
 import { ipcChannels, type AppSnapshot, type HostRecord, type Language, type NewSessionPermission } from "../../../shared/contracts";
+import {
+  acceptLaunchDefaults, detectionState, getCachedAgentDetection, getCachedModelOptions, loadAgentDetection, loadModelOptions, loadLaunchDefaults,
+  subscribeAgentDetection, subscribeModelOptions, type DetectionState,
+} from "../lib/model-catalog-store";
 import { agentDefaultSurface, setAgentSurface, useChatSettings, type ChatAgent } from "../chat/chat-settings";
 import { AgentGlyph, ChevronIcon, MoreIcon, SearchIcon, SyncIcon } from "../shell/icons";
 import { AgentDetailSubpage, type AgentTextField } from "./AgentDetailSubpage";
@@ -173,11 +177,12 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
   const cliUpdates = useAgentCliUpdates({ invoke });
 
   const [defaults, setDefaults] = useState<AgentLaunchDefaults>();
-  const [models, setModels] = useState<BrainModelOption[]>([]);
+  const bridge = invoke === bridgeInvoke ? window.moshi : undefined;
+  const [models, setModels] = useState<BrainModelOption[]>(() => getCachedModelOptions(bridge) ?? []);
   const [hosts, setHosts] = useState<HostRecord[]>([]);
   const [hostId, setHostId] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const [detection, setDetection] = useState<{ hostId: string; loading: boolean; result?: AgentDetection }>();
+  const [detection, setDetection] = useState<DetectionState>();
   const [customModels, setCustomModels] = useState<Partial<Record<TerminalAgentId, boolean>>>({});
   const [query, setQuery] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -219,7 +224,7 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
 
   useEffect(() => {
     let current = true;
-    void Promise.resolve().then(() => invoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet)).then(
+    void Promise.resolve().then(() => bridge ? loadLaunchDefaults(bridge) : invoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet)).then(
       // A save made before the page finished reading wins over what was read.
       (value) => { if (current && revision.current === 0) show(normalizeAgentLaunchDefaults(value)); },
       (reason) => { if (current && revision.current === 0) { show({ agents: {} }); setSaveError(errorText(reason)); } },
@@ -231,24 +236,37 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
       setHostId((previous) => entries.some((entry) => entry.id === previous) ? previous : entries[0]?.id ?? "");
     }).catch(() => undefined);
     // Claude and Codex use this Mac's local catalogs.
-    void Promise.resolve().then(() => invoke<BrainModelOption[]>(botChannels.modelOptions)).then(
-      (value) => { if (current && Array.isArray(value)) setModels(value); },
+    const unsubscribe = bridge && subscribeModelOptions(bridge, setModels);
+    void Promise.resolve().then(() => bridge ? loadModelOptions(bridge) : invoke<BrainModelOption[]>(botChannels.modelOptions)).then(
+      (value) => { if (current && Array.isArray(value)) setModels(getCachedModelOptions(bridge) ?? value); },
       () => undefined,
     );
-    return () => { current = false; };
-  }, [invoke]);
+    return () => { current = false; unsubscribe?.(); };
+  }, [bridge, invoke]);
 
   useEffect(() => {
     if (!hostId) return;
     let current = true;
-    setDetection({ hostId, loading: true });
-    void invoke<AgentDetection>(agentCatalogChannels.detect, { hostId, ...(refresh ? { refresh: true } : {}) }).then(
-      (result) => { if (current) setDetection({ hostId, loading: false, result }); },
-      (reason) => { if (current) setDetection({ hostId, loading: false, result: { hostId, installed: [], checkedAt: "", error: errorText(reason) } }); },
+    const cached = getCachedAgentDetection(bridge, hostId);
+    setDetection((prev) => ({ hostId, loading: Boolean(refresh) || !cached,
+      result: cached ?? (prev?.hostId === hostId ? prev.result : undefined) }));
+    let pushed = false;
+    const receive = (result: AgentDetection): void => {
+      if (current && result?.hostId === hostId) setDetection((prev) => detectionState(prev, result));
+    };
+    const unsubscribe = bridge && subscribeAgentDetection(bridge, hostId, (result) => {
+      pushed = true;
+      receive(result);
+    });
+    const request = bridge ? loadAgentDetection(bridge, hostId, { refresh: Boolean(refresh) })
+      : invoke<AgentDetection>(agentCatalogChannels.detect, { hostId, ...(refresh ? { refresh: true } : {}) });
+    void request.then(
+      (result) => { if (!pushed) receive(result); },
+      (reason) => { if (!pushed) receive({ hostId, installed: [], checkedAt: "", error: errorText(reason) }); },
     );
     void cliUpdates.checkHost(hostId, refresh ? { force: true } : undefined);
-    return () => { current = false; };
-  }, [hostId, refresh, invoke, cliUpdates.checkHost]);
+    return () => { current = false; unsubscribe?.(); };
+  }, [bridge, hostId, refresh, invoke, cliUpdates.checkHost]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -315,13 +333,15 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
     setSaveError(undefined);
     const latest = (): boolean => mine === revision.current;
     void invoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsSet, next).then(
-      (saved) => { if (latest()) show(normalizeAgentLaunchDefaults(saved ?? next)); },
+      (saved) => {
+        if (latest()) show(bridge ? acceptLaunchDefaults(bridge, saved ?? next) : normalizeAgentLaunchDefaults(saved ?? next));
+      },
       (reason) => {
         if (!latest()) return;
         setSaveError(errorText(reason));
         // The page shows what is in force again: the main process kept the last saved defaults.
         void invoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet).then(
-          (value) => { if (latest()) show(normalizeAgentLaunchDefaults(value)); },
+          (value) => { if (latest()) show(bridge ? acceptLaunchDefaults(bridge, value) : normalizeAgentLaunchDefaults(value)); },
           () => undefined,
         );
       },
@@ -417,7 +437,7 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
   };
 
   const selectedHostName = hosts.find((entry) => entry.id === hostId)?.displayName ?? t.localHostFallback;
-  const detectionReady = Boolean(detection?.hostId === hostId && !detection.loading && detection.result && !detection.result.error);
+  const detectionReady = Boolean(detection?.hostId === hostId && detection.result && !detection.result.error);
   const selectedSpec = activeAgentId ? terminalAgent(activeAgentId) : undefined;
 
   if (selectedSpec) {
@@ -565,15 +585,18 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
             type="button"
             className="settings-button settings-button--small"
             disabled={!hostId || (detection?.hostId === hostId && detection.loading)}
-            onClick={() => setRefresh((count) => count + 1)}
+            onClick={() => {
+              setRefresh((count) => count + 1);
+              if (bridge) void loadModelOptions(bridge, { refresh: true }).catch(() => undefined);
+            }}
           >
             <SyncIcon size={13} />
             <span>{t.refresh}</span>
           </button>
         </div>
 
-        {detection?.hostId === hostId && detection.loading ? <p role="status" className="settings-hint">{t.checking}</p> : null}
-        {detection?.hostId === hostId && detection.result?.error ? <p role="alert" className="agent-launch-settings__error">{detection.result.error}</p> : null}
+        {detection?.hostId === hostId && detection.loading && !detection.result ? <p role="status" className="settings-hint">{t.checking}</p> : null}
+        {detection?.hostId === hostId && detection.error ? <p role="alert" className="agent-launch-settings__error">{detection.error}</p> : null}
         {saveError ? <p className="settings-hint agent-launch-settings__error" role="alert">{t.saveFailed}{saveError}</p> : null}
         {actionError ? <p className="settings-hint agent-launch-settings__error" role="alert">{actionError}</p> : null}
         {shown.length === 0 ? <p className="settings-hint">{t.noMatch}</p> : null}

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { isTrustedMainWindowEvent, isTrustedRendererUrl, trustedRendererEntry } from "./trusted-renderer";
+import { describe, expect, it, vi } from "vitest";
+import { isTrustedMainWindowEvent, isTrustedRendererUrl, sendToTrustedRenderer, trustedRendererEntry } from "./trusted-renderer";
 
 describe("desktop renderer trust boundary", () => {
   it("allows only the configured loopback development entry, including hash routes", () => {
@@ -20,5 +20,25 @@ describe("desktop renderer trust boundary", () => {
     expect(isTrustedMainWindowEvent({ sender: contents, senderFrame: mainFrame }, { webContents: {} }, entry)).toBe(false);
     const foreign = { mainFrame: { url: "https://example.com/" }, getURL: () => "https://example.com/" };
     expect(isTrustedMainWindowEvent({ sender: foreign, senderFrame: foreign.mainFrame }, { webContents: foreign }, entry)).toBe(false);
+  });
+  it("only sends catalog updates to a live trusted document and tolerates window teardown", () => {
+    const entry = "http://127.0.0.1:5173/";
+    const contents = { getURL: () => entry, mainFrame: { url: entry }, isDestroyed: () => false, send: vi.fn() };
+    const win = { isDestroyed: () => false, webContents: contents };
+    const push = () => sendToTrustedRenderer(win, entry, "bot:model-options-updated", []);
+    push();
+    expect(contents.send).toHaveBeenCalledExactlyOnceWith("bot:model-options-updated", []);
+    contents.mainFrame.url = "https://example.com/";
+    push();
+    contents.mainFrame.url = entry;
+    contents.getURL = () => "https://example.com/";
+    push();
+    contents.getURL = () => entry;
+    contents.isDestroyed = () => true;
+    push();
+    expect(contents.send).toHaveBeenCalledOnce();
+    contents.isDestroyed = () => false;
+    contents.send.mockImplementationOnce(() => { throw Error("frame detached"); });
+    expect(push).not.toThrow();
   });
 });

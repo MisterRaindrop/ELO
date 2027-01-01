@@ -162,7 +162,7 @@ struct TrackerItemDetailSheet: View {
 
     @State private var selectedHostID: String = ""
     @State private var selectedRepoPath: String = ""
-    @State private var useWorktree: Bool = AgentDefaultsLocalCache.defaultWorktreeMode
+    @State private var useWorktree = false
     @State private var didSeedTargets = false
     @State private var launchingWorktreeChoice: Bool?
     @State private var launchError: String?
@@ -179,14 +179,14 @@ struct TrackerItemDetailSheet: View {
     }
 
     private var defaultAgentRaw: String {
-        AgentDefaultsLocalCache.defaultAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        (store.cachedAgentDefaults?.defaultAgent ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var defaultAgentDisplayName: String {
         guard !defaultAgentRaw.isEmpty else {
             return lang.t("Auto (Mac Default)", zh: "自动（跟随 Mac 默认）")
         }
-        if let matched = AgentDefaultsLocalCache.snapshot?.agents.first(where: { $0.id == defaultAgentRaw }),
+        if let matched = store.cachedAgentDefaults?.agents.first(where: { $0.id == defaultAgentRaw }),
            !matched.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return matched.label
         }
@@ -543,7 +543,7 @@ struct TrackerItemDetailSheet: View {
 
                 Divider().overlay(palette.line2)
 
-                // Worktree Preference Toggle (pre-filled from AgentDefaultsLocalCache)
+                // Worktree Preference Toggle (pre-filled for the selected Mac)
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle(isOn: $useWorktree) {
                         HStack(spacing: 6) {
@@ -658,7 +658,7 @@ struct TrackerItemDetailSheet: View {
     private func seedInitialTargetsIfNeeded() {
         guard !didSeedTargets else { return }
         didSeedTargets = true
-        useWorktree = AgentDefaultsLocalCache.defaultWorktreeMode
+        useWorktree = store.cachedAgentDefaults?.defaultWorktreeMode ?? false
 
         if let initialHostID = initialHostID?.trimmingCharacters(in: .whitespacesAndNewlines), !initialHostID.isEmpty {
             selectedHostID = initialHostID

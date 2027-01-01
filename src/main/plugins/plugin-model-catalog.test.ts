@@ -15,6 +15,21 @@ function fixture(timeoutMs = 100) {
 afterEach(() => vi.useRealTimers());
 
 describe("PluginModelCatalogService", () => {
+  it("notifies open pickers only for changed rows and retains a valid result after an empty refresh", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => response([{ id: "one" }]));
+    const onUpdated = vi.fn();
+    const service = new PluginModelCatalogService({ apiKey: async () => "private", fetch, onUpdated });
+    const first = await service.get(request);
+    await service.get(request);
+    await service.get({ ...request, refresh: false });
+    fetch.mockResolvedValueOnce(response([]));
+    expect(await service.get(request)).toMatchObject({ models: first.models, status: "cached", reason: "bad-response" });
+    expect(onUpdated).toHaveBeenCalledExactlyOnceWith("deepseek", "https://api.deepseek.com");
+    fetch.mockResolvedValueOnce(response([{ id: "two" }]));
+    expect((await service.get(request)).models[0].id).toBe("two");
+    expect(onUpdated).toHaveBeenCalledTimes(2);
+  });
+
   it("fetches in main with the stored key, returns only ids/labels, and reads cache without fetching", async () => {
     const { service, fetch, apiKey } = fixture();
     const result = await service.get(request);

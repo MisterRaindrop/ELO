@@ -321,8 +321,9 @@ private struct RemoteBotChat: View {
                 updateCards()
             }
         }
-        .task {
-            if let options = try? await store.command("mobile:bot-model-options") { modelOptions = options.array }
+        .task(id: store.connectionGeneration) {
+            modelOptions = []
+            try? await store.readBotModelSnapshots { modelOptions = $0 }
         }
         .onAppear {
             talkBar = VoiceSettings.shared.preferences.talkBar
