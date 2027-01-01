@@ -3,12 +3,13 @@ import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const all = { rust: true, go: true, python: true, js: true, changed_files: [] };
+const all = { rust: true, go: true, python: true, js: true, mac: true, changed_files: [] };
 const patterns = {
   rust: /^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates\/|scripts\/(ci\/|uplink\/|remote-daemon\/|build-(local-rust-binaries|artifact-cache)\.mjs)|\.github\/workflows\/ci\.yml)/u,
   go: /^(services\/moshi-relay\/|\.github\/workflows\/ci\.yml)/u,
   python: /^(services\/(qwen-voice|livekit-voice)\/|\.github\/workflows\/ci\.yml)/u,
   js: /^(src\/|scripts\/|tests\/|plugins\/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github\/workflows\/ci\.yml)/su,
+  mac: /^(scripts\/(mac-|mobile-pairing-qr|build-mobile-pairing-qr|prepare-|fix-node-pty|check-node-pty|after-(pack|sign))|package(-lock)?\.json|\.github\/workflows\/(ci|release)\.yml)/u,
 };
 
 function releaseOnly(files, base, git) {
@@ -49,7 +50,7 @@ export function detectChangedScopes(env, git = (...args) =>
     if (Buffer.byteLength(JSON.stringify(files)) > 100_000) return all;
     const scopes = Object.fromEntries(Object.entries(patterns).map(([name, pattern]) =>
       [name, files.some((file) => pattern.test(file))]));
-    if (scopes.js && releaseOnly(files, PR_BASE, git)) scopes.js = false;
+    if (scopes.js && releaseOnly(files, PR_BASE, git)) scopes.js = scopes.mac = false;
     return { ...scopes, changed_files: files };
   } catch {
     return all;

@@ -32,6 +32,7 @@ jobs:
       go: ${{ steps.paths.outputs.go }}
       python: ${{ steps.paths.outputs.python }}
       js: ${{ steps.paths.outputs.js }}
+      mac: ${{ steps.paths.outputs.mac }}
       changed_files: ${{ steps.paths.outputs.changed_files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -387,6 +388,36 @@ jobs:
       - name: Run Qwen voice unit tests
         if: needs.changes.outputs.python == 'true'
         run: python3 -m unittest discover -s services/qwen-voice
+
+  mac-release-resources:
+    # Runs before release approval. Keep the runner and Xcode in step with the package job in release.yml.
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare macOS native, simulator, and voice resources
+        run: |
+          brew install uv livekit
+          MOSHI_LIVEKIT_VERSION="$(livekit-server --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" \
+            node scripts/prepare-local-voice-runtime.cjs
+          npm run prepackage:mac
 
   typecheck-and-build:
     needs: changes

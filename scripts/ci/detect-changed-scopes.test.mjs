@@ -22,6 +22,7 @@ function detect(files, change = () => {}) {
 
 test("skips JS for a synchronized version bump with optional release notes", () => {
   assert.equal(detect(release).js, false);
+  assert.equal(detect(release).mac, false);
   assert.equal(detect(release.slice(0, 2)).js, false);
   assert.equal(detect(release.slice(1)).js, true);
   assert.equal(detect([...release, "crates/elo-cli/src/main.rs"]).js, true);
@@ -45,10 +46,13 @@ test("rejects changes outside the three version fields and inconsistent versions
 
 test("keeps path filters, both sides of moves and embedded newlines", () => {
   const files = ["crates/x/src/lib.rs", "services/moshi-relay/a\nb", "services/qwen-voice/test.py"];
-  assert.deepEqual(detect(files), { rust: true, go: true, python: true, js: false, changed_files: files });
+  assert.deepEqual(detect(files), { rust: true, go: true, python: true, js: false, mac: false, changed_files: files });
   assert.equal(detect(["services/livekit-voice/main.py"]).python, true);
   assert.equal(detect(["src/old.ts", "docs/moved"]).js, true);
-  for (const key of ["rust", "go", "python", "js"]) assert.equal(detect([".github/workflows/ci.yml"])[key], true);
+  assert.equal(detect(["scripts/mac-window-capture/Sources/EloWindowCapture/VideoConsumers.swift"]).mac, true);
+  assert.equal(detect([".github/workflows/release.yml"]).mac, true);
+  assert.equal(detect(["src/main/index.ts"]).mac, false);
+  for (const key of ["rust", "go", "python", "js", "mac"]) assert.equal(detect([".github/workflows/ci.yml"])[key], true);
 });
 
 test("push, release tests, missing refs and unreadable diffs run all checks", () => {
@@ -57,6 +61,6 @@ test("push, release tests, missing refs and unreadable diffs run all checks", ()
       if (env === pr) throw new Error("no diff");
       return "docs/a\0";
     });
-    assert.deepEqual(scopes, { rust: true, go: true, python: true, js: true, changed_files: [] });
+    assert.deepEqual(scopes, { rust: true, go: true, python: true, js: true, mac: true, changed_files: [] });
   }
 });
