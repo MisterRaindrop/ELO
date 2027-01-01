@@ -6,6 +6,11 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long structured chats rebuilding their message list on every frame and opening on old content instead of the latest reply. (#94)
+- Structured chats in the sidebar are now dated by when their last run or background task finished, and show an unread dot when they finish out of sight. (#94)
+
 ## [0.28.3] - 2026-12-31
 
 ### Added

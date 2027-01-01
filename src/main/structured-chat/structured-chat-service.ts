@@ -2320,6 +2320,10 @@ export class StructuredChatService {
       ...(prompt ? { prompt: { id: prompt.id, title: prompt.title, kind: prompt.kind } } : {}),
     };
     const type = classifyChange(chat.activityHead, activityHead, chat.recordChanged === true);
+    // Background work can outlast its turn by hours. The chat was last active when that work finished.
+    if (type === "completed" && chat.activityHead?.backgroundWorking && chat.activityHead.lastTurn === lastTurn) {
+      this.touch(chat, this.now().toISOString());
+    }
     chat.activityHead = activityHead;
     const record = chat.recordChanged ? {
       agent: chat.record.agent,
@@ -3059,7 +3063,7 @@ export class StructuredChatService {
         chat.turnDiff = undefined;
         chat.held = undefined;
         if (chat.record.turn && !this.quitting) {
-          chat.lastTurn = { status: reason ? "failed" : "interrupted", endedAt: this.now().toISOString() };
+          this.recordTurnResult(chat, reason ? "failed" : "interrupted");
           this.markTurnEnded(chat);
           if (reason) this.setRecovery(chat, { kind: "crashed", action: "continue", text: `Agent 在这一轮中途退出了：${reason.replace(/[。.]$/u, "")}。` });
           if (!chat.queue.isEmpty) {
@@ -3323,10 +3327,7 @@ export class StructuredChatService {
     } else if (chat.handoffClaim === ended.clientMessageId) {
       chat.handoffClaim = undefined;
     }
-    chat.lastTurn = {
-      status: outcome.kind === "completed" ? "done" : outcome.kind === "interrupted" ? "interrupted" : "failed",
-      endedAt: this.now().toISOString(),
-    };
+    this.recordTurnResult(chat, outcome.kind === "completed" ? "done" : outcome.kind === "interrupted" ? "interrupted" : "failed");
     this.schedule(chat);
     if (ended.state === "turn") chat.outstanding = chat.outstanding.filter((entry) => entry !== ended);
     else ended.state = "ended";
@@ -3357,6 +3358,19 @@ export class StructuredChatService {
       return;
     }
     this.materializeCut(chat, outcome, spent, false);
+  }
+
+  /** The turn's outcome. Lists order and date a chat by `updatedAt`, so a long turn counts from its end, not its start. */
+  private recordTurnResult(chat: Chat, status: NonNullable<Chat["lastTurn"]>["status"]): void {
+    const endedAt = this.now().toISOString();
+    chat.lastTurn = { status, endedAt };
+    this.touch(chat, endedAt);
+  }
+
+  private touch(chat: Chat, updatedAt: string): void {
+    chat.record = { ...chat.record, updatedAt };
+    chat.recordChanged = true;
+    void this.options.store.update(chat.record.id, (record) => ({ ...record, updatedAt })).catch(() => undefined);
   }
 
   private async captureTurnCheckpoint(chat: Chat, text: string, isAuto: boolean): Promise<string | undefined> {

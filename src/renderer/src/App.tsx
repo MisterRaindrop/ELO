@@ -277,7 +277,7 @@ import { useActivated, useWorkspaceSummaries } from "./app/use-workspace-summari
 import { requestBotItem } from "./bot/items/item-request";
 import { useBotNeedsYou } from "./session/NeedsYouBell";
 import { activityChannels, type ActivityFocusTarget } from "../../shared/activity";
-import { focusTargetSession, markSessionThreadRead } from "./activity/activity-focus";
+import { focusTargetSession, markChatThreadRead, markSessionThreadRead } from "./activity/activity-focus";
 import { noteSessionCompletion } from "./activity/activity-store";
 import { dailyChatNeedsOf } from "../../shared/activity-inbox";
 import { SetPaletteOpen, useWorkspaceCovered, WorkspaceExposure, WorkspaceOverlayProvider, WorkspaceRightSurface } from "./app/WorkspaceExposure";
@@ -1912,6 +1912,8 @@ const AppWorkspace = memo(function AppWorkspace({
       }
       activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
+      const chat = structuredChatsRef.current.find((candidate) => candidate.id === chatId);
+      if (chat) markChatThreadRead(chat);
     } else if (route.mode === "terminal" && route.sessionId) {
       const session = sessionCatalogRef.current.find(
         (candidate) => candidate.id === route.sessionId,
@@ -4599,6 +4601,7 @@ const AppWorkspace = memo(function AppWorkspace({
       focusedTerminalSessionId={focusedTerminalSessionId}
       focusedSessionChatShown={false}
       activeChatId={activeChatId}
+      visibleChat={contextChat}
       visibleTerminalRef={visibleTerminalRef}
       acknowledgeSessionCompletion={acknowledgeSessionCompletion}
       botMode={botMode || autopilotMode}

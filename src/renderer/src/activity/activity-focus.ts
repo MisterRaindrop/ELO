@@ -5,8 +5,9 @@
 // the user, whose events are read as they come.
 import type { ActivityFocusTarget } from "../../../shared/activity";
 import type { SessionRecord } from "../../../shared/contracts";
+import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { acknowledgeActivity, markActivityRead, readActivityState } from "./activity-store";
-import { activitySessionEvent, sessionActivityState } from "./activity-threads";
+import { activitySessionEvent, sessionActivityState, structuredChatEvent } from "./activity-threads";
 
 const none: ReadonlySet<string> = new Set();
 
@@ -35,4 +36,16 @@ export function acknowledgeVisibleSessions(sessions: readonly SessionRecord[]): 
     const { event } = sessionActivityState(session, none);
     return event !== undefined && !event.startsWith("t:") ? [{ key: `session:${session.id}`, event }] : [];
   }));
+}
+
+/** Reads an opened chat's thread, a hand-made unread mark included. */
+export function markChatThreadRead(chat: StructuredChatSummary): void {
+  const event = structuredChatEvent(chat, readActivityState().marks);
+  markActivityRead([{ key: `chat:${chat.id}`, ...(event !== undefined ? { event } : {}) }]);
+}
+
+/** The chat in front of the user has its events read as they come, like a terminal's. */
+export function acknowledgeVisibleChat(chat: StructuredChatSummary): void {
+  const event = structuredChatEvent(chat, readActivityState().marks);
+  if (event !== undefined) acknowledgeActivity([{ key: `chat:${chat.id}`, event }]);
 }

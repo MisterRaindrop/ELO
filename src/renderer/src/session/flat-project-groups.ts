@@ -63,6 +63,7 @@ export interface FlatProjectGroupsInput {
   /** Optional concise semantic titles (native agent summary / AI summary / rule / custom) keyed by session id. */
   sessionTitlesById?: ReadonlyMap<string, string>;
   unreadCompletedSessionIds?: ReadonlySet<string>;
+  unreadChatIds?: ReadonlySet<string>;
   selectedSessionId?: string;
   activeChatId?: string;
   paneParents?: Readonly<Record<string, string>>;
@@ -152,7 +153,7 @@ function directoryItems(
         chat,
         title,
         ...(tooltip ? { tooltip } : {}),
-        status: state === "waiting" || state === "working" || state === "unread" ? state : "idle",
+        status: state === "waiting" || state === "working" ? state : input.unreadChatIds?.has(chat.id) ? "unread" : "idle",
         activityMs: Math.max(
           Date.parse(chat.updatedAt ?? "") || 0,
           Date.parse(chat.createdAt ?? "") || 0,

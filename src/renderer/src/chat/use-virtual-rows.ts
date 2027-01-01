@@ -173,6 +173,10 @@ function rowLayoutSignature(signature?: string): string | undefined {
   return signature;
 }
 
+function rowMargin(style: CSSStyleDeclaration): number {
+  return (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+}
+
 function watchRows(scroller: HTMLElement, column: HTMLElement) {
   const margins = new Map<HTMLElement, number | undefined>();
   // A resize delivery already carries the border-box height. Only synchronous
@@ -202,8 +206,17 @@ function watchRows(scroller: HTMLElement, column: HTMLElement) {
 
   function track(node: HTMLElement) {
     if (node.dataset.row && column.contains(node)) {
-      if (!margins.has(node)) resize?.observe(node, { box: "border-box" });
-      margins.set(node, undefined);
+      if (margins.has(node)) margins.set(node, undefined);
+      else {
+        resize?.observe(node, { box: "border-box" });
+        const style = getComputedStyle(node);
+        margins.set(node, rowMargin(style));
+        // Until the browser first decides whether to render it, a new row reports its placeholder
+        // height and still passes checkVisibility. Measure it once contentvisibilityautostatechange
+        // says it is shown: a placeholder taken for the real height moves the window, which remounts
+        // the row, and the list never settles.
+        if (style.getPropertyValue("content-visibility") === "auto") skipped.add(node);
+      }
       dirty.set(node, undefined);
     } else if (margins.delete(node)) {
       resize?.unobserve(node);
@@ -369,8 +382,7 @@ export function useVirtualRows(
         if (height <= 0) continue;
         let margin = watch.margins.get(node);
         if (margin === undefined) {
-          const style = getComputedStyle(node);
-          margin = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+          margin = rowMargin(getComputedStyle(node));
           watch.margins.set(node, margin);
         }
         const h = height + margin + rowGap.current;

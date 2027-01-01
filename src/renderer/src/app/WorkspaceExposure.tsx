@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState, type ComponentProps, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
 import { activityChannels } from "../../../shared/activity";
 import { ipcChannels, type Language, type SessionRecord } from "../../../shared/contracts";
-import { acknowledgeVisibleSessions } from "../activity/activity-focus";
+import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { acknowledgeVisibleChat, acknowledgeVisibleSessions } from "../activity/activity-focus";
 import { terminalAreaVisible, useOverlayOverTerminals } from "../activity/terminal-exposure";
 import { CommandPalette, type PaletteCommand } from "../CommandPalette";
 import { sessionDirectory, type TerminalNotes } from "../session/projects";
@@ -53,6 +54,8 @@ interface WorkspaceExposureProps {
   focusedTerminalSessionId?: string;
   focusedSessionChatShown: boolean;
   activeChatId?: string;
+  /** The chat drawn in the workspace, when nothing in it covers that chat. */
+  visibleChat?: StructuredChatSummary;
   visibleTerminalRef: RefObject<string | undefined>;
   acknowledgeSessionCompletion(id: string): void;
   botMode: boolean;
@@ -72,7 +75,7 @@ interface WorkspaceExposureProps {
 
 /** Focus, window visibility and floating overlays drive IPC and read receipts without rendering the workspace. */
 export function WorkspaceExposure({
-  frontConnectionKey, focusedConnectionId, frontTerminalIds, focusedTerminalSessionId, focusedSessionChatShown, activeChatId,
+  frontConnectionKey, focusedConnectionId, frontTerminalIds, focusedTerminalSessionId, focusedSessionChatShown, activeChatId, visibleChat,
   visibleTerminalRef, acknowledgeSessionCompletion, botMode, page, newSession, dialogsOpen, sessions,
   terminalNotes, foundDirectories, mutedPaths, agentSessionNotify, language, dailyReadId, unreadDailyChatSeq, markDailyChatRead,
 }: WorkspaceExposureProps) {
@@ -130,6 +133,9 @@ export function WorkspaceExposure({
   useEffect(() => {
     if (shown && frontTerminalIds.size) acknowledgeVisibleSessions(exposed);
   }, [exposed, frontTerminalIds, shown]);
+  useEffect(() => {
+    if (shown && visibleChat) acknowledgeVisibleChat(visibleChat);
+  }, [shown, visibleChat]);
   useEffect(() => {
     if (windowFocused && windowVisible && !paletteOpen && dailyReadId && unreadDailyChatSeq !== undefined) {
       void markDailyChatRead(dailyReadId, unreadDailyChatSeq).catch(() => undefined);
