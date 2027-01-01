@@ -9,6 +9,8 @@ import {
   ATTACHMENT_LARGE_FOLDER_BYTES, ATTACHMENT_MAX_INLINE_IMAGE_BYTES, ATTACHMENT_MAX_PREVIEW_BYTES,
 } from "../../shared/attachments";
 import type { HostRecord } from "../../shared/contracts";
+import { coreHostId } from "../../shared/execution-contracts";
+import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
 import type { RemoteFileTransferService } from "../workbench/RemoteFileTransferService";
 import { AttachmentStagingService } from "./AttachmentStagingService";
 
@@ -61,6 +63,23 @@ afterEach(async () => {
 });
 
 describe("AttachmentStagingService", () => {
+  it.each([coreHostId, FLOATING_LOCAL_HOST_ID])("stages folders and clipboard images on %s without any saved host", async (hostId) => {
+    const get = vi.fn();
+    const uploadAttachment = vi.fn();
+    const service = new AttachmentStagingService({
+      hostStore: { get }, fileTransfers: { uploadAttachment }, localImageDirectory: join(root, "images"),
+    });
+    await writeFile(join(root, "note.txt"), "note");
+    expect(await service.stage({ ...job, hostId, localPath: root })).toMatchObject({
+      hostId, remote: false, stagedPath: root, entryCount: 1, sampleEntries: ["note.txt"],
+    });
+    const image = await service.stage({ ...job, hostId, imageData, includeInlineImage: true });
+    expect(image).toMatchObject({ hostId, remote: false, inlineImage: { data: imageData.data } });
+    expect(await readFile(image.stagedPath)).toEqual(png);
+    expect(get).not.toHaveBeenCalled();
+    expect(uploadAttachment).not.toHaveBeenCalled();
+  });
+
   it("refers to originals on this Mac and computes folder warnings, samples and filtered sizes", async () => {
     const { service, uploadAttachment } = fixture();
     const dir = join(root, "project");

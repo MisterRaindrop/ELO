@@ -114,6 +114,20 @@ describe("floating chat bounds", () => {
 });
 
 describe("FloatingChatWindow", () => {
+  it("renders compact attachments in an empty user bubble received from Daily Chat", async () => {
+    const { client } = await mount();
+    type("Start");
+    await enter();
+    client.push({
+      chatId: "floating", snapshotVersion: 2, head: { agent: "codex", status: "idle" },
+      upsert: [{ id: "files", kind: "user", text: "", attachments: [
+        { id: "doc", name: "summary.pdf", kind: "document", category: "pdf", sizeBytes: 10, hostPath: "/tmp/summary.pdf" },
+      ] }],
+    });
+    expect(screen.getByTestId("message-attachments")).toHaveTextContent("summary.pdf");
+    expect(screen.getByTestId("message-attachments").closest(".floating-chat__bubble-user")).toBeInTheDocument();
+  });
+
   it("portals a nonmodal Chat with an icon-only send button and keeps drafts while closed or suppressed", async () => {
     const { client, container, onClose, show } = await mount({ open: false, language: "zh-CN" });
     expect(screen.queryByRole("dialog")).toBeNull();

@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { classifyAttachment } from "../../../shared/attachments";
+import { dailyChatApiEndpoint } from "../daily-chat-models";
 import { describe, expect, it, vi } from "vitest";
 import { INLINE_AI_PROVIDER_META } from "../../../shared/code-editor-settings";
 import type { DailyChatAdapterTurn, DailyChatAdapterUpdate, DailyChatTranscriptEntry } from "../../../shared/daily-chat";
@@ -34,7 +39,7 @@ function geminiFrame(data: unknown): string {
   return `data: ${JSON.stringify(data)}\r\n\r\n`;
 }
 
-function setup(provider: "custom" | "gemini" = "custom") {
+function setup(provider: ApiDailyChatAdapterOptions["binding"]["provider"] = "custom") {
   const settings: PluginModelSettings = {
     provider: "openai", models: { deepseek: "", openai: "", custom: "different-current-default" },
     customBaseUrl: `  ${BASE}/chat/completions///  `,
@@ -43,7 +48,7 @@ function setup(provider: "custom" | "gemini" = "custom") {
   const apiKey = vi.fn(async (_secretId: string): Promise<string | null> => KEY);
   const fetchImpl = vi.fn<typeof fetch>(async () => new Response(frame({ content: "ok" }) + "data: [DONE]\n\n"));
   const env: NodeJS.ProcessEnv = { OPENAI_COMPATIBLE_API_KEY: " env-key ", GEMINI_API_KEY: " gemini/key+ " };
-  const base = provider === "gemini" ? GEMINI_BASE : BASE;
+  const base = provider === "gemini" ? GEMINI_BASE : provider === "custom" ? BASE : dailyChatApiEndpoint(provider, settings)!.baseUrl;
   const options: ApiDailyChatAdapterOptions = {
     binding: {
       kind: "api", provider, model: provider === "gemini" ? "gemini/custom" : "bound-model", endpointHost: new URL(base).host,
@@ -55,6 +60,56 @@ function setup(provider: "custom" | "gemini" = "custom") {
 }
 
 describe("ApiDailyChatAdapter", () => {
+  it.each(["openai", "deepseek", "custom", "gemini"] as const)("sends the correct current media and prior metadata to %s", async (provider) => {
+    const dir = await mkdtemp(join(tmpdir(), "daily-api-test-"));
+    try {
+      const { adapter, fetchImpl } = setup(provider);
+      if (provider === "gemini") fetchImpl.mockResolvedValueOnce(new Response(geminiFrame({
+        candidates: [{ content: { parts: [{ text: "Answer" }] }, finishReason: "STOP" }],
+      })));
+      const attachments = await Promise.all(["notes.md", "clip.mp4", "sound.wav", "paper.pdf"].map(async (name) => {
+        const hostPath = join(dir, name);
+        const data = "content:" + name;
+        await writeFile(hostPath, data);
+        return { ...classifyAttachment(name, false), id: name, name, hostPath, sizeBytes: data.length };
+      }));
+      const [user, answer] = historyTurn(1);
+      if (user.kind !== "user") throw new Error("Unexpected test data");
+      const history = [{ ...user, attachments }, answer];
+      expect(await adapter.sendTurn(turn({ attachments, history, images: [IMAGE] }), vi.fn())).toEqual({ state: "completed" });
+      const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+      const [old, , current] = body.contents ?? body.messages;
+      expect(JSON.stringify(old)).toContain("clip.mp4");
+      expect(JSON.stringify(old)).not.toMatch(/inlineData|content:notes|attached_file/u);
+      expect(JSON.stringify(body)).not.toContain(dir);
+      const [prompt, image, ...media] = current.parts ?? current.content;
+      expect(prompt.text).toContain("Current question");
+      expect(prompt.text).toContain("content:notes.md");
+      if (provider === "gemini") {
+        expect(image).toEqual({ inlineData: { mimeType: IMAGE.mimeType, data: IMAGE.data } });
+        expect(media).toEqual(attachments.slice(1).map(({ name, mimeType }) => ({
+          inlineData: { mimeType, data: Buffer.from("content:" + name).toString("base64") },
+        })));
+      } else {
+        expect(image).toEqual({ type: "image_url", image_url: { url: `data:${IMAGE.mimeType};base64,${IMAGE.data}` } });
+        expect(media).toEqual([]);
+        expect(prompt.text).toContain("Metadata only");
+        expect(prompt.text).not.toMatch(/content:clip|content:sound|content:paper/u);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts attachment summaries in the prior exchange budget", async () => {
+    const { adapter, fetchImpl } = setup();
+    const [user, answer] = historyTurn(1, "x".repeat(119_990), "a");
+    if (user.kind !== "user") throw new Error("Unexpected test data");
+    user.attachments = [{ id: "old", name: "old.pdf", category: "pdf", kind: "document", hostPath: "/old", sizeBytes: 100 }];
+    await adapter.sendTurn(turn({ history: [user, answer] }), vi.fn());
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body)).messages).toEqual([{ role: "user", content: "Current question" }]);
+  });
+
   it.each([
     { provider: "custom", language: "en", instruction: "Reply in the user's language." },
     { provider: "gemini", language: "en", instruction: "Reply in the user's language." },

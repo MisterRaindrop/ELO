@@ -198,7 +198,7 @@ describe("DailyChatModelCatalogService", () => {
     const { service, get } = setup();
     expect((await service.list()).filter((option) => option.driver === "antigravity")).toMatchObject([{
       model: "agy-model", status: "ready", binding: { kind: "cli", provider: "antigravity", accountId: "system", accountLabel: "系统默认" },
-      capabilities: { supportsEffort: true, supportedEfforts: ["auto", "high"], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+      capabilities: { supportsEffort: true, supportedEfforts: ["auto", "high"], supportsImages: true, supportsTools: true, resumeMode: "native" },
     }]);
     get.mockResolvedValue([]);
     expect((await service.list(true)).filter((option) => option.driver === "antigravity")).toMatchObject([{

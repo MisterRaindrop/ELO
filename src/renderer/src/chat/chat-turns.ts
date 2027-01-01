@@ -1,4 +1,5 @@
 import type { ChatEvent, ChatStatus } from "./chat-feed";
+import { hasMessageContent } from "./chat-rows";
 
 export interface ChatTurnNode {
   key: string;
@@ -66,7 +67,7 @@ export function deriveChatTurns(
       ordinal,
       at: user.at,
       timeLabel: cached ? cached.timeLabel : localTime(user.at, user.startedAt),
-      userSummary: cached?.userSummary ?? (summary(user.text, 45) || "…"),
+      userSummary: cached?.userSummary ?? (summary(user.text.trim() || user.attachments?.[0]?.name || "", 45) || "…"),
       ...(assistantSummary ? { assistantSummary } : {}),
       state,
     };
@@ -79,7 +80,7 @@ export function deriveChatTurns(
       finishTurn(false);
       assistantSummary = undefined;
       anchorRowKey = eventToRowKey.get(event.id);
-      user = anchorRowKey && event.text.trim() && !event.approvalReceipt ? event : undefined;
+      user = anchorRowKey && hasMessageContent(event) && !event.approvalReceipt ? event : undefined;
     } else if (user && event.kind === "assistant" && !event.approvalReceipt) {
       if (event.turnId && user.turnId && event.turnId !== user.turnId) continue;
       let text = assistantSummaries.get(event);

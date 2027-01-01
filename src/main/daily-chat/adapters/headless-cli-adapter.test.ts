@@ -33,7 +33,7 @@ async function fixture(
   fixtures.push(cleanup);
   const log = join(root, "call.json");
   const release = join(root, "release");
-  const executable = join(root, provider === "antigravity" ? "agy" : provider);
+  const executable = join(root, provider);
   await writeFile(executable, `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
@@ -57,7 +57,7 @@ process.stdin.on("end", () => {
   const resolveCliLaunch = vi.fn<HeadlessCliDailyChatAdapterOptions["resolveCliLaunch"]>(async () => ({ executable, env }));
   const adapter = new HeadlessCliDailyChatAdapter({
     binding: {
-      kind: "cli", provider, accountId: provider === "antigravity" ? "system" : "bound-account",
+      kind: "cli", provider, accountId: "bound-account",
       model: options.model ?? "bound-model", effort: options.effort,
     },
     resolveCliLaunch,
@@ -81,10 +81,10 @@ afterEach(async () => {
 });
 
 describe("HeadlessCliDailyChatAdapter", () => {
-  it("rejects image attachments before resolving or starting the CLI", async () => {
+  it.each(["gemini", "opencode"] as const)("rejects images before resolving or starting %s", async (provider) => {
     const resolveCliLaunch = vi.fn();
     const adapter = new HeadlessCliDailyChatAdapter({
-      binding: { kind: "cli", provider: "gemini", accountId: "system" }, resolveCliLaunch,
+      binding: { kind: "cli", provider, accountId: "system" }, resolveCliLaunch,
     });
     const result = await adapter.sendTurn(turn({ images: [{ mimeType: "image/png", data: "AA==", name: "paste.png" }] }), vi.fn());
     expect(result).toMatchObject({ state: "failed", error: expect.stringContaining("不支持图片") });
@@ -115,6 +115,30 @@ describe("HeadlessCliDailyChatAdapter", () => {
 });
 
 describe.skipIf(process.platform === "win32")("Headless CLI subprocesses", () => {
+  it.each(["gemini", "opencode"] as const)("puts files and folder excerpts only on %s stdin, with metadata for binary and historical files", async (provider) => {
+    const response = provider === "gemini" ? { response: "OK" } : { type: "text", part: { text: "OK" } };
+    const f = await fixture(provider, `record({}); console.log(JSON.stringify(${JSON.stringify(response)}));`);
+    const folder = join(f.root, "src");
+    await mkdir(folder);
+    await writeFile(join(folder, "index.ts"), "const current = true;");
+    await writeFile(join(f.root, "clip.mp4"), "MEDIA DATA");
+    await writeFile(join(f.root, "note"), "Read this file");
+    await writeFile(join(f.root, "old"), "DO NOT REREAD");
+    const [user, assistant] = exchange(1);
+    if (user.kind !== "user") throw new Error("Unexpected test data");
+    const note = { id: "note", kind: "file", category: "file", name: "note", sizeBytes: 14, hostPath: join(f.root, "note") } as const;
+    user.attachments = [{ ...note, hostPath: join(f.root, "old"), name: "previous.txt" }];
+    expect(await f.adapter.sendTurn(turn({ text: "", history: [user, assistant], attachments: [
+      note, { id: "src", kind: "folder", category: "folder", hostPath: folder, name: "src", sizeBytes: 12 },
+      { id: "clip", kind: "video", category: "video", name: "clip.mp4", sizeBytes: 10, hostPath: join(f.root, "clip.mp4") },
+    ] }), vi.fn())).toEqual({ state: "completed" });
+    const { input, args } = await f.call();
+    expect(input).toMatch(/previous\.txt.*Answer 1.*Read this file.*const current = true;.*clip\.mp4.*Metadata only/su);
+    expect(input).not.toMatch(/MEDIA DATA|DO NOT REREAD/u);
+    expect(input).not.toContain(f.root);
+    expect(args.join(" ")).not.toContain("Read this file");
+  });
+
   it.each([
     { language: "en", arg: "Answer directly using the conversation on standard input.", prompt: "Reply in the user's language." },
     { language: "zh-CN", arg: "请仅根据标准输入中的对话直接回答", prompt: "请使用用户的语言回复。" },
@@ -219,44 +243,9 @@ const wait = setInterval(() => {
     await expect(lstat(dirname(call.cwd))).rejects.toMatchObject({ code: "ENOENT" });
   }, 15_000);
 
-  it.each(["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"])("keeps saved AGY binding %s without a second effort", async (model) => {
-    const f = await fixture("antigravity", `
-record({});
-console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Final" } }));
-`, { model, effort: "high" });
-    await f.adapter.sendTurn(turn({ history: exchange(1) }), vi.fn());
-    const { args } = await f.call();
-    expect(args.slice(args.indexOf("--sandbox") + 1)).toEqual(["--model", model]);
-  });
-
-  it.each(["high", "auto"] as const)("streams Antigravity assistant text and finalizes its result with %s effort", async (effort) => {
-    const f = await fixture("antigravity", `
-record({});
-console.log(JSON.stringify({ event: "assistant", message: { content: [{ type: "text", text: "draft" }] } }));
-console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Final" } }));
-setInterval(() => {}, 1000);
-`, { effort });
-    const emit = vi.fn();
-    expect(await f.adapter.sendTurn(turn({ history: exchange(1) }), emit)).toEqual({ state: "completed" });
-    const call = await f.call();
-    expect(call.args).toEqual([
-      "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-      "--mode", "plan", "--sandbox", "--model", "bound-model", ...(effort === "auto" ? [] : ["--effort", "high"]),
-    ]);
-    expect(JSON.parse(call.input)).toEqual({ event: "user", message: {
-      content: expect.stringMatching(/Question 1\.[\s\S]*Answer 1\.[\s\S]*Current question/u),
-    } });
-    expect(call.input.trimEnd().split("\n")).toHaveLength(1);
-    expect(emit.mock.calls.map(([update]) => update.upsert[0].text)).toEqual(["draft", "Final"]);
-    expect(f.resolveCliLaunch).toHaveBeenCalledExactlyOnceWith("antigravity", "system");
-    await expect(lstat(dirname(call.cwd))).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
   it.each([
     ["gemini", 'console.log(JSON.stringify({ error: input }));'],
     ["opencode", 'console.log(JSON.stringify({ type: "error", error: input }));'],
-    ["antigravity", 'console.log(JSON.stringify({ event: "result", result: { status: "ERROR", response: input } }));'],
-    ["antigravity", 'console.log(JSON.stringify({ event: "assistant", message: { content: "partial" } }));'],
   ] as const)("fails on unusable %s output without returning private CLI diagnostics", async (provider, output) => {
     const f = await fixture(provider, `record({}); console.error(input); ${output}`);
     const result = await f.adapter.sendTurn(turn({ text: PRIVATE }), vi.fn());

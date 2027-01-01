@@ -1371,6 +1371,17 @@ describe("IPC handlers", () => {
       await expect(handle(fromMain, valid), channel).resolves.toBe(key);
       expect(chats[key], channel).toHaveBeenCalledExactlyOnceWith(valid);
     }
+    const file = { id: "doc", kind: "document", category: "pdf", hostPath: "/tmp/test.pdf", name: "test.pdf", sizeBytes: 32 };
+    for (const key of ["createAndSend", "send"] as const) {
+      const handle = electron.handlers.get(dailyChatChannels[key])!;
+      const request = { ...cases[key][0], text: "" };
+      for (const invalid of [[], [{ ...file, hostPath: "relative" }], [{ ...file, name: "bad\nname" }], Array(31).fill(file)]) {
+        expect(() => handle(fromMain, { ...request, attachments: invalid })).toThrow();
+      }
+      expect(chats[key]).toHaveBeenCalledOnce();
+      await expect(handle(fromMain, { ...request, attachments: [{ ...file, data: "discarded" }] })).resolves.toBe(key);
+      expect(chats[key]).toHaveBeenLastCalledWith({ ...request, attachments: [file] });
+    }
     dispose();
     expect(dailyChatInvokeChannels.some((channel) => electron.handlers.has(channel))).toBe(false);
     values.trustedMainWindowSender = undefined;

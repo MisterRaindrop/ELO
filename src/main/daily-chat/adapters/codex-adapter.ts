@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { formatAttachmentsContextBlock } from "../../../shared/attachments";
 import type { HostRecord } from "../../../shared/contracts";
 import type {
   DailyChatAdapterContract, DailyChatAdapterOutcome, DailyChatAdapterTurn,
@@ -52,7 +53,7 @@ interface ActiveTurn {
   stopRequested: boolean;
 }
 
-/** The two native protocols share the same turn, prompt and process lifecycle. */
+/** Native protocols share the same turn, prompt and process lifecycle. */
 export class NativeDailyChatAdapter implements DailyChatAdapterContract {
   private slot?: NativeConnection;
   private active?: ActiveTurn;
@@ -135,6 +136,8 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
       (provider, accountId) => this.deps.resolveCliLaunch(provider, accountId));
   }
 
+  protected firstTurnContext?(input: DailyChatAdapterTurn, connection: ChatConnection, resume?: string): Promise<string>;
+
   private async start(turn: ActiveTurn): Promise<void> {
     try {
       const launch = await this.resolveLaunch();
@@ -143,10 +146,19 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
         await this.retire(this.slot);
       }
       if (this.closed || this.active !== turn) return;
+      const opening = !this.slot;
+      const resume = this.resume;
       const slot = this.slot ?? this.open(turn, launch);
       turn.slot = slot;
       if (this.closed || this.active !== turn) return;
-      turn.delivery = slot.connection!.send(turn.input.text, turn.input.images ?? []);
+      const connection = slot.connection!;
+      const context = opening && this.firstTurnContext && turn.input.history.length
+        ? await this.firstTurnContext(turn.input, connection, resume) : "";
+      if (this.closed || this.active !== turn) return;
+      const { text, images, attachments } = turn.input;
+      const block = attachments?.length ? formatAttachmentsContextBlock(attachments) : "";
+      const wireText = [context, text, block].filter(Boolean).join("\n\n");
+      turn.delivery = connection.send(wireText, images ?? []);
       if (await turn.delivery === "steer") throw new Error("Agent 仍在处理上一轮消息。");
       turn.delivered = true;
     } catch (error) {
@@ -249,7 +261,9 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
     const turn = this.active;
     if (slot.closed || turn?.slot !== slot) return;
     if (rows) {
-      const upsert = [...rows.prepend, ...rows.upsert].filter((event) => event.kind !== "user");
+      // ACP session/load replays old rows via prepend. Daily already owns them in JSONL.
+      const current = this.provider === "antigravity" ? rows.upsert : [...rows.prepend, ...rows.upsert];
+      const upsert = current.filter((event) => event.kind !== "user");
       if (upsert.length || rows.remove.length) turn.emit({ kind: "events", upsert, remove: rows.remove });
     }
     const prompt = slot.prompts.current?.prompt;

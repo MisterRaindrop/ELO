@@ -9,6 +9,9 @@ import type {
   DailyChatCreateAndSendResponse, DailyChatModelOption, DailyChatModelsResponse, DailyChatPromotedTarget,
   DailyChatSnapshotPatch, DailyChatSummary, DailyChatSummaryPatch,
 } from "../../../shared/daily-chat";
+import { attachmentChannels, classifyAttachment, type StageAttachmentInput } from "../../../shared/attachments";
+import { ipcChannels } from "../../../shared/contracts";
+import { coreHostId } from "../../../shared/execution-contracts";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import { HoverTooltip } from "../components/HoverTooltip";
 import { DailyChatWorkspace, resetDailyChatHandoffForTests } from "./DailyChatWorkspace";
@@ -118,7 +121,234 @@ function codexModel(id: string, label: string, changes: Partial<DailyChatModelOp
 const systemBinding = { kind: "cli", provider: "codex", model: "gpt", accountId: "system", accountLabel: "系统默认" } as const;
 const styles = readFileSync(new FileURL("./daily-chat.css", import.meta.url), "utf8");
 
+function inspected(name: string, folder = false) {
+  return { name, sizeBytes: 6, localPath: "/tmp/" + name, ...classifyAttachment(name, folder) };
+}
+
+const inline = { name: "picked.png", mimeType: "image/png", data: "aW1hZ2U=" };
+const thumbnail = "data:image/png;base64," + inline.data;
+
+function stage(input: StageAttachmentInput) {
+  return {
+    jobId: input.jobId, hostId: input.hostId, stagedPath: input.localPath ?? "/tmp/clipboard.png", remote: false, sizeBytes: 6,
+    ...(input.includeInlineImage ? { inlineImage: input.imageData ?? inline } : {}),
+  };
+}
+
+function picker(item: "文件" | "文件夹") {
+  fireEvent.click(screen.getByRole("button", { name: "附件与工具" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: item }));
+}
+
 describe("DailyChatWorkspace", () => {
+  it("sends a folder and all file kinds from native pickers on the local Antigravity draft", async () => {
+    const files = [
+      { ...inspected("picked.png"), thumbnailDataUrl: thumbnail },
+      { ...inspected("demo.mp4"), durationMs: 9500, thumbnailDataUrl: thumbnail },
+      ...["track.wav", "report.pdf", "code.ts", "custom.xyz"].map((name) => inspected(name)),
+    ];
+    const folder = { ...inspected("Project", true), entryCount: 1, sampleEntries: ["a.ts"] };
+    const invoke = vi.fn(async (channel: string, input: StageAttachmentInput & { mode?: string }) => {
+      if (channel === attachmentChannels.pick) return { canceled: false, items: input.mode === "folder" ? [folder] : files };
+      if (channel === attachmentChannels.stage) return stage(input);
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const client = renderDraftPicker([{
+      ...native, provider: "antigravity", driver: "antigravity", label: "Neon",
+      binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "gemini-4-neon" },
+    }]);
+    await screen.findByRole("button", { name: "权限 · 只读" });
+    picker("文件夹");
+    const card = await screen.findByTestId("attachment-card-folder");
+    expect(card).toHaveAttribute("data-status", "ready");
+    fireEvent.click(within(card).getByRole("button", { name: /查看文件夹内容/ }));
+    expect(await screen.findByText("a.ts")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    picker("文件");
+    await screen.findByTestId("attachment-card-video");
+    expect(screen.getByTestId("attachment-strip")).toHaveTextContent("7 / 30");
+    expect(screen.getByTestId("attachment-card-video")).toHaveTextContent("0:10");
+    expect(screen.getByTestId("attachment-card-audio")).toHaveTextContent("track.wav");
+    expect(invoke).toHaveBeenCalledWith(attachmentChannels.pick, { mode: "file", multiple: true });
+    expect(invoke).toHaveBeenCalledWith(attachmentChannels.pick, { mode: "folder", multiple: true });
+    expect(invoke).toHaveBeenCalledWith(attachmentChannels.stage, expect.objectContaining({
+      hostId: coreHostId, localPath: "/tmp/picked.png", includeInlineImage: true,
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
+    expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
+      permission: "read-only", text: "", images: [inline],
+      attachments: [folder, ...files].map(({ name, kind, localPath }) => ({ name, kind, hostPath: localPath })),
+    });
+    expect(screen.queryByTestId("attachment-strip")).toBeNull();
+  });
+
+  it("distinguishes OS and internal drags and waits for pending staging before sending a file to a text-only model", async () => {
+    const doc = inspected("report.pdf");
+    let finish!: () => void;
+    const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
+      if (channel === attachmentChannels.inspect) return [doc];
+      if (channel === attachmentChannels.stage) {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return stage(input);
+      }
+    });
+    vi.stubGlobal("moshi", { invoke, getPathForFile: () => doc.localPath });
+    const client = renderDraftPicker([{ ...api, status: "ready" }]);
+    await screen.findByRole("button", { name: /选择模型 · DeepSeek/ });
+    const form = screen.getByRole("textbox").closest("form")!;
+    const dataTransfer = { types: ["Files"], files: [new File(["x"], doc.name)] };
+    fireEvent.dragEnter(form, { dataTransfer: { ...dataTransfer, types: ["Files", "application/x-elo-pane"] } });
+    expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+    fireEvent.dragEnter(form, { dataTransfer });
+    fireEvent.dragOver(form, { dataTransfer });
+    expect(screen.getByTestId("attachment-drop-overlay")).toHaveTextContent("松开以添加");
+    fireEvent.dragLeave(form, { dataTransfer });
+    expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+    fireEvent.dragEnter(form, { dataTransfer });
+    fireEvent.drop(form, { dataTransfer });
+    expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+    expect(await screen.findByTestId("attachment-card-document")).toHaveAttribute("data-status", "uploading");
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    expect(send).toBeDisabled();
+    expect(client.createAndSend).not.toHaveBeenCalled();
+    await act(async () => finish());
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      text: "", attachments: [expect.objectContaining({ category: "pdf", hostPath: doc.localPath })],
+    })));
+    expect(client.createAndSend.mock.calls[0][0].images).toBeUndefined();
+  });
+
+  it("surfaces picker and Finder inspection errors, releasing temporary previews and enabling Send only while pending", async () => {
+    mockPreviewUrls();
+    let fail!: () => void;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === attachmentChannels.pick) throw new Error("Picker unavailable");
+      if (channel === attachmentChannels.inspect) {
+        await new Promise<void>((resolve) => { fail = resolve; });
+        throw new Error("File unavailable");
+      }
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const client = renderDraftPicker([native]);
+    await screen.findByRole("button", { name: "权限 · 只读" });
+    picker("文件夹");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Picker unavailable");
+    const image = Object.assign(new File(["img"], "photo.png", { type: "image/png" }), { path: "/tmp/photo.png" });
+    fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [image] } });
+    const send = screen.getByRole("button", { name: "发送" });
+    await waitFor(() => expect(fail).toBeDefined());
+    expect(send).toBeEnabled();
+    await act(async () => fail());
+    expect(await screen.findByRole("alert")).toHaveTextContent("File unavailable");
+    expect(send).toBeDisabled();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:daily-chat-test");
+    expect(client.createAndSend).not.toHaveBeenCalled();
+  });
+
+  it("pastes Finder files and blocks only images on models without vision", async () => {
+    const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
+      if (channel === attachmentChannels.readClipboard) return { kind: "files", items: [inspected("src", true), inspected("a.mp4")] };
+      if (channel === attachmentChannels.inspect) return [{ ...inspected("picked.png"), thumbnailDataUrl: thumbnail }];
+      if (channel === attachmentChannels.stage) return stage(input);
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const client = renderDraftPicker([{ ...api, status: "ready" }]);
+    await screen.findByRole("button", { name: /选择模型 · DeepSeek/ });
+    const box = screen.getByRole("textbox");
+    expect(fireEvent.paste(box, { clipboardData: { types: ["text/plain"], getData: () => "text" } })).toBe(true);
+    expect(invoke).not.toHaveBeenCalledWith(attachmentChannels.readClipboard);
+    fireEvent.paste(box, { clipboardData: { types: ["Files"], files: [] } });
+    await screen.findByTestId("attachment-card-folder");
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toBeEnabled();
+    const image = Object.assign(new File(["img"], "picked.png", { type: "image/png" }), { path: "/tmp/picked.png" });
+    fireEvent.paste(box, { clipboardData: { files: [image] } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前模型不支持图片");
+    expect(send).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "移去图片" }));
+    fireEvent.click(send);
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
+    expect(client.createAndSend.mock.calls[0][0].attachments?.map((item) => item.kind)).toEqual(["folder", "video"]);
+  });
+
+  it("recovers from failed clipboard staging, keeps the retry path and releases owned previews after send", async () => {
+    mockPreviewUrls();
+    let fail = true;
+    const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
+      if (channel === attachmentChannels.readClipboard) return null;
+      if (channel === ipcChannels.clipboardReadImage) return inline;
+      if (channel === attachmentChannels.stage) {
+        if (fail) throw new Error("Staging failed");
+        return stage(input);
+      }
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const client = renderDraftPicker([native]);
+    await screen.findByRole("button", { name: "权限 · 只读" });
+    const paste = () => fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { types: ["image/tiff"], files: [] } });
+    paste();
+    const card = await screen.findByTestId("attachment-card-image");
+    await waitFor(() => expect(card).toHaveAttribute("data-status", "error"));
+    const send = screen.getByRole("button", { name: "发送" });
+    fireEvent.click(send);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Staging failed");
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(client.createAndSend).not.toHaveBeenCalled();
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(card).toHaveAttribute("data-status", "ready"));
+    fireEvent.click(send);
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
+      images: [{ data: inline.data }], attachments: [{ kind: "image", hostPath: "/tmp/clipboard.png" }],
+    });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:daily-chat-test");
+  });
+
+  it("stages both local and memory images in a conversation and forwards file paths as well as image bytes", async () => {
+    const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
+      if (channel === attachmentChannels.pick) return { canceled: false, items: [{ ...inspected("picked.png"), thumbnailDataUrl: thumbnail }] };
+      if (channel === attachmentChannels.readClipboard) return {
+        kind: "image", imageData: inline, item: { ...inspected("clipboard.png"), localPath: "", thumbnailDataUrl: thumbnail },
+      };
+      if (channel === attachmentChannels.stage) return stage(input);
+    });
+    vi.stubGlobal("moshi", { invoke });
+    const client = { ...mockClient(), send: vi.fn<DailyChatClient["send"]>().mockResolvedValue(created) };
+    client.snapshot.mockResolvedValueOnce({
+      chatId: "chat", snapshotVersion: 1,
+      snapshot: { agent: "codex", status: "idle", hasEarlier: false, events: [
+        { id: "user:previous", kind: "user", text: "", attachments: [
+          { id: "doc", name: "previous.pdf", kind: "document", category: "pdf", sizeBytes: 56, hostPath: "/tmp/previous.pdf" },
+        ] },
+        { id: "reply", kind: "assistant", text: "这是已有回复" },
+      ] },
+    });
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={summary} onOpenSettings={() => {}} />;
+    }
+    render(<View />);
+    await screen.findByText("这是已有回复");
+    expect(screen.getByTestId("message-attachments")).toHaveTextContent("previous.pdf");
+    picker("文件");
+    await screen.findByTestId("attachment-card-image");
+    fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [], types: ["image/heic"] } });
+    await waitFor(() => expect(screen.getAllByTestId("attachment-card-image")).toHaveLength(2));
+    expect(invoke).toHaveBeenCalledWith(attachmentChannels.stage, expect.objectContaining({
+      hostId: coreHostId, includeInlineImage: true, imageData: inline,
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(client.send).toHaveBeenCalledWith(expect.objectContaining({
+      text: "", images: [inline, inline], attachments: [
+        expect.objectContaining({ hostPath: "/tmp/picked.png" }), expect.objectContaining({ hostPath: "/tmp/clipboard.png" }),
+      ],
+    })));
+  });
+
   it.each(["gemini-4-neon-xhigh", "removed"])("keeps a saved AGY choice %s with the same provider", async (id) => {
     const family: DailyChatModelOption = {
       ...native, id: JSON.stringify(["antigravity", "system", "gemini-4-neon"]), label: "Neon",
@@ -271,7 +501,7 @@ describe("DailyChatWorkspace", () => {
     const file = document.querySelector<HTMLInputElement>('.daily-chat-draft input[type="file"]')!;
     const pick = vi.spyOn(file, "click");
     fireEvent.click(screen.getByRole("menuitem", { name: "文件" }));
-    expect(pick).toHaveBeenCalledOnce();
+    await waitFor(() => expect(pick).toHaveBeenCalledOnce());
     fireEvent.change(file, { target: { files: [new File(["image"], "picked.png", { type: "image/png" })] } });
     expect(screen.getByRole("img", { name: "picked.png" })).toBeInTheDocument();
     fireEvent.click(plus);
@@ -301,7 +531,9 @@ describe("DailyChatWorkspace", () => {
     fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: attachments } });
     expect(screen.getAllByRole("img")).toHaveLength(MAX_ATTACHED_IMAGES);
     expect(screen.getByRole("alert")).toHaveTextContent(`Attach up to ${MAX_ATTACHED_IMAGES} images`);
-    fireEvent.click(screen.getByRole("button", { name: "Remove image · img-0.png" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Remove image" })[0]);
+    expect(screen.queryByRole("img", { name: "img-0.png" })).not.toBeInTheDocument();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:daily-chat-test");
     expect(screen.getAllByRole("img")).toHaveLength(MAX_ATTACHED_IMAGES - 1);
   });
 
@@ -879,7 +1111,7 @@ describe("DailyChatWorkspace", () => {
     fireEvent.drop(composer, { dataTransfer: transfer });
     expect(composer).not.toHaveAttribute("data-drop");
 
-    const previewAlpha = screen.getByRole("button", { name: "Preview image · alpha.png" });
+    const previewAlpha = await screen.findByRole("button", { name: "Preview image: alpha.png" });
     previewAlpha.focus();
     fireEvent.click(previewAlpha);
     const dialog = screen.getByRole("dialog", { name: "Image preview" });

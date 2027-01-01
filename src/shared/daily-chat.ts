@@ -1,11 +1,12 @@
 import { findModelOption } from "./agent-launch-selection";
 import type { StructuredChatAgentId, TerminalAgentId } from "./agent-catalog";
+import type { ChatAttachmentPayload } from "./attachments";
 import type { ReasoningEffort } from "./bot-contracts";
 import type { NewSessionPermission } from "./contracts";
 import type { ChatEvent, ChatImage, ChatInteractionAnswer, ChatPrompt, ChatSnapshot } from "./structured-chat";
 
-export type DailyChatNativeDriver = "codex" | "claude";
-export type DailyChatHeadlessCliDriver = "gemini" | "antigravity" | "opencode";
+export type DailyChatNativeDriver = "codex" | "claude" | "antigravity";
+export type DailyChatHeadlessCliDriver = "gemini" | "opencode";
 export type DailyChatCliProvider = DailyChatNativeDriver | DailyChatHeadlessCliDriver;
 export type DailyChatApiProvider = "deepseek" | "openai" | "gemini" | "custom";
 export type DailyChatDriver = "api" | DailyChatCliProvider;
@@ -17,7 +18,7 @@ export function isDailyChatPermission(value: unknown): value is DailyChatPermiss
 }
 
 export function isNativeDailyChatDriver(driver: DailyChatDriver): driver is DailyChatNativeDriver {
-  return driver === "codex" || driver === "claude";
+  return driver === "codex" || driver === "claude" || driver === "antigravity";
 }
 
 export type DailyChatTargetBinding =
@@ -181,6 +182,15 @@ export interface DailyChatUnchangedSnapshotResponse {
   lastReplySeq: number;
 }
 
+/** A regenerated thumbnail or a refreshed folder sample does not change the delivery. */
+export function sameDailyChatAttachments(a: readonly ChatAttachmentPayload[] = [], b: readonly ChatAttachmentPayload[] = []): boolean {
+  return a.length === b.length && a.every((item, index) => {
+    const other = b[index];
+    return item.id === other.id && item.kind === other.kind && item.name === other.name
+      && item.sizeBytes === other.sizeBytes && item.hostPath === other.hostPath;
+  });
+}
+
 export interface DailyChatCreateAndSendRequest {
   draftId: string;
   clientMessageId: string;
@@ -188,6 +198,7 @@ export interface DailyChatCreateAndSendRequest {
   permission?: DailyChatPermission;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
 }
 
 export interface DailyChatCreateAndSendResponse {
@@ -201,6 +212,7 @@ export interface DailyChatSendRequest {
   clientMessageId: string;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
   binding?: DailyChatTargetBinding;
   permission?: DailyChatPermission;
 }
@@ -332,6 +344,7 @@ export type DailyChatTranscriptUserEntry = DailyChatTranscriptTurn & {
   draftId?: string;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
 };
 
 /** Turns and their final event snapshots are appended in order. Repeated rows merge by event id. */
@@ -376,6 +389,7 @@ export interface DailyChatAdapterTurn {
   attempt: number;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
   /** Prior persisted turns, oldest first. The current user entry is passed above. */
   history: readonly DailyChatTranscriptEntry[];
 }

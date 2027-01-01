@@ -30,6 +30,20 @@ function fixture(permission?: DailyChatRecord["permission"], accountId = "system
 }
 
 describe("Codex daily adapter", () => {
+  it.each(["", "inspect"])("delivers the exact attachment block with text %j and inline images", async (text) => {
+    const f = fixture();
+    const images = [{ name: "shot.png", mimeType: "image/png", data: "AA==" }];
+    const result = f.adapter.sendTurn({ ...turn, text, images, attachments: [
+      { id: "folder", kind: "folder", category: "folder", name: "src", hostPath: "/files/src", sizeBytes: 3, entryCount: 1, sampleEntries: ["a.ts"] },
+    ] }, f.emit);
+    const block = "<elo_attachments>\n- src (folder, 1 items, 3 B): /files/src\n  contents: a.ts\n</elo_attachments>";
+    await vi.waitFor(() => expect(f.connection.send).toHaveBeenCalledWith(text ? text + "\n\n" + block : block, images));
+    f.sink().turnEnded?.({ kind: "completed" });
+    await expect(result).resolves.toEqual({ state: "completed" });
+    f.sink().ended(undefined);
+    await f.adapter.close();
+  });
+
   it.each([undefined, "full"] as const)("launches the bound profile with permission %s and no automatic effort override", async (permission) => {
     const f = fixture(permission, "managed");
     const result = f.adapter.sendTurn(turn, f.emit);

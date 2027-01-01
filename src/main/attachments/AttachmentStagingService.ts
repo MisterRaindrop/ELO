@@ -8,6 +8,8 @@ import {
   type OpenLocalAttachmentResult, type ReadAttachmentPreviewResult, type ReadClipboardAttachmentsResult,
   type StageAttachmentInput, type StageAttachmentResult,
 } from "../../shared/attachments";
+import { coreHostId } from "../../shared/execution-contracts";
+import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
 import { isLocalHost } from "../../shared/session-keeper";
 import type { HostStore } from "../hosts/host-store";
 import { readClipboardImageFile, saveLocalImage } from "../terminal/paste-image";
@@ -113,10 +115,11 @@ export class AttachmentStagingService {
     let temporary: string | undefined;
     let saved: string | undefined;
     try {
-      const host = await this.deps.hostStore.get(hostId);
+      const local = hostId === coreHostId || hostId === FLOATING_LOCAL_HOST_ID;
+      const host = local ? undefined : await this.deps.hostStore.get(hostId);
       signal.throwIfAborted();
-      if (!host) throw new Error("找不到附件目标主机");
-      const remote = !isLocalHost(host, this.deps.localUser);
+      if (!local && !host) throw new Error("找不到附件目标主机");
+      const remote = !!host && !isLocalHost(host, this.deps.localUser);
       let path = input.localPath;
       if (!path) {
         if (!imageData) throw new Error("缺少附件路径或图片数据");
