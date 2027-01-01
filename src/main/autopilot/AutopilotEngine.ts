@@ -1604,10 +1604,16 @@ export class AutopilotEngine {
           const targetBranch = input.targetBranch?.trim() || project.baseBranch || "main";
           const merged = await this.deps.worktrees.mergeToBase(project, run.worktree, targetBranch);
 
+          // Merged is merged: a worktree that has to stay does not undo it.
           let updatedWorktree = run.worktree;
+          let kept: string | undefined;
           if (input.cleanWorktree) {
-            await this.deps.worktrees.cleanup(project, run.worktree);
-            updatedWorktree = { ...run.worktree, cleaned: true };
+            try {
+              await this.deps.worktrees.cleanup(project, run.worktree);
+              updatedWorktree = { ...run.worktree, cleaned: true };
+            } catch (error) {
+              kept = error instanceof Error ? error.message : String(error);
+            }
           }
           if (run.worktree.mode === "direct_lock") {
             await this.deps.worktrees.releaseLock?.(project.id, run.id);
@@ -1622,6 +1628,7 @@ export class AutopilotEngine {
             updatedAt: this.isoNow(),
           });
           this.recordEvent(run.id, "ship", `Merged into ${merged.targetBranch}`);
+          if (kept) this.recordEvent(run.id, "ship", this.copyWithEnglishDefault("The worktree was kept", "工作树没有删除"), kept);
 
           if (run.taskId) {
             await this.deps.tasks?.completeTask(run.taskId);
@@ -1631,7 +1638,9 @@ export class AutopilotEngine {
           return {
             ok: true,
             ...(merged.commitSha ? { commitSha: merged.commitSha } : {}),
-            message: `Merged into ${merged.targetBranch}`,
+            message: kept
+              ? this.copyWithEnglishDefault(`Merged into ${merged.targetBranch}. The worktree was kept: ${kept}`, `已合并到 ${merged.targetBranch}，工作树没有删除：${kept}`)
+              : `Merged into ${merged.targetBranch}`,
           };
         }
 

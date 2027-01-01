@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
+import { gitDiscards } from "../worktrees/worktree-guard-fixture";
 import { serializeRemoteArgv, type RemoteCommandRunner } from "../remote";
 import { LocalCommandRunner } from "../remote/local-runner";
 import { MobileGitActions } from "./mobile-git-actions";
@@ -401,6 +402,7 @@ describe("mobile worktrees and GitHub reads", () => {
     await f.git("commit", "--allow-empty", "-m", "Initial");
     const { path } = await actions.worktreeCreate({ repoPath: f.path, branchName: "linked" });
     await writeFile(join(path, "dirty"), "untracked");
+    const discards = gitDiscards();
     await expect(actions.worktreeRemove({ repoPath: path, worktreePath: f.path, force: true })).rejects.toThrow(/main worktree/u);
     await expect(actions.worktreeRemove({ repoPath: f.path, worktreePath: f.root + "/nested/../target" })).rejects.toThrow(/directory traversal/u);
     await expect(actions.worktreeRemove({ repoPath: f.path, worktreePath: f.root, force: true })).rejects.toThrow(/registered worktree/u);
@@ -410,7 +412,9 @@ describe("mobile worktrees and GitHub reads", () => {
     expect(await actions.worktreeRemove({ repoPath: path, worktreePath: path, force: true })).toEqual({ ok: true, removedPath: path });
     expect((await actions.worktrees({ path: f.path })).worktrees).toHaveLength(1);
     const clean = await actions.worktreeCreate({ repoPath: f.path, branchName: "clean" });
-    expect(await actions.worktreeRemove({ repoPath: f.path, worktreePath: clean.path })).toEqual({ ok: true, removedPath: clean.path });
+    expect(await actions.worktreeRemove({ hostId: host.id, repoPath: f.path, worktreePath: clean.path })).toEqual({ ok: true, removedPath: clean.path });
+    // No host named: this Mac, which the client knows by no record.
+    expect(discards.map(([on, request]) => [on?.id, request.force])).toEqual([[undefined, false], [undefined, true], [host.id, false]]);
   });
 
   it("lists GitHub issues with validated flags and normalized authors and labels", async () => {

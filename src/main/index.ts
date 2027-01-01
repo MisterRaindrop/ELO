@@ -179,6 +179,7 @@ import { UsageCounters, UsageStatsService, UsageStatsStore } from "./usage-stats
 import { SessionSearchService, SessionSearchSettings } from "./session-search";
 import { WorktreeCleanupJobs, WorktreeCleanupJobStore, WorktreeCleanupService, WorktreeCleanupStore } from "./worktree-cleanup";
 import { setWorktreeGuard } from "./worktrees/worktree-guard";
+import { setCowCopy } from "./worktrees/cow-copy";
 import { worktreeSwitch } from "./worktrees/worktree-switches";
 import { WorktreeOverviewService } from "./worktrees/worktree-overview";
 import { WorktreeSettingsStore } from "./worktrees/worktree-settings-store";
@@ -568,6 +569,7 @@ app.whenReady().then(async () => {
   const localUser = currentLocalUser();
   // Its own file, so weeks of worktree timings are not rotated out by the Bot runtime's lines.
   const worktreeTimings = new BotRuntimeLogger({ filePath: join(dataDirectory, "logs", "worktree-timing.jsonl") });
+  setCowCopy(() => worktreeSwitch(core, "cowCopy"));
   setWorktreeTimingSink(({ operation, ...timing }, host) => worktreeTimings.info("worktree", operation, {
     ...timing, location: !host || host.id === coreHostId || isLocalHost(host, localUser) ? "local" : "ssh",
   }));
@@ -2405,6 +2407,7 @@ app.whenReady().then(async () => {
     store: new WorktreeCleanupJobStore(core),
     host: async (hostId) => hostId === coreHostId ? localCleanupHost : hostStore.get(hostId),
     isLocal: (host) => host.id === coreHostId || isLocalHost(host, localUser),
+    localHostId: () => cleanupSnapshot().hosts.find(({ host }) => host.id === coreHostId || isLocalHost(host, localUser))!.host.id,
     background: () => worktreeSwitch(core, "asyncCleanup"),
     forgetChat: async (chatId) => { await structuredChats?.close({ chatId, forget: true }); },
     // The sidebar's next look at that host reads its worktrees again.

@@ -4,10 +4,11 @@ import { existsSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AutopilotProject, RunWorktreeInfo } from "../../shared/autopilot-contracts";
 import type { HostRecord } from "../../shared/contracts";
+import { gitDiscards } from "../worktrees/worktree-guard-fixture";
 import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
 import { DirectLockBusyError, WorktreeRuntime, shortRunId, type ManagedRunWorktree } from "./WorktreeRuntime";
@@ -76,6 +77,9 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+let discards: ReturnType<typeof gitDiscards>;
+beforeEach(() => { discards = gitDiscards(); });
 
 describe("WorktreeRuntime (local)", () => {
   it("computes deterministic, collision-free 8-hex SHA-256 shortRunId values", () => {
@@ -303,6 +307,32 @@ describe("WorktreeRuntime (local)", () => {
     expect(gitSync(repo, ["rev-parse", worktree.branch!])).toBe(worktree.baseCommit);
   });
 
+  it("preserves a worktree that holds another repository", async () => {
+    const repo = await initGitRepo();
+    await writeFile(join(repo, ".gitignore"), "vendor/\n");
+    gitSync(repo, ["add", ".gitignore"]);
+    gitSync(repo, ["commit", "-m", "ignore"]);
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, setupCommands: ["git init -q vendor/tool && exit 3"] });
+
+    await expect(runtime.prepare(project, "nested", false)).rejects.toThrow(/worktree rollback: The worktree contains another repository: .*vendor\/tool/u);
+    expect(gitSync(repo, ["worktree", "list", "--porcelain"])).toContain(shortRunId("nested"));
+  });
+
+  it("preserves a commit made on a detached HEAD while it looks", async () => {
+    const repo = await initGitRepo();
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo });
+    const worktree = await runtime.prepare(project, "detached", false);
+    vi.spyOn(runtime as unknown as { bystanders(): Promise<undefined> }, "bystanders").mockImplementation(async () => {
+      gitSync(worktree.rootPath!, ["checkout", "-q", "--detach"]);
+      gitSync(worktree.rootPath!, ["commit", "-q", "--allow-empty", "-m", "only here"]);
+      return undefined;
+    });
+    await expect(runtime.rollback(project, worktree)).resolves.toMatchObject({ status: "preserved" });
+    expect(existsSync(worktree.rootPath!)).toBe(true);
+  });
+
   it("preserves the branch after its commits have already been merged", async () => {
     const repo = await initGitRepo();
     const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
@@ -406,20 +436,19 @@ describe("WorktreeRuntime (local)", () => {
     expect(existsSync(repo)).toBe(true);
   });
 
-  it("times creation and removal by stage, also when setup fails", async () => {
+  it("times creation by stage, also when setup fails", async () => {
     const timings: WorktreeTiming[] = [];
     setWorktreeTimingSink((timing) => timings.push(timing));
     try {
       const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
       const project = makeProject({ path: await initGitRepo(), isolation: "worktree", setupCommands: ["true"] });
-      await runtime.cleanWorktree(project, await runtime.prepare(project, "run-timed001", false), true);
+      await runtime.prepare(project, "run-timed001", false);
       await expect(runtime.prepare({ ...project, setupCommands: ["exit 3"] }, "run-timed002", false)).rejects.toThrow("Setup command failed");
     } finally {
       setWorktreeTimingSink(undefined);
     }
     expect(timings.map(({ operation, source, ok, stagesMs }) => [operation, source, ok, Object.keys(stagesMs)])).toEqual([
       ["create", "autopilot", true, ["create", "copy", "setup"]],
-      ["remove", "autopilot", true, ["remove"]],
       ["create", "autopilot", false, ["create", "copy", "setup"]],
     ]);
   });
@@ -633,16 +662,8 @@ describe("WorktreeRuntime (SSH)", () => {
       ),
     ).toBe(true);
 
-    await runtime.cleanWorktree(project, wt, false);
-    expect(
-      calls.some(
-        (argv) =>
-          argv[0] === "git" &&
-          argv[3] === "worktree" &&
-          argv[4] === "remove" &&
-          argv[5] === wt.workPath,
-      ),
-    ).toBe(true);
+    await expect(runtime.cleanWorktree(project, wt, false)).rejects.toThrow();
+    expect(discards).toEqual([[remoteHost, { repo: wt.repoPath, path: wt.workPath, force: false }]]);
   });
 
   it("rolls back a remote setup failure through the same Git ownership checks", async () => {

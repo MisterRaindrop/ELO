@@ -1,7 +1,7 @@
 // The worktree script runs for real against throwaway repositories: the same argv the ssh runner
 // would send, executed here with HOME pointing at a temporary directory.
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it as test } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandOptions, RemoteCommandResult, RemoteCommandRunner } from "../remote";
 import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
+import { setCowCopy } from "../worktrees/cow-copy";
 import { createSessionWorktree, prepareSessionWorktree, provisionSessionWorktree, resolveMainCheckout } from "./session-worktree";
 
 const host = { id: "host-1" } as HostRecord;
@@ -262,7 +263,7 @@ describe.concurrent("createSessionWorktree", () => {
     const again = await provisionSessionWorktree(runner, host, { main: created.main, path: created.path, sharedDirectories: ["linked"] });
     expect(again).toEqual({ linked: [], skipped: [{ path: "linked", reason: "exists" }] });
 
-    // Without an APFS clone (a Linux host) a directory is linked; a `dir/` rule does not cover the
+    // With cloning disabled a directory is linked; a `dir/` rule does not cover the
     // link, so it is excluded and the worktree stays clean.
     const linux = new LocalRunner({ ...env, MOSHI_NO_CLONE: "1" });
     // The user's own exclude file, its last rule without a newline: kept exactly as it is.
@@ -497,18 +498,88 @@ esac`);
       expect(readdirSync(outside)).toEqual([]);
     });
 
+    it.for(["success", "ext4", "partial", "no-T", "race", "empty", "off", "Darwin"])("shares node_modules on a modeled host (%s)", async (scenario, { checkout }) => {
+      const { fresh, racy, outside, env } = writers(checkout);
+      const created = await fresh();
+      const src = join(racy, "node_modules");
+      const dst = join(created.path, "node_modules");
+      const bin = join(checkout.scratch, "tools");
+      mkdirSync(bin);
+      const tool = (name: string, script: string) => writeFileSync(join(bin, name), '#!/bin/sh\n' + script, { mode: 0o755 });
+      tool("uname", scenario === "Darwin" ? "echo Darwin" : "echo Linux");
+      tool("cp", String.raw`
+echo "$1" >> "$LOG"
+if [ "$1" = --reflink=always ]; then
+  if [ "$CASE" = ext4 ]; then
+    : > "$3"
+    echo "failed to clone $2: Operation not supported" >&2
+    exit 1
+  fi
+  exec /bin/cp "$2" "$3"
+fi
+[ "$1" = -a ] && [ "$2" = --reflink=always ] || exit 2
+if [ "$CASE" = partial ]; then mkdir "$4/read-only"; echo incomplete > "$4/read-only/file"; chmod 555 "$4/read-only"; exit 1; fi
+if [ "$CASE" = race ]; then ln -s "$OUTSIDE" "$DEST"; fi
+# BSD cp can break hard links. Model Linux archive mode with tar on that host.
+if [ "$MAC" = 1 ]; then tar -C "$3" -cf - . | tar -C "$4" -xf -
+else /bin/cp -a "$3" "$4"; fi
+`);
+      tool("mv", String.raw`
+[ "$1" = -n ] && [ "$2" = -T ] && [ "$CASE" != no-T ] || exit 1
+[ ! -e "$4" ] && [ ! -L "$4" ] || exit 0
+exec /bin/mv -n "$3" "$4"
+`);
+      const log = join(bin, "calls");
+      const shared = new LocalRunner({
+        ...env, PATH: `${bin}:${process.env.PATH}`, CASE: scenario, DEST: dst, OUTSIDE: outside, LOG: log,
+        MAC: process.platform === "darwin" ? "1" : "0", MOSHI_NO_CLONE: "",
+      });
+      const file = join(src, "pkg", "index.js");
+      if (scenario === "empty") writeFileSync(file, "");
+      linkSync(file, join(src, "alias"));
+      symlinkSync("pkg/index.js", join(src, "relative"));
+      const disabled = scenario === "off" || scenario === "Darwin";
+      // The runner records argv synchronously, before concurrent tests resume.
+      if (disabled) setCowCopy(() => false);
+      const pending = provisionSessionWorktree(shared, host, { main: created.main, path: created.path, sharedDirectories: ["node_modules"] });
+      setCowCopy(undefined);
+      const result = await pending;
+      expect(readdirSync(created.path).filter((name) => name.startsWith(".moshi-share"))).toEqual([]);
+      const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+      if (scenario === "success") {
+        expect(result).toEqual({ linked: [{ path: "node_modules", mode: "clone" }], skipped: [], clones: { failed: 0, kib: expect.any(Number) } });
+        expect(lstatSync(dst).isDirectory()).toBe(true);
+        expect(readlinkSync(join(dst, "relative"))).toBe("pkg/index.js");
+        expect(lstatSync(join(dst, "alias")).ino).toBe(lstatSync(join(dst, "pkg", "index.js")).ino);
+        expect(lstatSync(join(dst, "alias")).ino).not.toBe(lstatSync(file).ino);
+        expect(readFileSync(join(dst, "relative"), "utf8")).toBe("1\n");
+      } else if (scenario === "race") {
+        expect(result).toEqual({ linked: [], skipped: [{ path: "node_modules", reason: "unsafe" }], clones: { failed: 0, kib: expect.any(Number) } });
+        expect(readdirSync(outside)).toEqual([]);
+      } else {
+        expect(result).toEqual({
+          linked: [{ path: "node_modules", mode: "symlink" }], skipped: [],
+          ...(scenario === "partial" ? { clones: { failed: 1, kib: 0 } } : {}),
+        });
+        expect(readlinkSync(dst)).toBe(src);
+        if (disabled || scenario === "empty") expect(calls).toEqual([]);
+        else if (scenario === "partial") expect(calls).toEqual(["--reflink=always", "-a"]);
+        else expect(calls).toEqual(["--reflink=always"]);
+      }
+    });
+
     it.skipIf(process.platform !== "darwin")("clones under a fresh name and moves it into place only if the name is still free", async ({ checkout }) => {
       const { fresh, racing, outside, runner } = writers(checkout);
       const created = await fresh();
       const shared = racing("cp", join(created.path, "node_modules"));
       expect(await provisionSessionWorktree(shared, host, { main: created.main, path: created.path, sharedDirectories: ["node_modules"] }))
-        .toEqual({ linked: [], skipped: [{ path: "node_modules", reason: "unsafe" }] });
+        .toMatchObject({ linked: [], skipped: [{ path: "node_modules", reason: "unsafe" }] });
       expect(readdirSync(outside)).toEqual([]);
       expect(readdirSync(created.path).filter((name) => name.startsWith(".moshi-share"))).toEqual([]);
       // Untouched, the clone lands under its own name, nothing left behind.
       const plain = await fresh();
       expect(await provisionSessionWorktree(runner, host, { main: plain.main, path: plain.path, sharedDirectories: ["node_modules"] }))
-        .toEqual({ linked: [{ path: "node_modules", mode: "clone" }], skipped: [] });
+        .toEqual({ linked: [{ path: "node_modules", mode: "clone" }], skipped: [], clones: { failed: 0, kib: expect.any(Number) } });
       expect(lstatSync(join(plain.path, "node_modules")).isDirectory()).toBe(true);
       expect(readFileSync(join(plain.path, "node_modules", "pkg", "index.js"), "utf8")).toBe("1\n");
       expect(readdirSync(plain.path).filter((name) => name.startsWith(".moshi-share"))).toEqual([]);
@@ -564,7 +635,7 @@ esac`);
     }
     expect(failure).toContain("[moshi] 设置脚本失败（退出码 1），后面的命令没有运行");
     // The script travels on stdin; the argv holds only Moshi's own values.
-    expect(runner.calls.at(-1)?.slice(3)).toEqual(["moshi-worktree-provision", created.main, created.path, "1"]);
+    expect(runner.calls.at(-1)?.slice(3)).toEqual(["moshi-worktree-provision", created.main, created.path, "1", "1"]);
   });
 
   it("automatically shares existing gitignored node_modules when unconfigured, unless opted out or unconfirmed", async ({ checkout: { scratch, env, runner } }) => {
@@ -589,7 +660,12 @@ esac`);
     });
     expect(timings).toEqual([{
       operation: "create", source: "session", ok: true, stagesMs: { create: expect.any(Number), provision: expect.any(Number) },
-      totalMs: expect.any(Number), detail: { start: "head", shared: 1 },
+      totalMs: expect.any(Number),
+      detail: {
+        start: "head", shared: 1,
+        cloned: lstatSync(join(auto.worktree.path, "node_modules")).isDirectory() ? 1 : 0,
+        cloneFailed: 0, cloneKib: expect.any(Number),
+      },
     }]);
     expect(auto.outcome.shared).toEqual({ linked: ["node_modules"], skipped: [] });
     expect(readFileSync(join(auto.worktree.path, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 42;\n");

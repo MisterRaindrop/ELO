@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix } from "node:path";
+import { promisify } from "node:util";
 import type { HostRecord } from "../../shared/contracts";
 import {
   isWorktreeCleanupJobActive,
@@ -9,7 +11,7 @@ import {
   type WorktreeCleanupRemoveAnswer,
   type WorktreeCleanupRemoveResult,
 } from "../../shared/worktree-cleanup";
-import { WORKTREE_DELETING, type WorktreeGuard } from "../worktrees/worktree-guard";
+import { WORKTREE_DELETING, type WorktreeDiscard, type WorktreeGuard } from "../worktrees/worktree-guard";
 import { machineIdentity } from "../worktrees/worktree-settings-store";
 import type { StoredWorktreeCleanupJob, WorktreeCleanupJobStore } from "./worktree-cleanup-job-store";
 import { REMOVE_ENDS_WITHIN_MS, type WorktreeCleanupActions, type WorktreeCleanupService, type WorktreeRemovalAdmission } from "./worktree-cleanup-service";
@@ -19,10 +21,12 @@ const MAX_RUNNING = 3;
 const SETTLE_EVERY_MS = 15_000;
 
 export interface WorktreeCleanupJobsOptions {
-  service: Pick<WorktreeCleanupService, "admit" | "settle" | "forgetWorktree">;
+  service: Pick<WorktreeCleanupService, "admit" | "admitDiscard" | "settle" | "forgetWorktree">;
   store: WorktreeCleanupJobStore;
   host: (hostId: string) => Promise<HostRecord | undefined>;
   isLocal: (host: HostRecord) => boolean;
+  /** This Mac's own record, for callers that do not go by one. */
+  localHostId: () => string;
   /** Off: a request is answered when its deletion is over. */
   background?: () => boolean;
   /** For a deletion whose end is only found out later, when the request that started it is gone. */
@@ -31,6 +35,8 @@ export interface WorktreeCleanupJobsOptions {
   onRemoved?: (job: WorktreeCleanupJob) => void;
   now?: () => number;
 }
+
+type Admission = WorktreeCleanupRemoveResult | WorktreeRemovalAdmission;
 
 interface LiveJob {
   job: StoredWorktreeCleanupJob;
@@ -116,13 +122,31 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
 
   /** Takes a deletion on and answers at once; its job tells the rest. A request that is not allowed is answered with why. */
   async start(value: unknown, actions: WorktreeCleanupActions): Promise<WorktreeCleanupRemoveAnswer> {
-    const taken = await this.take(value, actions);
+    const taken = await this.take(this.options.service.admit(value), actions);
     return "result" in taken ? taken.result : { id: taken.id, accepted: true, operationId: taken.operationId };
   }
 
   /** The same deletion for a caller that waits for its end. */
-  async run(value: unknown, actions: WorktreeCleanupActions): Promise<WorktreeCleanupRemoveResult> {
-    const taken = await this.take(value, actions, true);
+  run(value: unknown, actions: WorktreeCleanupActions): Promise<WorktreeCleanupRemoveResult> {
+    return this.finish(this.options.service.admit(value), actions);
+  }
+
+  /** A deletion nobody confirmed what it takes along: refused, with the reason thrown, when that is anything. */
+  async discard(host: HostRecord | undefined, request: WorktreeDiscard): Promise<void> {
+    if (process.platform === "win32" && (!host || this.options.isLocal(host))) {
+      // The checks are a POSIX host's: on Windows git's own refusals are all there is.
+      await promisify(execFile)("git", ["-C", request.repo, "worktree", "remove", ...(request.force ? ["--force"] : []), "--", request.path]);
+      return;
+    }
+    const admission = await this.options.service.admitDiscard({ hostId: host?.id ?? this.options.localHostId(), ...request });
+    // Admitted without a session in it; one that is there by now is found by the look before the deletion.
+    const refuse = async (): Promise<void> => { throw new Error("请先结束它再删除"); };
+    const result = await this.finish(admission, { endSession: refuse, closeChat: refuse });
+    if (!result.ok) throw new Error(result.error);
+  }
+
+  private async finish(admission: Admission, actions: WorktreeCleanupActions): Promise<WorktreeCleanupRemoveResult> {
+    const taken = await this.take(admission, actions, true);
     if ("result" in taken) return taken.result;
     const result = await taken.done;
     // The caller has the answer; no window needs to be told.
@@ -130,8 +154,7 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
     return result;
   }
 
-  private async take(value: unknown, actions: WorktreeCleanupActions, answered = false): Promise<{ result: WorktreeCleanupRemoveResult } | { id: string; operationId: string; done: Promise<WorktreeCleanupRemoveResult> }> {
-    const admission = this.options.service.admit(value);
+  private async take(admission: Admission, actions: WorktreeCleanupActions, answered = false): Promise<{ result: WorktreeCleanupRemoveResult } | { id: string; operationId: string; done: Promise<WorktreeCleanupRemoveResult> }> {
     if (!("run" in admission)) return { result: admission };
     const { candidate, target } = admission;
     const refuse = (error: string): { result: WorktreeCleanupRemoveResult } => {
@@ -154,8 +177,10 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
         ...(candidate.branch ? { branch: candidate.branch } : {}),
         state: "pending", startedAt: now, updatedAt: now, target, paths, forget: [], ...(answered ? { answered } : {}),
       };
-      this.options.store.save(job);
       const live: LiveJob = { job, place };
+      // That can take minutes, and a caller that waits (a phone, a run) would have given up by then.
+      if (answered && this.mayBeRemoving(repositoryKey(live))) return refuse("这个仓库上一次删除的结果还没确认，请过几分钟再删除");
+      this.options.store.save(job);
       this.live.set(job.operationId, live);
       let done!: (result: WorktreeCleanupRemoveResult) => void;
       const ended = new Promise<WorktreeCleanupRemoveResult>((resolve) => { done = resolve; });

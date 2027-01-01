@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { cp, lstat, mkdir, symlink } from "node:fs/promises";
+import { lstat, mkdir, symlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 
 import type {
@@ -13,6 +13,9 @@ import type {
 import type { HostRecord } from "../../shared/contracts";
 import { WorktreeTimer } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
+import { worktreeBystanders } from "../worktree-cleanup";
+import { copyIgnoredFile } from "../worktrees/cow-copy";
+import { discardWorktree } from "../worktrees/worktree-guard";
 
 const INCLUDE_FILE_LIMIT = 2_000;
 const DEFAULT_MAX_DIFF_BYTES = 512 * 1024;
@@ -532,7 +535,7 @@ export class WorktreeRuntime {
       );
       if (dstExists) continue;
       await mkdir(dirname(dst), { recursive: true });
-      await cp(src, dst, { force: false, errorOnExist: false, preserveTimestamps: true });
+      await copyIgnoredFile(src, dst);
       copiedIgnored += 1;
     }
 
@@ -708,7 +711,7 @@ export class WorktreeRuntime {
     // Persist the intent before touching Git. A ref transaction proves ownership even
     // if checkout fails or the process dies after the remote command has run.
     checkpoint?.(worktree);
-    const timer = this.timer(project, "create");
+    const timer = this.timer(project);
     let ready = false;
     try {
       await this.runGit(project, repoPath, ["update-ref", "--stdin"], {
@@ -729,9 +732,9 @@ export class WorktreeRuntime {
     }
   }
 
-  private timer(project: AutopilotProject, operation: "create" | "remove"): WorktreeTimer {
+  private timer(project: AutopilotProject): WorktreeTimer {
     const host = project.location.kind === "ssh" ? this.opts.resolveHost?.(project.location.hostId) : undefined;
-    return new WorktreeTimer({ operation, source: "autopilot" }, host);
+    return new WorktreeTimer({ operation: "create", source: "autopilot" }, host);
   }
 
   async rollback(project: AutopilotProject, worktree: ManagedRunWorktree): Promise<WorktreeRollbackResult> {
@@ -761,10 +764,13 @@ export class WorktreeRuntime {
       return { status: "preserved", reason: "The branch contains commits beyond its starting point" };
     }
 
-    const { stdout } = await this.runGit(project, repoPath, ["worktree", "list", "--porcelain", "-z"]);
-    const entries = stdout.split("\0\0").map((entry) => entry.split("\0"));
     const normalize = project.location.kind === "local" ? realPathOrSelf : posix.normalize;
-    const pathEntry = entries.find(([path]) => path?.startsWith("worktree ") && normalize(path.slice(9)) === normalize(rootPath));
+    const list = async (): Promise<{ entries: string[][]; pathEntry: string[] | undefined }> => {
+      const { stdout } = await this.runGit(project, repoPath, ["worktree", "list", "--porcelain", "-z"]);
+      const entries = stdout.split("\0\0").map((entry) => entry.split("\0"));
+      return { entries, pathEntry: entries.find(([path]) => path?.startsWith("worktree ") && normalize(path.slice(9)) === normalize(rootPath)) };
+    };
+    const { entries, pathEntry } = await list();
     const branchLine = `branch ${branchRef}`;
     const checkedOutElsewhere = entries.some((entry) => entry !== pathEntry && entry.includes(branchLine));
     if (normalize(rootPath) === normalize(repoPath) || pathEntry === entries[0] || checkedOutElsewhere
@@ -792,6 +798,10 @@ export class WorktreeRuntime {
       }
     }
     if (pathEntry) {
+      const bystanders = await this.bystanders(project, repoPath, rootPath);
+      if (bystanders) return { status: "preserved", reason: bystanders };
+      // That look can take a while: a HEAD detached meanwhile may hold commits no branch has.
+      if ((await list()).pathEntry?.join("\0") !== pathEntry.join("\0")) return { status: "preserved", reason: "The worktree changed during the rollback" };
       await this.runGit(project, repoPath, ["worktree", "remove", "--force", "--", rootPath]);
     }
 
@@ -800,6 +810,16 @@ export class WorktreeRuntime {
       stdin: `${currentTip ? `delete ${branchRef} ${baseCommit}\n` : ""}delete ${ownerRef} ${baseCommit}\n`,
     });
     return { status: "removed" };
+  }
+
+  private bystanders(project: AutopilotProject, repo: string, path: string): Promise<string | undefined> {
+    if (project.location.kind === "local") {
+      // The check needs a POSIX host.
+      if (process.platform === "win32") return Promise.resolve(undefined);
+      return worktreeBystanders(([file, ...args], options) => runLocalProcess(file!, args, options), repo, path);
+    }
+    const { host, ssh } = this.requireSshHost(project);
+    return worktreeBystanders((argv, options) => ssh.run(host, argv, options), repo, path);
   }
 
   // ---------------------------------------------------------------------------
@@ -1076,19 +1096,10 @@ export class WorktreeRuntime {
       }
     }
 
-    const removeArgs = force
-      ? ["worktree", "remove", "--force", worktreeTop]
-      : ["worktree", "remove", worktreeTop];
-    const timer = this.timer(project, "remove");
-    let removed = false;
-    try {
-      await this.runGit(project, worktree.repoPath, removeArgs).finally(() => timer.mark("remove"));
-      if (worktree.ownerRef && worktree.baseCommit) {
-        await this.runGit(project, worktree.repoPath, ["update-ref", "-d", worktree.ownerRef, worktree.baseCommit]);
-      }
-      removed = true;
-    } finally {
-      timer.finish(removed, { force });
+    const host = project.location.kind === "local" ? undefined : this.requireSshHost(project).host;
+    await discardWorktree(host, { repo: worktree.repoPath, path: worktreeTop, force });
+    if (worktree.ownerRef && worktree.baseCommit) {
+      await this.runGit(project, worktree.repoPath, ["update-ref", "-d", worktree.ownerRef, worktree.baseCommit]);
     }
     // Never `git worktree prune`: it drops the records of every worktree whose directory is missing (an
     // unmounted disk, a checkout moved by hand), and with a record the only name of a detached HEAD's commits.

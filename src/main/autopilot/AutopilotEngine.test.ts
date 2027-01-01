@@ -1147,12 +1147,21 @@ describe("AutopilotEngine", () => {
     expect(worktrees.cleanup).toHaveBeenCalledTimes(1);
     expect(tasks.completeTask).toHaveBeenCalledWith("task-43");
 
+    // Merged is merged, also when the worktree has to stay.
+    const rKept = makeReadyRun("task-44");
+    vi.mocked(worktrees.cleanup).mockRejectedValueOnce(new Error("it holds another repository"));
+    expect(await engine.ship({ runId: rKept.id, action: "merge", cleanWorktree: true }))
+      .toMatchObject({ ok: true, message: expect.stringContaining("The worktree was kept: it holds another repository") });
+    expect(store.getRun(rKept.id)).toMatchObject({ state: "merged", worktree: expect.not.objectContaining({ cleaned: true }) });
+    expect(tasks.completeTask).toHaveBeenCalledWith("task-44");
+    vi.mocked(worktrees.cleanup).mockClear();
+
     // 4. discard
     const rDiscard = makeReadyRun();
     const discardRes = await engine.ship({ runId: rDiscard.id, action: "discard" });
     expect(discardRes.ok).toBe(true);
     expect(store.getRun(rDiscard.id)?.state).toBe("discarded");
-    expect(worktrees.cleanup).toHaveBeenCalledTimes(2);
+    expect(worktrees.cleanup).toHaveBeenCalledTimes(1);
   });
 
   it("builds safe terminalResumeCommand and enforces maxConcurrentRuns + startup recovery", async () => {

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { gitDiscards } from "../worktrees/worktree-guard-fixture";
 import { ensureConversationWorktree, orphanWorktrees, removeCleanWorktree } from "../executions/Worktrees";
 import { ensureTempWorkspace, isConversationWorkspace, workspaceDirectoryName } from "./workspaces";
 
@@ -77,6 +78,7 @@ describe("conversation worktrees and orphans", () => {
     expect(orphans.map((orphan) => [orphan.path, orphan.dirty, orphan.branch]).sort()).toEqual([
       [clean.path, false, "moshi/bbbbbbbb"], [dirty.path, true, "moshi/cccccccc"],
     ].sort());
+    gitDiscards();
     await removeCleanWorktree(clean.path);
     expect(existsSync(clean.path)).toBe(false);
     await expect(removeCleanWorktree(dirty.path)).rejects.toThrow("有未提交的改动");

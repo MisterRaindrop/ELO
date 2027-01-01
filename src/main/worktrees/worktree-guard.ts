@@ -1,10 +1,21 @@
 import type { HostRecord } from "../../shared/contracts";
 
+/** A worktree to delete for a caller that cannot show the user what goes along. */
+export interface WorktreeDiscard {
+  /** A directory of its repository. */
+  repo: string;
+  path: string;
+  /** Gives up its uncommitted files, as git's --force does, and nothing else. */
+  force?: boolean;
+}
+
 /** What is being deleted, as the deletions' owner knows it. `host` absent: this Mac. */
 export interface WorktreeGuard {
   deleting(host: HostRecord | undefined, directory: string): boolean;
   /** Throws when it is being deleted; otherwise a deletion is refused until the answer is called. */
   hold(host: HostRecord | undefined, directory: string): () => void;
+  /** Throws with the reason when something would be lost or interrupted with the worktree. */
+  discard(host: HostRecord | undefined, request: WorktreeDiscard): Promise<void>;
 }
 
 export const WORKTREE_DELETING = "这个 worktree 正在删除，不能在里面启动新的工作";
@@ -37,4 +48,10 @@ export async function startInWorktree<T>(host: HostRecord | undefined, directory
   } finally {
     release();
   }
+}
+
+/** The one way to delete a worktree for the phone, the CLI, Bots and Autopilot. Its branch is kept. */
+export async function discardWorktree(host: HostRecord | undefined, request: WorktreeDiscard): Promise<void> {
+  if (!guard) throw new Error("ELO 还在启动，请稍后再删除 worktree");
+  await guard.discard(host, request);
 }

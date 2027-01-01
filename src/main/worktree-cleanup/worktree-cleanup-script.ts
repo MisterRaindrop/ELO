@@ -404,6 +404,37 @@ def has_submodules(path,admin):
         if sub and os.path.exists(os.path.join(path,sub,b".git")): return True
     return False
 
+def own_commits(d):
+    """How many commits the repository at d has that none of its remotes does; None when it cannot be told."""
+    # A work tree that exists: git changes into it first, and the submodule's own may be gone.
+    at=[b"--git-dir="+d,b"--work-tree=/",b"rev-list"]
+    n=count(*(at+[b"--count",b"--exclude=refs/tags/*",b"--all",b"HEAD",b"--not",b"--remotes"]))
+    if n is None: return None
+    # Tags fetched with it often name commits on no remote branch. One made here was once its HEAD.
+    rc,tagged,e=git(*(at+[b"--tags",b"--not",b"--remotes",b"--exclude=refs/tags/*",b"--all",b"HEAD"]),timeout=30)
+    if rc!=0: return None
+    if not tagged: return n
+    rc,seen,e=git(*(at+[b"--no-walk",b"--reflog"]),timeout=30)
+    return None if rc!=0 else n+len(set(tagged.split())&set(seen.split()))
+
+def submodule_commits(admin):
+    """How many commits only the worktree's submodule repositories have, whose git directories go with it;
+    None when it cannot be told."""
+    if admin is None: return None
+    total=0; stack=[os.path.join(admin,b"modules")]
+    while stack:
+        d=stack.pop()
+        try: entries=list(os.scandir(d))
+        except FileNotFoundError: continue
+        except OSError: return None
+        names=set(entry.name for entry in entries)
+        if b"HEAD" in names and b"objects" in names and b"refs" in names:
+            n=own_commits(d)
+            if n is None: return None
+            total+=n; stack.append(os.path.join(d,b"modules"))
+        else: stack.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+    return total
+
 def mtime(p):
     try: return os.stat(p).st_mtime
     except OSError: return 0
@@ -661,6 +692,7 @@ def op_scan():
                 if found is not None:
                     kind,where=found
                     ev["nestedBlocker"]={"code":"nested-unknown" if kind=="unknown" else kind,**({"path":u(where)} if where is not None else {})}
+            if req.get("submoduleCommits") is True and ev.get("submodules"): ev["submoduleCommits"]=submodule_commits(record_dir(c,entry["path"]))
             worktrees.append(ev)
     roots=[fsb(w["real"]) for w in worktrees if not w.get("missing")]
     panes=tmux_panes(roots) if roots else []
@@ -689,7 +721,10 @@ def unseen_loss(common,path,expect):
     branch=short_branch(now.get("branch"))
     if (u(branch) if branch is not None else None)!=expect.get("branch"): return "branch"
     if branch is None and now.get("head") and only_here(common,now["head"])!=expect.get("detachedCommits"): return "detached"
-    if has_submodules(path,record_dir(common,path)) and expect.get("submodules") is not True: return "submodules"
+    admin=record_dir(common,path)
+    if has_submodules(path,admin):
+        if expect.get("submodules") is not True: return "submodules"
+        if "submoduleCommits" in expect and submodule_commits(admin)!=expect["submoduleCommits"]: return "submodules"
     return None
 
 def op_remove():

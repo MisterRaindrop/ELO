@@ -8,8 +8,8 @@
 // the start points, task-name branches, shared directories and setup runner follow its start-from
 // picker (a local branch, a remote branch fetched first, or a commit), the branch derived from the
 // task name with a numbered suffix when taken (src/main/workspaces/creation/
-// worktree-create-candidates.ts), Worktree Shared Paths materialized as an APFS clone on macOS when
-// the source and the worktree share an APFS volume, else a symlink (src/main/ipc/worktrees/
+// worktree-create-candidates.ts), Worktree Shared Paths materialized as a clone when
+// the host supports it, else a symlink (src/main/ipc/worktrees/
 // linked-paths/worktree-symlinks.ts, worktree-apfs-clone.ts), only for existing gitignored
 // directories (worktree-shared-directories.ts), and the setup runner with `set -e` and the root and
 // worktree paths in its environment (orca-yaml.mdx, "Setup, archive, and command selection").
@@ -26,6 +26,7 @@ import {
 import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import { WorktreeTimer } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
+import { cowCopyEnabled } from "../worktrees/cow-copy";
 import { assertWorktreeFree } from "../worktrees/worktree-guard";
 
 export interface SessionWorktree {
@@ -227,7 +228,9 @@ function worktreeNaming(options: SessionWorktreeOptions): { branch: string; mode
 }
 
 export interface ProvisionedWorktree {
-  /** Shared directories linked in: an APFS clone, or a symlink to the main checkout's. */
+  /** Clones that were tried: how many failed half-way, and how much disk the others took. */
+  clones?: { failed: number; kib: number };
+  /** Shared directories linked in: a clone, or a symlink to the main checkout's. */
   linked: Array<{ path: string; mode: "clone" | "symlink" }>;
   /** Shared directories left out, and why. */
   skipped: Array<{ path: string; reason: "missing" | "not-ignored" | "exists" | "partial" | "failed" | "unsafe" | "group-writable" }>;
@@ -238,8 +241,8 @@ export interface ProvisionedWorktree {
 }
 
 /**
- * $1 main checkout, $2 new worktree, $3 1 to write the setup runner (its script on stdin), then the
- * shared directories. Prints MOSHI_PROVISION, then `LINK` mode path / `SKIP` reason path records,
+ * $1 main checkout, $2 new worktree, $3 1 to write the setup runner (script on stdin), $4 1 to allow
+ * cloning, then the shared directories. Prints MOSHI_PROVISION, then LINK, SKIP and CLONE records,
  * then `SETUP` shell runner (or SETUP_FAILED). A directory qualifies when it exists in the main
  * checkout, is gitignored there and is not in the worktree yet. Before anything is made the paths
  * are checked with symlinks resolved (`unsafe` otherwise): the source must lie inside the main
@@ -250,27 +253,53 @@ export interface ProvisionedWorktree {
  * repository's info/exclude, so it never shows as an untracked file. The runner goes into the
  * worktree's own git directory, which `git worktree remove` takes away with it; it finds the
  * worktree from there, so no path is ever written into it. MOSHI_NO_CLONE in the host's environment
- * turns the APFS clone off (the tests use it to take the symlink path on a Mac).
+ * also turns cloning off.
  *
  * Against other writers: the worktree, every directory down to the destination and the source's
  * directories in the main checkout must be the user's own and writable by no one else (else
  * `unsafe`); missing directories are made one level at a time and checked as they are made; the
  * final name is made exclusively (`ln -s -n`, or a clone under a fresh name moved in with
- * `mv -h -n`); the source is resolved again right before use. A process of the same user writing
+ * a no-clobber move); the source is resolved again right before use. A process of the same user writing
  * there at the same moment can still race these steps: it could do as much on its own.
  */
 const PROVISION_SCRIPT = String.raw`
-main=$1; wt=$2; setup=$3; shift 3
+main=$1; wt=$2; setup=$3; clone=$4; shift 4
 os=$(uname -s 2>/dev/null)
 printf 'MOSHI_PROVISION\n'
 realmain=$(cd "$main" 2>/dev/null && pwd -P) || realmain=
 realwt=$(cd "$wt" 2>/dev/null && pwd -P) || realwt=
 apfs() {
-  [ "$os" = Darwin ] && [ -z "$MOSHI_NO_CLONE" ] || return 1
+  [ "$os" = Darwin ] || return 1
   a=$(df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }')
   b=$(df -P "$2" 2>/dev/null | awk 'NR == 2 { print $1 }')
   [ -n "$a" ] && [ "$a" = "$b" ] || return 1
   mount | grep -F "$a on " | grep -q '(apfs'
+}
+# Whether cp and mv can do here what a clone needs, by doing it once with one file: a filesystem that
+# shares blocks (Btrfs, XFS) is not enough, and the tools go by many names (GNU, uutils, busybox).
+linux_probe() {
+  sample=$(find "$realsrc" -type f ! -size 0c -print 2>/dev/null | head -n 1)
+  [ -n "$sample" ] && [ ! -L "$sample" ] && [ -f "$sample" ] && [ -s "$sample" ] || return 1
+  cp --reflink=always "$sample" "$tmp/probe" &&
+    [ ! -L "$tmp/probe" ] && [ -f "$tmp/probe" ] && [ -s "$tmp/probe" ] || return 1
+  # Without -T a destination that appeared meanwhile could swallow the entire tree.
+  mkdir "$tmp/occupied" || return 1
+  mv -n -T "$tmp/probe" "$tmp/occupied" || :
+  [ -f "$tmp/probe" ] && rmdir "$tmp/occupied" &&
+    mv -n -T "$tmp/probe" "$tmp/moved" &&
+    [ ! -e "$tmp/probe" ] && [ ! -L "$tmp/probe" ] && [ ! -L "$tmp/moved" ] && [ -f "$tmp/moved" ] && [ -s "$tmp/moved" ] &&
+    rm "$tmp/moved"
+}
+# The filesystem's free KiB: what a clone really took, where du would count the shared blocks again.
+available() {
+  df -Pk "$tmp" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'
+}
+clone_tree() {
+  if [ "$os" = Linux ]; then
+    cp -a --reflink=always "$realsrc/." "$tmp"
+  else
+    cp -n -c -R "$realsrc/." "$tmp"
+  fi
 }
 me=$(id -u 2>/dev/null); mine=$(id -un 2>/dev/null); group=$(id -gn 2>/dev/null); gid=$(id -g 2>/dev/null)
 # Whether the user's primary group is theirs alone (a private group, as Debian and Ubuntu give
@@ -308,6 +337,12 @@ ownedpath() {
     owned "$base" || return 1
   done
 }
+# A clone that stopped half-way can hold read-only directories, which rm alone leaves behind.
+clear_tmp() {
+  rm -rf "$tmp" 2>/dev/null && return
+  find "$tmp" -type d -exec chmod u+rwx {} \; 2>/dev/null
+  rm -rf "$tmp"
+}
 skip() { printf 'SKIP\n%s\n%s\n' "$1" "$rel"; }
 n=0
 for rel in "$@"; do
@@ -342,18 +377,35 @@ for rel in "$@"; do
   if [ -e "$dst" ]; then skip exists; continue; fi
   # The source again, right before it is used: still the directory that was checked.
   if [ "$(cd "$src" 2>/dev/null && pwd -P)" != "$realsrc" ]; then skip unsafe; continue; fi
-  if [ ! -L "$src" ] && apfs "$realsrc" "$parent"; then
+  if [ "$clone" = 1 ] && [ -z "$MOSHI_NO_CLONE" ] && [ ! -L "$src" ] &&
+    { [ "$os" = Linux ] || apfs "$realsrc" "$parent"; }; then
     # Cloned under a fresh name in the checked parent, then moved into place only while the name
-    # is still free: mv -h never follows a link put there, -n never replaces what is there.
+    # is still free: mv -h (-T on Linux) never goes into a directory or link put there, -n never
+    # replaces what is there. Never an ordinary copy: that is what the symlink below is for.
     tmp="$parent/.moshi-share-$$-$n"
     if mkdir "$tmp" 2>/dev/null && owned "$tmp"; then
-      if cp -n -c -R "$realsrc/." "$tmp" 2>/dev/null; then
-        if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then mv -h -n "$tmp" "$dst" 2>/dev/null; fi
-        if [ ! -e "$tmp" ] && [ ! -L "$tmp" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then printf 'LINK\nclone\n%s\n' "$rel"; continue; fi
-        rm -rf "$tmp"
-        skip unsafe; continue
+      if [ "$os" = Darwin ] || linux_probe 2>/dev/null; then
+        if [ "$(cd "$src" 2>/dev/null && pwd -P)" != "$realsrc" ]; then
+          clear_tmp
+          skip unsafe; continue
+        fi
+        before=$(available)
+        if clone_tree 2>/dev/null; then
+          after=$(available)
+          blocks=0
+          if [ -n "$before" ] && [ -n "$after" ] && [ "$before" -gt "$after" ]; then blocks=$((before - after)); fi
+          printf 'CLONE\n%s\n%s\n' "$blocks" "$rel"
+          if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+            if [ "$os" = Linux ]; then mv -n -T "$tmp" "$dst" 2>/dev/null
+            else mv -h -n "$tmp" "$dst" 2>/dev/null; fi
+          fi
+          if [ ! -e "$tmp" ] && [ ! -L "$tmp" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then printf 'LINK\nclone\n%s\n' "$rel"; continue; fi
+          clear_tmp
+          skip unsafe; continue
+        fi
+        printf 'CLONE\nfailed\n%s\n' "$rel"
       fi
-      rm -rf "$tmp"
+      clear_tmp
     fi
     if [ -e "$dst" ] || [ -L "$dst" ]; then skip unsafe; continue; fi
   fi
@@ -424,7 +476,7 @@ export async function provisionSessionWorktree(
   if (!shared.length && !script) return { linked: [], skipped: [] };
   const result = await runner.run(
     host,
-    ["sh", "-c", PROVISION_SCRIPT, "moshi-worktree-provision", input.main, input.path, script ? "1" : "0", ...shared],
+    ["sh", "-c", PROVISION_SCRIPT, "moshi-worktree-provision", input.main, input.path, script ? "1" : "0", cowCopyEnabled() ? "1" : "0", ...shared],
     { timeoutMs: 600_000, ...(script ? { stdin: script.endsWith("\n") ? script : `${script}\n` } : {}) },
   );
   const lines = result.stdout.split("\n");
@@ -436,11 +488,15 @@ export async function provisionSessionWorktree(
   const reasons = new Set(["missing", "not-ignored", "exists", "partial", "failed", "unsafe", "group-writable"]);
   while (index < lines.length) {
     const kind = lines[index++];
-    if (kind === "LINK" || kind === "SKIP") {
+    if (kind === "LINK" || kind === "SKIP" || kind === "CLONE") {
       const [how = "", path = ""] = lines.slice(index, index + 2);
       index += 2;
       if (!known.has(path)) continue;
-      if (kind === "LINK" && (how === "clone" || how === "symlink")) provisioned.linked.push({ path, mode: how });
+      if (kind === "CLONE") {
+        const clones = (provisioned.clones ??= { failed: 0, kib: 0 });
+        if (how === "failed") clones.failed++;
+        else if (/^\d+$/u.test(how)) clones.kib += Number(how);
+      } else if (kind === "LINK" && (how === "clone" || how === "symlink")) provisioned.linked.push({ path, mode: how });
       else if (kind === "SKIP" && reasons.has(how)) provisioned.skipped.push({ path, reason: how as ProvisionedWorktree["skipped"][number]["reason"] });
     } else if (kind === "SETUP") {
       const [shell = "", file = ""] = lines.slice(index, index + 2);
@@ -474,14 +530,16 @@ export async function prepareSessionWorktree(
 ): Promise<PreparedWorktree> {
   assertWorktreeFree(host, directory);
   const timer = new WorktreeTimer({ operation: "create", source: "session" }, host);
+  const metrics = { cloned: 0, cloneFailed: 0, cloneKib: 0 };
   let prepared: PreparedWorktree | undefined;
   try {
-    prepared = await prepare(runner, host, directory, options, timer);
+    prepared = await prepare(runner, host, directory, options, timer, metrics);
     return prepared;
   } finally {
     timer.finish(prepared !== undefined, {
       // A remote branch is fetched within the create stage.
       start: options.baseRemote ? "remote" : options.baseRef ? "local" : options.baseCommit ? "commit" : "head",
+      ...metrics,
       shared: prepared?.outcome.shared?.linked.length ?? 0,
     });
   }
@@ -503,6 +561,7 @@ async function prepare(
   directory: string,
   options: PrepareSessionWorktreeOptions,
   timer: WorktreeTimer,
+  metrics: { cloned: number; cloneFailed: number; cloneKib: number },
 ): Promise<PreparedWorktree> {
   const { settings: settingsOf, expectedMain, terminal, runSetup, ...create } = options;
   const worktree = await createSessionWorktree(runner, host, directory, create).finally(() => timer.mark("create"));
@@ -539,6 +598,9 @@ async function prepare(
       ...(runScript ? { setupScript: script } : {}),
     }).finally(() => timer.mark("provision"));
     if (shared.length) {
+      metrics.cloned = provisioned.linked.filter((entry) => entry.mode === "clone").length;
+      metrics.cloneFailed = provisioned.clones?.failed ?? 0;
+      metrics.cloneKib = provisioned.clones?.kib ?? 0;
       const linked = provisioned.linked.map((entry) => entry.path);
       const skipped = isAutoShared ? [] : provisioned.skipped;
       if (linked.length || skipped.length) outcome.shared = { linked, skipped };

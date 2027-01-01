@@ -4,6 +4,8 @@ import type { CoreDatabase } from "../core/database";
 const DEFAULTS = {
   /** Deletions run in the background; off, a request waits for its deletion. */
   asyncCleanup: true,
+  /** Prefer copy-on-write for shared directories and large ignored files. */
+  cowCopy: true,
 } as const;
 
 /** A row `worktree.<name>` in the settings table; MOSHI_WORKTREE_SWITCH_ASYNC_CLEANUP=0 and the like go before it. */

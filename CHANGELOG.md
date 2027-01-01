@@ -11,9 +11,14 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Deleting a worktree no longer blocks the window. The deletion runs in the background, its row shows the progress, and a notice appears if it fails or keeps a branch. Deletions in one repository run one at a time.
 - New sessions, chats, Bot turns and Autopilot runs are refused in a worktree that is being deleted, and a worktree in which one is starting or an Autopilot run is active cannot be deleted.
 - If the app closes or the SSH connection drops during a deletion, ELO checks what is left and reports the result. It never repeats the deletion.
+- Deleting a worktree from the phone, the `elo` CLI, the Bot cleanup list or an Autopilot run now makes the same checks as the desktop. A forced deletion gives up uncommitted files only. It is refused when the worktree holds another repository, a mounted directory, a running session, a locked state, or commits that exist nowhere else, including those in its submodules.
+- New worktrees on Linux now get a copy-on-write clone of shared directories such as `node_modules` on Btrfs and XFS, as on APFS. On other file systems they are still linked. Autopilot also clones large ignored files where the disk supports it.
+- The iOS app now waits long enough for a large worktree to be deleted instead of reporting a timeout after 30 seconds.
 
 ### Fixed
 
+- An Autopilot run whose branch was merged is now marked as merged even if its worktree cannot be deleted, and the result says why the worktree was kept.
+- A failed Autopilot run no longer deletes other repositories or unpushed submodule commits inside its worktree when it is rolled back.
 - Worktree cleanup no longer deletes a file that was saved while it was scanning a worktree whose changes were confirmed for deletion.
 - Autopilot no longer drops Git's records of other worktrees whose directories are temporarily missing when it deletes one of its own.
 - Worktree cleanup now names submodules that were deinitialized but still have a repository in the worktree's Git directory, so their unpushed commits are confirmed before deletion.

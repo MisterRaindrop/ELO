@@ -28,6 +28,8 @@ export interface ScriptWorktree {
   detachedCommits?: number;
   ignored?: { count: number; samples: string[]; complete: boolean; digest: string; covered: boolean; regenerable: string[]; regenerableCount: number };
   submodules: boolean;
+  /** Commits only its submodules' repositories have, when asked for; null: they could not be counted. */
+  submoduleCommits?: number | null;
   branchSafe: boolean;
 }
 
@@ -135,6 +137,7 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
     ...(count(value.detachedCommits) !== null ? { detachedCommits: count(value.detachedCommits)! } : {}),
     ...(ignored ? { ignored } : {}),
     submodules: value.submodules === true,
+    ...(value.submoduleCommits !== undefined ? { submoduleCommits: count(value.submoduleCommits) } : {}),
     branchSafe: value.branchSafe === true,
   };
 }

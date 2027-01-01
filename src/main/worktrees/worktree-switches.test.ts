@@ -6,6 +6,7 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 it("goes by the environment, then the stored value, then the default", () => {
   const core = new CoreDatabase(":memory:");
+  expect(worktreeSwitch(core, "cowCopy")).toBe(true);
   expect(worktreeSwitch(core, "asyncCleanup")).toBe(true);
   core.db.prepare("INSERT INTO settings (key, value) VALUES ('worktree.asyncCleanup', 'false')").run();
   expect(worktreeSwitch(core, "asyncCleanup")).toBe(false);

@@ -3,13 +3,15 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { gitDiscards } from "../worktrees/worktree-guard-fixture";
 import {
   claimConversationWorktree, commitAttempt, copyWorktreeIncludes, createWorktree, ensureConversationWorktree, isGitRepository,
   orphanWorktrees, removeCleanWorktree, reuseWorktree, worktreeDiff, WorktreeOwnershipError, worktreeSummary,
 } from "./Worktrees";
 
 const dirs: string[] = [];
+beforeEach(() => { gitDiscards(); });
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 
 function git(cwd: string, ...args: string[]): string {

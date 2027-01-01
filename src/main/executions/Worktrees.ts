@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { ConversationWorktree, OrphanWorktree } from "../../shared/bot-contracts";
 import type { ExecutionWorktree } from "../../shared/execution-contracts";
 import { botShortId, conversationShortId } from "../bots/workspaces";
+import { discardWorktree } from "../worktrees/worktree-guard";
 
 const git = (cwd: string, args: readonly string[], input?: string): Promise<string> => new Promise((done, reject) => {
   const child = execFile("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -659,8 +660,7 @@ export async function removeCleanWorktree(path: string, language?: Language): Pr
   if (await hasLocalWorktreeChanges(path)) {
     throw new Error(language === "en" ? `${path} contains uncommitted changes or Git-ignored files and cannot be removed.` : `${path} 有未提交的改动或 Git 忽略的文件，Moshi 不会删除它`);
   }
-  // Without --force git itself refuses a worktree with changes, a second guard.
-  await git(dirname(common), ["worktree", "remove", path]);
+  await discardWorktree(undefined, { repo: common, path });
 }
 
 /** True when `cwd` is inside a git repository, so it can get worktrees. */

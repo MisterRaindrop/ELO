@@ -2,11 +2,13 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it as plain, onTestFinished, vi } from "vitest";
-import type { AppSnapshot, HostRecord } from "../../shared/contracts";
+import type { AppSnapshot, HostRecord, HostRuntimeState, SessionRecord } from "../../shared/contracts";
+import type { StructuredChatSummary } from "../../shared/structured-chat";
 import { isWorktreeCleanupAccepted, type WorktreeCleanupJob, type WorktreeCleanupRemoveResult } from "../../shared/worktree-cleanup";
 import { CoreDatabase } from "../core/database";
 import { RemoteCommandError, type RemoteCommandOptions, type RemoteCommandRunner } from "../remote";
 import { cleanupTest as it, runPython, type CleanupFixture } from "./worktree-cleanup-fixture";
+import { worktreeBystanders } from "./worktree-bystanders";
 import { WorktreeCleanupJobStore } from "./worktree-cleanup-job-store";
 import { WorktreeCleanupJobs, type WorktreeCleanupJobsOptions } from "./worktree-cleanup-jobs";
 import { REMOVE_ENDS_WITHIN_MS, WorktreeCleanupService, type WorktreeRemovalAdmission, type WorktreeRemovalOutcome, type WorktreeRemovalProgress } from "./worktree-cleanup-service";
@@ -38,12 +40,13 @@ function queue(options: Partial<WorktreeCleanupJobsOptions> = {}, core = new Cor
         release: () => { released.push(id); },
       };
     }),
+    admitDiscard: vi.fn<WorktreeCleanupService["admitDiscard"]>(),
     settle: vi.fn<WorktreeCleanupService["settle"]>(async () => undefined),
     forgetWorktree: vi.fn<WorktreeCleanupService["forgetWorktree"]>(async (_row, chats) => [...chats]),
   };
   const jobs = new WorktreeCleanupJobs({
     service, store: new WorktreeCleanupJobStore(core, () => clock.now), host: async (id) => id === "gone" ? undefined : { ...host, id },
-    isLocal: () => false, forgetChat: async () => undefined, now: () => clock.now, ...options,
+    isLocal: () => false, localHostId: () => "h1", forgetChat: async () => undefined, now: () => clock.now, ...options,
   });
   jobs.subscribe((job) => events.push(job));
   return { jobs, service, runs, released, events, clock, core, states: () => jobs.list().map((job) => `${job.id}:${job.state}`) };
@@ -244,14 +247,19 @@ describe("WorktreeCleanupJobs", () => {
 });
 
 /** The real service and script; `lose` cuts the connection after the host did its part, or before it began. */
-function real(fixture: CleanupFixture, lose: (request: { op: string }) => "before" | "after" | undefined) {
-  const snapshot: AppSnapshot = { tasks: [], stages: [], language: "zh-CN", hosts: [{ host, runtimeState: "online", sessions: [] }] };
+function real(
+  fixture: CleanupFixture,
+  lose: (request: { op: string }) => "before" | "after" | undefined | Promise<undefined>,
+  { sessions = [], chats = [], state = "online", local = false }: { sessions?: SessionRecord[]; chats?: StructuredChatSummary[]; state?: HostRuntimeState; local?: boolean } = {},
+) {
+  const snapshot: AppSnapshot = { tasks: [], stages: [], language: "zh-CN", hosts: [{ host, runtimeState: state, sessions }] };
+  const forgetChat = vi.fn(async () => undefined);
   const requests: string[] = [];
   const runner: RemoteCommandRunner = {
     run: async (_host: HostRecord, argv: readonly string[], options: RemoteCommandOptions = {}) => {
       const request = JSON.parse(options.stdin ?? "{}") as { op: string };
       requests.push(request.op);
-      const cut = lose(request);
+      const cut = await lose(request);
       if (cut === "before") throw new RemoteCommandError("lost", 255);
       const { stdout, stderr } = await runPython(argv.slice(1), options.stdin, fixture.home, fixture.env);
       if (cut === "after") throw new RemoteCommandError("lost", 255);
@@ -260,18 +268,18 @@ function real(fixture: CleanupFixture, lose: (request: { op: string }) => "befor
   };
   const service = new WorktreeCleanupService({
     store: new WorktreeCleanupStore({ dataDirectory: join(fixture.root, "data") }), runner,
-    host: async () => host, snapshot: () => snapshot, chats: async () => [], isLocal: () => false, seedRoots: [],
+    host: async () => host, snapshot: () => snapshot, chats: async () => chats, isLocal: () => local, seedRoots: [],
   });
   const clock = { now: Date.now() };
   const jobs = new WorktreeCleanupJobs({
     service, store: new WorktreeCleanupJobStore(new CoreDatabase(":memory:")), host: async () => host, isLocal: () => false,
-    forgetChat: async () => undefined, now: () => clock.now,
+    localHostId: () => "h1", forgetChat, now: () => clock.now,
   });
   const start = async (repo: string, name: string) => {
     const row = (await service.scan({ hostId: "h1", directories: [repo] })).candidates.find((candidate) => candidate.name === name)!;
     return jobs.start({ id: row.id, token: row.token, acknowledged: true, endSessions: false, deleteBranch: true }, actions);
   };
-  return { jobs, service, requests, clock, start };
+  return { jobs, service, requests, clock, start, forgetChat };
 }
 
 describe.concurrent("WorktreeCleanupJobs with git", () => {
@@ -320,4 +328,108 @@ describe.concurrent("WorktreeCleanupJobs with git", () => {
     await fixture.git(repo, "branch", "-D", "merged");
     expect(await fixture.run({ op: "settle", common, path: wt("wt-merged"), branch: "merged", deleteBranch: true })).toMatchObject({ removed: true, branch: { outcome: "deleted" } });
   });
+});
+
+describe.concurrent("WorktreeCleanupJobs.discard", () => {
+  const discard = async (jobs: WorktreeCleanupJobs, repo: string, path: string, force = false): Promise<string> =>
+    jobs.discard(undefined, { repo, path, force }).then(() => "deleted", (error: Error) => error.message);
+
+  it("deletes a clean worktree by any name of its directory, and keeps its branch and its chats", async ({ fixture, repository: { repo, wt } }) => {
+    const chat: StructuredChatSummary = { id: "c1", hostId: "h1", cwd: wt("wt-merged"), agent: "claude", title: "t", createdAt: "2026-11-01T00:00:00Z", status: "stopped" };
+    const { jobs, forgetChat } = real(fixture, () => undefined, { chats: [chat] });
+    symlinkSync(wt("wt-merged"), join(fixture.root, "alias"));
+    expect(await discard(jobs, repo, join(fixture.root, "alias"))).toBe("deleted");
+    expect(existsSync(wt("wt-merged"))).toBe(false);
+    expect(await fixture.git(repo, "branch", "--list", "merged")).toContain("merged");
+    expect(forgetChat).not.toHaveBeenCalled();
+    expect(jobs.list()).toEqual([]);
+    expect(await discard(jobs, repo, wt("wt-merged"))).toContain("已不存在");
+    expect(await discard(jobs, repo, repo, true)).toContain("已不存在，或不是");
+  });
+
+  it("needs no connection to this Mac, and one to any other host, whose sessions it could not see", async ({ fixture, repository: { repo, wt } }) => {
+    expect(await discard(real(fixture, () => undefined, { state: "disconnected" }).jobs, repo, wt("wt-merged"))).toContain("主机未连接");
+    expect(await discard(real(fixture, () => undefined, { state: "disconnected", local: true }).jobs, repo, wt("wt-merged"))).toBe("deleted");
+  });
+
+  it("deletes the one asked for, not a neighbour whose name differs by a space", async ({ fixture, repository: { repo, wt } }) => {
+    const { jobs } = real(fixture, () => undefined);
+    const spaced = `${wt("wt-dirty")} `;
+    await fixture.git(repo, "worktree", "add", "-q", "-b", "spaced", spaced);
+    expect(await discard(jobs, repo, spaced, true)).toBe("deleted");
+    expect(existsSync(spaced)).toBe(false);
+    expect(existsSync(join(wt("wt-dirty"), "new.txt"))).toBe(true);
+  });
+
+  it("does not wait for a deletion in the repository whose end nobody saw", async ({ fixture, repository: { repo, wt } }) => {
+    const { jobs, start } = real(fixture, ({ op }) => op === "remove" || op === "settle" ? "before" : undefined);
+    await start(repo, "wt-merged");
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe("unknown"), 20_000);
+    expect(await discard(jobs, repo, wt("wt-dirty"), true)).toContain("还没确认");
+    expect(existsSync(wt("wt-dirty"))).toBe(true);
+  });
+
+  it("gives up uncommitted files only when forced", async ({ fixture, repository: { repo, wt } }) => {
+    const { jobs } = real(fixture, () => undefined);
+    expect(await discard(jobs, repo, wt("wt-dirty"))).toMatch(/2 处未提交的改动.*--force/u);
+    expect(existsSync(join(wt("wt-dirty"), "new.txt"))).toBe(true);
+    expect(await discard(jobs, repo, wt("wt-dirty"), true)).toBe("deleted");
+    expect(existsSync(wt("wt-dirty"))).toBe(false);
+  });
+
+  it("does not take force as leave for anything else that would go along", async ({ fixture, repository: { repo, wt } }) => {
+    const session = { id: "s1", provider: "tmux", hostId: "h1", remoteSessionId: "s1", runtimeState: "idle", displayName: "agent", cwd: wt("wt-unpushed") } as SessionRecord;
+    const { jobs } = real(fixture, () => undefined, { sessions: [session] });
+    await fixture.git(join(fixture.root), "init", "-q", join(wt("wt-merged"), "node_modules", "@scope", "pkg"));
+    await fixture.git(join(wt("wt-sub"), "sub"), "commit", "-q", "--allow-empty", "-m", "only here");
+    for (const [name, reason] of Object.entries({
+      "wt-locked": "锁定", "wt-detached": "不属于任何分支", "wt-outer": "里面还有别的", "wt-unpushed": "（agent）", "wt-merged": "@scope/pkg", "wt-sub": "没推送的提交",
+    })) {
+      expect(await discard(jobs, repo, wt(name), true), name).toContain(reason);
+      expect(existsSync(wt(name)), name).toBe(true);
+    }
+    fixture.fakeTmux([{ session: "mine", pane: "%7", path: wt("wt-ignored") }]);
+    expect(await discard(jobs, repo, wt("wt-ignored"), true)).toContain("（mine）");
+  });
+
+  it("deletes submodules whose commits are all on their remotes, and looks again at the last moment", async ({ fixture, repository: { repo, wt } }) => {
+    const sub = join(wt("wt-sub"), "sub");
+    const late = real(fixture, async ({ op }) => {
+      if (op === "remove") await fixture.git(sub, "commit", "-q", "--allow-empty", "-m", "meanwhile");
+      return undefined;
+    });
+    // Made here and named by nothing but a local tag since.
+    await fixture.git(sub, "checkout", "-q", "--detach");
+    await fixture.git(sub, "commit", "-q", "--allow-empty", "-m", "tagged here");
+    await fixture.git(sub, "tag", "mine");
+    await fixture.git(sub, "checkout", "-q", "main");
+    expect(await discard(late.jobs, repo, wt("wt-sub"), true)).toContain("没推送的提交");
+    await fixture.git(sub, "tag", "-d", "mine");
+    // A tag fetched along names a commit on no branch: not the worktree's own work.
+    await fixture.git(sub, "tag", "v1", (await fixture.git(sub, "commit-tree", "-m", "tagged", "HEAD^{tree}")).trim());
+    expect(await discard(late.jobs, repo, wt("wt-sub"), true)).toContain("有了变化");
+    await fixture.git(sub, "reset", "-q", "--hard", "origin/main");
+    fixture.write(join(sub, "s.txt"), "stashed\n");
+    await fixture.git(sub, "stash");
+    const { jobs } = real(fixture, () => undefined);
+    expect(await discard(jobs, repo, wt("wt-sub"), true)).toContain("没推送的提交");
+    await fixture.git(sub, "stash", "drop");
+    // Out of the checkout, its repository is still in the worktree's git directory.
+    await fixture.git(wt("wt-sub"), "submodule", "deinit", "-q", "-f", "sub");
+    expect(await discard(jobs, repo, wt("wt-sub"), true)).toBe("deleted");
+  });
+});
+
+it("names what a rollback would delete along with a failed run's worktree", async ({ fixture, repository: { repo, wt } }) => {
+  const look = (name: string, run = async (argv: readonly string[], { stdin }: { stdin: string }) => runPython(argv.slice(1), stdin, fixture.home, fixture.env)) =>
+    worktreeBystanders(run, repo, wt(name));
+  expect(await look("wt-dirty")).toBeUndefined();
+  expect(await look("wt-sub")).toBeUndefined();
+  expect(await look("wt-outer")).toContain(`another repository: ${join(wt("wt-outer"), "inner")}`);
+  await fixture.git(fixture.root, "init", "-q", join(wt("wt-merged"), "node_modules", "pkg"));
+  expect(await look("wt-merged")).toContain("node_modules/pkg");
+  await fixture.git(join(wt("wt-sub"), "sub"), "commit", "-q", "--allow-empty", "-m", "only here");
+  expect(await look("wt-sub")).toContain("submodule");
+  expect(await look("none")).toContain("could not check");
+  expect(await look("wt-dirty", async () => { throw new Error("no python3"); })).toContain("could not check");
 });

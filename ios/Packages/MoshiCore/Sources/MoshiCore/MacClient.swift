@@ -674,6 +674,8 @@ public final class MacClient: Sendable {
         case "mobile:discussion-send", "voice:chat": 900
         case "mobile:session-handoff", "mobile:issue-thread-launch", "mobile:cli-update": 130
         case "mobile:session-start", "remote-git:worktree-create": 130
+        // Checks and deletes a whole checkout, after any deletion already running in that repository.
+        case "remote-git:worktree-remove": 330
         case "mobile:knowledge-generate-report", "mobile:knowledge-review": 130
         case "mobile:tracker-sources": 35
         case "mobile:tracker-items": 50
