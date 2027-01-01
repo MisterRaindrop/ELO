@@ -6,8 +6,25 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.4] - 2027-01-01
+
+### Added
+
+- Added a model context ring to the Desktop and iOS composers, native `/compact` with a local summary fallback, and grouped slash commands shared by structured and terminal chats. (#93)
+- Added file, folder, image, video, audio, and PDF attachments to Desktop Daily Chat and Floating Chat. Antigravity in Daily Chat now runs over ACP with local tool access and session resume. (#92)
+- Added a customizable Work board on iOS with editable columns, a session picker, and leading swipe to archive. (#89)
+- Added photo attachments to New Work Terminal mode on iOS. (#91)
+
+### Changed
+
+- Bumped Desktop to v0.28.4 and iOS to 0.11.2 (build 29).
+- Model lists and agent detection now load from a persistent cache and refresh in the background, so slow CLI discovery no longer blocks model pickers. (#88)
+
 ### Fixed
 
+- Fixed missing working indicators for Antigravity background tasks, nested agents, and subagents, including in tmux panes. (#90)
+- Fixed invalid branch errors when creating worktrees from iOS New Work, and kept Terminal and Chat model selections in sync. (#91)
+- Fixed the macOS release script failing under Bash 3.2 when optional arguments are empty. (#86)
 - Fixed long structured chats rebuilding their message list on every frame and opening on old content instead of the latest reply. (#94)
 - Structured chats in the sidebar are now dated by when their last run or background task finished, and show an unread dot when they finish out of sight. (#94)
 
