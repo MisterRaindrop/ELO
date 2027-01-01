@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AcpTranscriptStore } from "../main/structured-chat/acp-transcript-store";
 import type { ChatConnection, ChatSink, ConnectionLaunch } from "../main/structured-chat/connection";
 import { MAX_FRAME_BYTES } from "../main/structured-chat/json-lines";
-import type { ChatHostEvent, ChatHostResponse, ChatHostResults } from "./chat-host-protocol";
+import { remoteChatAgents, type ChatHostEvent, type ChatHostResponse, type ChatHostResults } from "./chat-host-protocol";
 import { ChatHostServer } from "./chat-host-server";
 
 class TestAgent implements ChatConnection {
@@ -335,7 +335,7 @@ describe("chat host v1", () => {
     await vi.waitFor(async () => {
       const result = await call("models");
       expect(result.discoveryPending).toBeUndefined();
-      expect(result.agents.find(agent => agent.id === "antigravity")?.models).toMatchObject([{ id: "demo" }]);
+      expect(result.agents.find(agent => agent.id === "antigravity")?.models).toMatchObject([{ id: "" }, { id: "demo" }]);
     });
     expect(readAntigravityModels).toHaveBeenCalledTimes(1);
   });
@@ -345,10 +345,46 @@ describe("chat host v1", () => {
     const model = { id: "tiny", label: "Tiny", supportedEfforts: ["high" as const] };
     agents[0].sink.liveOptions?.({ models: [model] });
     await snapshot((await call("list")).chats[0].id);
-    expect((await call("models")).agents).toMatchObject([
-      { id: "antigravity", available: true, label: "Antigravity" },
-      { id: "claude", available: false }, { id: "codex", available: true, models: [model] },
+    const result = await call("models");
+    expect(result.agents).toMatchObject([
+      { id: "antigravity", available: true, label: "Antigravity", models: [{ id: "", label: "Antigravity（默认）" }] },
+      { id: "claude", available: false },
+      { id: "codex", available: true, models: [{ id: "", label: "Codex（默认）" }, model] },
+      { id: "gemini", available: true, models: [{ id: "" }, { id: "gemini-2.5-pro" }, { id: "gemini-2.5-flash" }] },
+      { id: "opencode", available: true, models: [{ id: "", label: "OpenCode（默认）" }] },
     ]);
+    for (const agent of result.agents) expect(agent).not.toHaveProperty("defaultModel");
+  });
+
+  it("appends only installed structured agents and keeps the CLI default alongside a configured model", () => {
+    const result = remoteChatAgents(["cursor", "aider", "codex", "cursor"], [
+      { provider: "codex", id: "", label: "Default", supportedEfforts: [], isDefault: true },
+      { provider: "codex", id: "tiny", label: "Tiny", supportedEfforts: ["high"], isDefault: true },
+    ]);
+    expect(result.map(agent => agent.id)).toEqual(["antigravity", "claude", "codex", "gemini", "opencode", "cursor"]);
+    expect(result[2]).toMatchObject({ available: true, defaultModel: "tiny", models: [{ id: "" }, { id: "tiny" }] });
+    expect(result.at(-1)).toEqual({ id: "cursor", available: true, label: "Cursor", models: [] });
+  });
+
+  it("discovers AGY effort variants on refresh and keeps them across non-blocking reads", async () => {
+    const agy = join(root, "agy");
+    await writeFile(agy, "#!/bin/sh\nprintf 'gemini-4-neon-low\\tGemini 4 Neon (Low)\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+      { mode: 0o700 });
+    await host.close();
+    host = await ChatHostServer.open({ dataDir, roots: [root] }, {
+      ...deps, findExecutable: async agent => agent === "antigravity" ? agy : undefined,
+    });
+    const fallback = { id: "", label: "Antigravity（默认）", supportedEfforts: [] };
+    expect((await call("models")).agents[0].models).toEqual([fallback]);
+    const family = { id: "gemini-4-neon", label: "Gemini 4 Neon", supportedEfforts: ["low", "high"],
+      variants: { low: "gemini-4-neon-low", high: "gemini-4-neon-high" } };
+    expect((await call("models", { refresh: true })).discoveryPending).toBe(true);
+    await vi.waitFor(async () => {
+      const result = await call("models");
+      expect(result.discoveryPending).toBeUndefined();
+      expect(result.agents[0].models).toEqual([fallback, family]);
+    });
+    expect((await call("models")).agents[0].models).toEqual([fallback, family]);
   });
 });
 

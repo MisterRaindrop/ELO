@@ -18,15 +18,21 @@ extension NewWorkFlowModel {
         var modelOwner: ObjectIdentifier?
         var modelID = ""
         var effort: MinimalEffortLevel = .auto
+        var syncedTerminalKey: String?
         var selected: MinimalAgentOption? { models.first { $0.id == modelID } }
 
         func reset() {
-            mode = .terminal
+            resetChat()
             images = []
+        }
+
+        func resetChat() {
+            mode = .terminal
             models = []
             modelOwner = nil
             modelID = ""
             effort = .auto
+            syncedTerminalKey = nil
             loading = false
         }
     }
@@ -34,6 +40,27 @@ extension NewWorkFlowModel {
     func supportsChat(in store: WorkspaceStore) -> Bool {
         env.cloudProvider == nil && !env.hostID.isEmpty &&
             store.supports(command: "remote-chat:create", forHostID: env.hostID)
+    }
+
+    var terminalSelectionKey: String { "\(selectedAgent.id):\(effort.rawValue)" }
+
+    /// Chat owns its selection until the terminal choice changes or that chat model disappears.
+    func syncChatSelection(_ launch: Launch) {
+        guard launch.mode == .chat else { return }
+        let key = terminalSelectionKey
+        guard launch.selected == nil || launch.syncedTerminalKey != key else { return }
+        let terminal = selectedAgent
+        let preferred = launch.models.filter { $0.agentCLI == terminal.agentCLI }
+        let selection = MinimalComposerModelCatalog.configuredOption(for: terminal.cliModel, in: preferred)
+            ?? preferred.first { terminal.variants.values.contains($0.cliModel) }
+            ?? preferred.first ?? launch.models.first
+        launch.modelID = selection?.id ?? ""
+        if let variant = selection?.variants.first(where: { $0.value == terminal.cliModel }) {
+            launch.effort = MinimalEffortLevel(apiValue: variant.key)
+        } else {
+            launch.effort = selection?.validEffort(effort) ?? .auto
+        }
+        launch.syncedTerminalKey = key
     }
 
     func loadChatModels(_ launch: Launch, store: WorkspaceStore, refresh: Bool) async {
@@ -52,27 +79,30 @@ extension NewWorkFlowModel {
             if pending && options.isEmpty { return }
             launch.loading = false
             launch.models = options
-            if launch.selected == nil {
-                let preferred = options.filter { $0.agentCLI == selectedAgent.agentCLI }
-                let selection = preferred.first { $0.cliModel == selectedAgent.cliModel } ?? preferred.first ?? options.first
-                launch.modelID = selection?.id ?? ""
-                launch.effort = selection?.validEffort(effort) ?? .auto
-            }
+            syncChatSelection(launch)
             errorMessage = options.isEmpty ? "此主机没有可用的聊天 Agent。" : nil
         }
         do {
             if store.supports(command: "remote-chat:models", forHostID: target.hostID) {
                 try await store.readRemoteChatModelSnapshots(targetHostID: target.hostID, refresh: refresh) { response in
-                    let options = response.agents.filter(\.available).flatMap { RemoteChatCatalog.options(agent: $0) }
-                    apply(options, pending: response.discoveryPending == true)
+                    apply(RemoteChatCatalog.options(from: response), pending: response.discoveryPending == true)
                 }
             } else {
-                apply(selectableModels.filter { ["codex", "claude", "antigravity"].contains($0.agentCLI) })
+                apply(selectableModels.filter { $0.agentCLI != "shell" })
             }
         } catch {
-            guard !Task.isCancelled, generation == store.connectionGeneration, target == env else { return }
+            guard !Task.isCancelled, generation == store.connectionGeneration, target == env, launch.mode == .chat else { return }
             errorMessage = error.localizedDescription
         }
+    }
+
+    private static func worktreeBaseRef(for branch: String?) -> String? {
+        guard let trimmed = branch?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.caseInsensitiveCompare("HEAD") != .orderedSame,
+              trimmed != "未上报" else { return nil }
+        if trimmed.hasPrefix("refs/heads/") { return trimmed }
+        if trimmed.hasPrefix("refs/") { return nil }
+        return "refs/heads/\(trimmed)"
     }
 
     func remoteChatInput(images: [DailyChatImage], option: MinimalAgentOption? = nil,
@@ -94,7 +124,9 @@ extension NewWorkFlowModel {
         ]
         if dir.path != "~" { input["directory"] = .string(dir.path) }
         if worktree {
-            input["baseRef"] = dir.branch.map(JSONValue.string)
+            if let baseRef = Self.worktreeBaseRef(for: dir.branch) {
+                input["baseRef"] = .string(baseRef)
+            }
             input["taskName"] = .string(Self.sanitizedWorktreeTask(from: prompt))
             input["branchName"] = "" // The host generates a unique branch name.
         }
@@ -102,8 +134,13 @@ extension NewWorkFlowModel {
     }
 
     func submit(store: WorkspaceStore, launch: Launch) async -> TerminalSession? {
-        guard launch.mode == .chat else { return await submit(store: store) }
-        guard !isSubmitting, !launch.importing, canSubmit || !launch.images.isEmpty,
+        guard !launch.importing else { return nil }
+        if launch.mode == .terminal {
+            let session = await submit(store: store, images: launch.images)
+            if session != nil { launch.images = [] }
+            return session
+        }
+        guard !isSubmitting, canSubmit || !launch.images.isEmpty,
               let agent = launch.selected else { return nil }
         guard supportsChat(in: store) else {
             errorMessage = "所选主机当前不支持新建聊天。"
@@ -133,31 +170,42 @@ extension NewWorkFlowModel {
 }
 
 enum RemoteChatCatalog {
+    static func options(from response: RemoteChatModelsResponse) -> [MinimalAgentOption] {
+        response.agents.filter(\.available).flatMap { options(agent: $0) }
+    }
+
     static func options(agent: RemoteChatAgentOption?, fallbackAgent: String = "",
                         live: RemoteChatLiveOptions? = nil, current: String? = nil) -> [MinimalAgentOption] {
         let id = agent?.id ?? fallbackAgent
         let brand = MinimalComposerModelCatalog.brandKey(for: id)
-        let provider = agent?.label ?? MinimalAgentOption.defaults.first { $0.brand == brand }?.provider ?? id
+        let provider = MinimalAgentOption.defaults.first { $0.brand == brand }?.provider ?? agent?.label ?? id
         let models = live?.models?.isEmpty == false ? live?.models : agent?.models
-        func option(_ model: String, label: String?, efforts: [String]?) -> MinimalAgentOption {
-            let name = label ?? (model.isEmpty ? "默认" : AgentTranscript.shortModelName(model))
-            let levels = Set((efforts ?? live?.efforts ?? []).map(MinimalEffortLevel.init(apiValue:)))
+        func option(_ model: String, label: String = "", efforts: [String]? = nil,
+                    variants: [String: String] = [:]) -> MinimalAgentOption {
+            let name = MinimalComposerModelCatalog.formattedModelName(rawLabel: label, modelID: model, provider: provider)
+            let levels = Set((efforts ?? live?.efforts ?? Array(variants.keys)).map(MinimalEffortLevel.init(apiValue:)))
             return MinimalAgentOption(
                 id: "\(id):\(model)", brand: brand, provider: provider, model: name,
                 shortLabel: MinimalComposerModelCatalog.shortLabel(provider: provider, modelLabel: name),
                 isClaude: brand == "claude", agentCLI: id, dailyChatModelID: nil, launchModelID: model,
-                supportedEfforts: MinimalEffortLevel.allCases.filter { $0 != .auto && levels.contains($0) }
+                supportedEfforts: MinimalEffortLevel.allCases.filter { $0 != .auto && levels.contains($0) },
+                variants: variants
             )
         }
-        var options = (models ?? []).map { option($0.id, label: $0.label, efforts: $0.supportedEfforts) }
-        if let preferred = current ?? agent?.defaultModel {
-            if let index = options.firstIndex(where: { $0.cliModel == preferred }) {
-                let selected = options.remove(at: index)
-                options.insert(selected, at: 0)
+        var options = (models ?? []).map {
+            option($0.id, label: $0.label, efforts: $0.supportedEfforts, variants: $0.variants ?? [:])
+        }
+        if let preferred = current ?? agent?.defaultModel, current != nil || !preferred.isEmpty {
+            if let match = MinimalComposerModelCatalog.configuredOption(for: preferred, in: options) {
+                // An open conversation reads catalog[0] as its active model. New Work keeps host order.
+                if current != nil {
+                    options.removeAll { $0.id == match.id }
+                    options.insert(match, at: 0)
+                }
             } else {
-                options.insert(option(preferred, label: nil, efforts: nil), at: 0)
+                options.insert(option(preferred), at: 0)
             }
         }
-        return options.isEmpty ? [option("", label: nil, efforts: nil)] : options
+        return options.isEmpty ? [option("")] : options
     }
 }

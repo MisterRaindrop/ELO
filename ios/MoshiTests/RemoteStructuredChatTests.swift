@@ -17,6 +17,50 @@ import XCTest
         XCTAssertFalse(flow.supportsChat(in: WorkspaceStore(initialSnapshot: .empty)))
     }
 
+    func testResetChatKeepsTerminalPhotosUntilEnvironmentReset() {
+        let launch = NewWorkFlowModel.Launch()
+        let image = DailyChatImage(name: "input.jpg", mimeType: "image/jpeg", data: "/9j/")
+        launch.images = [image]
+        launch.mode = .chat
+        launch.models = MinimalAgentOption.defaults
+        launch.modelID = "codex"
+        launch.effort = .high
+        launch.syncedTerminalKey = "codex:high"
+        launch.loading = true
+        launch.resetChat()
+        XCTAssertEqual(launch.images, [image])
+        XCTAssertEqual(launch.mode, .terminal)
+        XCTAssertTrue(launch.models.isEmpty)
+        XCTAssertTrue(launch.modelID.isEmpty)
+        XCTAssertEqual(launch.effort, .auto)
+        XCTAssertNil(launch.syncedTerminalKey)
+        XCTAssertFalse(launch.loading)
+        launch.reset()
+        XCTAssertTrue(launch.images.isEmpty)
+    }
+
+    func testTerminalPhotosSurviveUnavailableHostAndAGYCloudRejection() async {
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        let flow = NewWorkFlowModel()
+        let launch = NewWorkFlowModel.Launch()
+        let image = DailyChatImage(name: "input.jpg", mimeType: "image/jpeg", data: "/9j/")
+        launch.images = [image]
+        flow.draftText = "Review"
+        flow.selectCloudProvider(.codex, store: store)
+        let unavailable = await flow.submit(store: store, launch: launch)
+        XCTAssertNil(unavailable)
+        XCTAssertNotNil(flow.errorMessage)
+        XCTAssertEqual(flow.draftText, "Review")
+        XCTAssertEqual(launch.images, [image])
+
+        flow.selectCloudProvider(.agy, store: store)
+        let unsupported = await flow.submit(store: store, launch: launch)
+        XCTAssertNil(unsupported)
+        XCTAssertEqual(flow.errorMessage, "AGY 云端暂不支持启动时附带图片附件。")
+        XCTAssertEqual(flow.draftText, "Review")
+        XCTAssertEqual(launch.images, [image])
+    }
+
     func testCreatePayloadUsesCheckoutAndLaunchValues() {
         let flow = NewWorkFlowModel()
         flow.env = .init(kind: .ssh, label: "Atlas", hostID: "uplink:a")
@@ -30,7 +74,7 @@ import XCTest
                                        supportedEfforts: [.high])
         let input = flow.remoteChatInput(images: [image], option: agent, level: .high)
         XCTAssertEqual(input, [
-            "directory": "/src/ELO", "checkout": "worktree", "baseRef": "release",
+            "directory": "/src/ELO", "checkout": "worktree", "baseRef": "refs/heads/release",
             "taskName": "Fix-queue", "branchName": "", "agent": "codex", "model": "m",
             "effort": "high", "permission": "default", "prompt": "Fix queue", "images": [image.payload],
             "deferDelivery": true
@@ -43,6 +87,111 @@ import XCTest
         for field in ["baseRef", "taskName", "branchName"] { XCTAssertEqual(current[field], .null) }
         flow.dir = .init(name: "Home", path: "~", isGit: false, branch: nil)
         XCTAssertEqual(flow.remoteChatInput(images: [])["directory"], .null)
+    }
+
+    func testWorktreePayloadOnlySendsLocalBranchRefs() {
+        let flow = NewWorkFlowModel()
+        flow.dir = .init(name: "Repo", path: "/repo", isGit: true, branch: " feat/login\n")
+        flow.branch = "新建 Worktree"
+        XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], "refs/heads/feat/login")
+        flow.dir.branch = "refs/heads/release"
+        XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], "refs/heads/release")
+
+        for branch in ["HEAD", " hEaD ", "", "  \n", nil, "未上报", "refs/remotes/origin/main", "refs/tags/v1"] {
+            flow.dir.branch = branch
+            guard case let .object(input) = flow.remoteChatInput(images: []) else { return XCTFail("Missing chat input") }
+            XCTAssertEqual(input["checkout"], "worktree")
+            XCTAssertNil(input["baseRef"], "Unexpected baseRef for \(String(describing: branch))")
+        }
+    }
+
+    func testNewWorkCatalogKeepsHostOrderAndFormatsDefaultsLikeTerminal() {
+        let claude = RemoteChatAgentOption(id: "claude", available: true, label: "Claude Code", defaultModel: "opus", models: [
+            .init(id: "sonnet", label: "Claude Sonnet 4.6"),
+            .init(id: "", label: "Claude（默认）"),
+            .init(id: "opus", label: "Claude Opus 5.6")
+        ])
+        let options = RemoteChatCatalog.options(agent: claude)
+        XCTAssertEqual(options.map(\.cliModel), ["sonnet", "", "opus"])
+        XCTAssertEqual(options.map(\.model), ["Sonnet 4.6", "默认", "Opus 5.6"])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: claude, current: "OPUS").map(\.cliModel), ["opus", "sonnet", ""])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: claude, current: "").first?.cliModel, "")
+
+        let codex = RemoteChatAgentOption(id: "codex", available: true, label: "Codex", defaultModel: "gpt-5.4",
+                                          models: [.init(id: "", label: "Codex（默认）")])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: codex).map(\.model), ["GPT-5.4", "默认"])
+        let cursor = RemoteChatAgentOption(id: "cursor", available: true, label: "Cursor", defaultModel: nil, models: [])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: cursor).map(\.id), ["cursor:"])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: cursor).first?.model, "默认")
+    }
+
+    func testActiveVariantPinsItsFamilyWithoutDuplicatingItInNewWork() {
+        let variants = ["low": "gemini-4-neon-low", "high": "gemini-4-neon-high"]
+        let agent = RemoteChatAgentOption(id: "antigravity", available: true, label: "Antigravity",
+                                          defaultModel: "gemini-4-neon-high", models: [
+            .init(id: "", label: "Antigravity（默认）"),
+            .init(id: "gemini-4-neon", label: "Antigravity Neon", variants: variants)
+        ])
+        XCTAssertEqual(RemoteChatCatalog.options(agent: agent).map(\.model), ["默认", "Neon"])
+        let active = RemoteChatCatalog.options(agent: agent, current: "gemini-4-neon-high")
+        XCTAssertEqual(active.map(\.cliModel), ["gemini-4-neon", ""])
+        XCTAssertEqual(active.first?.variants, variants)
+        XCTAssertEqual(active.first?.supportedEfforts, [.low, .high])
+    }
+
+    func testChatSelectionTracksTerminalChangesButPreservesChatEditsAcrossSwitches() async throws {
+        let reply = WorkCommandFixture.Reply(result: ["agents": [
+            ["id": "codex", "available": true, "label": "Codex", "models": [
+                ["id": "gpt-6", "label": "GPT-6"],
+                ["id": "", "label": "Codex（默认）", "supportedEfforts": ["low", "high"]]
+            ]],
+            ["id": "claude", "available": true, "label": "Claude", "models": [
+                ["id": "opus", "label": "Claude Opus 5.6", "supportedEfforts": ["medium"]],
+                ["id": "SONNET", "label": "Claude Sonnet", "supportedEfforts": ["high"]]
+            ]]
+        ]])
+        let bridge = WorkCommandFixture()
+        let pending = WorkCommandFixture.Reply(result: ["agents": [], "discoveryPending": true])
+        let store = try await bridge.connect(capabilities: ["remote-chat:create", "remote-chat:models"],
+                                             replies: [reply, pending, reply])
+        defer { store.detach() }
+        let flow = NewWorkFlowModel()
+        flow.selectedAgentID = "codex"
+        flow.effort = .high
+        let launch = NewWorkFlowModel.Launch()
+        launch.mode = .chat
+        await flow.loadChatModels(launch, store: store, refresh: false)
+        XCTAssertEqual(launch.modelID, "codex:")
+        XCTAssertEqual(launch.effort, .high)
+        launch.modelID = "claude:opus"
+        launch.effort = .medium
+        launch.mode = .terminal
+        XCTAssertEqual(flow.selectedAgentID, "codex")
+        XCTAssertEqual(flow.effort, .high)
+        launch.mode = .chat
+        flow.syncChatSelection(launch)
+        await flow.loadChatModels(launch, store: store, refresh: true)
+        XCTAssertEqual(launch.modelID, "claude:opus")
+        XCTAssertEqual(launch.effort, .medium)
+        XCTAssertEqual(bridge.commands.map { $0["input"]["refresh"] }, [false, true, false])
+
+        launch.mode = .terminal
+        flow.effort = .low
+        launch.mode = .chat
+        flow.syncChatSelection(launch)
+        XCTAssertEqual(launch.modelID, "codex:")
+        XCTAssertEqual(launch.effort, .low)
+        launch.mode = .terminal
+        flow.selectedAgentID = "claude-sonnet"
+        flow.effort = .medium
+        launch.mode = .chat
+        flow.syncChatSelection(launch)
+        XCTAssertEqual(launch.modelID, "claude:SONNET")
+        XCTAssertEqual(launch.effort, .auto)
+        XCTAssertEqual(flow.effort, .medium)
+        launch.models.removeAll { $0.id == launch.modelID }
+        flow.syncChatSelection(launch)
+        XCTAssertEqual(launch.modelID, "claude:opus")
     }
 
     func testChatAndTerminalInterleaveByActivityInHomeAndDrawer() throws {

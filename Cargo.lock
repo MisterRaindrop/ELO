@@ -842,6 +842,7 @@ dependencies = [
 name = "elo-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "elo-agent-hub",
  "elo-agents",
@@ -858,6 +859,7 @@ dependencies = [
  "elo-terminal-delivery",
  "elo-voice-control",
  "elo-workspace",
+ "regex",
  "rusqlite",
  "serde_json",
  "tempfile",

@@ -13,7 +13,7 @@ enum MinimalComposerModelCatalog {
         let brand = brandKey(for: boundProvider.isEmpty ? option.driver : boundProvider)
         let preset = MinimalAgentOption.defaults.first { $0.brand == brand }
         let provider = option.driver == "api" ? option.providerLabel : preset?.provider ?? option.providerLabel
-        let model = modelName(for: option, provider: provider)
+        let model = formattedModelName(rawLabel: option.label, modelID: option.launchModelID, provider: provider)
 
         return MinimalAgentOption(
             id: option.id,
@@ -69,10 +69,10 @@ enum MinimalComposerModelCatalog {
             }
             let preset = MinimalAgentOption.defaults.first { $0.brand == brand }
             let provider = preset?.provider ?? agent.label
+            let model = formattedModelName(rawLabel: agent.model, modelID: agent.model, provider: provider)
             result.append(MinimalAgentOption(
                 id: "installed:\(agent.id):\(agent.model)", brand: brand, provider: provider,
-                model: agent.model.isEmpty ? "默认" : AgentTranscript.shortModelName(agent.model),
-                shortLabel: shortLabel(provider: provider, modelLabel: agent.model),
+                model: model, shortLabel: shortLabel(provider: provider, modelLabel: model),
                 isClaude: brand == "claude", agentCLI: agent.id, dailyChatModelID: nil,
                 launchModelID: agent.model, supportedEfforts: preset?.supportedEfforts ?? []
             ))
@@ -121,10 +121,10 @@ enum MinimalComposerModelCatalog {
         return MinimalAgentOption.defaults.first { $0.brand == brand }?.provider ?? provider
     }
 
-    private static func modelName(for option: DailyChatModelOption, provider: String) -> String {
-        if option.binding["kind"].string == "cli" && option.launchModelID.isEmpty { return "默认" }
-        let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw = label.isEmpty ? option.launchModelID : label
+    static func formattedModelName(rawLabel: String, modelID: String, provider: String) -> String {
+        if modelID.isEmpty { return "默认" }
+        let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = label.isEmpty ? modelID : label
         let name = AgentTranscript.shortModelName(raw)
         // The transcript formatter drops GPT, but the model picker displays it after Codex.
         if raw.lowercased().hasPrefix("gpt-") { return "GPT-\(name)" }

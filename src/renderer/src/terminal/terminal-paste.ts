@@ -33,11 +33,4 @@ export function pasteTooLarge(text: string): boolean {
   return new TextEncoder().encode(text).byteLength > maxPasteBytes;
 }
 
-/**
- * A file path as a shell word for pasting: as it is when it holds only safe characters (a remote
- * upload's `/tmp/image-….png`), else with each space and shell character backslash-escaped, the
- * way macOS Terminal pastes a dropped file, which Claude Code and Codex read back as the path.
- */
-export function shellEscapePath(path: string): string {
-  return path.replace(/[^\p{L}\p{N}\p{M}_./:@%+,=-]/gu, (character) => `\\${character}`);
-}
+export { shellEscapePath } from "../../../shared/attachments";

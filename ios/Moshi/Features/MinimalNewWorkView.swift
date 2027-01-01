@@ -43,6 +43,7 @@ struct MinimalNewWorkView: View {
 
     private var isCloudAgent: Bool { flow.env.cloudProvider != nil }
     private var chatting: Bool { launch.mode == .chat && flow.supportsChat(in: store) }
+
     private struct ChatModelRequest: Equatable {
         let chatting: Bool
         let hostID: String
@@ -55,10 +56,23 @@ struct MinimalNewWorkView: View {
                          owner: store.client(forHostID: flow.env.hostID).map(ObjectIdentifier.init),
                          generation: store.connectionGeneration, refresh: modelRefreshID)
     }
+
+    private var supportsPhotos: Bool {
+        if chatting { return true }
+        guard launch.mode == .terminal else { return false }
+        switch flow.env.cloudProvider {
+        case .agy: return false
+        case .codex: return store.supportsCloudSessionStart
+        case nil:
+            return flow.selectedAgent.agentCLI != "shell" &&
+                (!store.isRemote || store.supports(command: "mobile:session-start", forHostID: flow.env.hostID))
+        }
+    }
+
     private var canSubmit: Bool {
-        if launch.mode == .terminal { return flow.canSubmit }
-        return chatting && launch.selected != nil && !launch.importing && !flow.isSubmitting &&
-            (flow.canSubmit || !launch.images.isEmpty)
+        guard !launch.importing, !flow.isSubmitting else { return false }
+        if launch.mode == .terminal { return flow.canSubmit || (supportsPhotos && !launch.images.isEmpty) }
+        return chatting && launch.selected != nil && (flow.canSubmit || !launch.images.isEmpty)
     }
     private var cloudProject: CloudProjectRecord? { flow.selectedCloudProject(in: store) }
     private var contextName: String {
@@ -142,7 +156,10 @@ struct MinimalNewWorkView: View {
         }
         .onChange(of: flow.env) { _, _ in launch.reset() }
         .onChange(of: flow.supportsChat(in: store)) { _, supported in
-            if !supported { launch.reset() }
+            if !supported { launch.resetChat() }
+        }
+        .onChange(of: flow.terminalSelectionKey) { _, _ in
+            if chatting { flow.syncChatSelection(launch) }
         }
         .task(id: chatModelRequest) {
             guard chatting else { return }
@@ -246,7 +263,7 @@ struct MinimalNewWorkView: View {
 
     private var bottomDockStack: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if chatting { RemoteChatThumbnails(images: $launch.images) }
+            if supportsPhotos { RemoteChatThumbnails(images: $launch.images) }
             contextChipRow
             composerRow
         }
@@ -280,6 +297,7 @@ struct MinimalNewWorkView: View {
                         Haptics.select()
                         flow.errorMessage = nil
                         launch.mode = chatting ? .terminal : .chat
+                        if launch.mode == .chat { flow.syncChatSelection(launch) }
                     }
                 }
 
@@ -436,7 +454,7 @@ struct MinimalNewWorkView: View {
                 effort: chatting ? Binding(get: { launch.selected?.validEffort(launch.effort) ?? .auto },
                                             set: { launch.effort = $0 }) : $flow.effort,
                 permissionLabel: isCloudAgent ? nil : flow.permission.rawValue,
-                hasAttachments: chatting && !launch.images.isEmpty,
+                hasAttachments: supportsPhotos && !launch.images.isEmpty,
                 playsSendHaptic: false,
                 canSend: canSubmit,
                 isSendingOrRunning: flow.isSubmitting,
@@ -456,7 +474,7 @@ struct MinimalNewWorkView: View {
                     }
                 ),
                 callbacks: MinimalCapsuleComposerCallbacks(
-                    onPhotos: chatting && !launch.importing && launch.images.count < RemoteChatPhotos.limit
+                    onPhotos: supportsPhotos && !launch.importing && launch.images.count < RemoteChatPhotos.limit
                         ? { pickingPhotos = true } : nil,
                     onVoice: {
                         talkBar = true

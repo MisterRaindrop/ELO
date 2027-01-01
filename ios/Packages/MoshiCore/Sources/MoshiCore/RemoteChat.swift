@@ -64,6 +64,16 @@ public struct RemoteChatModelOption: Codable, Equatable, Sendable {
     public let label: String
     public let group: String?
     public let supportedEfforts: [String]?
+    public let variants: [String: String]?
+
+    public init(id: String, label: String, group: String? = nil, supportedEfforts: [String]? = nil,
+                variants: [String: String]? = nil) {
+        self.id = id
+        self.label = label
+        self.group = group
+        self.supportedEfforts = supportedEfforts
+        self.variants = variants
+    }
 }
 
 public struct RemoteChatLiveOptions: Codable, Equatable, Sendable {

@@ -62,6 +62,12 @@ struct MinimalCapsuleComposerCallbacks {
         return items.filter { action($0) != nil }
     }
 
+    static func splitPlusMenu(_ actions: [PendingPlusAction]) -> (mediaTiles: [PendingPlusAction], rows: [PendingPlusAction]) {
+        let media = actions.filter { $0 == .camera || $0 == .photos || $0 == .files }
+        guard media.count >= 2 else { return ([], actions) }
+        return (media, actions.filter { !media.contains($0) })
+    }
+
     init(
         onCamera: (() -> Void)? = nil,
         onPhotos: (() -> Void)? = nil,
@@ -492,11 +498,10 @@ struct MinimalCapsuleComposer: View {
 
     private var plusPopoverContent: some View {
         VStack(spacing: 0) {
-            let media = actions.filter { $0 == .camera || $0 == .photos || $0 == .files }
-            let rows = actions.filter { !media.contains($0) }
-            if !media.isEmpty {
+            let (mediaTiles, rows) = MinimalCapsuleComposerCallbacks.splitPlusMenu(actions)
+            if !mediaTiles.isEmpty {
                 HStack(spacing: 2) {
-                    ForEach(media, id: \.self) { item in
+                    ForEach(mediaTiles, id: \.self) { item in
                         plusMediaButton(title: item.title, symbol: item.symbol, action: item,
                                         accessibilityID: item.identifier)
                     }

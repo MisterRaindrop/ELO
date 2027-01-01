@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { Agent, createServer, request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
@@ -33,6 +33,7 @@ import { ManualSessionStore } from "../sessions/ManualSessionStore";
 import { SessionBackends } from "../sessions/SessionBackends";
 import type { SessionBackend } from "../sessions/session-backend";
 import type { AppSnapshot, CreateSessionInput, CreateTmuxInput, HostRecord } from "../../shared/contracts";
+import type { CreateStructuredChatResult } from "../../shared/structured-chat";
 import { dailyChatChannels, type DailyChatSnapshotRequest } from "../../shared/daily-chat";
 import { DailyChatService } from "../daily-chat/daily-chat-service";
 import { DailyChatStore } from "../daily-chat/daily-chat-store";
@@ -78,6 +79,20 @@ function trackTerminalFrames(response: IncomingMessage) {
   return { response, frames, closed };
 }
 
+async function worktreeRepo(home: string) {
+  const repo = join(home, "project");
+  await mkdir(join(repo, "src"), { recursive: true });
+  await writeFile(join(repo, "src", "file"), "initial");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("add", "src");
+  git("commit", "-m", "Initial");
+  git("branch", "stable");
+  git("commit", "--allow-empty", "-m", "Next");
+  return { repo, git };
+}
+
 describe("remote-chat mobile bridge", () => {
   const commands: MobileServerOptions["commands"] = new Map();
   const run = (method: string, input: unknown = {}) => commands.get("remote-chat:" + method)!(input);
@@ -96,22 +111,25 @@ describe("remote-chat mobile bridge", () => {
     if (method === "archive" || method === "rename") return { chat: { ...row, ...params as object } };
     return { chat: row };
   });
+  const localModels = vi.fn(async () => ({ agents: [] }));
   const renamed = vi.fn();
   let directory: string, server: MobileServer, router: RemoteChatRouter;
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), "elo-mobile-chat-"));
     commands.clear();
     call.mockClear();
+    localModels.mockClear();
     renamed.mockClear();
     router = new RemoteChatRouter({
       store: new StructuredChatStore({ dataDirectory: directory }),
+      commands: new LocalCommandRunner({ env: { ...process.env, HOME: directory, MOSHI_HOME: join(directory, ".moshi") } }),
       host: async (id) => id === local.id ? local : remote, isLocal: (host) => host.id === local.id,
       records: { run: vi.fn() }, localEnvironment: async () => ({}), findExecutable: async () => undefined,
       transport: { probeHost: async () => ({ available: true }), subscribe: () => () => {}, close: vi.fn(), invalidate: vi.fn(), call },
     });
     await router.observeHosts([{ host: remote, runtimeState: "online", sessions: [] }]);
     registerRemoteChatCommands(commands, router, {
-      localHostId: () => local.id, models: async () => ({ agents: [] }), renamed,
+      localHostId: () => local.id, models: localModels, renamed,
     });
     server = new MobileServer({ dataDirectory: directory, name: "test", version: "test", commands, snapshot: () => ({}),
       terminal: { open: vi.fn(), ready: vi.fn(), write: vi.fn(), resize: vi.fn(), close: vi.fn(),
@@ -133,11 +151,18 @@ describe("remote-chat mobile bridge", () => {
     expect(commands.has("remote-chat:runtime-settings")).toBe(false);
   });
 
+  it("passes explicit model refreshes to the Mac catalog and leaves ordinary reads cached", async () => {
+    await run("models");
+    await run("models", { hostId: local.id, refresh: true });
+    expect(localModels.mock.calls).toEqual([[local.id, false], [local.id, true]]);
+  });
+
   it("dispatches every host method with the canonical host and preserves conditional and delivery receipts", async () => {
     const target = { hostId: remote.id };
     const ref = { ...target, chatId: row.id };
     await expect(run("list", target)).resolves.toMatchObject({ chats: [{ ...target, id: row.id }] });
-    await expect(run("models", target)).resolves.toEqual({ agents: [{ id: "codex", label: "Codex" }] });
+    await expect(run("models", { ...target, refresh: true })).resolves.toEqual({ agents: [{ id: "codex", label: "Codex" }] });
+    expect(call).toHaveBeenLastCalledWith(remote.id, "models", { refresh: true });
     await expect(run("create", { ...target, agent: "codex", directory: "/work" })).resolves.toMatchObject({ chat: target });
     await expect(run("snapshot", { ...ref, afterVersion: 4 })).resolves.toEqual({ unchanged: true, chatId: row.id, version: 4 });
     await expect(run("send", { ...ref, text: "next", clientMessageId: "request" })).resolves.toMatchObject({ chat: target, queued: true });
@@ -175,6 +200,18 @@ describe("remote-chat mobile bridge", () => {
     expect(await run("send", { ...input, clientMessageId: "second" })).toMatchObject({ deliveryPending: true, chat: { id: chat.id } });
     expect(send).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenNthCalledWith(1, input);
+  });
+
+  it("creates a real chat worktree from the short baseRef sent by iOS 0.11.1", async () => {
+    const { repo, git } = await worktreeRepo(await realpath(directory));
+    git("checkout", "-q", "--detach", "stable");
+    const base = git("rev-parse", "main");
+    const { chat, worktree } = await run("create", {
+      hostId: local.id, directory: repo, agent: "codex", checkout: "worktree", baseRef: "main",
+    }) as CreateStructuredChatResult;
+    expect(worktree).toMatchObject({ repo, path: chat.cwd, base });
+    expect(git("-C", chat.cwd, "rev-parse", "HEAD")).toBe(base);
+    expect(git("rev-parse", "HEAD")).toBe(git("rev-parse", "stable"));
   });
 
   it("adapts local results and snapshots to the same envelope without contacting the remote", async () => {
@@ -2626,15 +2663,18 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(reply.body.result).toEqual({ snapshot });
   });
 
-  async function sessionStartFixture({ cloud = false, externalCreate = true } = {}) {
+  async function sessionStartFixture({ cloud = false, externalCreate = true, remote = false, imageCache = true } = {}) {
     await server.stop();
     const home = await realpath(directory);
-    const host = { id: "h", displayName: "Test Mac", address: "127.0.0.1", sshPort: 22, username: userInfo().username,
+    const imageDirectory = join(home, "image cache $1");
+    const remoteHome = join(home, "ssh home");
+    if (remote) await mkdir(remoteHome);
+    const host = { id: "h", displayName: "Test Mac", address: remote ? "ssh.example.test" : "127.0.0.1", sshPort: 22, username: userInfo().username,
       authKind: "ssh-agent", preferredTransport: "ssh", sessionKeeper: "daemon", createdAt: "", updatedAt: "" } as const;
     const snapshot: AppSnapshot = { hosts: [{ host, runtimeState: "online", sessions: [] }], tasks: [], stages: [], language: "zh-CN" };
     const local = snapshot.hosts[0];
     const store = new ManualSessionStore({ dataDirectory: home, createId: () => "one" });
-    const runner = new LocalCommandRunner({ env: { ...process.env, HOME: home } });
+    const runner = new LocalCommandRunner({ env: { ...process.env, HOME: remote ? remoteHome : home } });
     const typeCommand = vi.fn<NonNullable<SessionBackend["typeCommand"]>>(async () => "sent");
     const backend = {
       id: "moshi", listSessions: async () => [], capture: async () => "$ ", typeCommand,
@@ -2655,9 +2695,10 @@ describe("mobile device permissions over the in-memory relay", () => {
       local.sessions = await store.list();
       return session;
     });
-    const chat = new MobileSessionChat(() => snapshot, backends, runner, cloud ? {
-      cloudProjects, cloudPolicyStore, createInternalSession, resolveLaunchAccount, aiProxyEnv, localImageDirectory: home,
-    } : {});
+    const chat = new MobileSessionChat(() => snapshot, backends, runner, {
+      ...(cloud ? { cloudProjects, cloudPolicyStore, createInternalSession, resolveLaunchAccount, aiProxyEnv } : {}),
+      ...(imageCache ? { localImageDirectory: imageDirectory } : {}),
+    });
     commands.set("mobile:session-chat", (value) => chat.read(value));
     commands.set("tmux:create", createTerminal);
     const saveSession = vi.fn(async (value: unknown) => {
@@ -2671,9 +2712,149 @@ describe("mobile device permissions over the in-memory relay", () => {
     serverOptions.snapshot = () => mobileSnapshot(snapshot);
     await server.start();
     const start = (input: object, requestId = randomUUID()) => call("/v1/command", { command: "mobile:session-start", input, requestId });
-    return { home, store, createTerminal, typeCommand, start, snapshot, saveSession,
+    return { home, imageDirectory, remoteHome, runner, store, createTerminal, typeCommand, start, snapshot, saveSession,
       cloudProjects, cloudPolicyStore, createInternalSession, resolveLaunchAccount, aiProxyEnv };
   }
+
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  const photo = { name: "wrong.jpg", mimeType: "image/jpeg", data: png.toString("base64") };
+  const jpeg = (size: number) => Buffer.alloc(size, Buffer.from("ffd8ff", "hex"));
+
+  it.each(["Inspect this", ""])("stages private local photos and appends escaped paths to %j", async (prompt) => {
+    const { start, imageDirectory, home, typeCommand } = await sessionStartFixture();
+    const input = { hostId: "h", agent: "codex", prompt, images: [photo, { data: Buffer.from("GIF89a").toString("base64") }] };
+    const requestId = randomUUID();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await start(input, requestId)).toMatchObject({ status: 200, body: { result: { launch: "sent" } } });
+    }
+    expect((await stat(imageDirectory)).mode & 0o777).toBe(0o700);
+    const files = await readdir(imageDirectory);
+    expect(files).toHaveLength(2);
+    const first = files.find((file) => file.endsWith(".png"))!;
+    const second = files.find((file) => file.endsWith(".gif"))!;
+    expect(await readFile(join(imageDirectory, first))).toEqual(png);
+    expect((await stat(join(imageDirectory, first))).mode & 0o777).toBe(0o600);
+    const paths = [first, second].map((name) => join(home, "image\\ cache\\ \\$1", name)).join(" ");
+    const expected = prompt ? prompt + "\n\n" + paths : paths;
+    expect(typeCommand).toHaveBeenCalledTimes(1);
+    expect(typeCommand.mock.calls[0][2]).toContain(expected);
+    expect(typeCommand.mock.calls[0][2]).not.toContain(photo.data);
+  });
+
+  it("decodes SSH photos using stdin in the target HOME and removes only expired uploads", async () => {
+    const { start, remoteHome, runner, typeCommand, imageDirectory } = await sessionStartFixture({ remote: true });
+    const uploads = join(remoteHome, ".moshi/uploads");
+    await mkdir(uploads, { recursive: true });
+    for (const name of ["image-old.png", "unrelated.txt"]) {
+      await writeFile(join(uploads, name), "old");
+      await utimes(join(uploads, name), 1, 1);
+    }
+    const run = vi.spyOn(runner, "run");
+    expect(await start({ hostId: "h", agent: "claude", prompt: "Check", images: [photo] }))
+      .toMatchObject({ status: 200, body: { result: { launch: "sent" } } });
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ address: "ssh.example.test" }),
+      ["sh", "-c", expect.any(String), "moshi-stage-image", "png"], { stdin: photo.data, timeoutMs: 30_000 });
+    const files = await readdir(uploads);
+    expect(files.sort()).toEqual([expect.stringMatching(/^image-[\da-f-]+\.png$/iu), "unrelated.txt"]);
+    const file = join(uploads, files[0]);
+    expect((await stat(uploads)).mode & 0o777).toBe(0o700);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect(await readFile(file)).toEqual(png);
+    expect(typeCommand.mock.calls[0][2]).toContain("Check\n\n" + file.replace("ssh home", "ssh\\ home"));
+    await expect(stat(imageDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("validates the entire batch before SSH and rejects unsafe upload directories and replies", async () => {
+    const { start, remoteHome, runner, createTerminal } = await sessionStartFixture({ remote: true });
+    const run = vi.spyOn(runner, "run");
+    const input = { hostId: "h", agent: "codex", images: [photo] };
+    expect((await start({ ...input, images: [photo, { data: "bad" }] })).status).toBe(400);
+    expect((await start({ ...input, prompt: "x".repeat(32_000) })).status).toBe(400);
+    expect(run).not.toHaveBeenCalled();
+    await mkdir(join(remoteHome, ".moshi"));
+    await symlink(remoteHome, join(remoteHome, ".moshi/uploads"));
+    expect((await start(input)).status).toBe(400);
+    expect(await readdir(remoteHome)).toEqual([".moshi"]);
+    for (const stdout of ["relative.png", "/tmp/file\nextra", "/tmp/file\u0000.png"]) {
+      run.mockResolvedValueOnce({ exitCode: 0, stdout, stderr: "" });
+      expect((await start(input)).status).toBe(400);
+    }
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized merged prompts and removes the staged files", async () => {
+    const { start, imageDirectory, createTerminal } = await sessionStartFixture();
+    await mkdir(imageDirectory);
+    expect(await start({ hostId: "h", agent: "codex", prompt: "x".repeat(31_990), images: [photo] }))
+      .toMatchObject({ status: 400, body: { error: expect.stringContaining("32000") } });
+    expect(await readdir(imageDirectory)).toEqual([]);
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("passes staged photos to Codex Cloud as image flags alongside existing imagePaths", async () => {
+    const { start, imageDirectory, typeCommand } = await sessionStartFixture({ cloud: true });
+    await mkdir(imageDirectory);
+    const existing = join(imageDirectory, "image-a.jpg");
+    await writeFile(existing, Buffer.from("ffd8ff", "hex"));
+    const webp = Buffer.from("RIFF1234WEBP");
+    expect(await start({ cloud: { provider: "codex" }, imagePaths: [existing], images: [{ data: webp.toString("base64") }] }))
+      .toMatchObject({ status: 200, body: { result: { launch: "sent" } } });
+    const saved = join(imageDirectory, (await readdir(imageDirectory)).find((file) => file.endsWith(".webp"))!);
+    expect(await readFile(saved)).toEqual(webp);
+    expect((await stat(saved)).mode & 0o777).toBe(0o600);
+    const command = typeCommand.mock.calls[0][2];
+    expect(command).toContain("codex --cloud");
+    expect(command).toContain("-i '" + existing + "' -i '" + saved + "'");
+  });
+
+  it("rejects malformed photo batches and unsupported launches before writing any files", async () => {
+    const { start, imageDirectory, createTerminal } = await sessionStartFixture({ cloud: true });
+    const input = { hostId: "h", agent: "codex", images: [photo] };
+    for (const images of [photo, Array(9).fill(photo), [null], [{}], [{ data: "" }], [{ data: 42 }],
+      [{ data: photo.data + "!" }], [photo, { data: "dGV4dA==", mimeType: "image/png" }],
+      [{ data: jpeg(2 * 1024 * 1024 + 1).toString("base64") }]]) {
+      expect(await start({ ...input, images })).toMatchObject({ status: 400, body: { error: expect.stringContaining("图片") } });
+    }
+    for (const extra of [{ agent: "shell" }, { hostId: "missing" }, { checkout: "worktree" }, { effort: "invalid" }]) {
+      expect((await start({ ...input, ...extra })).status).toBe(400);
+    }
+    expect((await start({ cloud: { provider: "agy" }, images: [photo] })).body.error).toContain("AGY");
+    expect(createTerminal).not.toHaveBeenCalled();
+    await expect(stat(imageDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("checks the combined Codex Cloud Base64 budget before staging", async () => {
+    const { start, imageDirectory, createTerminal } = await sessionStartFixture({ cloud: true });
+    await mkdir(imageDirectory);
+    const existing = join(imageDirectory, "image-a.jpg");
+    await writeFile(existing, jpeg(2 * 1024 * 1024));
+    const images = [{ data: jpeg(1024 * 1024).toString("base64") }];
+    const response = await start({ cloud: { provider: "codex" }, imagePaths: [existing], images });
+    expect(response).toMatchObject({ status: 400, body: { error: expect.stringContaining("4 MiB") } });
+    expect(await readdir(imageDirectory)).toEqual(["image-a.jpg"]);
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("requires the configured staging directory for Codex Cloud", async () => {
+    const { start, createTerminal } = await sessionStartFixture({ cloud: true, imageCache: false });
+    expect(await start({ cloud: { provider: "codex" }, images: [photo] }))
+      .toMatchObject({ status: 400, body: { error: expect.stringContaining("暂存目录") } });
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("allows large photo requests only for attachment commands and file writes", async () => {
+    const input = { hostId: "h", agent: "codex", images: [{ data: jpeg(760_000).toString("base64") }] };
+    expect(input.images[0].data.length).toBeGreaterThan(1_000_000);
+    const { start } = await sessionStartFixture();
+    expect((await start(input)).status).toBe(200);
+    for (const command of ["remote-chat:create", "remote-chat:send", "daily-chat:send", "remote-file:write", "task:create"]) {
+      const handler = vi.fn(() => ({ ok: true }));
+      commands.set(command, handler);
+      const response = await call("/v1/command", { command, requestId: randomUUID(), input });
+      expect(response.status, command).toBe(command === "task:create" ? 413 : 200);
+      expect(handler).toHaveBeenCalledTimes(command === "task:create" ? 0 : 1);
+    }
+  });
 
   it("launches a shared Codex project on this Mac with the host's policy and account", async ({ onTestFinished }) => {
     const { home, start, snapshot, cloudProjects, cloudPolicyStore, resolveLaunchAccount, aiProxyEnv,
@@ -2880,9 +3061,11 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(createTerminal).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, ""])("starts a current-checkout daemon shell with agent %j and replays its receipt", async (agent) => {
+  it.each([
+    { agent: undefined, images: null }, { agent: "", images: [] }, { agent: "shell", images: undefined },
+  ])("starts a current-checkout daemon shell with agent $agent and replays its receipt", async ({ agent, images }) => {
     const { start, createTerminal, typeCommand, store } = await sessionStartFixture();
-    const input = { hostId: "h", directory: "/project", checkout: "current", agent };
+    const input = { hostId: "h", directory: "/project", checkout: "current", agent, images };
     const requestId = randomUUID();
     const result = { sessionId: "manual:h:one", hostId: "h", directory: "/project", launch: "none" };
     const response = await start(input, requestId);
@@ -2910,22 +3093,18 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(typeCommand.mock.calls[0][2]).not.toContain("--effort");
   });
 
-  it("starts an agent in a real worktree and records its origin and daemon target", async () => {
+  it.each([
+    { input: { worktreeBase: "stable" }, ref: "stable" },
+    { input: { worktreeBase: "HEAD", baseRef: "stable" }, ref: "HEAD" },
+    { input: { baseRef: "stable" }, ref: "stable" },
+    { input: { worktreeBase: "", baseRef: "stable" }, ref: "stable" },
+  ])("starts an agent in a real worktree from $input and records its origin and daemon target", async ({ input, ref }) => {
     const { home, start, createTerminal, typeCommand, store } = await sessionStartFixture();
-    const repo = join(home, "project");
-    await mkdir(join(repo, "src"), { recursive: true });
-    await writeFile(join(repo, "src", "file"), "initial");
-    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
-      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
-    git("init", "-b", "main");
-    git("add", "src");
-    git("commit", "-m", "Initial");
-    git("branch", "stable");
-    const base = git("rev-parse", "stable");
-    git("commit", "--allow-empty", "-m", "Next");
+    const { repo, git } = await worktreeRepo(home);
+    const base = git("rev-parse", ref);
 
     const response = await start({ hostId: "h", directory: join(repo, "src"), checkout: "worktree", agent: "codex",
-      name: "new-session", worktreeTask: "fix tests", worktreeBranch: "feature/tests", worktreeBase: "stable", prompt: "Run the tests" });
+      name: "new-session", worktreeTask: "fix tests", worktreeBranch: "feature/tests", ...input, prompt: "Run the tests" });
     const path = join(home, ".moshi", "worktrees", "project-fix-tests");
     const cwd = join(path, "src");
     expect(response.status).toBe(200);
@@ -2953,6 +3132,7 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(await start({ hostId: "missing" })).toMatchObject({ status: 400, body: { error: "Session host not found." } });
     expect((await start({ hostId: "h", agent: false })).status).toBe(400);
     expect((await start({ hostId: "h", checkout: "worktree" })).status).toBe(400);
+    expect((await start({ hostId: "h", worktreeBase: false, baseRef: "main" })).status).toBe(400);
     expect(createTerminal).not.toHaveBeenCalled();
   });
 

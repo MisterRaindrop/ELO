@@ -76,7 +76,9 @@ import MoshiCore
 @MainActor enum ProjectScriptsClient {
     struct GitContext: Decodable, Sendable {
         struct Change: Decodable, Sendable { let path: String }
+        let repositoryPath: String?
         let branch: String?
+        let detached: Bool?
         let changes: [Change]
     }
 

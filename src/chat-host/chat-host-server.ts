@@ -19,7 +19,7 @@ import { terminalAgent } from "../shared/agent-catalog";
 import type { HostRecord } from "../shared/contracts";
 import type { ChatSnapshot, StructuredChatPatch, StructuredChatRecord, StructuredChatSummary } from "../shared/structured-chat";
 import {
-  CHAT_HOST_VERSION, MODEL_AGENTS, chatHostRequest, type ChatHostErrorCode, type ChatHostEvent, type ChatHostParams,
+  CHAT_HOST_VERSION, MODEL_AGENTS, chatHostRequest, remoteChatAgents, type ChatHostErrorCode, type ChatHostEvent, type ChatHostParams,
   type ChatHostRequest, type ChatHostResponse, type ChatHostResults, type ImportedChat, type RemoteChatAgent, type RemoteChatSummary,
 } from "./chat-host-protocol";
 
@@ -445,15 +445,14 @@ export class ChatHostServer {
       }) };
     }
     const catalog = await this.modelCatalog.service.mobileOptions(refresh);
-    const agents = MODEL_AGENTS.map(id => {
-      const spec = terminalAgent(id);
-      const available = !!paths.get(spec.launch[0]);
-      const rows = catalog.filter(row => row.provider === id && row.id);
-      const defaultModel = rows.find(row => row.isDefault)?.id;
-      const options = rows.map(({ id, label, supportedEfforts }) => ({ id, label, supportedEfforts: [...supportedEfforts] }));
-      const models = this.liveModels.get(id) ?? options;
-      return { id, available, label: spec.label, ...(defaultModel ? { defaultModel } : {}), ...(models.length ? { models } : {}) };
-    });
+    const installed = MODEL_AGENTS.filter(id => paths.get(terminalAgent(id).launch[0]));
+    const agents = remoteChatAgents(installed, catalog);
+    for (const agent of agents) {
+      const live = this.liveModels.get(agent.id);
+      if (!live?.length) continue;
+      const fallback = agent.models?.find(model => model.id === "");
+      agent.models = fallback && !live.some(model => model.id === "") ? [fallback, ...live] : live;
+    }
     return catalog.some(row => row.discoveryPending) ? { agents, discoveryPending: true } : { agents };
   }
 

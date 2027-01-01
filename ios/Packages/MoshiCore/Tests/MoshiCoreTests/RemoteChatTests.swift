@@ -107,6 +107,22 @@ struct RemoteChatTests {
         {"agents":[{"id":"codex","available":true,"label":"Codex","defaultModel":"m","models":[{"id":"m","label":"M"}]}]}
         """#.utf8))
         #expect(models.agents.first?.defaultModel == "m")
+        #expect(models.agents.first?.models?.first?.variants == nil)
+    }
+
+    @Test func remoteModelCatalogDecodesEffortVariantsAndEmptyDefaults() throws {
+        let response = try JSONDecoder().decode(RemoteChatModelsResponse.self, from: Data(#"""
+        {"agents":[{"id":"antigravity","available":true,"label":"Antigravity","models":[
+          {"id":"","label":"Antigravity（默认）"},
+          {"id":"gemini-4-neon","label":"Gemini 4 Neon","supportedEfforts":["high"],"variants":{"high":"gemini-4-neon-high"}}
+        ]}]}
+        """#.utf8))
+        let options = try #require(response.agents.first?.models)
+        #expect(options == [
+            RemoteChatModelOption(id: "", label: "Antigravity（默认）"),
+            RemoteChatModelOption(id: "gemini-4-neon", label: "Gemini 4 Neon", supportedEfforts: ["high"],
+                                  variants: ["high": "gemini-4-neon-high"])
+        ])
     }
 }
 
