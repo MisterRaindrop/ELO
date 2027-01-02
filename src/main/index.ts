@@ -17,6 +17,7 @@ import { TerminalSessionEndedError } from "./terminal/TerminalSessionEndedError"
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, parse, posix, resolve } from "node:path";
@@ -355,6 +356,10 @@ let prWatchService: PrWatchService | undefined;
 const mobileApprovals = new MobileApprovals();
 
 const { testRoot, runtimeProfile, productIdentity, recordTestRuntime, logWindow } = bootstrapRuntimeProfile();
+// A test profile reaches no host and no phone, unless the test put its own ssh client in the profile
+// (tests/lab). Then it talks to that lab's throwaway hosts and, through a relay, to its phone.
+const labSshClient = testRoot && existsSync(join(testRoot, "ssh-client")) ? join(testRoot, "ssh-client") : undefined;
+const offline = Boolean(testRoot) && !labSshClient;
 
 // Plugin panels load from moshi-plugin://; Electron accepts privileged schemes only before ready.
 registerPluginFrameScheme();
@@ -561,7 +566,7 @@ app.whenReady().then(async () => {
   const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const hostStore = new UplinkHostStore(join(dataDirectory, "hosts.json"));
   let coordinatorRef: SnapshotCoordinator | undefined;
-  const keychain = new KeychainService(testRoot ? createTestKeychainRunner() : undefined, runtimeProfile.keychainService);
+  const keychain = new KeychainService(testRoot ? createTestKeychainRunner(labSshClient && join(testRoot, "keychain.json")) : undefined, runtimeProfile.keychainService);
   const manualSessionStore = new ManualSessionStore({ dataDirectory });
   const workbenchStore = new HostWorkbenchStore(join(dataDirectory, "workbenches.json"));
   const askpass = new SshAskpassService(
@@ -573,7 +578,7 @@ app.whenReady().then(async () => {
   const windows = process.platform === "win32";
   const sshControlDirectory = testRoot ? join(testRoot, "ssh")
     : join(windows ? tmpdir() : "/tmp", `${runtimeProfile.sshControlDirectoryPrefix}-${process.getuid?.() ?? "user"}`);
-  const sshPath = testRoot ? (windows ? join(testRoot, "ssh-disabled.exe") : "/usr/bin/false")
+  const sshPath = testRoot ? labSshClient ?? (windows ? join(testRoot, "ssh-disabled.exe") : "/usr/bin/false")
     : windows ? "ssh.exe" : "/usr/bin/ssh";
   // This Mac is a host record on a loopback address, port 22, with this user (`isLocalHost`).
   const localUser = currentLocalUser();
@@ -840,7 +845,7 @@ app.whenReady().then(async () => {
   const initialLanguage = languageStore.load(app.getLocale());
   const coordinator = new SnapshotCoordinator(
     taskStore,
-    testRoot ? {
+    offline ? {
       list: async () => (await hostStore.list()).map((host) =>
         isLocalHost(host, localUser) && host.sessionKeeper === "daemon"
           ? host
@@ -3255,6 +3260,7 @@ app.whenReady().then(async () => {
     sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
     sessionConversationIdFor: (sessionId) => sessionTitles.peekConversationId(sessionId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput: ipc.terminalInput,
+    relayOnly: Boolean(testRoot),
     terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications,
     getSnapshot: () => ({
@@ -3288,12 +3294,12 @@ app.whenReady().then(async () => {
   // Install all IPC handlers before navigation. Only mobile initialization needs
   // the initial voice status and notifications to be ready.
   const runtime = mobile;
-  if (!testRoot) void Promise.all([voiceStatusReady, notificationsReady]).then(() => {
+  if (!offline) void Promise.all([voiceStatusReady, notificationsReady]).then(() => {
     if (!quitting && !resourcesDisposed && mobile === runtime) return runtime.initialize();
   })
     .catch((error) => console.error("手机服务初始化失败", error))
     .finally(() => installUpdateMenuItem(coordinator.getSnapshot().language, checkForUpdates));
-  disposeMobileSettingsIpc = registerMobileSettingsIpc(() => testRoot ? undefined : mobile, trustedMainWindowSender);
+  disposeMobileSettingsIpc = registerMobileSettingsIpc(() => offline ? undefined : mobile, trustedMainWindowSender);
   powerMonitor.on("resume", () => mobile?.onSystemResume());
   updateService = createDesktopUpdater({
     dataDirectory, development: runtimeProfile.development, testMode: Boolean(testRoot), productIdentity, keychain,
@@ -3310,7 +3316,7 @@ app.whenReady().then(async () => {
   if (testRoot || shouldOpenWindowAtStartup(app)) createWindow();
   desktop.watchDisplays();
   // Register cleanup before initialization can block on a remote host.
-  const stopHostPolling = testRoot ? undefined : startHostPolling(coordinator);
+  const stopHostPolling = offline ? undefined : startHostPolling(coordinator);
   stopPolling = () => {
     stopHostPolling?.();
     coordinator.disposeStatusRefresh();

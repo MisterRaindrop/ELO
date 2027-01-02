@@ -521,7 +521,8 @@ func phase2MacClientOverRelay() async throws {
     let input: JSONValue = ["title": "resume test"]
     let interrupted = Task { try await client.command("task:create", input: input, requestID: "stable-after-reconnect") }
     _ = try await wait("resumed")
-    await #expect(throws: (any Error).self) { try await interrupted.value }
+    // The Mac runs a request id once, so the phone resends the interrupted command by itself.
+    #expect(try await interrupted.value.result["title"].string == "resume test")
     #expect(try await client.command("task:create", input: input, requestID: "stable-after-reconnect").result["title"].string == "resume test")
     try mark("replay-done")
 

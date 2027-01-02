@@ -23,6 +23,9 @@ scripts/mac-window-capture/.build/
 # Validation logs agents keep while they work
 .test-logs/
 
+# What the test lab builds and records (not in out/: that is packaged)
+.lab/
+
 # Local credentials and signing material
 .env
 .env.*
