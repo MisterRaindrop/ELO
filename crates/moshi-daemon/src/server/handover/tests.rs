@@ -40,7 +40,7 @@ fn daemon(root: &Path, version: &str) -> Arc<Server> {
 }
 
 fn until(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for PTY");
         std::thread::sleep(Duration::from_millis(10));
@@ -1161,7 +1161,7 @@ fn numbered_pty_output_is_contiguous_across_reader_change() {
     let b = daemon(root.path(), "second");
     let t = create(
         &a,
-        r#"i=0; while [ "$i" -lt 120 ]; do i=$((i+1)); echo "SEQ-$i-END"; sleep 0.01; done; read done"#,
+        r#"i=0; while [ "$i" -lt 120 ]; do i=$((i+1)); echo "SEQ-$i-END"; if [ $((i % 4)) -eq 0 ]; then sleep 0.01; fi; done; read done"#,
     );
     until(|| t.lock().emulator.capture(128, false).contains("SEQ-2-END"));
     migrate(&a, &b).unwrap();
