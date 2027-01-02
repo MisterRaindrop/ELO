@@ -11,6 +11,7 @@ import { hasActiveRunningItems, type ChatSnapshot, type CreateStructuredChatResu
   type StructuredChatSummary } from "../../shared/structured-chat";
 import { targetSignature } from "../hosts/host-binding";
 import type { ChatHostTransport } from "../hosts/remote-chat-transport";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import {
   classifyChange, requireChatId, StructuredChatService, type StructuredChatServiceOptions,
 } from "./structured-chat-service";
@@ -81,6 +82,9 @@ function summaryChange(previous: RemoteChatSummary | undefined, chat: RemoteChat
     previous.pinned !== chat.pinned || previous.agentSessionId !== chat.agentSessionId || previous.updatedAt !== chat.updatedAt ||
     previous.agent !== chat.agent || previous.model !== chat.model || previous.permission !== chat.permission);
 }
+
+/** What can start an Agent on the host, and so not in a worktree that is being deleted. */
+const startsAgent: ReadonlySet<string> = new Set(["send", "answer", "compact", "clear", "rewind", "options", "recover"]);
 
 /** The inherited service owns only local and legacy SSH processes. The remote
  * side is a projection of the host's list, never a second StructuredChatStore. */
@@ -407,6 +411,15 @@ export class RemoteChatRouter extends StructuredChatService {
     return visible;
   }
 
+  /** For deleting worktrees: archived chats that still run count too, and one on a host that
+   *  cannot be asked may be running, so it is not listed as stopped. */
+  async worktreeChats(): Promise<StructuredChatSummary[]> {
+    await Promise.all([...this.hosts.values()].map((state) => state.syncing));
+    const chats = (await this.list({ includeArchived: true })).map((chat): StructuredChatSummary =>
+      this.rows.get(chat.id)?.status === "unavailable" ? { ...chat, status: "idle" } : chat);
+    return chats.filter((chat) => !this.isArchived(chat.id) || (chat.status !== "stopped" && chat.status !== "unavailable"));
+  }
+
   private async owner(id: string, expectedHost?: unknown) {
     const local = await super.getRecord(id);
     if (!local && !this.managedRemotely(id)) {
@@ -443,11 +456,14 @@ export class RemoteChatRouter extends StructuredChatService {
       this.localOwners.set(result.chat.id, result.chat.hostId);
       return result;
     }
-    const result = await this.rpc(state, "create", { ...params, hostId: "local" });
-    const chat = { ...result.chat, hostId: state.host.id };
-    if (!this.accepts(chat.hostId, chat.id)) throw new Error("聊天 ID 冲突");
-    this.remember(chat);
-    return { ...result, chat };
+    // As in the inherited service: until it is listed, a deletion cannot see that it starts there.
+    return startInWorktree(state.host, typeof params.directory === "string" ? params.directory : undefined, async () => {
+      const result = await this.rpc(state, "create", { ...params, hostId: "local" });
+      const chat = { ...result.chat, hostId: state.host.id };
+      if (!this.accepts(chat.hostId, chat.id)) throw new Error("聊天 ID 冲突");
+      this.remember(chat);
+      return { ...result, chat };
+    });
   }
 
   /** Preserve v1 receipts (queued, alreadyResolved, unchanged) for the phone.
@@ -460,15 +476,17 @@ export class RemoteChatRouter extends StructuredChatService {
     const state = await this.owner(chatId, params.hostId);
     if (!state) return;
     const { hostId: _, ...wire } = params;
-    const result = await this.rpc(state, method, wire);
-    if ("chat" in result && result.chat) {
-      if (result.chat.id !== chatId) throw new Error("远程聊天 ID 不匹配");
-      const chat = { ...result.chat, hostId: state.host.id };
-      this.remember(chat);
-      return { ...result, chat };
-    }
-    if (method === "delete") this.removeRemote(chatId);
-    return result;
+    return startInWorktree(state.host, startsAgent.has(method) ? this.rows.get(chatId)?.cwd : undefined, async () => {
+      const result = await this.rpc(state, method, wire);
+      if ("chat" in result && result.chat) {
+        if (result.chat.id !== chatId) throw new Error("远程聊天 ID 不匹配");
+        const chat = { ...result.chat, hostId: state.host.id };
+        this.remember(chat);
+        return { ...result, chat };
+      }
+      if (method === "delete") this.removeRemote(chatId);
+      return result;
+    });
   }
 
   open(value: unknown) { return this.snapshot(value); }

@@ -8,6 +8,7 @@ import type { HostRecord } from "../../shared/contracts";
 import type { StructuredChatPatch, StructuredChatRecord } from "../../shared/structured-chat";
 import { hostSyncFixture, testHome } from "../hosts/host-sync-test-support";
 import { RemoteChatTransport, type ChatHostTransport } from "../hosts/remote-chat-transport";
+import { deletingWorktree, heldWorktrees } from "../worktrees/worktree-guard-fixture";
 import type { ChatConnection, ChatSink } from "./connection";
 import { RemoteChatRouter } from "./remote-chat-router";
 import { StructuredChatStore } from "./structured-chat-store";
@@ -417,5 +418,55 @@ describe("RemoteChatRouter", () => {
     workers[0].sink.turnEnded?.({ kind: "completed" });
     expect(await server.handle({ id: "later", method: "snapshot", params: ref }))
       .toMatchObject({ ok: true, result: { snapshot: { lastTurn: { status: "done" } } } });
+  });
+
+  it("starts nothing on a host in a worktree that is being deleted, and can still end what is there", async () => {
+    const { make, call, remote } = await fixture();
+    remote.set(b.host.id, [row("gone", { cwd: "/w/gone" }), row("kept", { cwd: "/w/kept" })]);
+    const router = make();
+    await router.observeHosts([b]);
+    const asked = deletingWorktree("/w/gone");
+    const before = call.mock.calls.length;
+    const ref = { chatId: "gone" };
+    await expect(router.create({ hostId: b.host.id, agent: "codex", directory: "/w/gone" })).rejects.toThrow("正在删除");
+    for (const start of [
+      () => router.send({ ...ref, text: "go on" }), () => router.answer({ ...ref, promptId: "1", optionIds: ["accept"] }),
+      () => router.recover(ref), () => router.compactContext(ref), () => router.clearContext(ref),
+      () => router.rewind({ ...ref, upToEventId: "event-1" }), () => router.setOptions({ ...ref, effort: "high" }),
+    ]) await expect(start()).rejects.toThrow("正在删除");
+    expect(call).toHaveBeenCalledTimes(before);
+    expect(asked.every(([host]) => host?.id === b.host.id)).toBe(true);
+    await router.send({ chatId: "kept", text: "go on" });
+    await router.snapshot(ref);
+    await router.close(ref);
+    await router.close({ ...ref, forget: true });
+    expect(call.mock.calls.slice(before).map(([, method]) => method)).toEqual(["send", "snapshot", "stop", "delete"]);
+  });
+
+  it("keeps a deletion out of a remote chat's directory until the host has answered", async () => {
+    const { make, call } = await fixture();
+    const router = make();
+    await router.observeHosts([b]);
+    const held = heldWorktrees();
+    const during: string[][] = [];
+    call.mockImplementationOnce(async () => { during.push([...held]); return { chat: row("new", { cwd: "/w/a" }) }; });
+    await router.create({ hostId: b.host.id, agent: "codex", directory: "/w/a" });
+    call.mockImplementationOnce(async () => { during.push([...held]); throw new Error("connection lost"); });
+    await expect(router.send({ chatId: "new", text: "hello" })).rejects.toThrow("connection lost");
+    expect(during).toEqual([["/w/a"], ["/w/a"]]);
+    expect(held).toEqual([]);
+  });
+
+  it("shows a worktree's deletion the archived chats that still run and those nobody can ask about", async () => {
+    const { make, remote } = await fixture();
+    remote.set(b.host.id, [row("open"), row("stopped", { status: "stopped" }),
+      row("archived", { archived: true, status: "working" }), row("archived-stopped", { archived: true, status: "stopped" })]);
+    const router = make();
+    void router.observeHosts([b]);
+    const seen = async () => Object.fromEntries((await router.worktreeChats()).map((chat) => [chat.id, chat.status]));
+    expect(await seen()).toEqual({ open: "idle", stopped: "stopped", archived: "working" });
+    router.disconnectHost(b.host.id);
+    expect(await seen()).toEqual({ open: "idle", stopped: "idle", archived: "idle", "archived-stopped": "idle" });
+    await expect(router.close({ chatId: "archived", waitExit: true })).rejects.toThrow("离线");
   });
 });

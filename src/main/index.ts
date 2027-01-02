@@ -2542,7 +2542,7 @@ app.whenReady().then(async () => {
     snapshot: cleanupSnapshot,
     sidebarDirectories: async () => (await sidebarProjects.get()).directories,
     sessionDirectories: (hostId, sessions) => sessionBackends.sessionDirectories(hostId, sessions),
-    chats: () => structuredChats ? structuredChats.list() : Promise.resolve([]),
+    chats: () => structuredChats ? structuredChats.worktreeChats() : Promise.resolve([]),
     isLocal: (host) => host.id === coreHostId || isLocalHost(host, localUser),
     trash,
     botWorktrees: {
