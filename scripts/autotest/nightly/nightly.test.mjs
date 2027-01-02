@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { cargoReport, confirmFailures, isGreen, packagesInstalled, prepare, runChecks, runSuite, SUITES, testEnvironment } from "./checks.mjs";
 import { attemptFix, changedTests, issueBody, publicText, pullBody, repairAll } from "./repair.mjs";
 import { withoutDeadProxy } from "./nightly.mjs";
-import { headline, lastRun, renderRun } from "./report.mjs";
+import { countNoise, headline, lastRun, renderRun } from "./report.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "elo-nightly-test-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -173,7 +173,7 @@ test("sees every way of changing a test instead of the product", () => {
 
 test("nothing public names the owner, a folder or a secret", () => {
   const who = { home: "/Users/ada", user: "ada", host: "adas-mac.local" };
-  const clean = publicText("at /Users/ada/elo/a.ts by ada on adas-mac.local, mail ada@example.com, key sk-abcdefghijklmnopqrstuvwx /Users/bob/x, canada", who);
+  const clean = publicText(`at /Users/ada/elo/a.ts by ada on adas-mac.local, mail ada@example.com, key sk-${"x".repeat(24)} /Users/bob/x, canada`, who);
   assert.equal(clean, "at ~/elo/a.ts by user on host, mail [email], key [REDACTED] /Users/user/x, canada");
 });
 
@@ -271,6 +271,20 @@ test("marks what it publishes so that it is not reported twice", () => {
     assert.ok(body.trimEnd().endsWith(`<!-- elo-nightly:${failure.fingerprint} -->`));
     assert.ok(body.includes(failure.reproduce));
   }
+});
+
+test("says how often a failure came back that passes alone", () => {
+  const home = join(scratch, "nights");
+  const noise = { ...failure, verdict: "noise" };
+  for (const [stamp, failures] of [["2027-01-01T03-00-00", [noise]], ["2027-01-02T03-00-00", []], ["2027-01-03T03-00-00", [noise]], ["2027-01-04T03-00-00", []]]) {
+    mkdirSync(join(home, "runs", stamp), { recursive: true });
+    writeFileSync(join(home, "runs", stamp, "run.json"), JSON.stringify({ failures }));
+  }
+  const [counted, real] = countNoise(home, [noise, failure]);
+  assert.deepEqual([counted.nights, real.nights], [3, undefined]);
+  const run = { state: "done", startedAt: "2027-01-04T03:00:00Z", failures: [counted], suites: [{ id: "unit", label: "单元测试", status: "failed", seconds: 5, counts: { passed: 9, failed: 1, skipped: 0 } }] };
+  assert.equal(headline(run), "全部通过（9 项，另有 1 项重跑才过）");
+  assert.match(renderRun(run), /adds（src\/a\.test\.ts）：最近 3 次都出现过/u);
 });
 
 test("the morning report never calls a night green that did not finish", () => {

@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 import { resolveStableNode } from "../install-local-nightly.mjs";
 import { acquireLock, redactLogText } from "../run-local-nightly.mjs";
 import { BUILT, isGreen, prepare, runChecks, runSuite, SUITES, testEnvironment } from "./checks.mjs";
-import { headline, lastRun, pruneRuns, readJson, renderRun } from "./report.mjs";
+import { countNoise, headline, lastRun, pruneRuns, readJson, renderRun } from "./report.mjs";
 
 const HERE = fileURLToPath(import.meta.url);
 const ROOT = resolve(dirname(HERE), "../../..");
@@ -99,7 +99,7 @@ async function run({ act, only, root }) {
     const checks = await runChecks(suites, { root, logs, log: say, unbuilt });
     let changes = "";
     try { if (state.lastGreen) changes = git(root, "log", "--oneline", "--max-count=40", `${state.lastGreen.sha}..${sha}`); } catch { /* The commit is gone, for instance after a test of another branch. */ }
-    save({ suites: checks.suites.map((suite) => ({ ...suite, label: SUITES.find(({ id }) => id === suite.id).label })), failures: checks.failures, changes });
+    save({ suites: checks.suites.map((suite) => ({ ...suite, label: SUITES.find(({ id }) => id === suite.id).label })), failures: countNoise(HOME, checks.failures), changes });
     if (isGreen(checks) && !only && !dirty && onMain(root, sha)) writeFileSync(join(HOME, "state.json"), JSON.stringify({ lastGreen: { sha, at: new Date() } }, null, 2));
     if (act) {
       // It needs packages, which a fresh checkout has only since prepare().

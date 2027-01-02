@@ -20,6 +20,13 @@ export function pruneRuns(home, keep = 30) {
   for (const stamp of stamps(home).slice(0, -keep)) rmSync(join(home, "runs", stamp), { recursive: true, force: true });
 }
 
+/** How many of the last runs had each passing trouble. One that keeps coming back is not a busy Mac. */
+export function countNoise(home, failures, last = 14) {
+  const earlier = stamps(home).slice(-last - 1, -1).map((stamp) => readJson(join(home, "runs", stamp, "run.json"))?.failures ?? []);
+  return failures.map((failure) => failure.verdict !== "noise" ? failure
+    : { ...failure, nights: 1 + earlier.filter((run) => run.some(({ fingerprint }) => fingerprint === failure.fingerprint)).length });
+}
+
 const kinds = {
   pull: "已提 PR", issue: "已提 issue", known: "以前报过", waiting: "今晚名额用完，明晚再报",
   private: "只告诉你，没有公开", error: "处理时出错",
@@ -37,7 +44,8 @@ export function headline(run) {
   const parts = [problems && `${problems} 个问题`, unclear && `${unclear} 个没查清`, broken.length && `${broken.map(({ label }) => label).join("、")}没跑成`].filter(Boolean);
   const passed = run.suites.reduce((sum, { counts }) => sum + (counts.passed ?? 0), 0);
   const all = run.all === false ? `只跑了${run.suites.map(({ label }) => label).join("、")}，通过` : "全部通过";
-  return parts.length ? parts.join("，") : `${all}（${passed} 项）`;
+  const noise = withVerdict(run, "noise").length;
+  return parts.length ? parts.join("，") : `${all}（${passed} 项${noise ? `，另有 ${noise} 项重跑才过` : ""}）`;
 }
 
 export function renderRun(run) {
@@ -65,7 +73,8 @@ export function renderRun(run) {
   section("时好时坏", withVerdict(run, "sometimes"));
   section("没查清：没能重跑，或像是环境问题", withVerdict(run, "unclear"));
   const noise = withVerdict(run, "noise");
-  if (noise.length) lines.push("", "## 误报：单独重跑全部通过", "", ...noise.map(({ test, file }) => `- ${test}（${file}）`));
+  if (noise.length) lines.push("", "## 多半是误报：单独重跑 3 遍都过", "", "通常是电脑忙。反复出现的，可能是偶发的真问题。", "",
+    ...noise.map(({ test, file, nights }) => `- ${test}（${file}）${nights > 1 ? `：最近 ${nights} 次都出现过` : ""}`));
   if (run.state === "done" && run.changes && !isGreen(run)) lines.push("", "## 上次全绿之后的改动", "", "```", run.changes, "```");
   lines.push("", `日志：${run.directory}`);
   return `${lines.join("\n")}\n`;

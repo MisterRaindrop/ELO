@@ -26,7 +26,7 @@ In Claude Code, Codex or Agy, ask "how did last night go?". The skill `elo-night
    checkout and the ELO app you use are not touched.
 2. The suites run. What needs the same resources runs one after another.
 3. Each failed file runs again three times, alone. Failing every time is a problem. Passing every time
-   means that the Mac was busy, and the report only mentions it.
+   mostly means that the Mac was busy. The report lists it and says how often it came back.
 4. With `--act`, Claude Code tries to repair each problem. It can read and edit files but run nothing.
 5. At 9 a notification tells the result. A night that did not run says so.
 

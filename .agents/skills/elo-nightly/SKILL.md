@@ -20,7 +20,7 @@ Rules:
 - A whole run takes 20 minutes or more, and the GUI suite opens windows. Start it in the background and say so.
 - `--here` rebuilds `out/` in this checkout. If ELO runs from it in development mode, use `run` without `--here`, or ask first.
 - Quote the first line of the report as it is. "没跑成" is not a pass. Never call a run green when a suite did not run.
-- `真问题` failed alone three times out of three. `误报` passed alone three times: the Mac was busy, so do not fix it.
+- `真问题` failed alone three times out of three. `多半是误报` passed alone three times: usually the Mac was busy. Look closer when the report says that it came back several times.
 - Failures listed as `只告诉你，没有公开` may be security holes. Tell the person. Do not copy them into an issue, a pull request or a commit.
 - Ask before you run `install`, `uninstall` or anything with `--act`. `--act` opens pull requests and issues in a public repository.
 - Never merge. Never loosen the rules in `scripts/autotest` to make a run pass.
