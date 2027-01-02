@@ -555,12 +555,17 @@ import MoshiCore
             self.instanceID = instanceID
         } else if let instanceID, instanceID != self.instanceID {
             if self.instanceID != nil {
+                for id in recency where id != activeEntry?.id { removeEntry(id) }
                 // A restarted Hub invalidates its own handles, not a visible direct Core PTY.
-                if let activeEntry, activeEntry.routedClient?.isUplink == true,
-                   store?.client(forSessionID: activeEntry.id) === activeEntry.routedClient {
-                    for id in recency where id != activeEntry.id { removeEntry(id) }
-                } else {
-                    removeAllEntries()
+                if let activeEntry, activeEntry.routedClient?.isUplink != true
+                    || store?.client(forSessionID: activeEntry.id) !== activeEntry.routedClient {
+                    // The visible screen opens new ones and keeps its objects: replacing them closes the
+                    // keyboard on somebody who is typing.
+                    scopeGeneration = UUID()
+                    networkChangeTask?.cancel()
+                    activeEntry.terminalEnded = false
+                    stopTerminal(in: activeEntry, preservingAttachment: activeEntry.target?.kind == .tmux)
+                    stopAgent(in: activeEntry)
                 }
             }
             self.instanceID = instanceID

@@ -16,7 +16,7 @@ import { pipeline } from "node:stream/promises";
 import { join } from "node:path";
 import { deflateRaw, gzip } from "node:zlib";
 import { promisify } from "node:util";
-import { ipcChannels, type CreateSessionResult, type HostRecord, type RemoteGitStatus, type StartSessionInput, type TerminalChunk, type TerminalShellEvent, type TmuxSessionInfo } from "../../shared/contracts";
+import { ipcChannels, type CreateSessionResult, type HostRecord, type RemoteGitStatus, type StartSessionInput, type TerminalChunk, type TerminalExitReason, type TerminalShellEvent, type TmuxSessionInfo } from "../../shared/contracts";
 import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isTerminalAgentId } from "../../shared/agent-catalog";
 import {
@@ -86,7 +86,7 @@ export interface MobileTerminal {
   resize(id: string, columns: number, rows: number): void;
   close(id: string): unknown;
   onData(listener: (event: TerminalChunk) => void): () => void;
-  onExit(listener: (event: { connectionId: string; exitCode: number }) => void): () => void;
+  onExit(listener: (event: { connectionId: string; exitCode: number; reason?: TerminalExitReason }) => void): () => void;
 }
 const TERMINAL_RELAY_OPEN_BYTES = 48 * 1024;
 const TERMINAL_DIRECT_OPEN_BYTES = 128 * 1024;
@@ -909,9 +909,12 @@ export class MobileServer {
         stream.wake?.();
         stream.subscriber?.schedule();
       }),
-      this.options.terminal.onExit(({ connectionId, exitCode }) => {
+      this.options.terminal.onExit(({ connectionId, exitCode, reason }) => {
         const stream = this.streams.get(connectionId);
         if (!stream) return;
+        // Only the link to the program broke. A phone that loses its stream opens the session again; one
+        // that is told an exit code does not.
+        if (reason !== undefined && reason !== "process-exit") { this.closeStream(connectionId); return; }
         stream.exitCode = exitCode;
         this.options.terminalInput?.clearPasteSource?.(stream.sessionId, `mobile:${stream.connectionId}`);
         stream.wake?.();
