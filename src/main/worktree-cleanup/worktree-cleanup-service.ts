@@ -147,8 +147,8 @@ interface RemovalInput {
   deleteBranch: boolean;
   /** Nobody confirmed what goes along: its chats stay, and no commit of a submodule may be lost. */
   unconfirmed?: true;
-  /** With `unconfirmed`: nor one that only a submodule's log still names, as the deletion is not forced. */
-  abandoned?: true;
+  /** Nobody asked for --force either, so git is not given it, whatever the worktree holds. */
+  unforced?: true;
   trash?: WorktreeTrashPlace;
 }
 
@@ -176,7 +176,6 @@ interface HostScanInput {
   only?: string;
   checkNested?: boolean;
   submoduleCommits?: boolean;
-  abandoned?: true;
 }
 
 interface HostState {
@@ -548,13 +547,12 @@ export class WorktreeCleanupService {
     const repo = exactPath(request.repo);
     const path = exactPath(request.path);
     if (!repo || !path) throw new Error("Invalid worktree path");
-    const abandoned = request.force === true ? {} : { abandoned: true } as const;
-    const stored = await this.lookAt(requireId(request.hostId, "host"), { directories: [repo], sessionCwds: {}, only: path, submoduleCommits: true, ...abandoned });
+    const stored = await this.lookAt(requireId(request.hostId, "host"), { directories: [repo], sessionCwds: {}, only: path, submoduleCommits: true });
     const refusal = !stored ? "这个 worktree 已不存在，或不是这个仓库的 worktree"
       : this.removing.has(stored.candidate.id) ? "这个 worktree 正在删除"
         : discardRefusal(stored, request.force === true);
     if (refusal !== undefined || !stored) return { id: stored?.candidate.id ?? candidateId(request.hostId, path), ok: false, error: refusal, endedSessions: [] };
-    return this.admission(stored, { sessionCwds: {}, deleteBranch: false, unconfirmed: true, ...abandoned });
+    return this.admission(stored, { sessionCwds: {}, deleteBranch: false, unconfirmed: true, ...(request.force === true ? {} : { unforced: true }) });
   }
 
   private admission(stored: StoredCandidate, input: RemovalInput): WorktreeRemovalAdmission {
@@ -671,8 +669,7 @@ export class WorktreeCleanupService {
           detachedCommits: confirmed.git.detachedCommits ?? null, submodules: confirmed.git.submodules,
           ...(input.unconfirmed ? { submoduleCommits: 0 } : {}),
         },
-        force: needsWorktreeCleanupForce(confirmed),
-        ...(input.abandoned ? { abandoned: true } : {}),
+        force: !input.unforced && needsWorktreeCleanupForce(confirmed),
         deleteBranch: input.deleteBranch,
         allowPanes: stored.panes,
         others: stored.others,
@@ -856,7 +853,6 @@ export class WorktreeCleanupService {
         ...(input.only ? { only: input.only } : {}),
         ...(input.checkNested ? { checkNested: true } : {}),
         ...(input.submoduleCommits ? { submoduleCommits: true } : {}),
-        ...(input.abandoned ? { abandoned: true } : {}),
         probes: running.flatMap((item) => item.probes.map((probe) => ({ k: probe.key, p: probe.path }))),
       }),
       timeoutMs: seconds * 1000 + GRACE_MS,
@@ -1085,6 +1081,8 @@ function discardRefusal({ candidate, submoduleCommits }: StoredCandidate, force:
   if (git.submodules && submoduleCommits !== 0) return "它的子模块里有（或可能有）没推送的提交，没有删除；请在电脑上的「Worktree 清理」里核对后再删除";
   if (has("too-many-files")) return removeRefusal("too-many", undefined);
   if (hasWorktreeCleanupLock(candidate)) return "没能检查完这个 worktree 的状态，没有删除";
+  // As git: their ignored files, and commits only their logs still name, would go along unseen.
+  if (git.submodules && !force) return "它带有子模块，没有删除。确定不要子模块里的文件时，请用强制删除（--force）";
   if (has("dirty-files") && !force) return `里面有 ${git.changes} 处未提交的改动，没有删除。确定不要它们时，请用强制删除（--force）`;
   return undefined;
 }

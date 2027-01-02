@@ -417,9 +417,7 @@ def own_commits(d):
     """How many commits the repository at d has that none of its remotes does; None when it cannot be told."""
     # A work tree that exists: git changes into it first, and the submodule's own may be gone.
     at=[b"--git-dir="+d,b"--work-tree=/",b"rev-list"]
-    # Git deletes no submodule unless forced to. Not forced, what was given up and only a log still names counts too.
-    logs=[b"--reflog"] if req.get("abandoned") is True else []
-    n=count(*(at+[b"--count",b"--exclude=refs/tags/*",b"--all",b"HEAD"]+logs+[b"--not",b"--remotes"]))
+    n=count(*(at+[b"--count",b"--exclude=refs/tags/*",b"--all",b"HEAD",b"--not",b"--remotes"]))
     if n is None: return None
     # Tags fetched with it often name commits on no remote branch. One made here was once its HEAD.
     rc,tagged,e=git(*(at+[b"--tags",b"--not",b"--remotes",b"--exclude=refs/tags/*",b"--all",b"HEAD"]),timeout=30)

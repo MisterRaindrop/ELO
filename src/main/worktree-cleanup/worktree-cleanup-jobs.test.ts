@@ -334,7 +334,7 @@ describe("WorktreeCleanupJobs", () => {
 /** The real service and script; `lose` cuts the connection after the host did its part, or before it began. */
 function real(
   fixture: CleanupFixture,
-  lose: (request: { op: string }) => "before" | "after" | undefined | Promise<undefined>,
+  lose: (request: { op: string; force?: unknown }) => "before" | "after" | undefined | Promise<undefined>,
   { sessions = [], chats = [], state = "online", local = false }: { sessions?: SessionRecord[]; chats?: StructuredChatSummary[]; state?: HostRuntimeState; local?: boolean } = {},
 ) {
   const snapshot: AppSnapshot = { tasks: [], stages: [], language: "zh-CN", hosts: [{ host, runtimeState: state, sessions }] };
@@ -342,7 +342,7 @@ function real(
   const requests: string[] = [];
   const runner: RemoteCommandRunner = {
     run: async (_host: HostRecord, argv: readonly string[], options: RemoteCommandOptions = {}) => {
-      const request = JSON.parse(options.stdin ?? "{}") as { op: string };
+      const request = JSON.parse(options.stdin ?? "{}") as { op: string; force?: unknown };
       requests.push(request.op);
       const cut = await lose(request);
       if (cut === "before") throw new RemoteCommandError("lost", 255);
@@ -477,19 +477,20 @@ describe.concurrent("WorktreeCleanupJobs.discard", () => {
     expect(await discard(jobs, repo, wt("wt-ignored"), true)).toContain("（mine）");
   });
 
-  it("does not delete, unless forced, a submodule whose log still names a commit of its own", async ({ fixture, repository: { repo, wt } }) => {
+  it("gives git no --force nobody asked for, so a worktree with submodules stays", async ({ fixture, repository: { repo, wt } }) => {
     const sub = join(wt("wt-sub"), "sub");
-    const commitAndLeave = async () => {
-      await fixture.git(sub, "checkout", "-q", "--detach");
-      await fixture.git(sub, "commit", "-q", "--allow-empty", "-m", "only in the log");
-      await fixture.git(sub, "checkout", "-q", "main");
-    };
-    const late = real(fixture, async ({ op }) => { if (op === "remove") await commitAndLeave(); return undefined; });
-    expect(await discard(late.jobs, repo, wt("wt-sub"))).toContain("有了变化");
     const { jobs } = real(fixture, () => undefined);
-    expect(await discard(jobs, repo, wt("wt-sub"))).toContain("没推送的提交");
-    expect(existsSync(sub)).toBe(true);
-    expect(await discard(jobs, repo, wt("wt-sub"), true)).toBe("deleted");
+    expect(await discard(jobs, repo, wt("wt-sub"))).toContain("子模块");
+    await fixture.git(wt("wt-sub"), "submodule", "deinit", "-q", "-f", "sub");
+    expect(await discard(jobs, repo, wt("wt-sub"))).toContain("子模块");
+    await fixture.git(wt("wt-sub"), "submodule", "update", "-q", "--init");
+    expect(existsSync(join(sub, ".git"))).toBe(true);
+
+    const forced: unknown[] = [];
+    const seen = real(fixture, ({ op, force }) => { if (op === "remove") forced.push(force); return undefined; });
+    expect(await discard(seen.jobs, repo, wt("wt-merged"))).toBe("deleted");
+    expect(await discard(seen.jobs, repo, wt("wt-sub"), true)).toBe("deleted");
+    expect(forced).toEqual([false, true]);
   });
 
   it("deletes submodules whose commits are all on their remotes, and looks again at the last moment", async ({ fixture, repository: { repo, wt } }) => {
