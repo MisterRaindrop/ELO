@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { copyWorktreeIncludes, createWorktree, ensureConversationWorktree, orphanWorktrees, removeCleanWorktree } from "../../../src/main/executions/Worktrees";
+import { gitDiscards } from "../../../src/main/worktrees/worktree-guard-fixture";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -200,6 +201,7 @@ describe("worktree removal and branch collisions", () => {
   // Two repositories with the same folder name share a destination name under the worktree root;
   // each must get (and keep getting) a worktree of its own repository.
   it("keeps conversation worktrees isolated across two repositories with the same name", async () => {
+    gitDiscards();
     const { dir, repo, root, subdir } = fixture();
     const otherRepo = join(dir, "another project", basename(repo));
     initRepo(otherRepo, subdir, "different repository\n");
@@ -260,6 +262,7 @@ describe("worktree removal and branch collisions", () => {
   });
 
   it("reuses a conversation worktree and reattaches its branch after clean removal", async () => {
+    gitDiscards();
     const { repo, root } = fixture();
     const created = await ensureConversationWorktree(repo, conversationId, root);
     expect(created).toMatchObject({ branch, created: true });

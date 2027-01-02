@@ -477,6 +477,21 @@ describe.concurrent("WorktreeCleanupJobs.discard", () => {
     expect(await discard(jobs, repo, wt("wt-ignored"), true)).toContain("（mine）");
   });
 
+  it("does not delete, unless forced, a submodule whose log still names a commit of its own", async ({ fixture, repository: { repo, wt } }) => {
+    const sub = join(wt("wt-sub"), "sub");
+    const commitAndLeave = async () => {
+      await fixture.git(sub, "checkout", "-q", "--detach");
+      await fixture.git(sub, "commit", "-q", "--allow-empty", "-m", "only in the log");
+      await fixture.git(sub, "checkout", "-q", "main");
+    };
+    const late = real(fixture, async ({ op }) => { if (op === "remove") await commitAndLeave(); return undefined; });
+    expect(await discard(late.jobs, repo, wt("wt-sub"))).toContain("有了变化");
+    const { jobs } = real(fixture, () => undefined);
+    expect(await discard(jobs, repo, wt("wt-sub"))).toContain("没推送的提交");
+    expect(existsSync(sub)).toBe(true);
+    expect(await discard(jobs, repo, wt("wt-sub"), true)).toBe("deleted");
+  });
+
   it("deletes submodules whose commits are all on their remotes, and looks again at the last moment", async ({ fixture, repository: { repo, wt } }) => {
     const sub = join(wt("wt-sub"), "sub");
     const late = real(fixture, async ({ op }) => {

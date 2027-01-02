@@ -147,6 +147,8 @@ interface RemovalInput {
   deleteBranch: boolean;
   /** Nobody confirmed what goes along: its chats stay, and no commit of a submodule may be lost. */
   unconfirmed?: true;
+  /** With `unconfirmed`: nor one that only a submodule's log still names, as the deletion is not forced. */
+  abandoned?: true;
   trash?: WorktreeTrashPlace;
 }
 
@@ -174,6 +176,7 @@ interface HostScanInput {
   only?: string;
   checkNested?: boolean;
   submoduleCommits?: boolean;
+  abandoned?: true;
 }
 
 interface HostState {
@@ -545,12 +548,13 @@ export class WorktreeCleanupService {
     const repo = exactPath(request.repo);
     const path = exactPath(request.path);
     if (!repo || !path) throw new Error("Invalid worktree path");
-    const stored = await this.lookAt(requireId(request.hostId, "host"), { directories: [repo], sessionCwds: {}, only: path, submoduleCommits: true });
+    const abandoned = request.force === true ? {} : { abandoned: true } as const;
+    const stored = await this.lookAt(requireId(request.hostId, "host"), { directories: [repo], sessionCwds: {}, only: path, submoduleCommits: true, ...abandoned });
     const refusal = !stored ? "这个 worktree 已不存在，或不是这个仓库的 worktree"
       : this.removing.has(stored.candidate.id) ? "这个 worktree 正在删除"
         : discardRefusal(stored, request.force === true);
     if (refusal !== undefined || !stored) return { id: stored?.candidate.id ?? candidateId(request.hostId, path), ok: false, error: refusal, endedSessions: [] };
-    return this.admission(stored, { sessionCwds: {}, deleteBranch: false, unconfirmed: true });
+    return this.admission(stored, { sessionCwds: {}, deleteBranch: false, unconfirmed: true, ...abandoned });
   }
 
   private admission(stored: StoredCandidate, input: RemovalInput): WorktreeRemovalAdmission {
@@ -668,6 +672,7 @@ export class WorktreeCleanupService {
           ...(input.unconfirmed ? { submoduleCommits: 0 } : {}),
         },
         force: needsWorktreeCleanupForce(confirmed),
+        ...(input.abandoned ? { abandoned: true } : {}),
         deleteBranch: input.deleteBranch,
         allowPanes: stored.panes,
         others: stored.others,
@@ -851,6 +856,7 @@ export class WorktreeCleanupService {
         ...(input.only ? { only: input.only } : {}),
         ...(input.checkNested ? { checkNested: true } : {}),
         ...(input.submoduleCommits ? { submoduleCommits: true } : {}),
+        ...(input.abandoned ? { abandoned: true } : {}),
         probes: running.flatMap((item) => item.probes.map((probe) => ({ k: probe.key, p: probe.path }))),
       }),
       timeoutMs: seconds * 1000 + GRACE_MS,
