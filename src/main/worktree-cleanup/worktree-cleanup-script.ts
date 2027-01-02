@@ -1127,6 +1127,10 @@ def op_settle():
         return refuse("quarantined",u(left[0])) if left else refuse("git",str(error))
     here=any(entry["path"]==path for entry in entries)
     if ended is None and (here or os.path.lexists(path)): return out({"v":1,"ok":True,"removed":False,"listed":here})
+    # What it had checked out is in another worktree now: it may have been moved there, and not deleted.
+    ref=b"refs/heads/"+fsb(branch) if isinstance(branch,str) else None; head=req.get("head")
+    if ended is None and any(entry.get("branch")==ref and (ref is not None or isinstance(head,str) and entry.get("head")==head) for entry in entries[1:]):
+        return out({"v":1,"ok":True,"removed":False,"listed":False,"elsewhere":True})
     result={"v":1,"ok":True,"removed":True}
     if ended=="moved": result["moved"]=True
     if isinstance(branch,str):

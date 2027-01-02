@@ -57,7 +57,7 @@ export interface ScriptRemove {
  * What a removal nobody saw the end of came to: gone, or still there (`listed`: git still has its
  * record; `restored`: all of it is, and the removal is over). `busy`: it is not over yet.
  */
-export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"]; moved?: true } | { removed: false; listed: boolean; restored?: true } | { busy: true };
+export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"]; moved?: true } | { removed: false; listed: boolean; restored?: true; elsewhere?: true } | { busy: true };
 
 /** What op_remove times, and every reason it gives not to remove: nothing else a host says is logged. */
 const REMOVE_STAGES = ["evidence", "nested", "recheck", "move", "verify", "gitRemove", "branch"] as const;
@@ -193,7 +193,7 @@ export function parseSettleAnswer(stdout: string): ScriptSettle {
   if (answer?.ok !== true || typeof answer.removed !== "boolean") {
     throw Object.assign(new Error(text(answer?.error) ?? "主机返回的结果无法读取"), { code: text(answer?.code) });
   }
-  if (!answer.removed) return { removed: false, listed: answer.listed !== false, ...(answer.restored === true ? { restored: true } : {}) };
+  if (!answer.removed) return { removed: false, listed: answer.listed !== false, ...(answer.restored === true ? { restored: true } : {}), ...(answer.elsewhere === true ? { elsewhere: true } : {}) };
   const { branch, moved } = parseRemoveAnswer(stdout);
   return { removed: true, ...(branch ? { branch } : {}), ...(moved ? { moved } : {}) };
 }

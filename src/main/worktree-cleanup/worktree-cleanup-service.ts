@@ -761,7 +761,7 @@ export class WorktreeCleanupService {
     try {
       ({ stdout } = await this.options.runner.run(host, ["python3", "-I", "-B", "-c", worktreeCleanupScript], {
         stdin: JSON.stringify({
-          v: 1, op: "settle", seconds, common: target.common, path: target.path, branch: target.branch ?? null, deleteBranch: target.deleteBranch,
+          v: 1, op: "settle", seconds, common: target.common, path: target.path, head: target.head ?? null, branch: target.branch ?? null, deleteBranch: target.deleteBranch,
           ...(target.trash ? { trash: target.trash } : {}),
         }),
         timeoutMs: seconds * 1000 + GRACE_MS,
@@ -774,6 +774,7 @@ export class WorktreeCleanupService {
       found = parseSettleAnswer(stdout);
       if ("busy" in found) return undefined;
       if (!found.removed && found.restored) return { error: "删除中断了，没有删除：这个 worktree 还在原来的位置，文件都在" };
+      if (!found.removed && found.elsewhere) return { error: "删除中断了，没法确认是否已删除：它的分支或提交现在在另一个 worktree 里，可能是被移走了。它的聊天记录都保留着" };
     } catch (error) {
       if ((error as { code?: unknown }).code === "quarantined") return { error: removeRefusal("quarantined", errorText(error)) };
       return { error: `无法确认这个 worktree 是否已删除：${errorText(error)}` };

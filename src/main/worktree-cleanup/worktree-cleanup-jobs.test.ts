@@ -398,6 +398,24 @@ describe.concurrent("WorktreeCleanupJobs with git", () => {
     expect(await fixture.git(repo, "branch", "--list", "merged")).toContain("merged");
   });
 
+  it("keeps the chats of a worktree that was moved away before its deletion got to the host", async ({ fixture, repository: { repo, wt } }) => {
+    const chat = (path: string): StructuredChatSummary => ({ id: path, hostId: "h1", cwd: path, agent: "claude", title: "t", createdAt: "2026-11-01T00:00:00Z", status: "stopped" });
+    const { jobs, start, forgetChat } = real(fixture, ({ op }) => op === "remove" ? "before" : undefined, { chats: [chat(wt("wt-merged")), chat(wt("wt-sub"))] });
+    await start(repo, "wt-merged");
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe("unknown"), 20_000);
+    await fixture.git(repo, "worktree", "move", wt("wt-merged"), join(fixture.root, "moved"));
+    await vi.waitFor(async () => { await jobs["settle"](); expect(jobs.active).toBe(0); }, 20_000);
+    expect(jobs.list()).toMatchObject([{ state: "failed", result: { ok: false, error: expect.stringContaining("移走") } }]);
+    expect(forgetChat).not.toHaveBeenCalled();
+
+    // On no branch, it is known by its commit.
+    await fixture.git(join(fixture.root, "moved"), "checkout", "-q", "--detach");
+    const head = (await fixture.git(join(fixture.root, "moved"), "rev-parse", "HEAD")).trim();
+    const gone = { op: "settle", common: join(repo, ".git"), path: wt("wt-merged"), branch: null, deleteBranch: false };
+    expect(await fixture.run({ ...gone, head })).toMatchObject({ removed: false, elsewhere: true });
+    expect(await fixture.run({ ...gone, head: "0".repeat(40) })).toMatchObject({ removed: true });
+  });
+
   it("settles only what is gone from git and from disk", async ({ fixture, repository: { repo, wt } }) => {
     const common = join(repo, ".git");
     const settle = async (name: string, branch: string) => fixture.run({
