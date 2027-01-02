@@ -13,6 +13,14 @@ import { VoiceRuntimePanel } from "../voice/VoiceRuntimePanel";
 import { updateVoiceFeatureSettings, useVoiceFeatureSettings } from "../voice/voice-plugin";
 import { PluginInstallDialog } from "./PluginInstallDialog";
 import { ThirdPartyPluginsSection } from "./ThirdPartyPluginsSection";
+import {
+  knowledgeCover,
+  knowledgeIcon,
+  skinStudioCover,
+  skinStudioIcon,
+  voiceAssistantCover,
+  voiceAssistantIcon,
+} from "./assets";
 import { SKIN_STUDIO_PLUGIN_KEY, VOICE_ASSISTANT_PLUGIN_KEY } from "./builtin-keys";
 import "./plugins.css";
 
@@ -774,36 +782,24 @@ function PluginCardArtwork({ pluginKey, language, compact = false }: { pluginKey
   if (pluginKey === VOICE_ASSISTANT_PLUGIN_KEY) {
     return (
       <div className={`plugin-art plugin-art--voice${compact ? " plugin-art--compact" : ""}`} aria-hidden="true">
-        <div className="plugin-art__waveform">
-          {[24, 42, 68, 92, 55, 76, 48, 30, 16].map((height, index) => (
-            <span key={index} style={{ height: `${height}%` }} />
-          ))}
-        </div>
-        {!compact ? <span className="plugin-art__pill">{zh ? "Codex · Gemini · 本地" : "Codex · Gemini · Local"}</span> : null}
+        <img className="plugin-art__img" src={compact ? voiceAssistantIcon : voiceAssistantCover} alt="" draggable={false} />
+        {!compact ? <span className="plugin-art__sr">{zh ? "Codex · Gemini · 本地" : "Codex · Gemini · Local"}</span> : null}
       </div>
     );
   }
   if (pluginKey === SKIN_STUDIO_PLUGIN_KEY) {
     return (
       <div className={`plugin-art plugin-art--skin${compact ? " plugin-art--compact" : ""}`} aria-hidden="true">
-        <div className="plugin-art__swatches">
-          <span style={{ background: "linear-gradient(135deg, #f6b6d2, #5e2a4c)" }} />
-          <span style={{ background: "linear-gradient(135deg, #7ef3c4, #143d34)" }} />
-          <span style={{ background: "linear-gradient(135deg, #f3a45b, #4a2315)" }} />
-          <span style={{ background: "linear-gradient(135deg, #98c7ff, #17273e)" }} />
-        </div>
-        {!compact ? <span className="plugin-art__caption">{zh ? "四季主题 · 动态壁纸 · 终端皮肤" : "Seasonal themes · Wallpapers · Terminal skin"}</span> : null}
+        <img className="plugin-art__img" src={compact ? skinStudioIcon : skinStudioCover} alt="" draggable={false} />
+        {!compact ? <span className="plugin-art__sr">{zh ? "四季主题 · 动态壁纸 · 终端皮肤" : "Seasonal themes · Wallpapers · Terminal skin"}</span> : null}
       </div>
     );
   }
   return (
     <div className={`plugin-art plugin-art--knowledge${compact ? " plugin-art--compact" : ""}`} aria-hidden="true">
-      <div className="plugin-art__nodes">
-        <span className="plugin-art__pill">Wiki</span>
-        <span className="plugin-art__pill">MCP</span>
-        <span className="plugin-art__pill">Skills</span>
-      </div>
-      {!compact ? <span className="plugin-art__caption">{zh ? "跨主机对话收集 · 脱敏知识沉淀" : "Cross-host sessions · Redacted knowledge"}</span> : null}
+      <img className="plugin-art__img" src={compact ? knowledgeIcon : knowledgeCover} alt="" draggable={false} />
+      <span className="plugin-art__sr">WikiMCPSkills</span>
+      {!compact ? <span className="plugin-art__sr">{zh ? "跨主机对话收集 · 脱敏知识沉淀" : "Cross-host sessions · Redacted knowledge"}</span> : null}
     </div>
   );
 }

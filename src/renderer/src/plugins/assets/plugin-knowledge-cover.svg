@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="240" viewBox="0 0 640 240">
+  <defs>
+    <linearGradient id="kb-sky" x2=".85" y2="1">
+      <stop stop-color="#eaf1fb"/>
+      <stop offset=".48" stop-color="#d9e6f7"/>
+      <stop offset="1" stop-color="#a2b8ef"/>
+    </linearGradient>
+    <radialGradient id="kb-light">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#f6ffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kb-ice">
+      <stop stop-color="#77ebff"/>
+      <stop offset="1" stop-color="#68cafa" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kb-shade">
+      <stop stop-color="#244cce" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#4366e4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="kb-link">
+      <stop stop-color="#496fd3" stop-opacity="0"/>
+      <stop offset=".2" stop-color="#618cde"/>
+      <stop offset=".44" stop-color="#feffff"/>
+      <stop offset=".76" stop-color="#4d78d8"/>
+      <stop offset="1" stop-color="#508bff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="kb-grid" width="24" height="16" patternUnits="userSpaceOnUse" patternTransform="matrix(1 .4 -.8 .56 8 2)">
+      <path d="M0 16V0H24" stroke="#fff" stroke-opacity=".55" stroke-width=".9" fill="none"/>
+      <circle r="1.35" cx="1" cy="1" fill="#fff"/>
+    </pattern>
+    <linearGradient id="kb-fade" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="kb-floor"><rect y="43" width="640" height="197" fill="url(#kb-fade)"/></mask>
+    <radialGradient id="kb-bead" cx=".29" cy=".16" r=".9">
+      <stop stop-color="#fff"/>
+      <stop offset=".31" stop-color="#8ae6ff"/>
+      <stop offset=".77" stop-color="#376af7"/>
+      <stop offset="1" stop-color="#3f49bb"/>
+    </radialGradient>
+    <g id="kb-node">
+      <circle r="22" fill="url(#kb-light)"/>
+      <circle r="10" fill="none" stroke="#fff" stroke-width="1.4"/>
+      <circle r="6.6" fill="url(#kb-bead)" stroke="#517ddc" stroke-width=".6"/>
+    </g>
+    <linearGradient id="kb-edge" x1="0" x2="1" gradientUnits="userSpaceOnUse" gradientTransform="matrix(239 0 .8 1 -103 0)">
+      <stop stop-color="#7bcfff"/>
+      <stop offset=".07" stop-color="#f0ffff"/>
+      <stop offset=".18" stop-color="#74d7ff"/>
+      <stop offset=".52" stop-color="#426cfa"/>
+      <stop offset=".6" stop-color="#ccf6ff"/>
+      <stop offset=".66" stop-color="#507cea"/>
+      <stop offset=".92" stop-color="#4356d3"/>
+      <stop offset="1" stop-color="#d5edff"/>
+    </linearGradient>
+    <linearGradient id="kb-base" x2=".8" y2=".9">
+      <stop stop-color="#96eeff"/>
+      <stop offset=".52" stop-color="#477ffd"/>
+      <stop offset=".85" stop-color="#324cdd"/>
+      <stop offset="1" stop-color="#868afc"/>
+    </linearGradient>
+    <linearGradient id="kb-middle" x2=".94" y2=".66">
+      <stop stop-color="#f5ffff"/>
+      <stop offset=".32" stop-color="#89e5ff"/>
+      <stop offset=".74" stop-color="#5da5ff"/>
+      <stop offset="1" stop-color="#9dbeff"/>
+    </linearGradient>
+    <linearGradient id="kb-page" x1=".06" y1=".86" x2=".86" y2=".02">
+      <stop stop-color="#d8efff"/>
+      <stop offset=".32" stop-color="#fbffff"/>
+      <stop offset=".67" stop-color="#ecf5ff"/>
+      <stop offset="1" stop-color="#c2d9fd"/>
+    </linearGradient>
+    <linearGradient id="kb-satin" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#3540c7"/>
+      <stop offset=".52" stop-color="#226afa"/>
+      <stop offset="1" stop-color="#56ccff"/>
+    </linearGradient>
+    <linearGradient id="kb-thread" x2="0" y2="1">
+      <stop stop-color="#77e8ff"/>
+      <stop offset=".14" stop-color="#278aff"/>
+      <stop offset=".3" stop-color="#2b51e1"/>
+      <stop offset=".85" stop-color="#243ebf"/>
+      <stop offset="1" stop-color="#1934ba"/>
+    </linearGradient>
+    <linearGradient id="kb-ink">
+      <stop stop-color="#6197dd"/>
+      <stop offset="1" stop-color="#b7d4f9"/>
+    </linearGradient>
+    <filter id="kb-soft" x="-.3" y="-.4" width="1.6" height="1.8"><feGaussianBlur stdDeviation="6"/></filter>
+    <rect id="kb-sheet" width="136" height="129" rx="14"/>
+    <g id="kb-lip">
+      <use xlink:href="#kb-sheet" transform="translate(5.45 6.82)" fill="url(#kb-edge)" stroke="#4764c6" stroke-opacity=".55"/>
+      <use xlink:href="#kb-sheet" transform="translate(4.55 5.68)" fill="none" stroke="#f3ffff" stroke-opacity=".8"/>
+    </g>
+    <path id="kb-star" d="M0-14C1.5-4 4-1.5 14 0 4 1.5 1.5 4 0 14-1.5 4-4 1.5-14 0-4-1.5-1.5-4 0-14Z"/>
+  </defs>
+
+  <rect width="640" height="240" fill="url(#kb-sky)"/>
+  <ellipse cx="122" cy="218" rx="248" ry="138" fill="url(#kb-ice)" opacity=".68"/>
+  <ellipse cx="372" cy="180" rx="237" ry="133" fill="url(#kb-shade)" opacity=".62"/>
+  <ellipse cx="202" cy="47" rx="250" ry="142" fill="url(#kb-light)"/>
+  <ellipse cx="322" cy="118" rx="164" ry="115" fill="url(#kb-shade)" opacity=".54"/>
+  <ellipse cx="608" cy="122" rx="196" ry="122" fill="url(#kb-light)" opacity=".46"/>
+  <rect width="640" height="240" fill="url(#kb-grid)" mask="url(#kb-floor)" opacity=".64"/>
+  <ellipse cx="328" cy="192" rx="138" ry="33" fill="url(#kb-shade)"/>
+  <ellipse cx="297" cy="200" rx="103" ry="15" fill="url(#kb-ice)" opacity=".8"/>
+
+  <!-- Connector paths run at different depths between the leaves. -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M-16 190C65 200 68 95 143 99S213 148 287 131M378 157C441 197 459 108 515 114S571 170 667 138" stroke="#fff" stroke-width="2"/>
+    <path d="M-6 123Q30 64 104 126C158 171 195 203 274 160M371 121C445 69 466 193 541 175S592 102 658 105" stroke="url(#kb-link)" stroke-width="1.6"/>
+    <path d="M6 190Q42 202 104 126T208 63Q253 68 278 106M390 150Q471 70 515 114T646 135" stroke="url(#kb-link)" stroke-width="1.3"/>
+    <path d="M58 76Q93 29 160 71T259 100M124 223Q144 170 191 180T296 192M368 193Q446 234 480 174T550 115" stroke="#fff" stroke-width="1.4" stroke-dasharray="2 6"/>
+    <path d="M105 126Q146 104 191 180M480 174Q515 139 515 114" stroke="#fff"/>
+  </g>
+  <g>
+    <use xlink:href="#kb-node" transform="translate(104 126) scale(1.04)"/>
+    <use xlink:href="#kb-node" transform="translate(191 180) scale(.65)"/>
+    <use xlink:href="#kb-node" transform="translate(208 63) scale(.59)"/>
+    <use xlink:href="#kb-node" transform="translate(515 114) scale(1.12)"/>
+    <use xlink:href="#kb-node" transform="translate(480 174) scale(.65)"/>
+    <use xlink:href="#kb-node" transform="translate(581 159) scale(.49)"/>
+    <circle cx="143" cy="99" r="3.5" fill="#fff"/>
+    <circle cx="541" cy="175" r="3" fill="#fff"/>
+  </g>
+
+  <g transform="translate(315 121) scale(.9) translate(-315 -117)">
+    <g transform="matrix(1 .4 -.8 .56 298 76)">
+      <use xlink:href="#kb-lip"/>
+      <use xlink:href="#kb-sheet" fill="url(#kb-base)" stroke="#d4fcff" stroke-width="2"/>
+      <rect x="6" y="6" width="124" height="117" rx="9" fill="none" stroke="#bbfaff" stroke-opacity=".62"/>
+      <path d="M21 117H66L75 108H109V88H126V61" fill="none" stroke="#8beaff" stroke-width="1.5"/>
+      <g fill="#c9ffff"><circle cx="21" cy="117" r="3"/><circle cx="109" cy="108" r="3"/><circle cx="126" cy="61" r="3"/></g>
+      <use xlink:href="#kb-sheet" transform="translate(-6 -9)" fill="#1a44b2" opacity=".72" filter="url(#kb-soft)"/>
+    </g>
+    <g transform="matrix(1 .4 -.8 .56 298 50)">
+      <use xlink:href="#kb-lip"/>
+      <use xlink:href="#kb-sheet" fill="url(#kb-middle)" fill-opacity=".93" stroke="white" stroke-width="2.2"/>
+      <path d="M16 120H107Q126 120 126 105V19" stroke="#e5ffff" stroke-opacity=".68" stroke-width="1.6" fill="none"/>
+      <use xlink:href="#kb-sheet" transform="translate(-6 -10)" fill="#3156cb" opacity=".55" filter="url(#kb-soft)"/>
+    </g>
+    <g transform="matrix(1 .4 -.8 .56 298 24)">
+      <use xlink:href="#kb-lip"/>
+      <use xlink:href="#kb-sheet" fill="url(#kb-page)" stroke="white" stroke-width="2.6"/>
+      <rect x="5" y="5" width="126" height="119" rx="10" fill="none" stroke="#fff" stroke-width="1.4"/>
+      <path d="M16 6V123" stroke="#aec9ee" stroke-opacity=".6" stroke-width="1.4"/>
+      <path d="M18 6V123" stroke="#fff" stroke-width="1.5"/>
+      <g transform="translate(75 47) scale(2)">
+        <use xlink:href="#kb-star" y="1" fill="#8ac1e9" stroke="#a7c1ff" stroke-width="1.4"/>
+        <use xlink:href="#kb-star" fill="url(#kb-satin)"/>
+        <path d="M0-14C1.5-4 4-1.5 14 0H0ZM0 14C-1.5 4-4 1.5-14 0H0Z" fill="#83eaff" opacity=".64"/>
+        <use xlink:href="#kb-star" transform="translate(11 -10) scale(.36)" fill="#619dfc"/>
+      </g>
+      <g fill="none" stroke="url(#kb-ink)" stroke-linecap="round" stroke-width="4.6">
+        <path d="M36 84H113M36 96H105M36 108H76"/>
+      </g>
+      <path d="M92 111H112V130H92Z" fill="url(#kb-satin)"/>
+      <path d="M93 111H112" fill="none" stroke="#9ed9ff" stroke-width="1.8"/>
+      <path d="M26 129H81" stroke="#fff" stroke-width="3"/>
+    </g>
+    <path d="M286.8 133Q287 135 287 139V170L297 165L307 178V147Q307 143 306.8 141Z" fill="url(#kb-thread)" stroke="#acdfff" stroke-width=".9"/>
+    <path d="M289 137V166L297 162L305 173V144" fill="none" stroke="#809eff" stroke-width=".8"/>
+    <path d="M288 135L305 142" stroke="#e2ffff" stroke-width="1.6"/>
+    <g fill="white">
+      <use xlink:href="#kb-star" transform="translate(239 63) scale(.82)"/>
+      <use xlink:href="#kb-star" transform="translate(432 150) scale(.6)"/>
+      <use xlink:href="#kb-star" transform="translate(315 207) scale(.46)"/>
+    </g>
+  </g>
+</svg>

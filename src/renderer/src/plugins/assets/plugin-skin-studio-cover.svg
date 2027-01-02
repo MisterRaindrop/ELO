@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="240" viewBox="0 0 640 240">
+  <defs>
+    <linearGradient id="skin-sky" x1=".05" y1=".35" x2="1" y2=".6">
+      <stop stop-color="#f8d9e4"/>
+      <stop offset=".35" stop-color="#ffead7"/>
+      <stop offset=".74" stop-color="#d2f4ec"/>
+      <stop offset="1" stop-color="#b6dcef"/>
+    </linearGradient>
+    <radialGradient id="skin-sun">
+      <stop stop-color="#fffff8"/>
+      <stop offset="1" stop-color="#fffdef" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="skin-blush">
+      <stop stop-color="#f1a6c1"/>
+      <stop offset="1" stop-color="#f3b8cf" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="skin-shade">
+      <stop stop-color="#4d4f96" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#605c97" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="skin-chiffon" x1=".23" y1="0" x2=".7" y2="1">
+      <stop stop-color="#fff9e3"/>
+      <stop offset=".3" stop-color="#ffc698"/>
+      <stop offset=".7" stop-color="#f3b8cf"/>
+      <stop offset="1" stop-color="#c7c4f5"/>
+    </linearGradient>
+    <linearGradient id="skin-tide" x1=".28" y1=".38" x2=".93" y2=".68">
+      <stop stop-color="#8eb8f5"/>
+      <stop offset=".5" stop-color="#7cdcc1"/>
+      <stop offset="1" stop-color="#d2f7d6"/>
+    </linearGradient>
+    <linearGradient id="skin-mist" x1=".28" y1=".76" x2=".88" y2=".5">
+      <stop stop-color="#fff2f9"/>
+      <stop offset=".4" stop-color="#aca6ec"/>
+      <stop offset=".84" stop-color="#88bfec"/>
+      <stop offset="1" stop-color="#e0f5ff"/>
+    </linearGradient>
+    <linearGradient id="skin-silk" x1=".14" x2=".93" y2=".4">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="skin-case" x1=".1" y1=".16" x2=".91" y2=".88">
+      <stop stop-color="#fff"/>
+      <stop offset=".35" stop-color="#fff3e7"/>
+      <stop offset=".65" stop-color="#f9f4ff" stop-opacity=".71"/>
+      <stop offset="1" stop-color="#b4ebff" stop-opacity=".76"/>
+    </linearGradient>
+    <linearGradient id="skin-rim">
+      <stop stop-color="#f9c0bb"/>
+      <stop offset=".07" stop-color="#fff3e3"/>
+      <stop offset=".4" stop-color="#c4c6e1"/>
+      <stop offset=".65" stop-color="#fbfbff"/>
+      <stop offset=".95" stop-color="#899ad1"/>
+      <stop offset="1" stop-color="#faffff"/>
+    </linearGradient>
+    <linearGradient id="skin-apricot" x1=".37" y1="0" x2=".61" y2=".87">
+      <stop stop-color="#9098dc"/>
+      <stop offset=".33" stop-color="#f3b8cf"/>
+      <stop offset=".63" stop-color="#ffdda5"/>
+      <stop offset=".81" stop-color="#fff4c9"/>
+      <stop offset="1" stop-color="#e9a870"/>
+    </linearGradient>
+    <linearGradient id="skin-fuji" x1=".6" y1="0" x2=".43" y2="1">
+      <stop stop-color="#585fbc"/>
+      <stop offset=".58" stop-color="#8c99ea"/>
+      <stop offset="1" stop-color="#ecdcf1"/>
+    </linearGradient>
+    <linearGradient id="skin-water">
+      <stop stop-color="#3d9abe"/>
+      <stop offset=".36" stop-color="#74d7d1"/>
+      <stop offset=".62" stop-color="#ffe0bb"/>
+      <stop offset="1" stop-color="#88b5e2"/>
+    </linearGradient>
+    <linearGradient id="skin-hills" x2=".76" y2=".67">
+      <stop stop-color="#4d77b8"/>
+      <stop offset=".45" stop-color="#2c829f"/>
+      <stop offset="1" stop-color="#7cdcc1"/>
+    </linearGradient>
+    <linearGradient id="skin-pines" x2="1" y2=".28">
+      <stop stop-color="#294778"/>
+      <stop offset=".58" stop-color="#2a6489"/>
+      <stop offset="1" stop-color="#328fa3"/>
+    </linearGradient>
+    <linearGradient id="skin-petal" x1=".24" y1=".08" x2=".6" y2="1">
+      <stop stop-color="#fff7fb"/>
+      <stop offset=".42" stop-color="#ffbfd2"/>
+      <stop offset="1" stop-color="#e5698b"/>
+    </linearGradient>
+    <linearGradient id="skin-spring" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#ed7ca1"/>
+      <stop offset="1" stop-color="#ffb0bc"/>
+    </linearGradient>
+    <linearGradient id="skin-summer" x2="1" y2="1">
+      <stop stop-color="#9be8bd"/>
+      <stop offset="1" stop-color="#19bbad"/>
+    </linearGradient>
+    <linearGradient id="skin-autumn" x1="1" y1="0" x2=".4" y2="1">
+      <stop stop-color="#ffcf72"/>
+      <stop offset="1" stop-color="#fb8654"/>
+    </linearGradient>
+    <linearGradient id="skin-winter" x1=".1" y1=".06" x2=".94" y2="1">
+      <stop stop-color="#998ce9"/>
+      <stop offset="1" stop-color="#53bdf5"/>
+    </linearGradient>
+    <radialGradient id="skin-dial" cx=".36" cy=".22" r=".83">
+      <stop stop-color="#fff"/>
+      <stop offset=".7" stop-color="#f1f5fc"/>
+      <stop offset=".95" stop-color="#d1d9f0"/>
+      <stop offset="1" stop-color="#fcffff"/>
+    </radialGradient>
+    <pattern id="skin-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="9" cy="9" r="1.05" fill="white"/>
+    </pattern>
+    <filter id="skin-soft" x="-.3" y="-.4" width="1.6" height="1.8"><feGaussianBlur stdDeviation="9"/></filter>
+    <clipPath id="skin-view"><rect x="191" y="49" width="222" height="136" rx="14"/></clipPath>
+    <g id="skin-flower">
+      <path d="M-12-4C-5-8 3-8 9-2L6 0 11 1C6 8-5 6-12-4Z" fill="url(#skin-petal)" stroke="#ffeff5" stroke-width=".6"/>
+      <path d="M-11-4Q-2 4 7 1" stroke="#fff" fill="none" stroke-width=".8" opacity=".68"/>
+    </g>
+    <path id="skin-star" d="M0-9Q1-1 9 0 1 1 0 9-1 1-9 0-1-1 0-9Z" fill="white"/>
+  </defs>
+  <rect width="640" height="240" fill="url(#skin-sky)"/>
+  <ellipse cx="85" cy="144" rx="218" ry="145" fill="url(#skin-blush)"/>
+  <ellipse cx="201" cy="35" rx="223" ry="121" fill="url(#skin-sun)"/>
+  <rect width="640" height="240" fill="url(#skin-dots)" opacity=".36"/>
+  <g stroke="#fff" stroke-opacity=".64" stroke-width="1.3">
+    <path d="M-10 122C99 76 172 176 265 131S485 74 660 150V263H-10Z" fill="url(#skin-chiffon)" opacity=".46"/>
+    <path d="M-10 95C137 85 123 214 303 185S481 57 654 128L654 260H-10Z" fill="url(#skin-tide)" opacity=".66"/>
+    <path d="M-10 121C106 124 133 243 313 198S492 165 650 108V260H-10Z" fill="url(#skin-chiffon)" opacity=".89"/>
+    <path d="M-10 207C118 133 186 135 335 181S508 253 650 143V259H-10Z" fill="url(#skin-mist)" opacity=".72"/>
+    <path d="M-13 201C102 106 199 152 300 186S533 241 656 164M303 169C476 135 495 206 654 106M-8 105C113 94 124 228 295 192" fill="none" opacity=".78"/>
+  </g>
+  <ellipse cx="310" cy="198" rx="173" ry="29" fill="url(#skin-shade)" opacity=".72"/>
+  <ellipse cx="116" cy="222" rx="151" ry="73" fill="url(#skin-sun)" opacity=".7"/>
+  <ellipse cx="523" cy="228" rx="164" ry="86" fill="url(#skin-sun)" opacity=".58"/>
+  <g transform="translate(309 120) scale(.91) translate(-316 -120)">
+    <g transform="rotate(-6 302 117)">
+      <rect x="189" y="56" width="236" height="150" rx="22" fill="#555399" opacity=".36" filter="url(#skin-soft)"/>
+      <rect x="184" y="46" width="236" height="150" rx="21" fill="url(#skin-rim)" stroke="#7388bf" stroke-opacity=".44"/>
+      <rect x="184" y="42" width="236" height="150" rx="21" fill="url(#skin-case)" stroke="#fff" stroke-width="2"/>
+      <g clip-path="url(#skin-view)">
+        <rect x="191" y="49" width="222" height="136" fill="url(#skin-apricot)"/>
+        <ellipse cx="351" cy="104" rx="64" ry="59" fill="url(#skin-sun)" opacity=".82"/>
+        <circle cx="351" cy="97" r="22" fill="#fffce6"/>
+        <path d="M189 103Q216 99 226 102L269 104H189ZM326 88L373 86 412 89ZM292 113L367 111 386 113Z" fill="#fff7df" opacity=".67"/>
+        <path d="M176 125L201 107Q216 97 235 114L265 123 297 116Q311 112 327 124 345 118 357 122 376 119 399 105L420 102V159H182Z" fill="#df9baf" opacity=".6"/>
+        <path d="M189 143C221 131 247 119 270 94L278 86 286 87C301 108 324 129 369 146L299 153Z" fill="url(#skin-fuji)"/>
+        <path d="M286 87C301 108 324 129 369 146L328 143 302 121 303 127 292 111 291 115Z" fill="#f9beb7"/>
+        <path d="M248 115L278 86 286 87Q294 99 307 111L293 103 295 110 284 99 282 111 278 101 264 117 268 105Z" fill="#fff7ed"/>
+        <path d="M248 115L278 86H282L273 100 264 117 268 105Z" fill="#d8e6ff"/>
+        <path d="M310 143Q352 128 363 129T422 112V151Z" fill="#828ad4"/>
+        <path d="M290 146Q370 140 393 123L422 121V158Z" fill="#4c79ad"/>
+        <path d="M181 142H417V190H181Z" fill="url(#skin-water)"/>
+        <path d="M274 146H353M331 151H367M322 155H353M348 161H370M299 167H351M340 174H385M320 179H352" stroke="#fff4d2" stroke-linecap="round" stroke-width="1.7" opacity=".87"/>
+        <path d="M185 105C200 113 215 109 240 122S273 123 317 143L238 149 185 143Z" fill="url(#skin-hills)"/>
+        <path d="M182 118C219 120 229 151 301 155L177 161ZM432 133Q390 133 358 149L430 152Z" fill="#347897"/>
+        <path d="M180 132C239 135 253 176 327 178L345 190H182ZM429 143C399 147 388 164 353 169L424 174Z" fill="url(#skin-pines)"/>
+        <path d="M183 153Q221 150 257 176L280 189H183Z" fill="#213865"/>
+        <path d="M186 44H367Q282 73 240 187H186Z" fill="url(#skin-silk)" opacity=".15"/>
+        <g fill="#fff" opacity=".94">
+          <circle cx="209" cy="65" r="3.4"/>
+          <circle cx="220" cy="65" r="3.4"/>
+          <circle cx="231" cy="65" r="3.4"/>
+        </g>
+      </g>
+      <rect x="191" y="49" width="222" height="136" rx="14" stroke="#fff" stroke-width="1.4" stroke-opacity=".78" fill="none"/>
+    </g>
+
+    <!-- Enamel swatches under a polished glass dial. -->
+    <g transform="translate(416 155) rotate(12)">
+      <circle cx="2" cy="9" r="49" fill="#363b7c" opacity=".46" filter="url(#skin-soft)"/>
+      <circle cy="3" r="50" fill="url(#skin-rim)" stroke="#aab4d4"/>
+      <circle r="50" fill="url(#skin-case)" stroke="#fff" stroke-width="2"/>
+      <circle r="45" fill="url(#skin-dial)" stroke="white" stroke-width="1.5"/>
+      <g fill="none" stroke-width="17">
+        <path d="M-35-1.4A35 35 0 0 1-1.4-35" stroke="url(#skin-spring)"/>
+        <path d="M1.4-35A35 35 0 0 1 35-1.4" stroke="url(#skin-summer)"/>
+        <path d="M35 1.4A35 35 0 0 1 1.4 35" stroke="url(#skin-autumn)"/>
+        <path d="M-1.4 35A35 35 0 0 1-35 1.4" stroke="url(#skin-winter)"/>
+      </g>
+      <circle r="41.5" stroke="#fff" opacity=".65" fill="none" stroke-dasharray="1 4.43" stroke-width="3"/>
+      <circle r="24" fill="url(#skin-dial)" stroke="#fff" stroke-width="2"/>
+      <g stroke="white" stroke-width=".9">
+        <ellipse cy="-7" rx="8" ry="9.5" fill="url(#skin-spring)"/>
+        <ellipse cx="7" rx="9.5" ry="8" fill="url(#skin-summer)" fill-opacity=".85"/>
+        <ellipse cy="7" rx="8" ry="9.5" fill="url(#skin-autumn)" fill-opacity=".85"/>
+        <ellipse cx="-7" rx="9.5" ry="8" fill="url(#skin-winter)" fill-opacity=".85"/>
+      </g>
+      <use xlink:href="#skin-star" transform="scale(.65)"/>
+      <circle cx="-24" cy="-24" r="7.5" fill="#955583" fill-opacity=".35"/>
+      <circle cx="-25" cy="-25" r="6.2" stroke="#fff" stroke-width="3.3" fill="#ff8fa7"/>
+    </g>
+  </g>
+  <use xlink:href="#skin-flower" transform="translate(92 125) rotate(126) scale(.67)"/>
+  <use xlink:href="#skin-flower" transform="translate(139 76) rotate(-46) scale(1.12)"/>
+  <use xlink:href="#skin-flower" transform="translate(160 99) rotate(25) scale(.48)"/>
+  <use xlink:href="#skin-flower" transform="translate(512 127) rotate(-39) scale(.87)"/>
+  <use xlink:href="#skin-flower" transform="translate(562 165) rotate(40) scale(.62)"/>
+  <use xlink:href="#skin-star" transform="translate(166 155)"/>
+  <use xlink:href="#skin-star" transform="translate(447 79) scale(.83)"/>
+  <use xlink:href="#skin-star" transform="translate(475 97) scale(.45)"/>
+  <use xlink:href="#skin-star" transform="translate(232 193) scale(.61)"/>
+</svg>

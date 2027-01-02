@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="kbi-sky" x1=".16" y1="0" x2=".8" y2="1">
+      <stop stop-color="#eaf6ff"/>
+      <stop offset=".52" stop-color="#b8d9ff"/>
+      <stop offset="1" stop-color="#91a7f4"/>
+    </linearGradient>
+    <radialGradient id="kbi-light">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#fcffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kbi-shade">
+      <stop stop-color="#152cb2"/>
+      <stop offset="1" stop-color="#2354e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kbi-reflection">
+      <stop stop-color="#99faff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#ccfbff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="kbi-rim">
+      <stop stop-color="#4c8ff7"/>
+      <stop offset=".06" stop-color="#99eaff"/>
+      <stop offset=".43" stop-color="#2d6de8"/>
+      <stop offset=".5" stop-color="#99d9ff"/>
+      <stop offset=".56" stop-color="#4255d1"/>
+      <stop offset=".94" stop-color="#2336ad"/>
+      <stop offset="1" stop-color="#789aff"/>
+    </linearGradient>
+    <linearGradient id="kbi-glass" x2=".84" y2=".7">
+      <stop stop-color="#93f1ff"/>
+      <stop offset=".55" stop-color="#4286fa"/>
+      <stop offset="1" stop-color="#243ccc"/>
+    </linearGradient>
+    <linearGradient id="kbi-ice" x1=".2" y1="1" x2=".8" y2="0">
+      <stop stop-color="#93eeff"/>
+      <stop offset=".46" stop-color="#3684ff"/>
+      <stop offset="1" stop-color="#5267ed"/>
+    </linearGradient>
+    <linearGradient id="kbi-page" x2=".9" y2=".5">
+      <stop stop-color="#d0efff"/>
+      <stop offset=".41" stop-color="#fff"/>
+      <stop offset=".68" stop-color="#f9fcff"/>
+      <stop offset="1" stop-color="#badaff"/>
+    </linearGradient>
+    <linearGradient id="kbi-line" x2="1" y2=".3">
+      <stop stop-color="#a1ceff"/>
+      <stop offset=".45" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".42"/>
+    </linearGradient>
+    <linearGradient id="kbi-blue" x1=".17" y1=".2" x2=".87" y2=".8">
+      <stop stop-color="#40cdff"/>
+      <stop offset=".46" stop-color="#1368fb"/>
+      <stop offset="1" stop-color="#3122bb"/>
+    </linearGradient>
+    <path id="kbi-leaf" d="M56 20Q64 15.5 72 20L109 41.5Q119 47.5 109 53.5L72 75Q64 79.5 56 75L19 53.5Q9 47.5 19 41.5Z"/>
+    <path id="kbi-edge" d="M14 47.5V53Q14 56.5 19 59.5L56 81Q64 85.5 72 81L109 59.5Q114 56.5 114 53V47.5L64 72Z" fill="url(#kbi-rim)"/>
+    <path id="kbi-spark" d="M64 26C67.8 40 71 43.5 88 47.5 71 51.5 67.8 55 64 69 60.2 55 57 51.5 40 47.5 57 43.5 60.2 40 64 26Z"/>
+  </defs>
+  <rect width="128" height="128" fill="url(#kbi-sky)"/>
+  <ellipse cx="26" cy="21" rx="81" ry="66" fill="url(#kbi-light)"/>
+  <ellipse cx="69" cy="98" rx="60" ry="29" fill="url(#kbi-shade)" opacity=".76"/>
+  <ellipse cx="9" cy="88" rx="57" ry="43" fill="url(#kbi-reflection)"/>
+  <g stroke-linejoin="round">
+    <g transform="translate(0 29)">
+      <use xlink:href="#kbi-edge"/>
+      <use xlink:href="#kbi-leaf" fill="url(#kbi-glass)" stroke="#c2faff" stroke-width="1.6"/>
+    </g>
+    <g transform="translate(0 14.5)">
+      <use xlink:href="#kbi-edge"/>
+      <use xlink:href="#kbi-leaf" fill="url(#kbi-ice)" stroke="#d2ffff" stroke-width="1.8"/>
+    </g>
+    <use xlink:href="#kbi-edge"/>
+    <use xlink:href="#kbi-leaf" fill="url(#kbi-page)" stroke="#fff" stroke-width="2.5"/>
+  </g>
+  <g fill="none" stroke="#f5ffff" stroke-width="1.4" stroke-linecap="round">
+    <path d="M23 53L57 72Q64 76 71 72L101 55" opacity=".74"/>
+    <path d="M20 43L57 22Q64 18 71 22L108 43" stroke="url(#kbi-line)" opacity=".66"/>
+    <path d="M27 69L58 87Q64 90 70 87L90 75" opacity=".43"/>
+    <path d="M33 87L57 101Q64 105 71 101L83 94" opacity=".53"/>
+  </g>
+  <use xlink:href="#kbi-spark" y="1.5" fill="#a5d7ff" stroke="#cceeff" stroke-width="2"/>
+  <use xlink:href="#kbi-spark" fill="url(#kbi-blue)"/>
+  <path d="M64 26C67.8 40 71 43.5 88 47.5H64ZM64 69C60.2 55 57 51.5 40 47.5H64Z" fill="#76e9ff" opacity=".65"/>
+  <path d="M64 29Q61 43 44 47.5Q61 44.5 64 29Z" fill="#d9ffff" opacity=".91"/>
+</svg>

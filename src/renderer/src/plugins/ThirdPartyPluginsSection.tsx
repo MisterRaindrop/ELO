@@ -380,196 +380,198 @@ export function ThirdPartyPluginsSection({
         </div>
       </header>
 
-      <form
-        className="third-party-plugins__install-bar"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void handleInspect();
-        }}
-      >
-        {sourceKind === "local-dir" ? (
-          <div className="third-party-plugins__input-group">
-            <label htmlFor={localInputId} className="third-party-plugins__field">
-              <span>{c.localPathLabel}</span>
-              <input
-                id={localInputId}
-                type="text"
-                value={localPath}
-                disabled={inspecting}
-                placeholder={c.localPathPlaceholder}
-                onChange={(event) => setLocalPath(event.currentTarget.value)}
-              />
-            </label>
-            <button
-              type="button"
-              className="settings-button settings-button--small"
-              disabled={inspecting || (!onPickLocalDirectory && !caller)}
-              onClick={() => void handleBrowseLocalFolder()}
-            >
-              {c.browse}
-            </button>
-            <button
-              type="submit"
-              className="settings-button settings-button--small"
-              disabled={inspecting || !caller}
-            >
-              {inspecting ? c.inspecting : c.inspect}
-            </button>
-          </div>
-        ) : (
-          <div className="third-party-plugins__git-grid">
-            <label htmlFor={gitUrlInputId} className="third-party-plugins__field">
-              <span>{c.gitUrlLabel}</span>
-              <input
-                id={gitUrlInputId}
-                type="text"
-                value={gitUrl}
-                disabled={inspecting}
-                placeholder={c.gitUrlPlaceholder}
-                onChange={(event) => setGitUrl(event.currentTarget.value)}
-              />
-            </label>
-            <label htmlFor={gitRefInputId} className="third-party-plugins__field third-party-plugins__field--ref">
-              <span>{c.gitRefLabel}</span>
-              <input
-                id={gitRefInputId}
-                type="text"
-                value={gitRef}
-                disabled={inspecting}
-                placeholder={c.gitRefPlaceholder}
-                onChange={(event) => setGitRef(event.currentTarget.value)}
-              />
-            </label>
-            <button
-              type="submit"
-              className="settings-button settings-button--small third-party-plugins__inspect-btn"
-              disabled={inspecting || !caller}
-            >
-              {inspecting ? c.inspecting : c.inspect}
-            </button>
-          </div>
-        )}
-      </form>
+      <div className="third-party-plugins__card">
+        <form
+          className="third-party-plugins__install-bar"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleInspect();
+          }}
+        >
+          {sourceKind === "local-dir" ? (
+            <div className="third-party-plugins__input-group">
+              <label htmlFor={localInputId} className="third-party-plugins__field">
+                <span>{c.localPathLabel}</span>
+                <input
+                  id={localInputId}
+                  type="text"
+                  value={localPath}
+                  disabled={inspecting}
+                  placeholder={c.localPathPlaceholder}
+                  onChange={(event) => setLocalPath(event.currentTarget.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="settings-button settings-button--small"
+                disabled={inspecting || (!onPickLocalDirectory && !caller)}
+                onClick={() => void handleBrowseLocalFolder()}
+              >
+                {c.browse}
+              </button>
+              <button
+                type="submit"
+                className="settings-button settings-button--small"
+                disabled={inspecting || !caller}
+              >
+                {inspecting ? c.inspecting : c.inspect}
+              </button>
+            </div>
+          ) : (
+            <div className="third-party-plugins__git-grid">
+              <label htmlFor={gitUrlInputId} className="third-party-plugins__field">
+                <span>{c.gitUrlLabel}</span>
+                <input
+                  id={gitUrlInputId}
+                  type="text"
+                  value={gitUrl}
+                  disabled={inspecting}
+                  placeholder={c.gitUrlPlaceholder}
+                  onChange={(event) => setGitUrl(event.currentTarget.value)}
+                />
+              </label>
+              <label htmlFor={gitRefInputId} className="third-party-plugins__field third-party-plugins__field--ref">
+                <span>{c.gitRefLabel}</span>
+                <input
+                  id={gitRefInputId}
+                  type="text"
+                  value={gitRef}
+                  disabled={inspecting}
+                  placeholder={c.gitRefPlaceholder}
+                  onChange={(event) => setGitRef(event.currentTarget.value)}
+                />
+              </label>
+              <button
+                type="submit"
+                className="settings-button settings-button--small third-party-plugins__inspect-btn"
+                disabled={inspecting || !caller}
+              >
+                {inspecting ? c.inspecting : c.inspect}
+              </button>
+            </div>
+          )}
+        </form>
 
-      {error ? (
-        <p className="settings-core__status settings-core__status--error" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {notice && !error ? (
-        <p className="settings-core__status" role="status">
-          {notice}
-        </p>
-      ) : null}
+        {error ? (
+          <p className="third-party-plugins__feedback settings-core__status settings-core__status--error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        {notice && !error ? (
+          <p className="third-party-plugins__feedback settings-core__status" role="status">
+            {notice}
+          </p>
+        ) : null}
 
-      <div className="third-party-plugins__list-wrap">
-        <h4 className="third-party-plugins__list-title">{c.installedHeading}</h4>
-        {loadingInstalled ? (
-          <p className="third-party-plugins__empty">{c.loading}</p>
-        ) : installed.length === 0 ? (
-          <p className="third-party-plugins__empty">{c.emptyInstalled}</p>
-        ) : (
-          <ul className="third-party-plugins__list">
-            {installed.map((plugin) => {
-              const busy = busyPluginKey === plugin.pluginKey;
-              const confirmingUninstall = confirmUninstallKey === plugin.pluginKey;
-              return (
-                <li key={plugin.pluginKey} className="third-party-plugins__item">
-                  <div className="third-party-plugins__item-main">
-                    <div className="third-party-plugins__item-top">
-                      <div className="third-party-plugins__identity">
-                        <strong>{plugin.name}</strong>
-                        <span className="plugin-catalog-card__ver">v{plugin.version}</span>
-                        <span className="third-party-plugins__publisher">{plugin.publisher}</span>
-                        <code className="third-party-plugins__key">{plugin.pluginKey}</code>
+        <div className="third-party-plugins__list-wrap">
+          <h4 className="third-party-plugins__list-title">{c.installedHeading}</h4>
+          {loadingInstalled ? (
+            <p className="third-party-plugins__empty">{c.loading}</p>
+          ) : installed.length === 0 ? (
+            <p className="third-party-plugins__empty">{c.emptyInstalled}</p>
+          ) : (
+            <ul className="third-party-plugins__list">
+              {installed.map((plugin) => {
+                const busy = busyPluginKey === plugin.pluginKey;
+                const confirmingUninstall = confirmUninstallKey === plugin.pluginKey;
+                return (
+                  <li key={plugin.pluginKey} className="third-party-plugins__item">
+                    <div className="third-party-plugins__item-main">
+                      <div className="third-party-plugins__item-top">
+                        <div className="third-party-plugins__identity">
+                          <strong>{plugin.name}</strong>
+                          <span className="plugin-catalog-card__ver">v{plugin.version}</span>
+                          <span className="third-party-plugins__publisher">{plugin.publisher}</span>
+                          <code className="third-party-plugins__key">{plugin.pluginKey}</code>
+                        </div>
+                        <label className="plugin-catalog-card__switch settings-row--switch">
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-label={c.enabledLabel(plugin.name)}
+                            checked={plugin.enabled}
+                            disabled={busy}
+                            onChange={(event) => void handleToggleEnabled(plugin, event.currentTarget.checked)}
+                          />
+                        </label>
                       </div>
-                      <label className="plugin-catalog-card__switch settings-row--switch">
-                        <input
-                          type="checkbox"
-                          role="switch"
-                          aria-label={c.enabledLabel(plugin.name)}
-                          checked={plugin.enabled}
-                          disabled={busy}
-                          onChange={(event) => void handleToggleEnabled(plugin, event.currentTarget.checked)}
-                        />
-                      </label>
+
+                      <div className="third-party-plugins__pills">
+                        <span
+                          className={`third-party-plugins__badge third-party-plugins__badge--${plugin.source.kind}`}
+                          title={formatSourceSummary(plugin.source)}
+                        >
+                          {plugin.source.kind === "local-dir" ? c.sourceLocalBadge : c.sourceGitBadge}
+                        </span>
+                        <button
+                          type="button"
+                          className="third-party-plugins__sha-pill"
+                          title={plugin.sha256}
+                          onClick={() => void handleCopySha(plugin.sha256)}
+                        >
+                          sha256:{truncateSha256(plugin.sha256)}
+                        </button>
+                        <span className="third-party-plugins__cap-pill">
+                          {c.capabilitiesCount(plugin.consentedCapabilities.length)}
+                        </span>
+                        <span className={`third-party-plugins__state${plugin.enabled ? " third-party-plugins__state--on" : ""}`}>
+                          {plugin.enabled ? c.enabledState : c.disabledState}
+                        </span>
+                      </div>
                     </div>
 
-                    <div className="third-party-plugins__pills">
-                      <span
-                        className={`third-party-plugins__badge third-party-plugins__badge--${plugin.source.kind}`}
-                        title={formatSourceSummary(plugin.source)}
-                      >
-                        {plugin.source.kind === "local-dir" ? c.sourceLocalBadge : c.sourceGitBadge}
-                      </span>
+                    <div className="third-party-plugins__item-actions">
                       <button
                         type="button"
-                        className="third-party-plugins__sha-pill"
-                        title={plugin.sha256}
-                        onClick={() => void handleCopySha(plugin.sha256)}
+                        className="settings-button settings-button--small"
+                        disabled={busy}
+                        onClick={() => {
+                          setDialogError("");
+                          setReviewingPlugin(plugin);
+                        }}
                       >
-                        sha256:{truncateSha256(plugin.sha256)}
+                        {c.reviewPermissions}
                       </button>
-                      <span className="third-party-plugins__cap-pill">
-                        {c.capabilitiesCount(plugin.consentedCapabilities.length)}
-                      </span>
-                      <span className={`third-party-plugins__state${plugin.enabled ? " third-party-plugins__state--on" : ""}`}>
-                        {plugin.enabled ? c.enabledState : c.disabledState}
-                      </span>
-                    </div>
-                  </div>
 
-                  <div className="third-party-plugins__item-actions">
-                    <button
-                      type="button"
-                      className="settings-button settings-button--small"
-                      disabled={busy}
-                      onClick={() => {
-                        setDialogError("");
-                        setReviewingPlugin(plugin);
-                      }}
-                    >
-                      {c.reviewPermissions}
-                    </button>
-
-                    {confirmingUninstall ? (
-                      <div className="third-party-plugins__confirm-group" role="group" aria-label={c.confirmUninstallPrompt(plugin.name)}>
-                        <span className="third-party-plugins__confirm-text">
-                          {c.confirmUninstallPrompt(plugin.name)}
-                        </span>
+                      {confirmingUninstall ? (
+                        <div className="third-party-plugins__confirm-group" role="group" aria-label={c.confirmUninstallPrompt(plugin.name)}>
+                          <span className="third-party-plugins__confirm-text">
+                            {c.confirmUninstallPrompt(plugin.name)}
+                          </span>
+                          <button
+                            type="button"
+                            className="settings-button settings-button--small settings-button--danger"
+                            disabled={busy}
+                            onClick={() => void handleConfirmUninstall(plugin)}
+                          >
+                            {c.confirmUninstall}
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-button settings-button--small"
+                            disabled={busy}
+                            onClick={() => setConfirmUninstallKey(null)}
+                          >
+                            {c.cancelUninstall}
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
                           className="settings-button settings-button--small settings-button--danger"
                           disabled={busy}
-                          onClick={() => void handleConfirmUninstall(plugin)}
+                          onClick={() => setConfirmUninstallKey(plugin.pluginKey)}
                         >
-                          {c.confirmUninstall}
+                          {c.uninstall}
                         </button>
-                        <button
-                          type="button"
-                          className="settings-button settings-button--small"
-                          disabled={busy}
-                          onClick={() => setConfirmUninstallKey(null)}
-                        >
-                          {c.cancelUninstall}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="settings-button settings-button--small settings-button--danger"
-                        disabled={busy}
-                        onClick={() => setConfirmUninstallKey(plugin.pluginKey)}
-                      >
-                        {c.uninstall}
-                      </button>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
       </div>
 
       {pendingInstall ? (
