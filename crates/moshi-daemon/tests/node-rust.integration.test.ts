@@ -2,13 +2,21 @@ import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_proces
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { build } from 'vite'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { createRequire } from 'node:module'
+import headless from '@xterm/headless'
+import { TerminalHost } from '../../../src/daemon/server/terminal-host'
+import { HistoryStore } from '../../../src/daemon/history/history-store'
+import { HistoryReader } from '../../../src/daemon/history/history-reader'
+import { createNoopDaemonLog } from '../../../src/daemon/shared/daemon-log'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { TerminalSnapshot } from '../../../src/daemon/protocol/terminal-snapshot'
+import { snapshotText } from '../../../src/main/terminal/daemon-pty'
 import { DaemonClient } from '../../../src/main/daemon/daemon-client'
 import { DaemonManager, type DaemonEndpointSource } from '../../../src/main/daemon/daemon-manager'
 import { daemonEndpointPaths } from '../../../src/daemon/daemon-paths'
@@ -19,9 +27,10 @@ import type { DaemonIdentity } from '../../../src/daemon/protocol/daemon-protoco
 
 const repo = new URL('../../../', import.meta.url)
 const configuredBin = process.env.MOSHI_RUST_DAEMON_BIN
-const cargoMissing = !configuredBin && spawnSync('cargo', ['--version'], {
+const cargoError = spawnSync('cargo', ['--version'], {
   cwd: repo, stdio: 'ignore'
-}).error?.code === 'ENOENT'
+}).error
+const cargoMissing = !!cargoError && 'code' in cargoError && cargoError.code === 'ENOENT'
 const exec = promisify(execFile)
 const commandOutput = (program: string, args: string[], env: NodeJS.ProcessEnv, input: string) =>
   new Promise<{ code: number; stdout: string }>((resolve, reject) => {
@@ -47,7 +56,20 @@ async function until<T>(read: () => Promise<T> | T, done: (value: T) => boolean)
   throw new Error(`Condition timed out, last value: ${JSON.stringify(value)}`)
 }
 
-describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust daemon v1 interoperability', { timeout: 30_000 }, () => {
+async function verifyModes(alternate: boolean, snapshot: TerminalSnapshot) {
+  const xterm = new headless.Terminal({ cols: snapshot.cols, rows: snapshot.rows, allowProposedApi: true })
+  let response = ''
+  xterm.onData((data) => { response += data })
+  try {
+    await new Promise<void>((done) => xterm.write('\x1bc' + snapshotText(snapshot) + '\x1b[?25$pX', done))
+    expect(response).toContain('\x1b[?25;2$y')
+    expect(xterm.modes).toMatchObject({ insertMode: true, applicationKeypadMode: true, sendFocusMode: true })
+    expect(xterm.buffer.active.type).toBe(alternate ? 'alternate' : 'normal')
+    expect(xterm.buffer.active.getLine(0)?.translateToString(true)).toBe('XAB')
+  } finally { xterm.dispose() }
+}
+
+describe.skipIf(process.platform === 'win32' || (!configuredBin && cargoMissing))('Node and Rust daemon v1 interoperability', { timeout: 30_000 }, () => {
   let rust: string
   let tempTarget: string | undefined
   let root: string
@@ -153,6 +175,117 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
     expect(await connection.request('shutdown', { killTerminals })).toEqual({ shuttingDown: true })
     expect(await instance.exited).toEqual([0, null])
   }
+
+  it.runIf(['darwin', 'linux'].includes(process.platform))('moves an attached PTY to the new local Rust build without a disconnect or exit', async () => {
+    const old = await start('rust', '1.0.0+rust')
+    let current = old.ready.daemonVersion
+    const paths = (version: string) => ({ ...daemonEndpointPaths(runtime, version), engine: 'rust' as const })
+    const discover = async () => [paths(old.ready.daemonVersion)]
+    const manager = new DaemonManager({
+      runtimeDir: runtime, daemonVersion: '2.0.0+rust', entryPath: rust, engine: 'rust',
+      endpoints: {
+        local: true, candidates: discover, others: discover,
+        isCurrentBuild: ({ buildId }) => buildId === current,
+        own: async () => paths(current),
+        async launchEngine() {
+          await start('rust', current)
+          return paths(current)
+        },
+        async cleanup() {},
+        close() {}
+      }
+    })
+    managers.push(manager)
+    const frames: { alternate: boolean; snapshot: TerminalSnapshot }[] = []
+    for (const alternate of [false, true]) {
+      const id = alternate ? 'alt-modes' : 'normal-modes'
+      await manager.createTerminal({
+        id, cols: 80, rows: 24, cwd: home,
+        command: "stty -echo; printf '" + (alternate ? "\\033[?1049h" : "") +
+          "\\033[2J\\033[HAB\\r\\033[4h\\033=\\033[?1004h\\033[?25l'; read done"
+      })
+      await until(() => manager.request('snapshot', { id }), (s) => s.snapshotAnsi.includes('\x1b[?25l'))
+      await manager.attach(id, { onData: () => {}, onSnapshot: (snapshot) => frames.push({ alternate, snapshot }) })
+    }
+    const before = await manager.createTerminal({
+      id: 'attached', cols: 80, rows: 200, cwd: home,
+      command: [
+        'stty -echo; export KEEP=live; i=0',
+        'while read msg; do',
+        '  echo "$KEEP:$msg:$$"',
+        '  if [ "$msg" = before ]; then',
+        '    while [ "$i" -lt 160 ]; do',
+        '      i=$((i+1)); echo "SEQ-$i-END"; sleep 0.015',
+        '    done',
+        '  fi',
+        'done'
+      ].join('\n')
+    })
+    let output = ''
+    const errors: string[] = []
+    let snapshots = 0
+    let cut = ''
+    const numbers = (text: string) => Array.from(text.matchAll(/SEQ-([0-9]+)-END/gu), (match) => Number(match[1]))
+    const view = await manager.attach(before.id, {
+      onData: (data) => { output += data },
+      onDisconnect: () => { errors.push('disconnected') },
+      onExit: () => { errors.push('exit') },
+      onSnapshot: (snapshot) => {
+        snapshots++
+        // The viewport replaces the pre-barrier stream. Never concatenate
+        // its history with the bytes already displayed by the old view.
+        cut = snapshotText(snapshot)
+        output = cut
+      }
+    })
+    await manager.request('write', { id: before.id, data: 'before\r' })
+    await until(() => output, (s) => s.includes('live:before:' + before.pid) && s.includes('SEQ-3-END'))
+    const prefix = numbers(output)
+    const finishing = await manager.createTerminal({
+      id: 'finishing', cols: 80, rows: 24, cwd: home, command: 'read go; echo FINAL-MARKER; exit 7'
+    })
+    const finished: string[] = []
+    const final = await manager.attach(finishing.id, {
+      onSnapshot: (snapshot) => { if (snapshotText(snapshot).includes('FINAL-MARKER')) finished.push('marker') },
+      onData: () => {},
+      onExit: (_code, _signal, unknown) => { finished.push(unknown ? 'unknown' : 'authoritative') },
+      onDisconnect: () => { finished.push('disconnect') }
+    })
+    // Delay only the delivery of the real handover reply. The target reader
+    // must observe EOF before Main has a chance to send either new attach.
+    const request = DaemonClient.prototype.request
+    const delayReply = vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async function (this: DaemonClient, ...args) {
+      const result = await Reflect.apply(request, this, args)
+      if (args[0] === 'handover') {
+        await this.request('write', { id: finishing.id, data: 'quit\r' })
+        await until(() => this.request('list'), (list) => !list.some(({ id }) => id === finishing.id))
+      }
+      return result as never
+    })
+    current = '2.0.0+rust'
+    const fresh = await manager.createTerminal({ id: 'fresh', cols: 80, rows: 24 }).finally(() => delayReply.mockRestore())
+    await until(() => finished, (events) => events.length >= 2)
+    expect(finished).toEqual(['marker', 'unknown'])
+    await final.detach()
+    expect(fresh.daemonVersion).toBe(current)
+    expect(await old.exited).toEqual([0, null])
+    expect(await manager.request('info', { id: before.id })).toMatchObject({
+      pid: before.pid, daemon: before.daemon, coldRestored: false
+    })
+    expect(snapshots).toBe(1)
+    expect(frames).toHaveLength(2)
+    for (const { alternate, snapshot } of frames) {
+      await verifyModes(alternate, snapshot)
+    }
+    await manager.request('write', { id: before.id, data: 'after\r' })
+    await until(() => output, (s) => s.includes('live:after:' + before.pid))
+    expect(numbers(cut).slice(0, prefix.length)).toEqual(prefix)
+    expect(numbers(cut).length).toBeLessThan(160)
+    expect(numbers(output)).toEqual(Array.from({ length: 160 }, (_, index) => index + 1))
+    expect(errors).toEqual([])
+    await view.detach()
+    await manager.shutdownDaemons({ killTerminals: true })
+  })
 
   it('uses the unmodified DaemonManager and DaemonClient across retirement and SIGKILL recovery', async () => {
     // Compare the exact short-socket vector against the existing TS function.
@@ -279,8 +412,9 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
     const boundSession = '343d7b3b-d22b-4cd6-a8ef-f0a90000dd99'
     const prompt = { session_id: boundSession, prompt: 'try [moshi:c0dec0dec0de]' }
     expect((await commandOutput(process.execPath, [shared, 'app-server', script, 'UserPromptSubmit'], env, JSON.stringify(prompt))).code).toBe(0)
-    const bound = join(home, '.moshi', 'state', `session-${boundSession}`)
+    const bound = join(dirname(token), 'hook-bindings', `session-${boundSession}`)
     expect(await readFile(bound, 'utf8')).toContain(` ${info.id} ${info.pid}\n`)
+    await expect(stat(join(home, '.moshi', 'state', `session-${boundSession}`))).rejects.toMatchObject({ code: 'ENOENT' })
     const stop = JSON.stringify({ session_id: boundSession, last_assistant_message: 'same input after fallback' })
     expect((await commandOutput(process.execPath, [shared, 'app-server', script, 'Stop'], env, stop)).code).toBe(0)
     expect(await connection.request('readPayload', { id: info.id, kind: 'stop' })).toEqual({ payload: stop })
@@ -339,3 +473,73 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
     await shutdown(loserDaemon, loser, true)
   })
 })
+
+async function rustTestBinary(): Promise<string> {
+  const { stdout } = await exec('cargo', ['test', '--locked', '-p', 'moshi-daemon', '--lib', '--no-run',
+    '--message-format=json-render-diagnostics'], { cwd: repo, timeout: 290_000, maxBuffer: 16 * 1024 * 1024 })
+  const binary = stdout.trim().split('\n').map((s) => JSON.parse(s))
+    .find((item) => item.target?.name === 'moshi_daemon' && item.executable)?.executable
+  expect(binary).toBeTruthy()
+  return binary
+}
+
+// Reuse the actual Rust attach frames even when a filesystem socket cannot
+// be bound. The Rust fixture uses a socketpair and two real PTY readers.
+it.runIf(['darwin', 'linux'].includes(process.platform) && !cargoMissing)(
+  'replays both Rust handover attach frames in Main and xterm', async () => {
+    const { stdout } = await exec(await rustTestBinary(), [
+      '--exact', 'server::handover::tests::attached_modes_after_handover_on_both_grids', '--nocapture'
+    ], { cwd: repo, timeout: 30_000 })
+    const frames: TerminalSnapshot[] = stdout.split('\n').filter((line) => line.startsWith('ATTACHED '))
+      .map((line) => JSON.parse(line.slice('ATTACHED '.length)))
+    expect(frames.map((s) => s.modes.alternateScreen)).toEqual([false, true])
+    for (const frame of frames) await verifyModes(frame.modes.alternateScreen, frame)
+  }, 330_000)
+
+// A Rust test executable provides the real commit and abrupt target process
+// exit without adding a production daemon fault-injection flag. The exporting
+// process stays alive until Node has recovered and fenced the original claim.
+it.runIf(['darwin', 'linux'].includes(process.platform) && !cargoMissing)(
+  'Node cold-recovers once after Rust commits and crashes before owner publication', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'crash-'))
+    const runtime = join(root, 'runtime')
+    const base = join(runtime, 'history')
+    const log = createNoopDaemonLog()
+    const owner = { pid: process.pid, nonce: 'node-fallback', startedAtMs: Date.now() }
+    const history = new HistoryStore(base, owner, log)
+    const pty = createRequire(import.meta.url)('node-pty') as typeof import('node-pty')
+    const host = new TerminalHost({
+      spawnPty: (file, args, options) => pty.spawn(file, args, options), shell: '/bin/sh',
+      terminalEnv: { HOME: root }, history, daemonSocketPath: join(runtime, 'node.sock'),
+      log, onCreated: () => {}, onClosed: () => {}
+    })
+    try {
+      const binary = await rustTestBinary()
+      const crashed = exec(binary, ['--exact', 'server::handover::tests::committed_crash_recovers_with_live_source'], {
+        cwd: root, env: { ...process.env, HOME: root, MOSHI_TEST_NODE_COLD_ROOT: root }, timeout: 35_000
+      })
+      try {
+        await Promise.race([
+          until(() => stat(join(root, 'committed-ready')).then(() => true, () => false), Boolean),
+          crashed.then(() => { throw new Error('Rust fixture exited before Node restoration') })
+        ])
+        const meta = async () => JSON.parse(await readFile(join(base, 'work', 'meta.json'), 'utf8'))
+        expect(await meta()).toMatchObject({ ownerNonce: 'source', terminalIdentity: { generation: 1 } })
+        const reader = new HistoryReader(base)
+        history.start()
+        expect(await host.restoreFromHistory(reader, owner, runtime)).toEqual(['work'])
+        expect(host.list()).toMatchObject([{ id: 'work', coldRestored: true, daemon: { lineageId: 'original', generation: 2 } }])
+        expect(await meta()).toMatchObject({ ownerNonce: 'node-fallback', terminalIdentity: { generation: 2 } })
+        expect(await host.restoreFromHistory(reader, owner, runtime)).toEqual([])
+        expect((await readdir(runtime)).some((name) => name.endsWith('.committed'))).toBe(true)
+      } finally {
+        await writeFile(join(root, 'node-restored'), '')
+        await crashed
+      }
+    } finally {
+      history.stop()
+      await host.endProcessesKeepingHistory(1000, 1000)
+      host.disposeAll()
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 330_000)

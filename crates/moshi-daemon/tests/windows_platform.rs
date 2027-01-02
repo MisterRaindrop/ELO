@@ -26,6 +26,9 @@ mod conpty;
 #[path = "../src/endpoint/mod.rs"]
 mod endpoint;
 #[allow(dead_code)]
+#[path = "../src/session/input.rs"]
+mod input;
+#[allow(dead_code)]
 #[path = "../src/protocol/mod.rs"]
 mod protocol;
 
@@ -223,10 +226,9 @@ fn closing_either_connection_releases_its_binary_stream_pair() {
     for close_control in [true, false] {
         let base = tempfile::tempdir().unwrap();
         let running = daemon(&base.path().join("daemon"));
-        let ready: Value = serde_json::from_str(
-            running.line().strip_prefix("MOSHI_DAEMON_READY ").unwrap(),
-        )
-        .unwrap();
+        let ready: Value =
+            serde_json::from_str(running.line().strip_prefix("MOSHI_DAEMON_READY ").unwrap())
+                .unwrap();
         let socket = ready["socketPath"].as_str().unwrap();
         let token = fs::read_to_string(ready["tokenPath"].as_str().unwrap()).unwrap();
         let mut control = Peer::connect(socket, token.trim());
@@ -245,7 +247,10 @@ fn closing_either_connection_releases_its_binary_stream_pair() {
         .unwrap();
         let hello = protocol::read_frame(&mut stream).unwrap().unwrap();
         assert_eq!(hello["ok"], true, "{hello}");
-        assert_eq!(hello["capabilities"], json!([protocol::stream_v2::CAPABILITY]));
+        assert_eq!(
+            hello["capabilities"],
+            json!([protocol::stream_v2::CAPABILITY])
+        );
 
         if close_control {
             control.bridge.child.kill().unwrap();
@@ -395,6 +400,12 @@ fn ephemeral_conpty_rpc_returns_exit_after_raw_output_without_history() {
             .as_array()
             .unwrap()
             .contains(&json!("ephemeral.pty.v1"))
+    );
+    assert!(
+        !ready["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("terminal.handover.v1"))
     );
     let token = fs::read_to_string(ready["tokenPath"].as_str().unwrap()).unwrap();
     let mut peer = Peer::connect(ready["socketPath"].as_str().unwrap(), token.trim());

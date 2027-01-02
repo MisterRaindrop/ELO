@@ -2,9 +2,10 @@
 // Moshi's client over its unix sockets.
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonServer } from "./daemon-server";
 import { DaemonClient } from "../../main/daemon/daemon-client";
 import { daemonEndpointPaths } from "../daemon-paths";
@@ -73,6 +74,43 @@ describe.skipIf(process.platform === "win32")("DaemonServer with Unix sockets an
     rmSync(home, { recursive: true, force: true });
   });
 
+  it("returns stale notification receipts for the original Node lineage without touching the replacement", async () => {
+    const { socketPath, tokenPath } = daemonEndpointPaths(dir, "test");
+    server = new DaemonServer({ socketPath, tokenPath, spawnPty, shell: "/bin/sh", homeDir: home });
+    const id = "work";
+    const create = () => server.host.create({ id, cols: 80, rows: 24, cwd: home, env: { HOME: home } });
+    // Drive the real server dispatcher without binding a filesystem socket.
+    const socket = new Socket();
+    const writes = vi.spyOn(socket, "write").mockReturnValue(true);
+    try {
+      const original = create();
+      const { lineageId, generation } = original.identity;
+      const pid = original.pid;
+      server.host.kill(id);
+      await until(() => server.host.find(id), (session) => !session);
+      const replacement = create();
+      const input = vi.spyOn(replacement, "write");
+      const resize = vi.spyOn(replacement, "resize");
+      for (const [type, expectedPid] of [["write", pid], ["resize", undefined]] as const) {
+        const notificationId = "notify_" + type;
+        await server["handleRequest"](socket, "viewer", { id: notificationId, type, payload: {
+          id, data: "unsafe\r", rows: 36, cols: 100, expectedGeneration: generation, expectedLineageId: lineageId,
+          ...(expectedPid === undefined ? {} : { expectedPid }),
+        } });
+        expect(JSON.parse(String(writes.mock.calls.at(-1)![0]))).toMatchObject({
+          event: "inputInterrupted", sessionId: id, notificationId, terminal: { id, lineageId, generation, pid: expectedPid ?? 0 },
+        });
+      }
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect(input).not.toHaveBeenCalled();
+      expect(resize).not.toHaveBeenCalled();
+    } finally {
+      socket.destroy();
+      await server.host.endProcessesKeepingHistory(50, 500);
+      server.host.disposeAll();
+    }
+  });
+
   it("broadcasts program status and hook options to an unattached control client", async () => {
     await start();
     await create("status-push");
@@ -100,7 +138,7 @@ describe.skipIf(process.platform === "win32")("DaemonServer with Unix sockets an
 
   it("attaches with a snapshot, then streams live output and the exit", async () => {
     await start();
-    await create("t2");
+    const created = await create("t2");
     await client.request("sendText", { id: "t2", text: "echo before\r" });
     await until(() => screen("t2"), (value) => /(?:^|\$ )before$/mu.test(value));
     const { snapshot } = await client.request("attach", { id: "t2" });
@@ -114,6 +152,9 @@ describe.skipIf(process.platform === "win32")("DaemonServer with Unix sockets an
     await until(() => events, (all) => all.some((event) => event.event === "closed" && event.sessionId === "t2"));
     const exitAt = events.findIndex((event) => event.event === "exit");
     expect(exitAt).toBeGreaterThan(-1);
+    const terminal = { id: created.id, pid: created.pid, lineageId: created.daemon!.lineageId, generation: created.daemon!.generation };
+    expect(events[exitAt]).toMatchObject({ terminal });
+    expect(events.find((event) => event.event === "closed")).toMatchObject({ terminal });
     expect(await client.request("list")).toEqual([]);
   });
 
@@ -324,7 +365,7 @@ describe.skipIf(process.platform === "win32")("DaemonServer with Unix sockets an
   /** A daemon of `version` over the shared runtime directory, with its PID record (as daemon-main). */
   function build(version: string, extra: Partial<ConstructorParameters<typeof DaemonServer>[0]> = {}): DaemonServer {
     const paths = daemonEndpointPaths(dir, version);
-    const launchNonce = `nonce-${version}`;
+    const launchNonce = `nonce-${version.replace(/[^A-Za-z0-9_-]/gu, "_")}`;
     const startedAtMs = extra.startedAtMs ?? Math.round(Date.now() - process.uptime() * 1000);
     return new DaemonServer({
       socketPath: paths.socketPath, tokenPath: paths.tokenPath, pidPath: paths.pidPath, historyDir: paths.historyDir,

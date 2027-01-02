@@ -21,6 +21,9 @@ import { connectVerifiedWindowsPipe, type WindowsRustDaemonHost } from "./window
 import { ensureDaemonSocketDir, isDaemonNamedPipe } from "../../daemon/endpoint/daemon-socket-endpoint-path";
 import {
   NOTIFY_PREFIX,
+  INPUT_RECEIPT_CAPABILITY,
+  verifiesTerminalIdentity,
+  type TerminalIdentity,
   AUTHORITATIVE_SCREEN_CAPABILITY,
   BINARY_STREAM_CAPABILITY,
   PROTOCOL_VERSION,
@@ -42,6 +45,9 @@ export type DaemonRequestOptions = {
   timeoutMs?: number;
   timeoutPolicy?: TimeoutPolicy;
   signal?: AbortSignal;
+  /** Fence legacy input synchronously, before a drain can overtake the reply consumer. */
+  onListReply?: (terminals: DaemonClientRequestMap["list"]["response"]) => void;
+  onInfoReply?: (terminal: DaemonClientRequestMap["info"]["response"]) => void;
 };
 
 export class DaemonRequestError extends Error {
@@ -62,6 +68,8 @@ type Pending = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   cleanup(): void;
+  onListReply?: DaemonRequestOptions["onListReply"];
+  onInfoReply?: DaemonRequestOptions["onInfoReply"];
 };
 
 type DaemonEventListener = (event: DaemonEvent) => void;
@@ -186,13 +194,16 @@ export class DaemonClient {
   private identity: DaemonIdentity | null = null;
   private connecting: Promise<DaemonIdentity> | null = null;
   private readonly pending = new Map<string, Pending>();
-  private readonly queuedControl = new Map<string, { line: string; bytes: number }>();
+  private readonly queuedControl = new Map<string, { line: string; bytes: number; legacyTarget?: string }>();
   private queuedControlBytes = 0;
   private drainTimer?: ReturnType<typeof setTimeout>;
   private readonly eventListeners = new Set<DaemonEventListener>();
   private readonly sessionListeners = new Map<string, Set<DaemonEventListener>>();
   private readonly streamFrameListeners = new Set<(frame: StreamFrame) => void>();
   private capabilities = new Set<string>();
+  // Hold only identity, never keystrokes. A rejected prefix or loss of the
+  // control socket before its receipt must also interrupt any pending suffix.
+  private readonly receipts = new Map<string, TerminalIdentity>();
   private readonly disconnectListeners = new Set<(error?: DaemonConnectionError) => void>();
   private releaseTransport?: () => void;
   private lastControlActivityAt = Number.NEGATIVE_INFINITY;
@@ -285,6 +296,7 @@ export class DaemonClient {
       const screen = AUTHORITATIVE_SCREEN_CAPABILITY;
       const controlCaps = process.env.MOSHI_KEEP_MAIN_MIRROR === "1" ? [] : [screen];
       const streamCaps = [...controlCaps];
+      controlCaps.push(INPUT_RECEIPT_CAPABILITY);
       if (process.env.MOSHI_DISABLE_BINARY_STREAM_V2 !== "1") streamCaps.push(BINARY_STREAM_CAPABILITY);
       control = await this.openTransport(timeoutMs);
       signal?.throwIfAborted();
@@ -386,10 +398,13 @@ export class DaemonClient {
         // An aborted or timed-out write must never execute later after a drain.
         this.takeQueuedControl(id);
       };
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, cleanup });
+      const onListReply = type === "list" && typeof options === "object" ? options.onListReply : undefined;
+      const onInfoReply = type === "info" && typeof options === "object" ? options.onInfoReply : undefined;
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, cleanup, onListReply, onInfoReply });
       signal?.addEventListener("abort", cancel, { once: true });
       try {
-        if (!this.sendControl(socket, id, encodeNdjson({ id, type, ...(payload !== undefined ? { payload } : {}) }))) {
+        const target = type !== "create" && payload && "id" in payload ? payload.id : undefined;
+        if (!this.sendControl(socket, id, encodeNdjson({ id, type, ...(payload !== undefined ? { payload } : {}) }), target)) {
           cleanup();
           this.pending.delete(id);
           reject(new DaemonRequestError("Daemon control queue is full", "ENOBUFS"));
@@ -448,12 +463,13 @@ export class DaemonClient {
 
   // write(false) has already accepted this frame. Hold *subsequent* frames in
   // wire order until drain, including resizes, notifications and unrelated RPCs.
-  private sendControl(socket: Duplex, id: string, line: string): boolean {
+  private sendControl(socket: Duplex, id: string, line: string, target?: string): boolean {
     if (this.drainTimer) {
       const bytes = Buffer.byteLength(line);
       if (this.queuedControlBytes + bytes > NDJSON_MAX_LINE_BYTES + 1 ||
           this.queuedControl.size >= MAX_QUEUED_CONTROL_MESSAGES) return false;
-      this.queuedControl.set(id, { line, bytes });
+      const legacyTarget = this.identity && !verifiesTerminalIdentity(this.identity) ? target : undefined;
+      this.queuedControl.set(id, { line, bytes, legacyTarget });
       this.queuedControlBytes += bytes;
     } else if (socket.write(line) === false && this.controlSocket === socket) {
       this.drainTimer = setTimeout(() => this.transportStalled(), REQUEST_TIMEOUT_MS);
@@ -478,7 +494,7 @@ export class DaemonClient {
     try {
       for (const [id, frame] of this.queuedControl) {
         this.takeQueuedControl(id);
-        this.sendControl(socket, id, frame.line);
+        this.sendControl(socket, id, frame.line, frame.legacyTarget);
         if (this.drainTimer || this.controlSocket !== socket) break;
       }
     } catch {
@@ -490,12 +506,21 @@ export class DaemonClient {
   notify<K extends "write" | "resize">(type: K, payload: DaemonClientRequestMap[K]["request"]): boolean {
     const socket = this.controlSocket;
     if (!socket || !this.identity) return false;
-    try {
-      const id = `${NOTIFY_PREFIX}${++this.counter}`;
-      return this.sendControl(socket, id, encodeNdjson({ id, type, payload }));
-    } catch {
-      return false;
+    const id = `${NOTIFY_PREFIX}${++this.counter}`;
+    const { expectedLineageId, expectedGeneration, expectedPid } = payload;
+    if (this.identity.capabilities?.includes(INPUT_RECEIPT_CAPABILITY) &&
+        expectedLineageId && expectedGeneration !== undefined && expectedPid !== undefined) {
+      if (this.receipts.size >= MAX_QUEUED_CONTROL_MESSAGES) return false;
+      this.receipts.set(id, { id: payload.id, lineageId: expectedLineageId, generation: expectedGeneration, pid: expectedPid });
     }
+    try {
+      const message = this.receipts.has(id) ? { ...payload, receipt: true } : payload;
+      if (this.sendControl(socket, id, encodeNdjson({ id, type, payload: message }), payload.id)) return true;
+    } catch {
+      // The caller handles false as immediate backpressure.
+    }
+    this.receipts.delete(id);
+    return false;
   }
 
   onEvent(listener: DaemonEventListener): () => void {
@@ -548,20 +573,62 @@ export class DaemonClient {
   }
 
   private settle(line: unknown): void {
+    // Notification rejections travel on the control connection so a later
+    // control fence cannot overtake a dropped prefix.
+    if (line && typeof line === "object" && "event" in line && line.event === "inputInterrupted") {
+      if ("notificationId" in line && typeof line.notificationId === "string") this.receipts.delete(line.notificationId);
+      this.emit(line as DaemonEvent);
+      return;
+    }
     if (!line || typeof line !== "object" || typeof (line as { id?: unknown }).id !== "string") return;
     const reply = line as { id: string; ok: boolean; payload?: unknown; error?: string; code?: string };
     // A valid late reply still proves liveness, even after the caller timed out.
     if (typeof reply.ok === "boolean") this.lastControlActivityAt = performance.now();
+    const receipt = this.receipts.get(reply.id);
+    if (receipt) {
+      this.receipts.delete(reply.id);
+      if (!reply.ok || (reply.payload as { resized?: boolean })?.resized === false) {
+        this.emit({ type: "event", event: "inputInterrupted", sessionId: receipt.id, terminal: receipt });
+      }
+      return;
+    }
     const pending = this.pending.get(reply.id);
     if (!pending) return;
     this.pending.delete(reply.id);
     pending.cleanup();
-    if (reply.ok) pending.resolve(reply.payload);
-    else pending.reject(new DaemonRequestError(reply.error ?? "Daemon request failed", reply.code));
+    if (reply.ok) {
+      if (pending.onListReply && Array.isArray(reply.payload)) callDaemonListener(pending.onListReply, reply.payload);
+      if (pending.onInfoReply) callDaemonListener(pending.onInfoReply, reply.payload as DaemonClientRequestMap["info"]["response"]);
+      pending.resolve(reply.payload);
+    } else pending.reject(new DaemonRequestError(reply.error ?? "Daemon request failed", reply.code));
+  }
+
+  /** Reject unsent legacy RPCs and report whether a notification also needs an interruption. */
+  cancelLegacyQueue(sessionId: string): boolean {
+    let interrupted = false;
+    for (const [id, frame] of this.queuedControl) {
+      if (frame.legacyTarget !== sessionId) continue;
+      this.takeQueuedControl(id);
+      const pending = this.pending.get(id);
+      if (pending) {
+        this.pending.delete(id);
+        pending.cleanup();
+        pending.reject(new DaemonRequestError("Terminal identity changed", "ESTALE"));
+      } else {
+        this.receipts.delete(id);
+        interrupted = true;
+      }
+    }
+    return interrupted;
   }
 
   private emit(event: DaemonEvent): void {
     if (!event || typeof event !== "object" || event.type !== "event") return;
+    if (event.event === "created" || event.event === "closed" || event.event === "exit") {
+      if (this.cancelLegacyQueue(event.sessionId)) {
+        this.emit({ type: "event", event: "inputInterrupted", sessionId: event.sessionId });
+      }
+    }
     this.lastStreamActivityAt = performance.now();
     for (const listener of this.eventListeners) callDaemonListener(listener, event);
     const listeners = this.sessionListeners.get(event.sessionId);
@@ -599,12 +666,22 @@ export class DaemonClient {
     for (const listener of this.disconnectListeners) callDaemonListener(listener, error);
   }
 
+  /** Called on transport loss and at the last control fence before a cut. */
+  interruptUnconfirmed(): void {
+    const unconfirmed = new Map([...this.receipts.values()].map((terminal) => [JSON.stringify(terminal), terminal]));
+    this.receipts.clear();
+    for (const terminal of unconfirmed.values()) {
+      this.emit({ type: "event", event: "inputInterrupted", sessionId: terminal.id, terminal });
+    }
+  }
+
   private teardown(reason: string): void {
     this.checkingHealth = false;
     this.releaseTransport?.();
     this.releaseTransport = undefined;
     this.identity = null;
     this.capabilities.clear();
+    this.interruptUnconfirmed();
     this.sessionListeners.clear();
     clearTimeout(this.drainTimer);
     this.drainTimer = undefined;

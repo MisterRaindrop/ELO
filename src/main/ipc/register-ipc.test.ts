@@ -2372,8 +2372,15 @@ describe("IPC handlers", () => {
     cleanup();
   });
 
-  it.each(["daemon-disconnected", "route-changed", "rpc-timeout", "process-exit"] as const)(
-    "delivers %s to both live and pending terminal views", async (reason) => {
+  it.each([
+    ["daemon-disconnected", 255, false, {}],
+    ["route-changed", 255, false, {}],
+    ["rpc-timeout", 255, false, {}],
+    ["process-exit", 255, false, { exitCode: 255 }],
+    ["process-exit", 0, false, { exitCode: 0 }],
+    ["process-exit", 0, true, { exitStatusUnknown: true }],
+  ] as const)(
+    "delivers %s (code %i, unknown %s) to both live and pending terminal views", async (reason, exitCode, exitStatusUnknown, status) => {
       const owner = renderer(), pending = renderer(2);
       const connectionId = "daemon-session";
       let exit!: Parameters<TerminalManager["onExit"]>[0];
@@ -2389,11 +2396,11 @@ describe("IPC handlers", () => {
         const first = await invoke(ipcChannels.terminalOpen, owner, { viewNonce: "view", columns: 80, rows: 24 });
         const second = await invoke(ipcChannels.terminalSubscribe, pending, { connectionId });
         await invoke(ipcChannels.terminalReady, owner, first);
-        exit({ connectionId, exitCode: 255, transport: "daemon", reason });
-        expect(owner.sender.send).toHaveBeenCalledWith(ipcChannels.terminalExit, { connectionId, reason });
+        exit({ connectionId, exitCode, exitStatusUnknown, transport: "daemon", reason });
+        expect(owner.sender.send).toHaveBeenCalledWith(ipcChannels.terminalExit, { connectionId, reason, ...status });
         expect(pending.sender.send).not.toHaveBeenCalled();
         await invoke(ipcChannels.terminalReady, pending, second);
-        expect(pending.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit, { connectionId, reason });
+        expect(pending.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit, { connectionId, reason, ...status });
       } finally {
         dispose();
       }

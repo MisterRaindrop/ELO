@@ -7,7 +7,7 @@
  * (ConPTY only).
  */
 import type { DaemonTerminalIdentity } from '../../shared/hook-contracts'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   historySessionDir,
@@ -43,14 +43,11 @@ export type SessionMetaRead =
 
 export function readTerminalHistoryMeta(basePath: string, sessionId: string): SessionMetaRead {
   const metaPath = join(historySessionDir(basePath, sessionId), 'meta.json')
-  if (!existsSync(metaPath)) {
-    return { status: 'missing' }
-  }
   try {
     const meta = readTerminalHistoryJson<unknown>(metaPath, TERMINAL_HISTORY_META_MAX_BYTES)
     return isSessionMeta(meta) ? { status: 'readable', meta } : { status: 'unreadable' }
   } catch (err) {
-    // Concurrent cleanup can remove metadata between the existence check and read.
+    // Only ENOENT proves absence. existsSync also returns false on permission failures.
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { status: 'missing' }
     }

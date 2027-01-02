@@ -304,6 +304,19 @@ export function createRequestRouter(context: RouterContext) {
     if (!handler) {
       throw new Error(`Unknown request ${request.type}`)
     }
-    return handler(request.payload as never, clientId)
+    // Check the route in the same turn in which the handler acquires the
+    // Session. Async handlers retain that object through every await.
+    const payload = request.payload
+    if (payload && typeof payload === 'object' && request.type !== 'create' &&
+        ('expectedLineageId' in payload || 'expectedGeneration' in payload || 'expectedPid' in payload)) {
+      const target = record(payload, request.type)
+      const session = host.get(text(target.id, 'id'))
+      if (target.expectedLineageId !== session.identity.lineageId ||
+          target.expectedGeneration !== session.identity.generation ||
+          ('expectedPid' in target && target.expectedPid !== session.pid)) {
+        throw Object.assign(new Error('Terminal identity changed'), { code: 'ESTALE' })
+      }
+    }
+    return handler(payload as never, clientId)
   }
 }

@@ -284,7 +284,7 @@ describe("moshi-hook in a Moshi daemon terminal", { timeout: 60_000 }, () => {
     expect(await seq()).toBe(0);
     await fromServer("UserPromptSubmit", { session_id: "thread-1", prompt: `report please\n\n[moshi:${mark}]` });
     expect(await options(catId)).toMatchObject({ "@moshi_state": "working", "@moshi_agent": "codex", "@moshi_seq": "1" });
-    expect(readFileSync(join(home, ".moshi/state/session-thread-1"), "utf8")).toBe(`moshi ${registryName()} ${catId} ${(await moshi.request("info", { id: catId })).pid}\n`);
+    expect(readFileSync(join(runtimeDir, "hook-bindings/session-thread-1"), "utf8")).toBe(`moshi ${registryName()} ${catId} ${(await moshi.request("info", { id: catId })).pid}\n`);
     await fromServer("Stop", { session_id: "thread-1", last_assistant_message: "进展如下" });
     expect(await options(catId)).toMatchObject({ "@moshi_state": "idle", "@moshi_event": "Stop", "@moshi_seq": "2" });
     expect(await readPayload(moshi, catId, "stop")).toMatchObject({ last_assistant_message: "进展如下" });
@@ -303,7 +303,7 @@ describe("moshi-hook in a Moshi daemon terminal", { timeout: 60_000 }, () => {
     await fromServer("Stop", { session_id: "thread-1" });
     expect(await seq()).toBe(4);
     // A binding whose root pid no longer matches counts for nothing.
-    writeFileSync(join(home, ".moshi/state/session-thread-3"), `moshi ${registryName()} ${catId} 1\n`);
+    writeFileSync(join(runtimeDir, "hook-bindings/session-thread-3"), `moshi ${registryName()} ${catId} 1\n`);
     await fromServer("Stop", { session_id: "thread-3" });
     expect(await seq()).toBe(4);
     expect((await options(shellId))["@moshi_seq"]).toBe(shellSeq);
@@ -325,7 +325,7 @@ describe("moshi-hook in a Moshi daemon terminal", { timeout: 60_000 }, () => {
 
     await fromServer("SessionStart", { session_id: "thread-tmux" });
     await fromServer("UserPromptSubmit", { session_id: "thread-tmux", prompt: "go\n\n[moshi:0a0b0c0d0e0f]" });
-    expect(readFileSync(join(home, ".moshi/state/session-thread-tmux"), "utf8")).toBe(`${pane} ${panePid}\n`);
+    expect(readFileSync(join(runtimeDir, "hook-bindings/session-thread-tmux"), "utf8")).toBe(`${pane} ${panePid}\n`);
     expect(paneOptions().trim()).toBe("working|codex|1");
     await fromServer("Stop", { session_id: "thread-tmux", last_assistant_message: "done in tmux" });
     expect(paneOptions().trim()).toBe("idle|codex|2");

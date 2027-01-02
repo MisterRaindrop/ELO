@@ -64,14 +64,17 @@ pub struct Record {
     updated_at: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Noted {
     recipe: Recipe,
     id: String,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Resume {
     pub status: Value,
     pub started: u64,
+    #[serde(skip)]
     pub work: Option<ResumeWork>,
     typed: bool,
 }
@@ -492,6 +495,17 @@ fn on_hook_at(
 }
 
 impl Resume {
+    #[cfg(unix)]
+    pub(crate) fn settled(&self) -> Self {
+        debug_assert!(self.work.is_none());
+        Self {
+            status: self.status.clone(),
+            started: self.started,
+            work: None,
+            typed: self.typed,
+        }
+    }
+
     pub fn begin(
         home: &Path,
         id: &str,

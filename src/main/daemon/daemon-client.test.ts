@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { BINARY_STREAM_CAPABILITY } from "../../daemon/protocol/daemon-protocol";
+import { BINARY_STREAM_CAPABILITY, INPUT_RECEIPT_CAPABILITY, PROTOCOL_VERSION, TERMINAL_IDENTITY_CAPABILITY } from "../../daemon/protocol/daemon-protocol";
 import { openControl } from "../../daemon/endpoint/daemon-control-client";
 import { DaemonClient, type DaemonClientOptions } from "./daemon-client";
+import { DaemonManager } from "./daemon-manager";
 import { encodeStreamFrame, StreamKind } from "./stream-v2";
 
 const openSocket = vi.hoisted(() => vi.fn());
@@ -38,11 +39,11 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-async function connectedPair(route: "uplink" | "direct", binary = false) {
+function mockSockets(binary = false, capabilities: string[] = []) {
   vi.useFakeTimers();
   vi.stubEnv("MOSHI_DISABLE_BINARY_STREAM_V2", "");
-  const client = fixture({ transport: { route, generation: 1, reportStall: vi.fn() } });
   const sockets: Socket[] = [];
+  const hellos: { role: string; capabilities: string[] }[] = [];
   const requests: { type: string; id: string }[] = [];
   openSocket.mockImplementation(() => {
     const socket = new Socket((data) => {
@@ -51,8 +52,11 @@ async function connectedPair(route: "uplink" | "direct", binary = false) {
         requests.push(request);
         return;
       }
+      hellos.push(request);
       queueMicrotask(() => socket.emit("data", Buffer.from(JSON.stringify({
-        type: "hello", ok: true, daemon: { pid: 1, launchNonce: "test" },
+        type: "hello", ok: true, daemon: {
+          pid: 1, launchNonce: "test", capabilities, protocolVersion: PROTOCOL_VERSION, daemonVersion: "1.0.0",
+        },
         capabilities: binary ? [BINARY_STREAM_CAPABILITY] : [],
       }) + "\n")));
     });
@@ -60,15 +64,21 @@ async function connectedPair(route: "uplink" | "direct", binary = false) {
     queueMicrotask(() => socket.emit("connect"));
     return socket;
   });
-  const disconnected = vi.fn();
-  client.onDisconnected(disconnected);
-  await client.connect();
-  const reply = (index: number) => sockets[0].emit("data",
-    Buffer.from(JSON.stringify({ id: requests[index].id, ok: true, payload: {} }) + "\n"));
+  const reply = (index: number, payload: unknown = {}) => sockets[0].emit("data",
+    Buffer.from(JSON.stringify({ id: requests[index].id, ok: true, payload }) + "\n"));
   const output = () => sockets[1].emit("data", binary
     ? encodeStreamFrame({ kind: StreamKind.DATA, sessionId: "id", seq: 1n, payload: Buffer.from("private output") })
     : Buffer.from('{"type":"event","event":"data","sessionId":"id","data":"private output"}\n'));
-  return { client, sockets, requests, reply, output, disconnected };
+  return { sockets, requests, reply, output, hellos };
+}
+
+async function connectedPair(route: "uplink" | "direct", binary = false, capabilities: string[] = []) {
+  const pair = mockSockets(binary, capabilities);
+  const client = fixture({ transport: { route, generation: 1, reportStall: vi.fn() } });
+  const disconnected = vi.fn();
+  client.onDisconnected(disconnected);
+  await client.connect();
+  return { ...pair, client, disconnected };
 }
 
 it.each([false, true])("routes 1,000 events to one of 100 session subscriptions, binary=%s", async (binary) => {
@@ -88,6 +98,42 @@ it.each([false, true])("routes 1,000 events to one of 100 session subscriptions,
   output();
   expect(selected).toHaveBeenCalledTimes(1_000);
   expect(global).toHaveBeenCalledTimes(1_001);
+  client.disconnect();
+});
+
+it.each(["stream close", "handover fence"])("interrupts only unconfirmed terminal prefixes on %s", async (reason) => {
+  const { client, sockets, requests, reply } = await connectedPair("direct", true, [INPUT_RECEIPT_CAPABILITY]);
+  const interrupt = vi.fn();
+  client.onEvent(interrupt);
+  const pin = { expectedLineageId: "lineage", expectedGeneration: 2, expectedPid: 42 };
+  for (const id of ["confirmed", "lost", "lost"]) {
+    expect(client.notify("write", { id, data: "prefix", ...pin })).toBe(true);
+  }
+  expect(requests[0]).toMatchObject({ payload: { receipt: true } });
+  reply(0);
+  if (reason === "stream close") sockets[1].emit("close");
+  else client.interruptUnconfirmed();
+  client.disconnect();
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith({
+    type: "event", event: "inputInterrupted", sessionId: "lost",
+    terminal: { id: "lost", pid: 42, lineageId: "lineage", generation: 2 },
+  });
+  expect(client["receipts"].size).toBe(0);
+});
+
+it("delivers a control rejection before a following ping even after negotiating a binary stream", async () => {
+  const { client, sockets, reply } = await connectedPair("direct", true);
+  const terminal = { id: "work", lineageId: "lineage", generation: 2, pid: 42 };
+  const rejected = { type: "event", event: "inputInterrupted", sessionId: "work", terminal };
+  const seen: unknown[] = [];
+  client.onEvent((event) => seen.push(event));
+  client.notify("write", { id: "work", data: "prefix" });
+  const fence = client.request("ping").then(() => seen.push("ping"));
+  sockets[0].emit("data", Buffer.from(JSON.stringify(rejected) + "\n"));
+  reply(1);
+  await fence;
+  expect(seen).toEqual([rejected, "ping"]);
+  expect(client.connected).toBe(true);
   client.disconnect();
 });
 
@@ -136,6 +182,78 @@ it("holds notifications and requests in wire order across repeated drain events,
   await submit;
   client.disconnect();
   expect(socket.listenerCount("drain")).toBe(0);
+});
+
+it.each([false, true])("fences backpressured input across same-connection reuse, identity=%s", async (modern) => {
+  const { client, sockets: [control, stream], requests, reply, hellos } =
+    await connectedPair("direct", false, modern ? [TERMINAL_IDENTITY_CAPABILITY] : []);
+  expect(hellos.find((hello) => hello.role === "control")?.capabilities).toContain(INPUT_RECEIPT_CAPABILITY);
+  const write = control.write;
+  vi.spyOn(control, "write").mockImplementationOnce((data) => { write(data); return false; });
+  const id = "work";
+  const events = vi.fn();
+  client.onEvent(events);
+  const first = client.request("ping");
+  reply(0);
+  await first;
+  const pin = modern ? { expectedLineageId: "A", expectedGeneration: 4, expectedPid: 50 } : {};
+  expect(client.notify("write", { id, data: "prefix", ...pin })).toBe(true);
+  expect(client.notify("resize", { id, rows: 28, cols: 82, ...pin })).toBe(true);
+  const paste = client.request("write", { id, data: "x".repeat(4096) + "\r", ...pin });
+  const kill = client.request("kill", { id, ...pin });
+  const results = Promise.allSettled([paste, kill]);
+  stream.emit("data", Buffer.from('{"type":"event","event":"closed","sessionId":"work"}\n'));
+  control.emit("drain");
+  if (modern) {
+    expect(requests.map((request) => request.type)).toEqual(["ping", "write", "resize", "write", "kill"]);
+    for (const request of requests.slice(1)) expect(request).toMatchObject({ payload: pin });
+    for (const request of requests.slice(3)) control.emit("data",
+      Buffer.from(JSON.stringify({ id: request.id, ok: false, code: "ESTALE" }) + "\n"));
+  } else {
+    expect(requests.map((request) => request.type)).toEqual(["ping"]);
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: "inputInterrupted", sessionId: id }));
+  }
+  for (const result of await results) expect(result).toMatchObject({ status: "rejected", reason: { code: "ESTALE" } });
+  client.disconnect();
+});
+
+it("cancels legacy writes and kills on a replacement list reply before drain and delayed lifecycle events", async () => {
+  const { sockets, requests, reply } = mockSockets();
+  dir = mkdtempSync(join(tmpdir(), "dm-list-"));
+  const manager = new DaemonManager({ runtimeDir: dir, daemonVersion: "1.0.0", entryPath: "/unused" });
+  writeFileSync(manager.ownPaths.tokenPath, "fake-token");
+  const owner = await manager["tryConnect"]({ ...manager.ownPaths, socketPath: join(dir, "test.sock") });
+  const [control, stream] = sockets;
+  const id = "work";
+  const old = { id, pid: 1001, daemon: { lineageId: "A", generation: 0 } };
+  const replacement = { id, pid: 1002, daemon: { lineageId: "B", generation: 0 } };
+  const initial = manager["listConnectedTerminals"]();
+  reply(0, [old]);
+  await initial;
+  const pin = manager.terminalIdentity(id)!;
+  const interrupted = vi.fn();
+  const off = manager.watchInput(pin, interrupted);
+
+  const write = control.write;
+  vi.spyOn(control, "write").mockImplementationOnce((data) => { write(data); return false; });
+  const listing = manager["listConnectedTerminals"]();
+  expect(manager.notify("write", { id, data: "private" }, pin)).toBe(true);
+  const kill = expect(manager.request("kill", { id }, pin)).rejects.toMatchObject({ code: "ESTALE" });
+  await vi.waitFor(() => expect(owner!.client["queuedControl"].size).toBe(2));
+  expect(requests.map(({ type }) => type)).toEqual(["list", "list"]);
+  reply(1, [replacement]);
+  control.emit("drain");
+  expect(requests.map(({ type }) => type)).toEqual(["list", "list"]);
+  await kill;
+  await listing;
+  expect(interrupted).toHaveBeenCalledOnce();
+  expect(manager.terminalIdentity(id)).toMatchObject({ pid: 1002, lineageId: "B" });
+  stream.emit("data", Buffer.from(JSON.stringify({ type: "event", event: "closed", sessionId: id, terminal: pin }) + "\n"));
+  stream.emit("data", Buffer.from(JSON.stringify({ type: "event", event: "created", sessionId: id, info: replacement }) + "\n"));
+  expect(manager.notify("write", { id, data: "fresh" })).toBe(true);
+  expect(requests.slice(2)).toEqual([expect.objectContaining({ type: "write", payload: { id, data: "fresh" } })]);
+  off();
+  manager.stop();
 });
 
 it("never sends a queued write after a transport replacement", async () => {

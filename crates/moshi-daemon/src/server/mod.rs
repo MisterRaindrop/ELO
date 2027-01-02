@@ -3,6 +3,8 @@ pub use terminal_host::init_history;
 #[cfg(unix)]
 pub(crate) mod agent_relay;
 mod ephemeral;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod handover;
 mod history_writer;
 #[cfg(unix)]
 mod mcp_relay;
@@ -92,12 +94,14 @@ struct Client {
 
 struct State {
     sessions: HashMap<String, Arc<Terminal>>,
+    recent_exits: std::collections::VecDeque<Arc<terminal_host::FinalExit>>,
     restoring: HashMap<String, Arc<terminal_host::Pending>>,
     restore_order: std::collections::VecDeque<Arc<terminal_host::Pending>>,
     attached_counts: HashMap<String, usize>,
     clients: HashMap<String, Client>,
     mcp_connections: usize,
     retired: bool,
+    handed_over: bool,
     displaced: bool,
     adopted: bool,
     idle_after_disconnect: bool,
@@ -114,6 +118,18 @@ pub struct Server {
     state: Mutex<State>,
     audience: Mutex<Arc<[Arc<Stream>]>>,
     quiet_shutdown: AtomicBool,
+    #[cfg(unix)]
+    handover: std::sync::RwLock<()>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    input_gate: Arc<writes::InputGate>,
+    #[cfg(unix)]
+    hook_cut: std::sync::RwLock<()>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    offering: AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    decisions: Mutex<handover::Decisions>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    hook_aliases: Mutex<Vec<crate::endpoint::Registry>>,
     recovery: Mutex<()>,
     recovered: std::sync::Condvar,
     history_writer: history_writer::Writer,
@@ -175,6 +191,18 @@ impl Server {
             agent_relay,
             config,
             claimant,
+            #[cfg(unix)]
+            handover: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            input_gate: Default::default(),
+            #[cfg(unix)]
+            hook_cut: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            offering: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            decisions: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            hook_aliases: Default::default(),
             recovery: Mutex::new(()),
             recovered: Default::default(),
             history_writer: history_writer::Writer::new(),
@@ -189,6 +217,7 @@ impl Server {
             audience: Mutex::default(),
             quiet_shutdown: AtomicBool::new(false),
             state: Mutex::new(State {
+                recent_exits: Default::default(),
                 sessions: HashMap::new(),
                 restoring: HashMap::new(),
                 restore_order: Default::default(),
@@ -196,6 +225,7 @@ impl Server {
                 clients: HashMap::new(),
                 mcp_connections: 0,
                 retired: false,
+                handed_over: false,
                 displaced: false,
                 adopted: false,
                 idle_after_disconnect: false,
@@ -293,6 +323,10 @@ impl Server {
         if authority {
             ready["capabilities"] = json!([SCREEN_CAPABILITY]);
         }
+        let supports_input_receipt = hello
+            .capabilities
+            .iter()
+            .any(|cap| cap == protocol::INPUT_RECEIPT_CAPABILITY);
         let id = hello.client_id;
         if hello.role == "stream" {
             let Some(client) = state.clients.get_mut(&id) else {
@@ -401,7 +435,13 @@ impl Server {
             let result = (|| {
                 protocol::send(&mut *writer.lock().unwrap(), &ready)?;
                 socket.set_read_timeout(None)?;
-                self.control_loop(&id, generation, &writer, &mut reader)
+                self.control_loop(
+                    &id,
+                    generation,
+                    &writer,
+                    &mut reader,
+                    supports_input_receipt,
+                )
             })();
             self.disconnect(&id, generation, None);
             result
@@ -414,8 +454,9 @@ impl Server {
         generation: u64,
         writer: &Arc<Mutex<PeerStream>>,
         reader: &mut BufReader<PeerStream>,
+        supports_input_receipt: bool,
     ) -> io::Result<()> {
-        let mut writes = writes::Writes::default();
+        let mut writes = writes::Writes::new(supports_input_receipt);
         loop {
             let frame = match protocol::read_frame(reader) {
                 Ok(Some(frame)) => frame,
@@ -446,6 +487,23 @@ impl Server {
             }
             let notify = request.id.starts_with("notify_");
             if notify && !matches!(request.method.as_str(), "write" | "resize") {
+                continue;
+            }
+            if request.method == "clearInputInterrupted" && !self.config.relay_only {
+                let result = writes.clear_interruption(self, &request);
+                respond(writer, &request.id, result)?;
+                continue;
+            }
+            if writes.interrupted(self, &request) {
+                writes.finish_input(
+                    self,
+                    writer,
+                    &request,
+                    Err(protocol::Error::coded(
+                        "Input interrupted; discard pending input before acknowledging",
+                        "EHANDOVER",
+                    )),
+                )?;
                 continue;
             }
             if !self.config.relay_only {
@@ -492,7 +550,7 @@ impl Server {
                 let result = self.route(client, generation, &request);
                 if let Ok(value) = &result {
                     match request.method.as_str() {
-                        "attach" => writes.rebind(&value["info"]),
+                        "attach" if value["exited"] != true => writes.rebind(&value["info"]),
                         "create" => writes.rebind(value),
                         _ => {}
                     }
@@ -507,7 +565,7 @@ impl Server {
                 } else {
                     None
                 };
-                let response = writes::finish(writer, &request, result);
+                let response = writes.finish_input(self, writer, &request, result);
                 if let Some(kill) = shutdown {
                     self.stop(kill);
                 }
@@ -707,6 +765,8 @@ impl Server {
     }
 
     pub fn stop(&self, kill: bool) {
+        #[cfg(unix)]
+        let _transition = self.handover.read().unwrap();
         // Finish admitting claims already in discovery before closing admission.
         let discovery = self.recovery.lock().unwrap();
         let mut state = self.state.lock().unwrap();
@@ -758,8 +818,15 @@ impl Server {
                 .killing
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            session.pty.signal(crate::session::FORCE_KILL);
-            session.escalated = true;
+            #[cfg(unix)]
+            {
+                session.escalated = session.pty.signal(crate::session::FORCE_KILL);
+            }
+            #[cfg(windows)]
+            {
+                session.pty.signal(crate::session::FORCE_KILL);
+                session.escalated = true;
+            }
         }
         if stopping || session.killing.is_some() {
             return;
@@ -860,6 +927,10 @@ impl Server {
             .is_none_or(|host| host.tick(Instant::now()));
         #[cfg(not(unix))]
         let agent_relay_idle = true;
+        #[cfg(unix)]
+        let Ok(_transition) = self.handover.try_read() else {
+            return false;
+        };
         let stopping = self.state.lock().unwrap().stopping;
         let terminals = self.terminals();
         for terminal in &terminals {
@@ -880,13 +951,16 @@ impl Server {
                 && (now >= deadline
                     || ephemeral_idle && agent_relay_idle && state.streams_drained());
         }
+        state.recent_exits.retain(|exit| exit.fresh());
         let idle = state.sessions.is_empty()
             && state.restoring.is_empty()
             && ephemeral_idle
             && agent_relay_idle
             && (state.retired
                 || state.displaced
-                || state.idle_after_disconnect && self.transports.load(Ordering::Relaxed) == 0
+                || state.idle_after_disconnect
+                    && state.recent_exits.is_empty()
+                    && self.transports.load(Ordering::Relaxed) == 0
                 || !state.had_connection
                     && state.mcp_connections == 0
                     && self.started.elapsed() >= self.config.adoption);
@@ -900,6 +974,8 @@ impl Server {
     }
 
     pub fn close(&self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.hook_aliases.lock().unwrap().clear();
         #[cfg(unix)]
         if let Some(host) = &self.agent_relay {
             host.close();
@@ -974,7 +1050,11 @@ impl Client {
 
 impl State {
     fn accepting(&self) -> bool {
-        !self.retired && !self.displaced && self.stopping.is_none()
+        !self.retired && self.can_finish_restore()
+    }
+
+    fn can_finish_restore(&self) -> bool {
+        !self.handed_over && !self.displaced && self.stopping.is_none()
     }
 
     fn session(&self, id: &str) -> protocol::Result<Arc<Terminal>> {
@@ -1024,7 +1104,35 @@ mod history_tests {
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::Instant;
 
-    fn test_server(root: &tempfile::TempDir) -> Arc<Server> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn test_control(
+        server: &Arc<Server>,
+        client: &str,
+        modern: bool,
+    ) -> BufReader<PeerStream> {
+        let (mut control, peer) = PeerStream::pair().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        server.accept(peer);
+        let mut hello = json!({"type":"hello", "role":"control", "clientId":client, "token":server.config.token, "version":VERSION});
+        if modern {
+            hello["capabilities"] = json!([protocol::INPUT_RECEIPT_CAPABILITY]);
+        }
+        protocol::send(&mut control, &hello).unwrap();
+        let mut reader = BufReader::new(control);
+        let reply = protocol::read_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(
+            reply["daemon"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(protocol::TERMINAL_IDENTITY_CAPABILITY))
+        );
+        reader
+    }
+
+    pub(super) fn test_server(root: &tempfile::TempDir) -> Arc<Server> {
         let runtime = root.path().to_str().unwrap();
         let paths = Paths::new(runtime, "flush").unwrap();
         init_history(&paths).unwrap();

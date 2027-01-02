@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Terminal {
     inner: Mutex<Runtime>,
     pub identity: crate::protocol::Lineage,
+    pub pid: u32,
+    pub adopted_at: Option<Instant>,
     pub history_progress: std::sync::Condvar,
     // Serialize record persistence with hook, resume and cleanup operations.
     pub resume_io: Mutex<()>,
@@ -21,6 +23,11 @@ impl Terminal {
     pub fn new(session: Session) -> Self {
         Self {
             identity: session.identity.clone(),
+            pid: session.pty.pid,
+            #[cfg(unix)]
+            adopted_at: session.pty.adopted_start.map(|_| Instant::now()),
+            #[cfg(windows)]
+            adopted_at: None,
             inner: Mutex::new(Runtime {
                 session,
                 screen: ScreenState::default(),
@@ -33,6 +40,28 @@ impl Terminal {
             resume_io: Mutex::new(()),
             history_progress: Default::default(),
         }
+    }
+
+    pub fn descriptor(&self, id: &str) -> crate::protocol::TerminalIdentity {
+        crate::protocol::TerminalIdentity {
+            id: id.into(),
+            pid: self.pid,
+            lineage: self.identity.clone(),
+        }
+    }
+
+    pub fn verify(&self, id: &str, payload: &Value) -> crate::protocol::Result<()> {
+        if ["expectedLineageId", "expectedGeneration", "expectedPid"]
+            .iter()
+            .any(|k| payload.get(k).is_some())
+            && !self.descriptor(id).matches(payload)
+        {
+            return Err(crate::protocol::Error::coded(
+                "Terminal identity changed",
+                "ESTALE",
+            ));
+        }
+        Ok(())
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Runtime> {

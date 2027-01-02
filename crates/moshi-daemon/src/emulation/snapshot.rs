@@ -316,6 +316,7 @@ struct Export<'a> {
     origin: bool,
     wrap: bool,
     app_cursor: bool,
+    post_render: String,
     snapshot: Snapshot,
 }
 
@@ -339,6 +340,7 @@ impl<'cut> Export<'cut> {
             origin: backend.term.mode().contains(TermMode::ORIGIN),
             wrap: backend.wrap(),
             app_cursor: backend.term.mode().contains(TermMode::APP_CURSOR),
+            post_render: post_render_modes(*backend.term.mode()),
             snapshot,
         }
     }
@@ -360,6 +362,9 @@ impl<'cut> Export<'cut> {
         if self.normal.is_some() && self.app_cursor {
             snapshot.snapshot_ansi.insert_str(0, "\x1b[?1h");
         }
+        // INSERT cannot be enabled until after the last grid cell is painted.
+        // Keeping this suffix in the frame also orders it before a split CSI.
+        snapshot.snapshot_ansi.push_str(&self.post_render);
         let mut remaining = limit.checked_sub(snapshot.snapshot_ansi.len())?;
         if let Some(grid) = &self.normal {
             snapshot.scrollback_ansi = serialize_grid(
@@ -429,6 +434,7 @@ impl<'cut> Export<'cut> {
         let active = &self.active;
         let mut snapshot = self.snapshot.clone();
         snapshot.snapshot_ansi = plain_grid(active, self.scroll_region, self.origin, self.wrap);
+        snapshot.snapshot_ansi.push_str(&self.post_render);
         snapshot.scrollback_ansi = self.normal.as_ref().map_or_else(String::new, |grid| {
             plain_grid(
                 grid,
@@ -572,6 +578,23 @@ pub(super) fn plain_viewport(emulator: &AlacrittyEmulator) -> Snapshot {
     Export::capture(emulator, GridCut::borrow).plain_viewport()
 }
 
+fn post_render_modes(mode: TermMode) -> String {
+    let mut out = String::new();
+    for (flag, sequence) in [
+        (TermMode::APP_KEYPAD, "\x1b="),
+        (TermMode::INSERT, "\x1b[4h"),
+        (TermMode::FOCUS_IN_OUT, "\x1b[?1004h"),
+    ] {
+        if mode.contains(flag) {
+            out.push_str(sequence);
+        }
+    }
+    if !mode.contains(TermMode::SHOW_CURSOR) {
+        out.push_str("\x1b[?25l");
+    }
+    out
+}
+
 pub(super) fn frame_restore(emulator: &AlacrittyEmulator) -> Option<String> {
     let backend = &emulator.backend;
     backend.normal.as_ref()?;
@@ -583,18 +606,7 @@ pub(super) fn frame_restore(emulator: &AlacrittyEmulator) -> Option<String> {
         modes.sgr_mouse_mode = false;
     }
     let mut out = rehydrate(&modes);
-    for (flag, sequence) in [
-        (TermMode::APP_KEYPAD, "\x1b[?66h"),
-        (TermMode::INSERT, "\x1b[4h"),
-        (TermMode::FOCUS_IN_OUT, "\x1b[?1004h"),
-    ] {
-        if mode.contains(flag) {
-            out.push_str(sequence);
-        }
-    }
-    if !mode.contains(TermMode::SHOW_CURSOR) {
-        out.push_str("\x1b[?25l");
-    }
+    out.push_str(&post_render_modes(mode));
     let mut pen = Pen::default();
     let mut saved_pen = Pen::from_cell(&grid.saved_cursor.template);
     saved_pen.link = None;
@@ -925,6 +937,7 @@ fn sgr_color(ansi: &mut String, mode: u8, color: Color) {
 pub(super) fn restore(
     emulator: &mut AlacrittyEmulator,
     snapshot: &Snapshot,
+    live: Option<TermMode>,
 ) -> io::Result<Vec<FeedEvents>> {
     let mut restored = AlacrittyEmulator::new(snapshot.cols, snapshot.rows)?;
     restored
@@ -961,6 +974,33 @@ pub(super) fn restore(
             restore_registers(active, &mut backend.saved, alternate);
         } else if backend.normal.is_none() {
             restore_registers(active, &mut backend.saved, &metadata.normal);
+        }
+    }
+    if let Some(wanted) = live {
+        // Grid replay restores margins, origin, wrap, mouse and keyboard
+        // protocols. Apply runtime-only differences after painting cells
+        // (insert mode would corrupt the paint), before opening the parser.
+        let current = *restored.backend.term.mode();
+        for (flag, enable, disable) in [
+            (TermMode::APP_CURSOR, "\x1b[?1h", "\x1b[?1l"),
+            (TermMode::APP_KEYPAD, "\x1b=", "\x1b>"),
+            (TermMode::INSERT, "\x1b[4h", "\x1b[4l"),
+            (TermMode::FOCUS_IN_OUT, "\x1b[?1004h", "\x1b[?1004l"),
+            (TermMode::SHOW_CURSOR, "\x1b[?25h", "\x1b[?25l"),
+            (TermMode::LINE_FEED_NEW_LINE, "\x1b[20h", "\x1b[20l"),
+            (TermMode::ALTERNATE_SCROLL, "\x1b[?1007h", "\x1b[?1007l"),
+            (TermMode::URGENCY_HINTS, "\x1b[?1042h", "\x1b[?1042l"),
+        ] {
+            if wanted.contains(flag) != current.contains(flag) {
+                let sequence = if wanted.contains(flag) {
+                    enable
+                } else {
+                    disable
+                };
+                restored
+                    .feed(sequence.as_bytes(), FeedSource::Replay)
+                    .record(&mut events);
+            }
         }
     }
     // The first continuation must see the terminal already restored and the parser still open.
@@ -1189,5 +1229,56 @@ mod tests {
             emulator.feed(b"31mZ", FeedSource::Live);
         }
         assert_eq!(restored.state(), source.state());
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn live_restore_keeps_insert_keypad_focus_hidden_cursor_and_split_csi() {
+    let mut a = AlacrittyEmulator::new(80, 24).unwrap();
+    a.feed(
+        b"AB\r\x1b[4h\x1b=\x1b[?1004h\x1b[?25l\x1b[",
+        FeedSource::Replay,
+    );
+    let mut b = AlacrittyEmulator::new(80, 24).unwrap();
+    b.restore_live(&a.export_snapshot(), a.live_parser())
+        .unwrap();
+    for emu in [&mut a, &mut b] {
+        emu.feed(b"31mX", FeedSource::Replay);
+        assert!(emu.capture(0, false).starts_with("XAB"));
+        let mode = *emu.backend.term.mode();
+        assert!(mode.contains(TermMode::INSERT | TermMode::APP_KEYPAD | TermMode::FOCUS_IN_OUT));
+        assert!(!mode.contains(TermMode::SHOW_CURSOR));
+    }
+    assert_eq!(a.backend.term.mode(), b.backend.term.mode());
+    assert_eq!(
+        a.export_snapshot().snapshot_ansi,
+        b.export_snapshot().snapshot_ansi
+    );
+}
+
+#[test]
+fn attach_frames_restore_runtime_modes_after_paint_and_before_tail() {
+    for prefix in ["", "\x1b[?1049h"] {
+        let mut a = AlacrittyEmulator::new(80, 24).unwrap();
+        a.feed(
+            format!("{prefix}AB\r\x1b[4h\x1b=\x1b[?1004h\x1b[?25l\x1b[").as_bytes(),
+            FeedSource::Live,
+        );
+        let cut = a.snapshot_capture(0);
+        for frame in [
+            cut.bounded_snapshot(0, usize::MAX).unwrap(),
+            cut.plain_viewport(),
+        ] {
+            let mut b = AlacrittyEmulator::new(80, 24).unwrap();
+            let text = frame.scrollback_ansi
+                + &frame.rehydrate_sequences
+                + &frame.snapshot_ansi
+                + &frame.pending_escape_tail_ansi
+                + "31mX";
+            b.feed(text.as_bytes(), FeedSource::Replay);
+            assert!(b.capture(0, false).starts_with("XAB"));
+            assert_eq!(a.backend.term.mode(), b.backend.term.mode());
+        }
     }
 }

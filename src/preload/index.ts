@@ -582,6 +582,8 @@ const bridge = {
   onTerminalExit: (listener: TerminalExitListener): (() => void) =>
     streamBridge.subscribe<TerminalExitPayload>(ipcChannels.terminalExit, (payload) => {
       if (typeof payload === "string") listener(payload);
+      else if (payload.exitStatusUnknown) listener(payload.connectionId, payload.reason, undefined, true);
+      else if (payload.exitCode !== undefined) listener(payload.connectionId, payload.reason, payload.exitCode);
       else listener(payload.connectionId, payload.reason);
     }),
   onTerminalShellEvent: (listener: (event: TerminalShellEvent) => void): (() => void) =>

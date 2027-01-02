@@ -60,14 +60,24 @@ export const GUARDED_FOREGROUND_COMMAND_CAPABILITY = 'guarded-write.foreground-c
  * time; a client asks only a daemon with this capability to adopt orphans.
  */
 export const OWNER_PROOF_CAPABILITY = 'history.owner-proof.v1'
+export const TERMINAL_IDENTITY_CAPABILITY = 'terminal.identity.v1'
+/** Advertised by Unix Rust terminal hosts only. */
+export const HANDOVER_CAPABILITY = 'terminal.handover.v1'
+export const INPUT_RECEIPT_CAPABILITY = 'terminal.input-receipt.v1'
 export const MCP_REVERSE_CAPABILITY = 'mcp.reverse.v1'
 export const DAEMON_CAPABILITIES: readonly string[] = [
+  TERMINAL_IDENTITY_CAPABILITY,
   BINARY_WRITE_CAPABILITY,
   GUARDED_FOREGROUND_COMMAND_CAPABILITY,
   'terminal.program-status.v1',
   OWNER_PROOF_CAPABILITY,
   MCP_REVERSE_CAPABILITY
 ]
+
+/** The original handover implementation already verified terminal pins. */
+export function verifiesTerminalIdentity(endpoint: DaemonIdentity): boolean {
+  return !!endpoint.capabilities?.some((c) => c === TERMINAL_IDENTITY_CAPABILITY || c === HANDOVER_CAPABILITY)
+}
 
 export type HelloResponse =
   | { type: 'hello'; ok: true; daemon: DaemonIdentity; capabilities?: string[] }
@@ -87,7 +97,24 @@ export type PendingOutputRecord =
 /** Per-terminal values, the daemon's counterpart of tmux pane options (@moshi_state, ...). */
 export type TerminalOptions = Record<string, string>
 
+export type TerminalIdentity = DaemonTerminalIdentity & { id: string; pid: number }
+
+export type ExpectedTerminal = {
+  expectedLineageId?: string
+  expectedGeneration?: number
+  expectedPid?: number
+}
+
+export function expectedTerminal(terminal?: TerminalIdentity): ExpectedTerminal {
+  // A claimed cold restore has a lineage and generation before it has a PID.
+  return terminal ? {
+    expectedLineageId: terminal.lineageId, expectedGeneration: terminal.generation,
+    ...(terminal.pid === 0 ? {} : { expectedPid: terminal.pid }),
+  } : {}
+}
+
 export type TerminalInfo = {
+  restoring?: boolean
   /** Roster observation time. May stay unchanged across several terminal snapshots. */
   observedAtMs?: number
   /** Wall clock on the PTY host when this snapshot was taken. */
@@ -256,7 +283,7 @@ export type AttachBarrier = { generation: number; attachmentId: string; snapshot
 
 export type DaemonRequestMap = {
   /** acceptingTerminals: false once retired (absent from older daemons). */
-  ping: { request: undefined; response: DaemonIdentity & { terminals: number; acceptingTerminals?: boolean } }
+  ping: { request: undefined; response: DaemonIdentity & { terminals: number; restoring?: number; acceptingTerminals?: boolean } }
   list: { request: undefined; response: TerminalInfo[] }
   info: { request: { id: string }; response: TerminalInfo }
   create: { request: CreateTerminalRequest; response: TerminalInfo }
@@ -268,8 +295,8 @@ export type DaemonRequestMap = {
    * the id in the reply): that view's live output is exactly what follows the marker.
    */
   attach: {
-    request: { id: string; scrollbackRows?: number; attachmentId?: string; screenViewport?: boolean }
-    response: { info: TerminalInfo; snapshot: TerminalSnapshot; screen?: DaemonScreenSnapshot } & Partial<AttachBarrier>
+    request: ExpectedTerminal & { id: string; scrollbackRows?: number; attachmentId?: string; screenViewport?: boolean }
+    response: { info: TerminalInfo; snapshot: TerminalSnapshot; screen?: DaemonScreenSnapshot; exited?: boolean } & Partial<AttachBarrier>
   }
   detach: {
     request: { id: string }
@@ -278,7 +305,7 @@ export type DaemonRequestMap = {
   }
   /** `binary`: each character of `data` is one byte, written as is (X10 mouse reports), not UTF-8. */
   write: {
-    request: { id: string; data: string; binary?: boolean; waitForWrite?: boolean }
+    request: ExpectedTerminal & { id: string; data: string; binary?: boolean; waitForWrite?: boolean }
     /** Legacy written=true confirms enqueue only. An accepted write must never be resent. */
     response: {
       written: boolean
@@ -289,7 +316,7 @@ export type DaemonRequestMap = {
       flushed?: boolean
     }
   }
-  resize: { request: { id: string; cols: number; rows: number }; response: { resized: boolean } }
+  resize: { request: ExpectedTerminal & { id: string; cols: number; rows: number }; response: { resized: boolean } }
   kill: { request: { id: string }; response: { killed: boolean } }
   rename: { request: { id: string; name: string }; response: TerminalInfo }
   snapshot: { request: { id: string; scrollbackRows?: number }; response: TerminalSnapshot }
@@ -363,21 +390,35 @@ export type DaemonScreenRequestMap = {
   }
 }
 
-export type DaemonClientRequestMap = DaemonRequestMap & DaemonScreenRequestMap
+type TargetedRequests = DaemonRequestMap & DaemonScreenRequestMap
+export type DaemonClientRequestMap = {
+  [K in keyof TargetedRequests]: TargetedRequests[K]['request'] extends { id: string }
+    ? TargetedRequests[K] & { request: ExpectedTerminal }
+    : TargetedRequests[K]
+} & {
+  clearInputInterrupted: { request: { id: string; notificationId: string } & ExpectedTerminal; response: { cleared: boolean } }
+  handoverStatus: { request: { transactionId: string }; response: { decision: 'pending' | 'cancel' | 'unknown' | 'committed'; terminals?: TerminalIdentity[] } }
+  prepareHandover: { request: undefined; response: { ticket: string; transactionId?: string } }
+  handover: { request: { ticket: string }; response: { ids: string[]; terminals: TerminalIdentity[] } }
+}
 export type DaemonClientRequestType = keyof DaemonClientRequestMap
 
 export type DaemonRequestType = keyof DaemonRequestMap
 
 export type DaemonEvent = { streamSeq?: bigint } & (
   | { type: 'event'; event: 'data'; sessionId: string; data: string }
-  | { type: 'event'; event: 'exit'; sessionId: string; exitCode: number; signal: number | null }
+  | { type: 'event'; event: 'exit'; sessionId: string; exitCode: number; signal: number | null; exitStatusUnknown?: boolean; terminal?: TerminalIdentity }
   /** Output for this session was dropped for a stalled reader; take a fresh snapshot. */
   | { type: 'event'; event: 'dataGap'; sessionId: string }
   /** The stream position of an attach's snapshot: output after this is not in it. */
   | { type: 'event'; event: 'attached'; sessionId: string; attachmentId: string; generation?: number; snapshotSeq?: number }
   | { type: 'event'; event: 'shell'; sessionId: string; shell: DaemonShellEvent }
   | { type: 'event'; event: 'created'; sessionId: string; info: TerminalInfo }
-  | { type: 'event'; event: 'closed'; sessionId: string }
+  | { type: 'event'; event: 'closed'; sessionId: string; terminal?: TerminalIdentity }
+  | { type: 'event'; event: 'inputInterrupted'; sessionId: string; terminal?: TerminalIdentity; notificationId?: string }
+  /** A different local Main initiated the same-engine transfer. */
+  | { type: 'event'; event: 'handoverStart' | 'handoverCancel'; sessionId: string; transactionId?: string; target?: { pid: number; nonce: string; startedAtMs: number }; terminals?: TerminalIdentity[] }
+  | { type: 'event'; event: 'handover' | 'handoverUnknown'; sessionId: string; transactionId?: string; ids: string[]; terminals: TerminalIdentity[]; target: { pid: number; nonce: string; startedAtMs: number } }
   | { type: 'event'; event: 'options'; sessionId: string; options: TerminalOptions }
   | { type: 'event'; event: 'programStatus'; sessionId: string; programStatus?: ProgramStatusSnapshot }
   | { type: 'event'; event: 'subagents'; sessionId: string; subagents: SessionSubagent[]; observedAtMs?: number }

@@ -3,13 +3,13 @@
 // restoring terminals; the terminal history follows every change.
 import type { DaemonTerminalIdentity } from '../../shared/hook-contracts'
 import { randomBytes } from 'node:crypto'
-import type { CreateTerminalRequest, TerminalInfo } from '../protocol/daemon-protocol'
+import type { CreateTerminalRequest, TerminalIdentity, TerminalInfo } from '../protocol/daemon-protocol'
 import { TERMINAL_ID_PATTERN } from '../protocol/daemon-protocol'
 import { Session, type SpawnPty } from '../session/session'
 import type { HistoryStore } from '../history/history-store'
 import type { HistoryReader } from '../history/history-reader'
 import type { DaemonLog } from '../shared/daemon-log'
-import { historyOwnerState } from '../history/history-owner'
+import { HandoverIndex, historyOwnerState } from '../history/history-owner'
 import { terminalsElsewhere, type TerminalCensus } from '../history/terminal-census'
 import { removeHookStateFiles } from '../agent/hook-files'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
@@ -32,7 +32,7 @@ export type TerminalHostOptions = {
   onProgramStatus?: (id: string, status: TerminalInfo['programStatus']) => void
   onSubagents?: (id: string, subagents: NonNullable<TerminalInfo['subagents']>) => void
   onCreated: (session: Session) => void
-  onClosed: (sessionId: string, exitCode: number, signal: number | null) => void
+  onClosed: (sessionId: string, exitCode: number, signal: number | null, terminal: TerminalIdentity) => void
 }
 
 export class TerminalHost {
@@ -148,8 +148,11 @@ export class TerminalHost {
     const claimant = { pid: self.pid, nonce: self.nonce, startedAtMs: self.startedAtMs ?? Date.now() }
     const claimantAlive = async (other: { pid: number; nonce: string; startedAtMs: number }) =>
       (await ownerState({ ownerPid: other.pid, ownerNonce: other.nonce, ownerStartedAtMs: other.startedAtMs }, runtimeDir)) !== 'dead'
+    const decisions = await HandoverIndex.load(runtimeDir, reader.basePath, claimantAlive,
+      (file) => this.options.log.log('invalid-handover-record', { file }))
+    if (!decisions) return []
     const orphans: ReturnType<HistoryReader['listUnended']> = []
-    for (const entry of reader.listUnended()) {
+    for (const entry of reader.listUnended(decisions)) {
       const { sessionId, meta } = entry
       if (this.sessions.has(sessionId)) {
         continue
@@ -181,16 +184,22 @@ export class TerminalHost {
         continue
       }
       const dir = historySessionDir(reader.basePath, sessionId)
-      const claim = await claimRestore(dir, claimant, claimantAlive)
+      const claim = await claimRestore(dir, claimant, claimantAlive, async (holder, generation) => {
+        const current = reader.unendedMeta(sessionId, decisions)
+        return !!current && decisions.released(sessionId, current, generation, holder, claimantAlive)
+      })
       if (!('path' in claim)) {
         this.options.log.log('terminal-restore-skipped', { id: sessionId, why: claim.refused })
         continue
       }
       try {
         const restore = await reader.readColdRestore(sessionId, meta)
-        if (this.sessions.has(sessionId)) {
-          continue
-        }
+        const current = reader.unendedMeta(sessionId, decisions)
+        if (this.sessions.has(sessionId) || !current || current.ownerPid !== meta.ownerPid ||
+            current.ownerNonce !== meta.ownerNonce || current.ownerStartedAtMs !== meta.ownerStartedAtMs ||
+            current.terminalIdentity?.lineageId !== meta.terminalIdentity?.lineageId ||
+            current.terminalIdentity?.generation !== meta.terminalIdentity?.generation ||
+            !holdsRestoreClaim(dir, claim.path, claimant)) continue
         // A terminal that died before its first history write still comes back, empty.
         const snapshot = restore?.snapshot ?? emptySnapshot(meta.cwd, meta.cols, meta.rows)
         const session = this.create(
@@ -316,7 +325,7 @@ export class TerminalHost {
     }
     this.options.log.log('terminal-exited', { id, exitCode, signal, keptForRestore: this.stopping })
     if (!this.stopping) {
-      this.options.onClosed(id, exitCode, signal)
+      this.options.onClosed(id, exitCode, signal, { id, pid: session.pid, ...session.identity })
     }
   }
 

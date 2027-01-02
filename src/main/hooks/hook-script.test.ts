@@ -9,6 +9,7 @@ import {
   ANTIGRAVITY_TRANSCRIPT_EVENTS,
   ANTIGRAVITY_WORKING_EVENTS,
   DAEMON_BINDING,
+  DAEMON_BINDING_DIR,
   DAEMON_HANDOFF,
   DAEMON_INPUT_KEPT,
   DAEMON_MARK_LOOKUP,
@@ -377,17 +378,62 @@ esac
     expect(output).toBe("");
   });
 
-  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v19) and this hash together", () => {
-    expect(HOOK_SCRIPT).toContain("agent hook v19.");
-    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("1743e843a64e96e749548aa8333a67c875b0f997c5ddc8845bf9b9875033768f");
+  it("does not consult a different daemon runtime sharing the same hook home", () => {
+    const home = mkdtempSync(join(tmpdir(), "moshi-hook-runtime-"));
+    try {
+      const dir = join(home, ".moshi", "daemons");
+      mkdirSync(dir, { recursive: true });
+      const tool = join(home, "probe");
+      writeFileSync(tool, "printf '%s\\n' \"$MOSHI_DAEMON_TOKEN_FILE\"\n");
+      for (const name of ["one", "two"]) {
+        writeFileSync(join(dir, name), ["/bin/sh", tool, "/short/daemon.sock", join(home, name, "new.token"), ""].join("\n"));
+      }
+      const run = (name: string) => execFileSync("/bin/sh", ["-c",
+        MOSHI_PANE_BRANCH + '\nmoshi_in=retained; moshi_tool "$1" find-bind 1234567890ab || :', "hook", name,
+      ], { encoding: "utf8", env: { HOME: home, MOSHI_DAEMON_TOKEN_FILE: join(home, "one", "old.token") } });
+      expect(run("one").trim()).toBe(join(home, "one", "new.token"));
+      expect(run("two")).toBe("");
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("isolates daemon-originated binding creation, expiry and removal across a shared HOME", () => {
+    const home = mkdtempSync(join(tmpdir(), "binding-"));
+    try {
+      const script = join(home, "hook");
+      writeFileSync(script, HOOK_SCRIPT);
+      writeFileSync(join(home, "tool"), "cat >/dev/null; exit 3\n");
+      writeFileSync(join(home, "ps"), "#!/bin/sh\necho 'codex app-server'\n", { mode: 0o700 });
+      writeFileSync(join(home, "tmux"), "#!/bin/sh\necho 'abc123abc123 %4 5432'\n", { mode: 0o700 });
+      for (const rt of ["a", "b"]) mkdirSync(join(home, rt));
+      const fire = (rt: string, event: string, mark?: string) => execFileSync("/bin/sh", [script, "codex", event], {
+        input: JSON.stringify({ session_id: "same", prompt: mark && "[moshi:" + mark + "]" }),
+        env: { HOME: home, PATH: home + ":/usr/bin:/bin", MOSHI_PANE: "test", MOSHI_DAEMON: join(home, rt, "daemon"),
+          MOSHI_NODE: "/bin/sh", MOSHI_PANE_TOOL: join(home, "tool"), MOSHI_DAEMON_TOKEN_FILE: join(home, rt, "daemon.token") },
+      });
+      const binding = (rt: string) => join(home, rt, "hook-bindings", "session-same");
+      fire("a", "UserPromptSubmit", "abc123abc123");
+      expect(readFileSync(binding("a"), "utf8")).toBe("%4 5432\n");
+      fire("b", "SessionStart");
+      fire("b", "UserPromptSubmit", "000000000000");
+      fire("b", "UserPromptSubmit", "abc123abc123");
+      fire("b", "UserPromptSubmit");
+      expect(existsSync(binding("b"))).toBe(false);
+      expect(readFileSync(binding("a"), "utf8")).toBe("%4 5432\n");
+      expect(existsSync(join(home, ".moshi/state/session-same"))).toBe(false);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v21) and this hash together", () => {
+    expect(HOOK_SCRIPT).toContain("agent hook v21.");
+    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("e208dfaeb89d1e47df926d61bd496ed632b0ac0a600fa2af645deee7385d0181");
   });
 
   it("is the v11 tmux script plus only its Moshi daemon and Antigravity parts", () => {
     // v12 added the MOSHI_PANE hand-off; v13 the session binding across tmux panes and daemon
     // terminals; v15 Antigravity stdout/events/toolCall detail; v17 its transcript events, v18 the tmux child roster,
-    // v19 shared app-server shell wrappers.
+    // v19 shared app-server shell wrappers, v20 runtime-scoped registry lookups, v21 isolated bindings.
     // Strip those parts and restore the old version line to get the v11 script byte for byte.
-    let v11 = HOOK_SCRIPT.replace("agent hook v19. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
+    let v11 = HOOK_SCRIPT.replace("agent hook v21. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
     v11 = v11.replace(HOOK_ROOT_AGENT_FILTER, "")
       .replace(HOOK_NESTED_AGENT_FILTER + HOOK_SHARED_CODEX_FILTER + '    [ "$served" = 1 ] && break\n',
         '    case "$(ps -o command= -p "$p" 2>/dev/null)" in *" app-server"*) served=1; p=""; break ;; esac\n' + HOOK_NESTED_AGENT_FILTER)
@@ -403,6 +449,7 @@ esac
       DAEMON_INPUT_KEPT,
       DAEMON_MARK_LOOKUP,
       DAEMON_BINDING,
+      DAEMON_BINDING_DIR,
       DAEMON_HANDOFF,
       ANTIGRAVITY_HOOK_STDOUT,
       ANTIGRAVITY_WORKING_EVENTS,
@@ -412,6 +459,7 @@ esac
       expect(v11.split(part)).toHaveLength(2);
       v11 = v11.replace(part, "");
     }
+    v11 = v11.replaceAll("$binddir", "$dir");
     expect(createHash("sha256").update(v11).digest("hex")).toBe("c58c09bbdefc630c613f6fb257e30ac4d87ee679559a41c44b6cada76ba26c13");
     // The hand-off only runs without a tmux pane; the daemon parts of the tmux path only act on a
     // marker no tmux pane has, or on a binding to a daemon terminal ("moshi ...").

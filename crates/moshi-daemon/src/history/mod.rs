@@ -164,6 +164,62 @@ pub struct Journal {
     generation: u32,
 }
 
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct JournalCursor {
+    dev: u64,
+    ino: u64,
+    len: usize,
+    next_record_seq: u32,
+    generation: u32,
+}
+
+#[cfg(unix)]
+impl Journal {
+    pub(crate) fn cursor(&self) -> io::Result<JournalCursor> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.file.metadata()?;
+        Ok(JournalCursor {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: self.len,
+            next_record_seq: self.next_record_seq,
+            generation: self.generation,
+        })
+    }
+
+    // Reopen the exact inode at the flushed cut. Never rotate the source's
+    // journal while the target may still have to discard its staged sessions.
+    pub(crate) fn resume(dir: &Path, cursor: JournalCursor) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(OUTPUT_LOG))?;
+        let meta = file.metadata()?;
+        let mut header = [0; HEADER_LEN];
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != crate::endpoint::files::uid()
+            || (meta.dev(), meta.ino(), meta.len()) != (cursor.dev, cursor.ino, cursor.len as u64)
+        {
+            return Err(io::Error::other("terminal journal changed"));
+        }
+        file.read_exact(&mut header)?;
+        if header != encode_header(cursor.generation) {
+            return Err(io::Error::other("terminal journal generation changed"));
+        }
+        Ok(Self {
+            dir: dir.to_owned(),
+            file,
+            len: cursor.len,
+            next_record_seq: cursor.next_record_seq,
+            generation: cursor.generation,
+        })
+    }
+}
+
 impl Journal {
     pub fn checkpoint(dir: &Path, snapshot: Snapshot, checkpointed_at: String) -> io::Result<Self> {
         // Only when acquiring a directory (including after an interrupted

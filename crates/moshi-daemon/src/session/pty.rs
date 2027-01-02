@@ -1,4 +1,3 @@
-#[cfg(test)]
 use super::input::MAX_INPUT_BYTES;
 use super::{direct_exec::DirectExec, input::Input};
 use std::fs::File;
@@ -22,15 +21,116 @@ pub struct Pty {
     stopped: Arc<AtomicBool>,
     process: Arc<Mutex<ProcessGroup>>,
     pub pid: u32,
+    pub(crate) adopted_start: Option<u64>,
+    pub(crate) gate: Arc<ReadGate>,
 }
 
 pub struct Reader {
     master: File,
-    child: Child,
+    child: Leader,
+    gate: Arc<ReadGate>,
     stopped: Arc<AtomicBool>,
     process: Arc<Mutex<ProcessGroup>>,
     ephemeral: bool,
     input: Arc<Input>,
+}
+
+enum Leader {
+    Owned(Child),
+    Detached,
+    Adopted {
+        pid: u32,
+        started_at_ms: Option<u64>,
+    },
+}
+
+impl Leader {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Owned(child) => child.id(),
+            Self::Detached => unreachable!(),
+            Self::Adopted { pid, .. } => *pid,
+        }
+    }
+
+    fn owned(&mut self) -> &mut Child {
+        match self {
+            Self::Owned(child) => child,
+            Self::Detached | Self::Adopted { .. } => {
+                unreachable!("adopted leaders cannot be reaped")
+            }
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ReadState {
+    #[default]
+    Running,
+    Requested,
+    Paused,
+    Detached,
+    Exited,
+}
+
+// Acknowledgement is made only between reads, after the entire output callback.
+// Keep the thread parked so even resource exhaustion cannot prevent rollback.
+#[derive(Default)]
+pub(crate) struct ReadGate {
+    state: Mutex<ReadState>,
+    changed: std::sync::Condvar,
+}
+
+impl ReadGate {
+    pub fn pause(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == ReadState::Running {
+            *state = ReadState::Requested;
+        }
+    }
+
+    pub fn wait(&self, deadline: Instant) -> io::Result<()> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(
+                self.state.lock().unwrap(),
+                deadline.saturating_duration_since(Instant::now()),
+                |state| *state == ReadState::Requested,
+            )
+            .unwrap();
+        if *state != ReadState::Paused {
+            return Err(io::Error::other("PTY did not pause"));
+        }
+        Ok(())
+    }
+
+    pub fn release(&self, detach: bool) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, ReadState::Requested | ReadState::Paused) {
+            *state = if detach {
+                ReadState::Detached
+            } else {
+                ReadState::Running
+            };
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn detached(&self) -> bool {
+        *self.state.lock().unwrap() == ReadState::Detached
+    }
+
+    fn proceed(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if *state == ReadState::Requested {
+            *state = ReadState::Paused;
+            self.changed.notify_all();
+        }
+        while *state == ReadState::Paused {
+            state = self.changed.wait(state).unwrap();
+        }
+        *state == ReadState::Running
+    }
 }
 
 #[derive(Default)]
@@ -70,8 +170,6 @@ impl Pty {
         if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        let mut write_master = master.try_clone()?;
-        let read_master = master.try_clone()?;
         command
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
@@ -94,6 +192,35 @@ impl Pty {
                 }
                 direct.as_ref().map_or(Ok(()), DirectExec::exec)
             });
+        }
+        Self::open(master, ephemeral, None, || {
+            crate::cloexec_guard::spawn(&mut command).map(Leader::Owned)
+        })
+    }
+
+    pub(crate) fn adopt(master: File, pid: u32, stamp: u64) -> io::Result<(Self, Reader)> {
+        if pid <= 1 || pid > i32::MAX as u32 || super::process::start_stamp(pid) != Some(stamp) {
+            return Err(io::Error::other("PTY leader changed during handover"));
+        }
+        Self::open(master, false, Some(stamp), || {
+            Ok(Leader::Adopted {
+                pid,
+                started_at_ms: Some(stamp),
+            })
+        })
+    }
+
+    fn open(
+        master: File,
+        ephemeral: bool,
+        adopted_start: Option<u64>,
+        launch: impl FnOnce() -> io::Result<Leader>,
+    ) -> io::Result<(Self, Reader)> {
+        let mut write_master = master.try_clone()?;
+        let read_master = master.try_clone()?;
+        let gate = Arc::new(ReadGate::default());
+        if adopted_start.is_some() {
+            gate.pause();
         }
         let stopped = Arc::new(AtomicBool::new(false));
         let process = Arc::new(Mutex::new(ProcessGroup::default()));
@@ -126,8 +253,7 @@ impl Pty {
                     remaining.is_empty()
                 });
             })?;
-        let child = command.spawn().inspect_err(|_| input.close())?;
-        drop(command);
+        let child = launch().inspect_err(|_| input.close())?;
         let pid = child.id();
         Ok((
             Self {
@@ -136,16 +262,46 @@ impl Pty {
                 stopped: Arc::clone(&stopped),
                 process: Arc::clone(&process),
                 pid,
+                gate: gate.clone(),
+                adopted_start,
             },
             Reader {
                 master: read_master,
                 child,
+                gate,
                 stopped,
                 process,
                 ephemeral,
                 input,
             },
         ))
+    }
+
+    pub(crate) fn export(&self) -> io::Result<(File, u64)> {
+        if self.process.lock().unwrap().reaped {
+            return Err(io::Error::other("PTY already reaped"));
+        }
+        if self.adopted_start.is_none() {
+            // Reserve the wait-only worker before the irreversible commit.
+            detached_reaper()?;
+        }
+        let stamp = super::process::start_stamp(self.pid)
+            .filter(|stamp| self.adopted_start.is_none_or(|expected| *stamp == expected))
+            .ok_or_else(|| io::Error::other("PTY leader unavailable"))?;
+        Ok((self.master.try_clone()?, stamp))
+    }
+
+    pub(crate) fn drain(&self, deadline: Instant) -> io::Result<()> {
+        if !self.input.wait_for_credit(MAX_INPUT_BYTES, deadline) {
+            return Err(io::Error::other("PTY input not drained"));
+        }
+        Ok(())
+    }
+
+    fn matches_leader(&self) -> bool {
+        self.adopted_start.is_none_or(|stamp| {
+            super::process::probe_leader(self.pid, stamp) == super::process::Probe::Alive
+        })
     }
 
     pub(crate) fn input(&self) -> &Arc<Input> {
@@ -177,29 +333,32 @@ impl Pty {
         (group > 0).then_some(group as u32)
     }
 
-    pub fn signal(&self, signal: i32) {
+    pub fn signal(&self, signal: i32) -> bool {
         // Serialize signals with waitpid. Once reaped, the PID can be reused.
         let process = self.process.lock().unwrap();
         if process.reaped {
-            return;
+            return true;
         }
         let root = self.pid as i32;
-        if signal == libc::SIGHUP
+        if (signal == libc::SIGHUP || self.adopted_start.is_some())
             && let Some(group) = self
                 .foreground()
                 .map(|pid| pid as i32)
                 .filter(|group| *group != root && session_id(*group) == root)
         {
+            if !self.matches_leader() {
+                return false;
+            }
             signal_group(group, signal);
         }
-        signal_group(root, signal);
+        self.matches_leader() && signal_group(root, signal)
     }
 
     pub fn signal_ephemeral(&self, signal: i32) {
         self.stopped.store(true, Ordering::Relaxed);
         self.input.close();
         let mut process = self.process.lock().unwrap();
-        if !process.reaped {
+        if !process.reaped && self.adopted_start.is_none() {
             process.signal(&self.master, self.pid, signal);
         }
     }
@@ -234,17 +393,47 @@ impl Drop for Pty {
 impl Reader {
     fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         let mut process = self.process.lock().unwrap();
-        let status = self.child.try_wait()?;
+        let status = self.child.owned().try_wait()?;
         process.reaped = status.is_some();
         Ok(status)
     }
 
-    pub fn run(mut self, mut output: impl FnMut(&[u8])) -> (i32, Option<i32>) {
+    pub fn run(self, output: impl FnMut(&[u8])) -> (i32, Option<i32>) {
+        self.run_with_probe(output, super::process::probe_leader)
+    }
+
+    fn run_with_probe(
+        mut self,
+        mut output: impl FnMut(&[u8]),
+        mut probe: impl FnMut(u32, u64) -> super::process::Probe,
+    ) -> (i32, Option<i32>) {
         let mut bytes = [0; 16 * 1024];
         let mut exited = None;
         let mut drain_deadline = None;
+        let mut check = Instant::now();
+        let adopted = matches!(self.child, Leader::Adopted { .. });
+        let mut eof = false;
+        let mut hung_up = false;
         loop {
-            if exited.is_none() {
+            if !self.gate.proceed() {
+                return (0, None);
+            }
+            // A live leader can reopen the slave after EOF. Retry the
+            // nonblocking master once per leader probe without spinning on HUP.
+            if eof && Instant::now() < check {
+                std::thread::sleep(check.saturating_duration_since(Instant::now()));
+                continue;
+            }
+            if let Leader::Adopted { pid, started_at_ms } = self.child {
+                if Instant::now() >= check && drain_deadline.is_none() {
+                    if started_at_ms.is_some_and(|stamp| {
+                        probe(pid, stamp) == super::process::Probe::DeadOrReused
+                    }) {
+                        drain_deadline = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                    check = Instant::now() + Duration::from_millis(CHILD_CHECK_MS as u64);
+                }
+            } else if exited.is_none() {
                 match self.try_wait() {
                     Ok(Some(status)) => {
                         exited = Some(status);
@@ -254,13 +443,30 @@ impl Reader {
                     Ok(None) => {}
                 }
             }
-            match self.master.read(&mut bytes) {
-                Ok(n) if n > 0 => output(&bytes[..n]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && exited.is_none() => {
-                    let _ = poll(&self.master, libc::POLLIN, CHILD_CHECK_MS);
+            let read = match self.master.read(&mut bytes) {
+                // Linux reports a closed slave as EIO, macOS can return zero.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+                result => result,
+            };
+            match read {
+                Ok(n) if n > 0 => {
+                    eof = false;
+                    hung_up = false;
+                    output(&bytes[..n]);
                 }
-                _ if exited.is_some() => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && drain_deadline.is_none() => {
+                    if eof || hung_up {
+                        eof = true;
+                    } else {
+                        let events = poll(&self.master, libc::POLLIN, CHILD_CHECK_MS);
+                        // Even HUP without POLLIN can race the final output.
+                        // Try reading again before parking the master.
+                        hung_up = adopted && events & (libc::POLLHUP | libc::POLLERR) != 0;
+                    }
+                }
+                _ if drain_deadline.is_some() => break,
+                Ok(0) if adopted => eof = true,
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
             if drain_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -269,10 +475,14 @@ impl Reader {
         }
         self.stopped.store(true, Ordering::Relaxed);
         self.input.close();
+        if adopted {
+            self.process.lock().unwrap().reaped = true;
+            return (0, None);
+        }
         let status = exited.or_else(|| {
             // The only route here is a wait error. Stop signaling before retrying.
             self.process.lock().unwrap().reaped = true;
-            self.child.wait().ok()
+            self.child.owned().wait().ok()
         });
         (
             status.and_then(|s| s.code()).unwrap_or(0),
@@ -388,20 +598,23 @@ impl Reader {
             // The unreaped leader pins its PID while we clean up its group.
             process.signal(&self.master, self.child.id(), libc::SIGKILL);
         }
-        let status = self.child.wait();
+        let status = self.child.owned().wait();
         process.reaped = true;
         status
     }
 }
 
-fn poll(file: &File, events: i16, timeout: i32) -> i32 {
+fn poll(file: &File, events: i16, timeout: i32) -> i16 {
     let mut fd = libc::pollfd {
         fd: file.as_raw_fd(),
         events,
         revents: 0,
     };
     // SAFETY: fd points to one pollfd with a live descriptor.
-    unsafe { libc::poll(&mut fd, 1, timeout) }
+    unsafe {
+        libc::poll(&mut fd, 1, timeout);
+    }
+    fd.revents
 }
 
 fn session_id(pid: i32) -> i32 {
@@ -409,26 +622,68 @@ fn session_id(pid: i32) -> i32 {
     unsafe { libc::getsid(pid) }
 }
 
-fn signal_group(group: i32, signal: i32) {
+fn signal_group(group: i32, signal: i32) -> bool {
     if group > 1 {
         // SAFETY: a negative group addresses the PTY process group, never PID 0 or -1.
-        unsafe {
-            libc::kill(-group, signal);
-        }
+        unsafe { libc::kill(-group, signal) == 0 }
+    } else {
+        false
     }
+}
+
+// Only the original parent can wait. The reaper holds no master descriptor
+// and never signals the process, even if the daemon continues serving relays.
+fn detached_reaper() -> io::Result<std::sync::mpsc::Sender<Child>> {
+    use std::sync::mpsc;
+    static REAPER: Mutex<Option<mpsc::Sender<Child>>> = Mutex::new(None);
+    let mut sender = REAPER.lock().unwrap();
+    if let Some(tx) = sender.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Child>();
+    std::thread::Builder::new()
+        .name("pty-reap".into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            loop {
+                if pending.is_empty() {
+                    let Ok(child) = rx.recv() else { break };
+                    pending.push(child);
+                }
+                pending.extend(rx.try_iter());
+                pending.retain_mut(|child| match child.try_wait() {
+                    Ok(status) => status.is_none(),
+                    Err(e) => e.raw_os_error() != Some(libc::ECHILD),
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })?;
+    *sender = Some(tx.clone());
+    Ok(tx)
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        if self.gate.detached() {
+            if let Leader::Owned(child) = std::mem::replace(&mut self.child, Leader::Detached) {
+                let _ = detached_reaper().map(|sender| sender.send(child));
+            }
+            return;
+        }
+        *self.gate.state.lock().unwrap() = ReadState::Exited;
+        self.gate.changed.notify_all();
+        if matches!(self.child, Leader::Adopted { .. }) {
+            return;
+        }
         if self.ephemeral {
             let _ = self.reap_group();
             return;
         }
         if matches!(self.try_wait(), Ok(None)) {
             // Startup failed before the PTY was handed to its reader thread.
-            let _ = self.child.kill();
+            let _ = self.child.owned().kill();
             self.process.lock().unwrap().reaped = true;
-            let _ = self.child.wait();
+            let _ = self.child.owned().wait();
         }
     }
 }
@@ -436,6 +691,87 @@ impl Drop for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn adopted_probe_unknown_retries_and_preserves_delayed_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read line; echo survived-$line; exit 7"]);
+        let (pty, reader) = Pty::spawn(command, 80, 24).unwrap();
+        let (master, stamp) = pty.export().unwrap();
+        let (adopted, copy) = Pty::adopt(master, pty.pid, stamp).unwrap();
+        adopted.gate.release(false);
+        let mut count = 0;
+        let mut out = Vec::new();
+        copy.run_with_probe(
+            |chunk| out.extend_from_slice(chunk),
+            |pid, stamp| {
+                count += 1;
+                if count == 5 {
+                    assert!(adopted.write(b"probe\r".to_vec()));
+                }
+                assert!(count < 15, "adopted reader failed to observe death");
+                if count < 8 {
+                    super::super::process::Probe::Unknown
+                } else {
+                    super::super::process::probe_leader(pid, stamp)
+                }
+            },
+        );
+        assert!(count >= 8 && String::from_utf8_lossy(&out).contains("survived-probe"));
+        assert_eq!(reader.run(|_| {}).0, 7);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn detached_parent_reaps_only_its_child() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read line; exit 7"]);
+        let (pty, reader) = Pty::spawn(command, 80, 24).unwrap();
+        let (master, stamp) = pty.export().unwrap();
+        let (adopted, copy) = Pty::adopt(master, pty.pid, stamp).unwrap();
+        pty.gate.pause();
+        pty.gate.release(true);
+        drop(reader);
+        drop(pty);
+        adopted.gate.release(false);
+        assert!(adopted.write(b"quit\r".to_vec()));
+        copy.run(|_| {});
+        let timeout = Instant::now() + Duration::from_secs(3);
+        while !crate::history::owner::pid_missing(adopted.pid) {
+            assert!(Instant::now() < timeout, "child stayed a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: only query the test's own child, never wait for another pid.
+        assert_eq!(
+            unsafe { libc::waitpid(adopted.pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reused_adopted_pid_cannot_be_signalled_or_exported() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        let (pty, mut reader) = Pty::spawn(command, 80, 24).unwrap();
+        let (master, stamp) = pty.export().unwrap();
+        let (mut adopted, copy) = Pty::adopt(master, pty.pid, stamp).unwrap();
+        adopted.adopted_start = Some(stamp.wrapping_add(1));
+        adopted.signal(libc::SIGHUP);
+        adopted.signal(libc::SIGKILL);
+        assert!(adopted.export().is_err());
+        drop(copy);
+        drop(adopted);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(reader.try_wait().unwrap().is_none());
+        pty.signal(libc::SIGKILL);
+        assert_eq!(reader.run(|_| {}).1, Some(libc::SIGKILL));
+    }
 
     #[test]
     fn paused_ephemeral_exit_releases_a_full_pool_slot() {

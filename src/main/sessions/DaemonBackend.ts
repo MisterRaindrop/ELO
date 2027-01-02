@@ -12,6 +12,7 @@ import { isLocalHost, type LocalHostFields } from "../../shared/session-keeper";
 import { mergeSessionSubagents } from "../../shared/subagent-roster";
 import { currentLocalUser } from "../local-user";
 import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
+import { identityOf, matchesPin, pinArgs, staleTerminal, type TerminalPin } from "../daemon/terminal-pin";
 import type { DaemonEvent, NotedLaunch, ProcessInfo, TerminalInfo } from "../../daemon/protocol/daemon-protocol";
 import { capturePane } from "../../daemon/terminal/capture-pane";
 import * as agentOps from "../daemon/daemon-agent-ops";
@@ -19,7 +20,7 @@ import type { DaemonOpsClient } from "../daemon/daemon-agent-ops";
 import type { ManagedTerminal } from "../daemon/daemon-manager";
 import type { ChoiceKey, ChoicePaneState, PasteResult, SendResult, StartAgentResult, TypeCommandResult } from "../executions/AgentTerminal";
 import type { BorderBackup } from "../executions/ExecutionStore";
-import { SessionNameTakenError, type BackendSessionInfo, type CreateBackendSessionInput, type SessionBackend, type SessionBackendId } from "./session-backend";
+import { CREATED_TERMINAL, SessionNameTakenError, type BackendSessionInfo, type CreateBackendSessionInput, type SessionBackend, type SessionBackendId } from "./session-backend";
 import { daemonViewSizing, type DaemonPtyClient } from "../terminal/daemon-pty";
 
 const run = promisify(execFile);
@@ -292,7 +293,15 @@ export class DaemonBackend implements SessionBackend {
       rows: DEFAULT_ROWS,
       ...(command ? { command } : {}),
     });
-    return sessionInfo(created);
+    const session = sessionInfo(created);
+    if (input.exclusive) {
+      // This private creation receipt survives shell-ready polling and
+      // busy retries. A later lookup by session name could identify a new PTY.
+      const pin = identityOf(created) ?? client.terminalIdentity?.(created.id);
+      if (client.terminalIdentity && (!pin || pin.pid !== created.pid)) throw staleTerminal();
+      if (pin) session[CREATED_TERMINAL] = pin;
+    }
+    return session;
   }
 
   async restartDaemon(host: HostRecord): Promise<void> {
@@ -303,9 +312,14 @@ export class DaemonBackend implements SessionBackend {
     this.forgetPanes(host.id);
   }
 
-  async killSession(host: HostRecord, name: string): Promise<void> {
+  async killSession(host: HostRecord, name: string, created?: TerminalPin): Promise<void> {
+    const client = this.clientFor(host);
+    const pin = created ?? client.terminalIdentity?.(name) ?? await client.pinKnownTerminal?.(name);
     const terminal = await this.terminal(host, name);
-    await this.clientFor(host).request("kill", { id: terminal.id });
+    const expected = pin ?? client.terminalIdentity?.(terminal.id);
+    if (client.terminalIdentity && (!expected || expected.id !== terminal.id || expected.pid !== terminal.pid ||
+        (terminal.daemon?.lineageId && !matchesPin(expected, identityOf(terminal))))) throw staleTerminal();
+    await client.request("kill", { id: terminal.id }, ...pinArgs(expected));
     this.forgetProcess(`${host.id}\0${terminal.id}`);
   }
 
@@ -637,7 +651,7 @@ export class DaemonBackend implements SessionBackend {
 
   // ------------------------------------------------------------------ checked writes (daemon-agent-ops)
 
-  async sendText(host: HostRecord, paneId: string, text: string, expectSeq: number, options?: { mark?: boolean; identity?: DaemonTerminalIdentity }): Promise<SendResult> {
+  async sendText(host: HostRecord, paneId: string, text: string, expectSeq: number, options?: { mark?: boolean; identity?: DaemonTerminalIdentity; terminal?: TerminalPin }): Promise<SendResult> {
     return agentOps.guardedSendText(this.clientFor(host), this.requireId(paneId), text, expectSeq, options);
   }
 
@@ -665,9 +679,9 @@ export class DaemonBackend implements SessionBackend {
     return "sent";
   }
 
-  async typeCommand(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult> {
+  async typeCommand(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch, expected?: TerminalPin): Promise<TypeCommandResult> {
     const id = this.requireId(paneId);
-    const result = await agentOps.typeCommand(this.clientFor(host), id, command, launch);
+    const result = await agentOps.typeCommand(this.clientFor(host), id, command, launch, ...pinArgs(expected));
     if (result === "sent") this.invalidateForeground(host, id);
     return result;
   }

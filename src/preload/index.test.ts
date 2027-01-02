@@ -539,7 +539,14 @@ describe("preload bridge", () => {
     const exitIpc = bridge.ipcRenderer.on.mock.calls.find(([channel]) => channel === ipcChannels.terminalExit)![1];
     exitIpc({}, "legacy");
     exitIpc({}, { connectionId: "daemon", reason: "daemon-disconnected" });
-    expect(onExit.mock.calls).toEqual([["legacy"], ["daemon", "daemon-disconnected"]]);
+    exitIpc({}, { connectionId: "success", reason: "process-exit", exitCode: 0 });
+    exitIpc({}, { connectionId: "failure", reason: "process-exit", exitCode: 7 });
+    exitIpc({}, { connectionId: "adopted", reason: "process-exit", exitCode: 0, exitStatusUnknown: true });
+    expect(onExit.mock.calls).toEqual([
+      ["legacy"], ["daemon", "daemon-disconnected"],
+      ["success", "process-exit", 0], ["failure", "process-exit", 7],
+      ["adopted", "process-exit", undefined, true],
+    ]);
     const offSnapshot = api.onSnapshotChanged(onSnapshot);
     const offLifecycle = api.onCoreLifecycle(onLifecycle);
 
@@ -578,7 +585,7 @@ describe("preload bridge", () => {
     expect(onExit).toHaveBeenLastCalledWith("t1", "route-changed");
     offExit();
     emitPort({ channel: ipcChannels.terminalExit, payload: "ignored" });
-    expect(onExit).toHaveBeenCalledTimes(3);
+    expect(onExit).toHaveBeenCalledTimes(6);
     emitPort({ channel: ipcChannels.snapshotChanged, payload: { revision: 3 } });
     emitPort({ channel: CORE_LIFECYCLE_EVENT_CHANNEL, payload: { state: "reconnecting", attempt: 1 } });
 

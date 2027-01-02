@@ -51,7 +51,7 @@ pub fn process_name(pid: u32) -> String {
     normalise(&String::from_utf8_lossy(&path[..len as usize]))
 }
 
-fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+fn bsd_info(pid: i32) -> std::io::Result<Option<libc::proc_bsdinfo>> {
     // SAFETY: proc_bsdinfo is a plain C record and matches PROC_PIDTBSDINFO.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = size_of_val(&info) as i32;
@@ -64,13 +64,35 @@ fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
             size,
         )
     };
-    (read == size && info.pbi_pid == pid as u32 && info.pbi_status != libc::SZOMB).then_some(info)
+    if read <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if read != size || info.pbi_pid != pid as u32 {
+        return Err(std::io::Error::other("short proc_pidinfo"));
+    }
+    Ok((info.pbi_status != libc::SZOMB).then_some(info))
+}
+
+pub(super) fn probe(pid: u32) -> std::io::Result<Option<u64>> {
+    let Some(info) = bsd_info(pid as i32)? else {
+        return Ok(None);
+    };
+    stamp(info, None)
+        .map(Some)
+        .ok_or_else(|| std::io::Error::other("invalid process stamp"))
 }
 
 // Recheck after disk I/O. The shared process table can be up to 500 ms old.
 pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
-    let info = bsd_info(pid.try_into().ok()?)?;
-    if info.pbi_ppid != parent || info.pbi_start_tvsec == 0 {
+    start(pid, Some(parent))
+}
+
+pub(crate) fn start(pid: u32, parent: Option<u32>) -> Option<u64> {
+    stamp(bsd_info(pid.try_into().ok()?).ok()??, parent)
+}
+
+fn stamp(info: libc::proc_bsdinfo, parent: Option<u32>) -> Option<u64> {
+    if parent.is_some_and(|parent| info.pbi_ppid != parent) || info.pbi_start_tvsec == 0 {
         return None;
     }
     info.pbi_start_tvsec
@@ -78,7 +100,7 @@ pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
         .checked_add(info.pbi_start_tvusec / 1000)
 }
 
-pub(super) fn snapshot() -> Rows {
+pub(super) fn snapshot(adopted: &HashMap<u32, u64>) -> Rows {
     let mut pids = vec![0i32; 4096];
     loop {
         // SAFETY: proc_listallpids takes a byte capacity and returns a PID count.
@@ -99,7 +121,7 @@ pub(super) fn snapshot() -> Rows {
     }
     let mut children = HashMap::<u32, Vec<u32>>::new();
     for pid in pids {
-        if let Some(info) = bsd_info(pid) {
+        if let Ok(Some(info)) = bsd_info(pid) {
             children
                 .entry(info.pbi_ppid)
                 .or_default()
@@ -110,7 +132,7 @@ pub(super) fn snapshot() -> Rows {
     // SAFETY: sysconf takes a constant selector and no pointers.
     let capacity = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     let mut buf = vec![0u8; usize::try_from(capacity).unwrap_or(256 * 1024)];
-    subtree(children, |pid| {
+    subtree(children, adopted, |pid| {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
         let mut len = buf.len();
         // SAFETY: read-only sysctl, both array lengths correspond to live buffers.

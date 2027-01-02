@@ -1,3 +1,4 @@
+import type { TerminalPin } from "../daemon/terminal-pin";
 import type { Language } from "../../shared/contracts";
 import { agentOfProcess, terminalAgent as catalogAgent, type TerminalAgentSpec } from "../../shared/agent-catalog";
 import type { HostRecord } from "../../shared/contracts";
@@ -49,7 +50,7 @@ export interface AgentTerminal {
    * text ends with the pane's "[moshi:…]" marker, which binds a Codex session
    * served by a shared daemon to this pane (hook v7).
    */
-  sendText(host: HostRecord, paneId: string, text: string, expectSeq: number, options?: { mark?: boolean; identity?: DaemonTerminalIdentity }): Promise<SendResult>;
+  sendText(host: HostRecord, paneId: string, text: string, expectSeq: number, options?: { mark?: boolean; identity?: DaemonTerminalIdentity; terminal?: TerminalPin }): Promise<SendResult>;
   /** Starts Codex or Claude in a pane that is still at an idle shell. */
   startAgent(host: HostRecord, paneId: string, agent: "codex" | "claude", model?: string): Promise<StartAgentResult>;
   /** Pastes text into the Agent's input without pressing Enter, only while the pane runs Claude Code or Codex. */

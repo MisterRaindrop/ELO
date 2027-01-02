@@ -1,3 +1,4 @@
+import type { TerminalPin } from "../daemon/terminal-pin";
 import type { CreateTmuxInput, HostRecord, SessionRecord, TmuxSessionInfo } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import type { AgentTerminal, PasteResult, TypeCommandResult } from "../executions/AgentTerminal";
@@ -9,7 +10,8 @@ import type { NotedLaunch } from "../../daemon/protocol/daemon-protocol";
 export type SessionBackendId = "tmux" | "moshi";
 
 /** A kept session on a host as a backend lists it (for tmux, one `tmux list-sessions` row). */
-export type BackendSessionInfo = TmuxSessionInfo;
+export const CREATED_TERMINAL = Symbol("created daemon terminal");
+export type BackendSessionInfo = TmuxSessionInfo & { [CREATED_TERMINAL]?: TerminalPin };
 export type CreateBackendSessionInput = CreateTmuxInput & {
   /** Main-only launch environment, supplied at session creation so terminal echo cannot reveal it. */
   launchEnv?: Record<string, string>;
@@ -48,7 +50,7 @@ export interface SessionBackend extends AgentTerminal {
   /** Creates the session `input.name` (or returns the one already there) and lists it. */
   createSession(host: HostRecord, input: CreateBackendSessionInput): Promise<BackendSessionInfo>;
   /** Ends the session with exactly this name, and everything running in it. */
-  killSession(host: HostRecord, name: string): Promise<void>;
+  killSession(host: HostRecord, name: string, expected?: TerminalPin): Promise<void>;
   /** The name of the session a target (a session name or a terminal id) belongs to. */
   sessionName(host: HostRecord, target: string): Promise<string>;
 
@@ -100,7 +102,7 @@ export interface SessionBackend extends AgentTerminal {
    * environment; a keeper that can resume the Agent after a crash (the Moshi daemon) keeps them for
    * the resume of that Agent only.
    */
-  typeCommand?(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult>;
+  typeCommand?(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch, expected?: TerminalPin): Promise<TypeCommandResult>;
   /** Sends EOF directly to a pane only if the expected command still owns its foreground. */
   sendEof?(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult>;
   /** Sends Ctrl+C directly to the pane. Leaving copy mode consumes the key. */

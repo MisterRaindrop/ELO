@@ -8,6 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub const VERSION: u32 = 1;
+pub const TERMINAL_IDENTITY_CAPABILITY: &str = "terminal.identity.v1";
+pub const INPUT_RECEIPT_CAPABILITY: &str = "terminal.input-receipt.v1";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const HANDOVER_CAPABILITY: &str = "terminal.handover.v1";
 pub const EPHEMERAL_PTY_CAPABILITY: &str = "ephemeral.pty.v1";
 pub const SCREEN_CAPABILITY: &str = "terminal.authoritative-screen.v1";
 pub const GUARDED_FOREGROUND_COMMAND_CAPABILITY: &str = "guarded-write.foreground-command.v1";
@@ -17,6 +21,11 @@ pub const MCP_REVERSE_CAPABILITY: &str = "mcp.reverse.v1";
 pub const AGENT_RELAY_CAPABILITY: &str = "agent_relay_v1";
 pub const CAPABILITIES: &[&str] = &[
     EPHEMERAL_PTY_CAPABILITY,
+    TERMINAL_IDENTITY_CAPABILITY,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    HANDOVER_CAPABILITY,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    INPUT_RECEIPT_CAPABILITY,
     "binary-write",
     GUARDED_FOREGROUND_COMMAND_CAPABILITY,
     "terminal.program-status.v1",
@@ -29,8 +38,11 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     AGENT_RELAY_CAPABILITY,
 ];
-// Relay-only daemons omit the leading ephemeral PTY capability.
-pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_first().unwrap().1;
+// Relay-only daemons omit all leading PTY host capabilities.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_at(4).1;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_at(2).1;
 
 pub(crate) const ASKPASS_ENDPOINT_ENV: &str = "MOSHI_EPHEMERAL_ASKPASS_SOCK";
 
@@ -58,6 +70,43 @@ pub struct Identity {
 pub struct Lineage {
     pub lineage_id: String,
     pub generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TerminalIdentity {
+    pub id: String,
+    pub pid: u32,
+    #[serde(flatten)]
+    pub lineage: Lineage,
+}
+
+impl Lineage {
+    /// A pending restore has a lineage but no process yet. An explicit
+    /// positive PID belongs to a different incarnation.
+    pub fn verify_pending(&self, payload: &Value) -> Result<()> {
+        if ["expectedLineageId", "expectedGeneration", "expectedPid"]
+            .iter()
+            .any(|key| payload.get(*key).is_some())
+            && (payload["expectedLineageId"].as_str() != Some(&self.lineage_id)
+                || payload["expectedGeneration"].as_u64() != Some(self.generation)
+                || payload
+                    .get("expectedPid")
+                    .is_some_and(|p| p.as_u64() != Some(0)))
+        {
+            return Err(Error::coded("Terminal identity changed", "ESTALE"));
+        }
+        Ok(())
+    }
+}
+
+impl TerminalIdentity {
+    pub fn matches(&self, payload: &Value) -> bool {
+        payload["expectedLineageId"].as_str() == Some(&self.lineage.lineage_id)
+            && payload["expectedGeneration"].as_u64() == Some(self.lineage.generation)
+            && payload
+                .get("expectedPid")
+                .is_none_or(|p| p.as_u64() == Some(self.pid.into()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,7 +140,7 @@ fn present_payload<'de, D: serde::Deserializer<'de>>(
 
 pub struct Error {
     message: String,
-    code: Option<&'static str>,
+    pub(crate) code: Option<&'static str>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -281,4 +330,13 @@ pub fn named_id(id: &str, dot: bool) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || dot && c == b'.')
         && !id.bytes().all(|c| c == b'.')
+}
+
+#[test]
+fn handover_capability_requires_native_leader_proof() {
+    assert_eq!(
+        CAPABILITIES.contains(&"terminal.handover.v1"),
+        cfg!(any(target_os = "macos", target_os = "linux"))
+    );
+    assert!(!RELAY_CAPABILITIES.contains(&"terminal.handover.v1"));
 }

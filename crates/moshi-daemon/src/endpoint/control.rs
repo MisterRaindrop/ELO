@@ -26,6 +26,10 @@ impl Control {
         trust_socket_path(socket)?;
         let secret = String::from_utf8(read_private(token, 4096)?).map_err(io::Error::other)?;
         let writer = super::connect(socket, deadline)?;
+        #[cfg(unix)]
+        if !super::same_user(&writer) {
+            return Err(io::Error::other("unexpected daemon socket owner"));
+        }
         let mut client = Self {
             reader: BufReader::new(writer.try_clone()?),
             writer,
@@ -55,6 +59,11 @@ impl Control {
             ));
         }
         Ok(client)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     fn read(&mut self) -> io::Result<Value> {
@@ -91,7 +100,12 @@ impl Control {
         if reply["id"] == id && reply["ok"] == true {
             Ok(reply["payload"].clone())
         } else {
-            Err(io::Error::other(
+            Err(io::Error::new(
+                if reply["code"] == "ENOTERMINAL" {
+                    io::ErrorKind::NotFound
+                } else {
+                    io::ErrorKind::Other
+                },
                 reply["error"]
                     .as_str()
                     .unwrap_or("invalid daemon reply")

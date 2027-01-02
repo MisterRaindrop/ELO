@@ -5,6 +5,8 @@ mod snapshot;
 mod width;
 
 pub use alacritty::AlacrittyEmulator;
+#[cfg(unix)]
+pub(crate) use alacritty::LiveParser;
 pub use escapes::Utf8Stream;
 pub(crate) use snapshot::{HistoryRows, SnapshotCapture};
 

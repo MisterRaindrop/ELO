@@ -58,6 +58,7 @@ impl Utf8Stream {
 }
 
 #[derive(Default)]
+#[cfg_attr(unix, derive(Clone, serde::Serialize, serde::Deserialize))]
 pub(super) struct OscStream {
     pending: String,
     pending_is_live: bool,
@@ -178,6 +179,7 @@ impl OscStream {
 }
 
 #[derive(Default)]
+#[cfg_attr(unix, derive(Clone, serde::Serialize, serde::Deserialize))]
 struct OscClipboard {
     state: ClipboardState,
     live: bool,
@@ -185,6 +187,7 @@ struct OscClipboard {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 enum ClipboardState {
     #[default]
     Ground,
@@ -217,7 +220,7 @@ impl OscClipboard {
                 }
                 ClipboardState::Prefix(offset) => {
                     let ch = chunk.chars().next().unwrap();
-                    if u32::from(ch) != u32::from(PREFIX[offset]) {
+                    if PREFIX.get(offset).copied().map(u32::from) != Some(u32::from(ch)) {
                         self.state = ClipboardState::Ground;
                         continue;
                     }

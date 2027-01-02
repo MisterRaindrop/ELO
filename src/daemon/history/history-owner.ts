@@ -14,12 +14,16 @@
 // started as ps sees it. Comparing the two within a few seconds took every running older daemon
 // for dead, and each upgrade restored all its terminals once more.
 import { execFile } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, unlinkSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { processIsGone, readDaemonPidFile, type DaemonPidFile } from '../endpoint/daemon-pid-file'
 import { probeSocketConnect, type SocketProbeOutcome } from '../endpoint/daemon-endpoint-probe'
 import { resolveDaemonSocketPath } from '../endpoint/daemon-socket-endpoint-path'
-import type { SessionMeta } from './terminal-history-metadata'
+import { readTerminalHistoryMeta, type SessionMeta } from './terminal-history-metadata'
+import { historySessionDir } from './terminal-history-files'
+import { checkedDaemonClaimant, type DaemonClaimant } from '../agent/agent-resume'
+import { isPrivateDir, readPrivateFile } from '../agent/private-files'
+import { TERMINAL_ID_PATTERN, type TerminalIdentity } from '../protocol/daemon-protocol'
 
 /**
  * How much later than its recorded start a process may have started and still be that daemon: ps
@@ -58,20 +62,20 @@ export function processStartTimeMs(pid: number): Promise<number | null> {
     }
     const powershell = win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const command = `([DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime)).ToUnixTimeMilliseconds()`
-    return new Promise((resolve) => {
+    return new Promise<number | null>((resolve) => {
       execFile(powershell, ['-NoProfile', '-NonInteractive', '-Command', command],
         { timeout: PS_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
           const started = error || !/^\d+$/u.test(stdout.trim()) ? Number.NaN : Number(stdout)
           resolve(Number.isSafeInteger(started) && started > 0 ? started : null)
         })
-    })
+    }).catch(() => null)
   }
-  return new Promise((resolve) => {
+  return new Promise<number | null>((resolve) => {
     execFile('ps', ['-o', 'etime=', '-p', String(pid)], { timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout) => {
       const elapsed = error ? null : parseElapsed(stdout)
       resolve(elapsed === null ? null : Date.now() - elapsed * 1000)
     })
-  })
+  }).catch(() => null) // spawn can throw synchronously in a restricted runtime.
 }
 
 /** A daemon's PID record in the runtime directory, with its endpoint and token named as it is. */
@@ -164,4 +168,136 @@ export async function historyOwnerState(
 /** False only when the owner is proven gone; a terminal is restored only then. */
 export async function historyOwnerIsAlive(meta: HistoryOwner, runtimeDir: string, probes?: HistoryOwnerProbes): Promise<boolean> {
   return (await historyOwnerState(meta, runtimeDir, probes)) !== 'dead'
+}
+
+type Transaction = { source: DaemonClaimant; target: DaemonClaimant; terminals: TerminalIdentity[] }
+type Change = Pick<Transaction, 'source' | 'target'> & { terminal: TerminalIdentity }
+
+function sameOwner(a: DaemonClaimant, b: DaemonClaimant): boolean {
+  return a.pid === b.pid && a.nonce === b.nonce && a.startedAtMs === b.startedAtMs
+}
+
+function validOwner(value: unknown): value is DaemonClaimant {
+  const owner = checkedDaemonClaimant(value)
+  return !!owner && owner.pid <= 0x7fffffff && Number.isSafeInteger(owner.startedAtMs) && owner.startedAtMs >= 0
+}
+
+function validTransaction(value: Partial<Transaction>): value is Transaction {
+  const ids = new Set<string>()
+  return validOwner(value.source) && validOwner(value.target) && !sameOwner(value.source, value.target) &&
+    Array.isArray(value.terminals) && value.terminals.length <= 4096 && value.terminals.every((t) => {
+      if (typeof t?.id !== 'string' || !TERMINAL_ID_PATTERN.test(t.id) || ids.has(t.id)) return false
+      ids.add(t.id)
+      return typeof t.lineageId === 'string' && !!t.lineageId && Number.isSafeInteger(t.generation) &&
+        t.generation >= 0 && Number.isInteger(t.pid) && t.pid > 1 && t.pid <= 0x7fffffff
+    })
+}
+
+function ownerOf(meta: SessionMeta): DaemonClaimant | undefined {
+  if (meta.ownerStartedAtMs === undefined) return
+  return { pid: meta.ownerPid, nonce: meta.ownerNonce, startedAtMs: meta.ownerStartedAtMs }
+}
+
+function matches(meta: SessionMeta, terminal: TerminalIdentity): boolean {
+  return meta.terminalIdentity?.lineageId === terminal.lineageId && meta.terminalIdentity.generation === terminal.generation
+}
+
+/** Rust's atomic pending -> committed rename precedes both ownership writes.
+ * Index evidence by id once per discovery, before reading any metadata. */
+export class HandoverIndex {
+  private readonly changes = new Map<string, Change[]>()
+  private readonly uncertain = new Set<string>()
+
+  static async load(runtime: string, history: string, alive: (owner: DaemonClaimant) => Promise<boolean>,
+    warn: (file: string) => void): Promise<HandoverIndex | undefined> {
+    const index = new HandoverIndex()
+    if (!runtime || process.platform === 'win32') return index
+    let names: string[]
+    try {
+      names = readdirSync(runtime)
+    } catch {
+      return undefined
+    }
+    for (const name of names) {
+      if (!/^\.h[\da-fA-F]{16}\.committed$/u.test(name)) continue
+      const path = join(runtime, name)
+      let raw = ''
+      let record: Partial<Transaction> | undefined
+      try {
+        const file = lstatSync(path)
+        if (!isPrivateDir(runtime) || !file.isFile() || file.nlink !== 1) throw new Error('unsafe record')
+        raw = readPrivateFile(path, 8 * 1024 * 1024) ?? ''
+        record = JSON.parse(raw)
+        if (!record || !validTransaction(record)) throw new Error('invalid record')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        warn(name)
+        // An incomplete record can still veto recovery of identifiable ids.
+        for (const [, id] of raw.matchAll(/"id"\s*:\s*"([A-Za-z0-9_.-]{1,64})"/gu)) index.uncertain.add(id)
+        continue
+      }
+      const { source, target, terminals } = record
+      for (const terminal of terminals) {
+        const entries = index.changes.get(terminal.id) ?? []
+        entries.push({ terminal, source, target })
+        index.changes.set(terminal.id, entries)
+      }
+      // A live sender may still need the decision even after every write.
+      if (!await alive(source) && terminals.every((t) => published(history, t, source))) {
+        try { unlinkSync(path) } catch { /* A concurrent sweep is harmless. */ }
+      }
+    }
+    return index
+  }
+
+  private successor(id: string, meta: SessionMeta, owner: DaemonClaimant): DaemonClaimant | undefined {
+    if (this.uncertain.has(id)) return
+    const changes = this.changes.get(id) ?? []
+    for (let i = 0; i <= changes.length; i++) {
+      const next = changes.filter((t) => matches(meta, t.terminal) && sameOwner(owner, t.source))
+      if (!next.length) return owner
+      if (next.length !== 1) return
+      owner = next[0].target
+    }
+    return undefined // cycle
+  }
+
+  resolve(id: string, meta: SessionMeta): SessionMeta | undefined {
+    if (this.uncertain.has(id)) return
+    const owner = ownerOf(meta)
+    if (!owner) return meta
+    const final = this.successor(id, meta, owner)
+    if (final) return { ...meta, ownerPid: final.pid, ownerNonce: final.nonce, ownerStartedAtMs: final.startedAtMs }
+  }
+
+  async released(id: string, meta: SessionMeta, generation: number, holder: DaemonClaimant,
+    alive: (owner: DaemonClaimant) => Promise<boolean>): Promise<boolean> {
+    const owner = ownerOf(meta)
+    if (!owner || meta.terminalIdentity?.generation !== generation) return false
+    const target = this.successor(id, meta, holder)
+    return !!target && !sameOwner(target, holder) && sameOwner(target, owner) && !await alive(target)
+  }
+}
+
+function published(history: string, terminal: TerminalIdentity, source: DaemonClaimant): boolean {
+  const dir = historySessionDir(history, terminal.id)
+  try {
+    if (!lstatSync(dir).isDirectory() || !lstatSync(join(dir, 'meta.json')).isFile()) return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+  const read = readTerminalHistoryMeta(history, terminal.id)
+  if (read.status !== 'readable') return read.status === 'missing'
+  const owner = ownerOf(read.meta)
+  if (!read.meta.terminalIdentity || !validOwner(owner)) return false
+  if (!matches(read.meta, terminal)) return true
+  if (sameOwner(owner, source)) return false
+  if (!terminal.generation) return true
+  try {
+    const path = join(dir, 'restore-' + terminal.generation + '.claim')
+    const holder: unknown = JSON.parse(readPrivateFile(path, 4096) ?? '')
+    return validOwner(holder) && !sameOwner(holder, source)
+  } catch {
+    return false
+  }
 }

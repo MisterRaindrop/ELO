@@ -81,6 +81,18 @@ describe("daemon PTY adapter", () => {
     ]);
   });
 
+  it("preserves unknown adopted status for both immediate and late exit listeners", async () => {
+    const daemon = new FakeDaemon();
+    const pty = await openDaemonPty(daemon.client, "adopted", 80, 24);
+    const seen = collect(pty);
+    daemon.live.onExit?.(0, null, true);
+    const event = { exitCode: 0, reason: "process-exit", exitStatusUnknown: true };
+    expect(seen.exits).toEqual([event]);
+    const late = vi.fn();
+    pty.onExit(late);
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith(event));
+  });
+
   it("acknowledges one paste slice at a time and holds another view's submit key behind it", async () => {
     const daemon = new FakeDaemon();
     const first = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
@@ -106,6 +118,53 @@ describe("daemon PTY adapter", () => {
     confirmations[3]({ written: true });
     first.kill();
     other.kill();
+  });
+
+  it("keeps paste slices ahead of another view's Enter across restore PID publication", async () => {
+    const daemon = new FakeDaemon();
+    const pending = { id: "work", lineageId: "restore", generation: 2, pid: 0 };
+    const published = { ...pending, pid: 1002 };
+    let pin = pending;
+    daemon.client.terminalIdentity = () => pin;
+    const attach = daemon.client.attach;
+    daemon.client.attach = async (...args) => ({ ...await attach(...args), identity: pin });
+    // The first view has entered sizing, but its attach has not returned yet.
+    const opening = openDaemonPty(daemon.client, pin.id, 80, 24);
+    pin = published;
+    const [first, second] = await Promise.all([opening, openDaemonPty(daemon.client, pin.id, 80, 24)]);
+
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const writes: string[] = [];
+    const requests = vi.spyOn(daemon.client, "request").mockImplementation(async (_type, payload) => {
+      writes.push((payload as { data: string }).data);
+      if (writes.length === 1) await blocked;
+      return { written: true };
+    });
+    const chunks = ["x".repeat(65536), "y".repeat(1024)];
+    first.write(chunks.join(""));
+    second.write("\r");
+    expect(writes).toEqual([chunks[0]]);
+    expect(daemon.notifications).toEqual([]);
+    release();
+    await vi.waitFor(() => expect(writes).toEqual([...chunks, "\r"]));
+    expect(requests.mock.calls.map((call) => call[2])).toEqual([published, published, published]);
+    first.kill();
+    second.kill();
+  });
+
+  it("does not merge distinct published PIDs through a pending restore pin", async () => {
+    const sizing = daemonViewSizing(new FakeDaemon().client);
+    const open = (pid: number) => sizing.open("work", { cols: 80, rows: 24 },
+      { id: "work", lineageId: "restore", generation: 2, pid });
+    const views = [open(0), open(1002), open(0), open(1003)];
+    await Promise.all(views.map(({ settled }) => settled));
+    const [pending, published, late, other] = views.map(({ view }) => view.input);
+    expect(pending).toBe(published);
+    expect(late).toBe(published);
+    expect(late.identity?.pid).toBe(1002);
+    expect(other).not.toBe(published);
+    for (const { view } of views) sizing.close(view);
   });
 
   it("does not retry an unknown write outcome or submit a partial paste", async () => {

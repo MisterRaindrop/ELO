@@ -320,7 +320,7 @@ describe.skipIf(process.platform === "win32")("daemon process with POSIX shells"
     expect(pids).toHaveLength(1);
   });
 
-  it("keeps using an old build's daemon while it runs terminals, then starts the new build's once it runs none", async () => {
+  it("drains proven owners without handover while the new build takes new terminals", async () => {
     const runtimeDir = join(root, "rt3");
     const oldMoshi = manager(runtimeDir, "0.0.1");
     await oldMoshi.start();
@@ -330,15 +330,15 @@ describe.skipIf(process.platform === "win32")("daemon process with POSIX shells"
 
     const newMoshi = manager(runtimeDir, "0.0.2");
     await newMoshi.start();
-    // One daemon per protocol: the old build's takes new terminals too, and no second one starts.
+    // The Node owner has owner proof and can drain safely.
     const next = await newMoshi.createTerminal({ id: "new-term", cols: 80, rows: 24, cwd: home });
-    expect(next.daemonVersion).toBe("0.0.1");
-    expect(existsSync(daemonEndpointPaths(runtimeDir, "0.0.2").pidPath)).toBe(false);
+    expect(next.daemonVersion).toBe("0.0.2");
+    expect(existsSync(daemonEndpointPaths(runtimeDir, "0.0.2").pidPath)).toBe(true);
     expect((await newMoshi.listTerminals()).map((info) => [info.id, info.daemonVersion]).sort()).toEqual([
-      ["new-term", "0.0.1"],
+      ["new-term", "0.0.2"],
       ["old-term", "0.0.1"],
     ]);
-    // Once it runs nothing, the next terminal starts the new build's daemon; the old one leaves.
+    // The last old session exiting lets the old daemon remove its own endpoint.
     for (const id of ["old-term", "new-term"]) await newMoshi.request("sendText", { id, text: "exit\r" });
     await until(() => newMoshi.listTerminals(), (list) => list.length === 0);
     const fresh = await newMoshi.createTerminal({ id: "fresh", cols: 80, rows: 24, cwd: home });

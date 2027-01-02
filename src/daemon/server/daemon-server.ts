@@ -171,13 +171,13 @@ export class DaemonServer {
         this.broadcast(sessionId, { type: 'event', event: 'subagents', sessionId, subagents, observedAtMs: Date.now() }),
       onCreated: (session) =>
         this.broadcast(session.id, { type: 'event', event: 'created', sessionId: session.id, info: session.info() }),
-      onClosed: (sessionId) => {
+      onClosed: (sessionId, _exitCode, _signal, terminal) => {
         for (const clients of this.attachments.get(sessionId)?.values() ?? []) {
           clients.detach()
         }
         this.attachments.delete(sessionId)
         this.batcher.readersChanged()
-        this.broadcast(sessionId, { type: 'event', event: 'closed', sessionId })
+        this.broadcast(sessionId, { type: 'event', event: 'closed', sessionId, terminal })
         this.reevaluateIdle()
       }
     })
@@ -583,6 +583,7 @@ export class DaemonServer {
           type: 'event',
           event: 'exit',
           sessionId,
+          terminal: { id: sessionId, pid: session.pid, ...session.identity },
           exitCode,
           signal
         })
@@ -633,11 +634,19 @@ export class DaemonServer {
         socket.write(encodeNdjson({ id: request.id, ok: true, payload: result }))
       }
     } catch (error) {
-      if (!isNotify && !socket.destroyed) {
-        const code =
-          typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
-            ? error.code
-            : undefined
+      if (socket.destroyed) return
+      const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+        ? error.code : undefined
+      if (isNotify && (code === 'ESTALE' || code === 'ENOTERMINAL')) {
+        const { id, expectedLineageId, expectedGeneration, expectedPid } = request.payload as Record<string, unknown>
+        if (typeof id === 'string' && typeof expectedLineageId === 'string' &&
+            typeof expectedGeneration === 'number' && (expectedPid === undefined || typeof expectedPid === 'number')) {
+          socket.write(encodeNdjson({
+            type: 'event', event: 'inputInterrupted', sessionId: id, notificationId: request.id,
+            terminal: { id, lineageId: expectedLineageId, generation: expectedGeneration, pid: expectedPid ?? 0 }
+          }))
+        }
+      } else if (!isNotify) {
         socket.write(
           encodeNdjson({
             id: request.id,

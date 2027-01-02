@@ -463,6 +463,7 @@ export class TerminalManager {
       const event: TerminalExitEvent = {
         connectionId, exitCode: exit?.exitCode ?? 0, signal: exit?.signal, transport: terminal.transport,
         ...(exit?.reason && { reason: exit.reason }),
+        ...(exit?.exitStatusUnknown && { exitStatusUnknown: true }),
       };
       for (const listener of this.exitListeners) {
         try {

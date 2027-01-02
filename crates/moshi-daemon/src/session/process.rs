@@ -22,6 +22,71 @@ mod native;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{cwd, process_name};
 
+#[cfg(unix)]
+pub(crate) fn start_stamp(pid: u32) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return native::start(pid, None);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Alive,
+    DeadOrReused,
+    Unknown,
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_leader(pid: u32, expected: u64) -> Probe {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return classify_probe(native::probe(pid), expected);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, expected);
+        Probe::Unknown
+    }
+}
+
+#[cfg(unix)]
+fn classify_probe(result: io::Result<Option<u64>>, expected: u64) -> Probe {
+    match result {
+        Ok(Some(stamp)) if stamp == expected => Probe::Alive,
+        Ok(_) => Probe::DeadOrReused,
+        Err(e)
+            if e.raw_os_error() == Some(libc::ESRCH)
+                || cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::ENOENT) =>
+        {
+            Probe::DeadOrReused
+        }
+        Err(_) => Probe::Unknown,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn transient_probe_errors_are_not_death_proofs() {
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::EAGAIN,
+        libc::ENOMEM,
+        libc::EIO,
+    ] {
+        assert_eq!(
+            classify_probe(Err(io::Error::from_raw_os_error(errno)), 1),
+            Probe::Unknown
+        );
+    }
+    assert_eq!(
+        classify_probe(Err(io::Error::from_raw_os_error(libc::ESRCH)), 1),
+        Probe::DeadOrReused
+    );
+    assert_eq!(classify_probe(Ok(Some(2)), 1), Probe::DeadOrReused);
+    assert_eq!(classify_probe(Ok(Some(1)), 1), Probe::Alive);
+}
+
 pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
 
 pub struct Process {
@@ -94,6 +159,8 @@ impl TerminalBrain {
 #[derive(Default)]
 pub struct InfoCache {
     flights: Mutex<Flights>,
+    #[cfg(unix)]
+    adopted: Mutex<HashMap<u32, u64>>,
     snapshot: Mutex<Option<(Instant, Arc<Rows>)>>,
 }
 
@@ -118,7 +185,19 @@ impl InfoCache {
         pending
     }
 
-    fn rows(&self) -> Arc<Rows> {
+    #[cfg(unix)]
+    pub(crate) fn adopted(&self, pid: u32, stamp: Option<u64>) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut roots = self.adopted.lock().unwrap();
+        if let Some(stamp) = stamp {
+            roots.insert(pid, stamp);
+        } else {
+            roots.remove(&pid);
+        }
+        *snapshot = None;
+    }
+
+    pub(crate) fn rows(&self) -> Arc<Rows> {
         // Worker-only lock. Expiry starts at completion, so even a slow scan
         // is shared by the entire waiting batch.
         let mut snapshot = self.snapshot.lock().unwrap();
@@ -128,7 +207,7 @@ impl InfoCache {
             return Arc::clone(rows);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let rows = Arc::new(native::snapshot());
+        let rows = Arc::new(native::snapshot(&self.adopted.lock().unwrap()));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let rows = Arc::new(table());
         *snapshot = Some((Instant::now(), Arc::clone(&rows)));
@@ -180,12 +259,28 @@ fn foreground_process(rows: &Rows, pid: u32, group: Option<u32>) -> (Option<u32>
     (group, name)
 }
 
-// Only read argument vectors for this daemon's subtree. Keep full arguments
+// Only read argument vectors for this daemon's subtree and verified adopted roots. Keep full arguments
 // there so node/bun launchers and nested agents are still distinguishable.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn subtree(mut children: HashMap<u32, Vec<u32>>, mut command: impl FnMut(u32) -> String) -> Rows {
+fn subtree(
+    mut children: HashMap<u32, Vec<u32>>,
+    adopted: &HashMap<u32, u64>,
+    mut command: impl FnMut(u32) -> String,
+) -> Rows {
     let mut rows = Rows::new();
     let mut stack = vec![std::process::id()];
+    for (&pid, &stamp) in adopted {
+        if start_stamp(pid) == Some(stamp) {
+            rows.insert(
+                pid,
+                Process {
+                    ppid: 1,
+                    command: command(pid),
+                },
+            );
+            stack.push(pid);
+        }
+    }
     while let Some(ppid) = stack.pop() {
         if let Some(pids) = children.remove(&ppid) {
             for pid in pids {
@@ -208,13 +303,14 @@ pub(crate) fn ps(args: &[&str]) -> io::Result<Vec<u8>> {
     // A file lets the child produce a full process table without blocking on a pipe.
     let mut stdout = tempfile::tempfile()?;
     let spawn = |program: &str| {
-        Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(Stdio::null())
-            .spawn()
+        crate::cloexec_guard::spawn(
+            Command::new(program)
+                .args(args)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(stdout.try_clone()?)
+                .stderr(Stdio::null()),
+        )
     };
     let mut child = match spawn("ps") {
         Err(error) if error.kind() == io::ErrorKind::NotFound => spawn("/bin/ps")?,
@@ -359,10 +455,14 @@ pub fn cwd(_: u32) -> Option<String> {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn cwd(pid: u32) -> Option<String> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .ok()?;
+    let output = crate::cloexec_guard::spawn(
+        Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .stdout(Stdio::piped()),
+    )
+    .ok()?
+    .wait_with_output()
+    .ok()?;
     if !output.status.success() {
         return None;
     }

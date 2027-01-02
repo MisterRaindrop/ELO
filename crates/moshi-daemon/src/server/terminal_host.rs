@@ -33,6 +33,55 @@ use std::process::Command as PtyCommand;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
+// A terminal can finish after rename but before Main receives the reply.
+// Retain only a bounded screen cut, never the PTY, journal or subscribers.
+const EXIT_TTL: Duration = Duration::from_secs(30);
+pub(super) struct FinalExit {
+    pub identity: crate::protocol::TerminalIdentity,
+    pub info: Value,
+    pub snapshot: Value,
+    pub event: Value,
+    pub seq: u64,
+    at: Instant,
+    bytes: usize,
+}
+
+impl FinalExit {
+    pub fn fresh(&self) -> bool {
+        self.at.elapsed() < EXIT_TTL
+    }
+}
+
+impl State {
+    pub(super) fn final_exit(&self, id: &str, payload: &Value) -> Option<Arc<FinalExit>> {
+        // A reused id has its own stream lane. Never inject an old barrier
+        // or Exit into that lane, even if its previous cut is still cached.
+        if self.restoring.contains_key(id)
+            || self
+                .sessions
+                .get(id)
+                .is_some_and(|t| t.verify(id, payload).is_err())
+        {
+            return None;
+        }
+        self.recent_exits
+            .iter()
+            .find(|e| e.fresh() && e.identity.id == id && e.identity.matches(payload))
+            .cloned()
+    }
+
+    fn remember_exit(&mut self, exit: FinalExit) {
+        let mut bytes = exit.bytes + self.recent_exits.iter().map(|e| e.bytes).sum::<usize>();
+        while self.recent_exits.len() >= 128 || bytes > 32 * 1024 * 1024 {
+            let Some(old) = self.recent_exits.pop_front() else {
+                break;
+            };
+            bytes -= old.bytes;
+        }
+        self.recent_exits.push_back(Arc::new(exit));
+    }
+}
+
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 
@@ -376,6 +425,10 @@ impl Server {
     // Claims and small read-only previews are visible to list/census before READY.
     // PTY spawn, agent recovery, ANSI replay and history writes run independently.
     pub fn restore_startup(self: &Arc<Self>) -> io::Result<()> {
+        // The RPC path already holds this guard. Startup must also exclude
+        // an export between orphan discovery, claiming and registration.
+        #[cfg(unix)]
+        let _transition = self.handover.read().unwrap();
         let pending = self.discover();
         let count = pending.len().min(2);
         self.state.lock().unwrap().restore_order.extend(pending);
@@ -418,6 +471,9 @@ impl Server {
         let Ok(dirs) = fs::read_dir(&self.config.paths.history) else {
             return Vec::new();
         };
+        let Ok(recovery) = owner::Recovery::load(runtime, Some(&self.config.paths.history)) else {
+            return Vec::new();
+        };
         let mut candidates: Vec<_> = dirs
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -435,7 +491,7 @@ impl Server {
                         return None;
                     }
                 }
-                let meta = Meta::read(&dir).ok()?;
+                let meta = recovery.meta(&dir).ok()?;
                 // Death proof precedes the tombstone check and every claim attempt.
                 (meta.ended_at.is_none() && meta.dead(runtime) && !owner::tombstoned(&dir))
                     .then_some((id, dir, meta))
@@ -450,17 +506,22 @@ impl Server {
         candidates.sort_by(|a, b| a.2.started_at.cmp(&b.2.started_at));
         let mut restored = Vec::new();
         for (id, dir, old) in candidates {
+            if !self.state.lock().unwrap().accepting() {
+                break;
+            }
             if elsewhere.contains(&id) {
                 continue;
             }
-            let Ok(Some(claim)) = RestoreClaim::acquire(&dir, &self.claimant, runtime) else {
+            let Ok(Some(claim)) = RestoreClaim::acquire_in(&dir, &self.claimant, &recovery) else {
                 continue;
             };
-            let Ok(meta) = Meta::read(&dir) else {
+            let Ok(meta) = recovery.meta(&dir) else {
                 continue;
             };
             if meta.ended_at.is_some()
                 || (meta.owner_pid, &meta.owner_nonce) != (old.owner_pid, &old.owner_nonce)
+                || meta.terminal_identity != old.terminal_identity
+                || meta.owner_started_at_ms != old.owner_started_at_ms
                 || !meta.dead(runtime)
                 || !claim.holds()
             {
@@ -490,7 +551,7 @@ impl Server {
                 viewport: history::Viewport::read(&dir),
             });
             let mut state = self.state.lock().unwrap();
-            if state.accepting() && !state.sessions.contains_key(&id) {
+            if state.can_finish_restore() && !state.sessions.contains_key(&id) {
                 state.restoring.insert(id, pending.clone());
                 restored.push(pending);
             }
@@ -533,7 +594,7 @@ impl Server {
         let claim = pending.claim.clone();
         let identity = pending.identity.clone();
         let dir = claim.dir.clone();
-        if !self.state.lock().unwrap().accepting() || !claim.holds() {
+        if !self.state.lock().unwrap().can_finish_restore() || !claim.holds() {
             return Err(io::Error::other("terminal recovery cancelled"));
         }
         let emulator = match history::restore(&dir) {
@@ -549,7 +610,7 @@ impl Server {
             snapshot.cwd.as_deref().or(Some(&meta.cwd)),
             &self.config.home,
         );
-        if !self.state.lock().unwrap().accepting() || !claim.holds() {
+        if !self.state.lock().unwrap().can_finish_restore() || !claim.holds() {
             return Err(io::Error::other("terminal recovery cancelled"));
         }
         meta.owner_pid = self.claimant.pid;
@@ -588,7 +649,7 @@ impl Server {
             return Err(io::Error::other("terminal restore claim lost"));
         }
         let mut state = self.state.lock().unwrap();
-        if !state.accepting() || state.sessions.contains_key(id) {
+        if !state.can_finish_restore() || state.sessions.contains_key(id) {
             prepared.session.kill();
             return Err(io::Error::other("terminal recovery cancelled"));
         }
@@ -691,8 +752,18 @@ impl Server {
         Some(ids)
     }
 
-    fn run_pty(self: &Arc<Self>, id: String, terminal: Arc<Terminal>, reader: Reader) {
+    pub(super) fn run_pty(self: &Arc<Self>, id: String, terminal: Arc<Terminal>, reader: Reader) {
         let mut shell = alacritty_terminal::vte::Parser::<1024>::new();
+        #[cfg(unix)]
+        {
+            let session = terminal.lock();
+            if session.pty.adopted_start.is_some() {
+                shell.advance(
+                    &mut ShellObserver::default(),
+                    session.emulator.pending_escape(),
+                );
+            }
+        }
         let (code, signal) = reader.run(|mut data| {
             let mut session = terminal.lock();
             while !data.is_empty() {
@@ -750,6 +821,11 @@ impl Server {
             }
         });
 
+        #[cfg(unix)]
+        if terminal.lock().pty.gate.detached() {
+            return;
+        }
+
         // Keep the handle published until disk cleanup is complete, preventing
         // a reused id from inheriting a late journal or resume-record write.
         let writer = Arc::clone(&terminal.lock().journal);
@@ -760,6 +836,10 @@ impl Server {
         }
         let mut session = terminal.lock();
         session.closed = true;
+        #[cfg(unix)]
+        if session.pty.adopted_start.is_some() {
+            self.process_cache.adopted(session.pty.pid, None);
+        }
         session.invalidate_cuts();
         let keep = self.quiet_shutdown.load(Ordering::Acquire);
         if keep {
@@ -770,9 +850,36 @@ impl Server {
             session = terminal.lock();
         } else {
             let mut exit = event(&id, "exit");
+            let identity = terminal.descriptor(&id);
+            exit["terminal"] = json!(identity);
+            if terminal.adopted_at.is_some() {
+                exit["exitStatusUnknown"] = json!(true);
+            }
             exit["exitCode"] = json!(code);
             exit["signal"] = json!(signal);
             let seq = session.next_seq();
+            if terminal
+                .adopted_at
+                .is_some_and(|at| at.elapsed() < EXIT_TTL)
+            {
+                let capture = session.emulator.snapshot_capture(256);
+                if let Ok((snapshot, _, _)) =
+                    super::router::snapshot(&capture, 256, 2 * 1024 * 1024)
+                {
+                    let info = session.info(0);
+                    let bytes = crate::protocol::encoded_len(&snapshot).unwrap_or_default()
+                        + crate::protocol::encoded_len(&info).unwrap_or_default();
+                    self.state.lock().unwrap().remember_exit(FinalExit {
+                        identity,
+                        info,
+                        snapshot,
+                        event: exit.clone(),
+                        seq,
+                        at: Instant::now(),
+                        bytes,
+                    });
+                }
+            }
             // The live attachment is about to disappear. Opted-in peers may
             // need to recover past their last in-memory delta even after Exit.
             let final_exit = session
@@ -798,7 +905,7 @@ impl Server {
             }
         }
         if (!keep || session.meta.ended_at.is_some())
-            && end_history(&mut session, Some(code)).is_ok()
+            && end_history(&mut session, terminal.adopted_at.is_none().then_some(code)).is_ok()
         {
             let dir = session.dir.clone();
             drop(session);
@@ -822,7 +929,9 @@ impl Server {
             // Queue Closed after removal, still serialized with the next
             // create. No disk or socket I/O under the registry lock.
             if !keep {
-                session.broadcast(self, &event(&id, "closed"));
+                let mut closed = event(&id, "closed");
+                closed["terminal"] = json!(terminal.descriptor(&id));
+                session.broadcast(self, &closed);
             }
         }
     }
@@ -878,8 +987,7 @@ pub fn end_history(session: &mut Session, code: Option<i32>) -> io::Result<()> {
     ended.exit_code = code;
     // Node checks endedAt. Rust also keeps a tombstone until directory removal
     // completes, so interrupted cleanup cannot turn a confirmed exit into an orphan.
-    ended.write(&session.dir)?;
-    session.meta = ended;
+    session.write_meta(ended)?;
     atomic(&session.dir.join("tombstone"), b"ended\n")
 }
 
@@ -901,4 +1009,142 @@ fn new_lineage() -> io::Result<String> {
         &hex[16..20],
         &hex[20..]
     ))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn claimed_restore(root: &tempfile::TempDir) -> (Arc<Server>, Arc<Pending>) {
+    let mut server = super::history_tests::test_server(root);
+    Arc::get_mut(&mut server).unwrap().config.restore = true;
+    let dir = server.config.paths.history.join("claimed");
+    ensure_dir(&dir, false, 0o077).unwrap();
+    let mut child =
+        crate::cloexec_guard::spawn(&mut std::process::Command::new("/usr/bin/true")).unwrap();
+    assert!(child.wait().unwrap().success());
+    let meta = Meta {
+        cwd: root.path().to_string_lossy().into_owned(),
+        cols: 80,
+        rows: 24,
+        started_at: timestamp(),
+        ended_at: None,
+        exit_code: None,
+        name: "claimed".into(),
+        command: Some("read line".into()),
+        owner_pid: child.id(),
+        owner_nonce: "gone".into(),
+        owner_started_at_ms: Some(1),
+        terminal_identity: Some(Lineage {
+            lineage_id: "line".into(),
+            generation: 0,
+        }),
+    };
+    meta.write(&dir).unwrap();
+    let pending = server.discover().pop().unwrap();
+    assert!(pending.claim.holds());
+    (server, pending)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn stale_input_never_enters_a_replacement_restore_queue() {
+    use crate::protocol::{read_frame, send};
+    for delayed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (server, pending) = claimed_restore(&root);
+        let mut client = super::history_tests::test_control(&server, "restoring", true);
+        let valid = json!({"id":"claimed", "expectedLineageId":"line", "expectedGeneration":1, "data":"suffix\r", "receipt":true});
+        let mut stale = valid.clone();
+        stale["data"] = json!("prefix");
+        if delayed {
+            // Matches the preview. The PID is no longer zero after replay,
+            // so the worker must fence the already-queued second fragment.
+            stale["expectedPid"] = json!(0);
+        } else {
+            stale["expectedLineageId"] = json!("previous");
+            send(
+                client.get_mut(),
+                &json!({"id":"rpc","type":"write","payload":stale}),
+            )
+            .unwrap();
+            assert_eq!(read_frame(&mut client).unwrap().unwrap()["code"], "ESTALE");
+        }
+        send(
+            client.get_mut(),
+            &json!({"id":"notify_1","type":"write","payload":stale}),
+        )
+        .unwrap();
+        if !delayed {
+            let event = read_frame(&mut client).unwrap().unwrap();
+            assert_eq!(event["event"], "inputInterrupted");
+            assert_eq!(event["terminal"]["lineageId"], "previous");
+            assert_eq!(event["terminal"]["pid"], 0);
+        }
+        send(
+            client.get_mut(),
+            &json!({"id":"notify_2","type":"write","payload":valid}),
+        )
+        .unwrap();
+        if delayed {
+            // A stale client frame can be rejected immediately while the
+            // current lineage's first two fragments await publication.
+            let mut previous = valid.clone();
+            previous["expectedLineageId"] = json!("previous");
+            previous["expectedPid"] = json!(234);
+            send(
+                client.get_mut(),
+                &json!({"id":"notify_old","type":"write","payload":previous}),
+            )
+            .unwrap();
+            let event = read_frame(&mut client).unwrap().unwrap();
+            assert_eq!(event["terminal"]["lineageId"], "previous");
+        }
+        send(client.get_mut(), &json!({"id":"barrier","type":"ping"})).unwrap();
+        assert_eq!(read_frame(&mut client).unwrap().unwrap()["id"], "barrier");
+        assert!(server.finish_restore(&pending));
+        if delayed {
+            for notification in ["notify_1", "notify_2"] {
+                let event = read_frame(&mut client).unwrap().unwrap();
+                assert_eq!(event["event"], "inputInterrupted");
+                assert_eq!(event["notificationId"], notification);
+            }
+            let terminal = server.terminals().pop().unwrap();
+            assert!(
+                !terminal
+                    .lock()
+                    .emulator
+                    .capture(0, false)
+                    .contains("suffix")
+            );
+            terminal.lock().kill();
+        } else {
+            let receipt = read_frame(&mut client).unwrap().unwrap();
+            assert_eq!(receipt["id"], "notify_2");
+            assert_eq!(receipt["payload"]["written"], true);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.terminals().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn retired_claim_finishes_replay_without_accepting_creates() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, pending) = claimed_restore(&root);
+    server.state.lock().unwrap().retired = true;
+    assert!(server.finish_restore(&pending));
+    let state = server.state.lock().unwrap();
+    assert!(!state.accepting());
+    assert!(state.restoring.is_empty());
+    let terminal = state.sessions["claimed"].clone();
+    drop(state);
+    assert_eq!(terminal.identity.generation, 1);
+    terminal.lock().kill();
+    let timeout = Instant::now() + Duration::from_secs(5);
+    while !server.terminals().is_empty() {
+        assert!(Instant::now() < timeout);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

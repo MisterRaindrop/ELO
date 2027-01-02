@@ -72,6 +72,7 @@ export interface TerminalManagerOptions {
 }
 
 export interface PtyExitEvent {
+  exitStatusUnknown?: boolean;
   exitCode: number;
   signal?: number;
   reason?: TerminalExitReason;

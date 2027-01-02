@@ -428,8 +428,19 @@ export interface TerminalSubscription extends TerminalSubscribeInput {
 export type TerminalDisconnectReason = "daemon-disconnected" | "route-changed" | "rpc-timeout";
 export type TerminalExitReason = "process-exit" | TerminalDisconnectReason;
 /** Older senders and PTYs without a reason send just the connection ID. */
-export type TerminalExitPayload = string | { connectionId: string; reason: TerminalExitReason; outputGap?: "ack-timeout" };
-export type TerminalExitListener = (connectionId: string, reason?: TerminalExitReason) => void;
+export type TerminalExitPayload = string | {
+  connectionId: string;
+  reason: TerminalExitReason;
+  exitCode?: number;
+  exitStatusUnknown?: boolean;
+  outputGap?: "ack-timeout";
+};
+export type TerminalExitListener = (
+  connectionId: string,
+  reason?: TerminalExitReason,
+  exitCode?: number,
+  exitStatusUnknown?: boolean,
+) => void;
 
 export interface TerminalAckInput extends TerminalSubscribeInput {
   chars: number;
