@@ -36,7 +36,9 @@ function makeFeed(
     subscribe: vi.fn((next) => {
       listener = next;
       next(current);
-      return () => { listener = undefined; };
+      return () => {
+        listener = undefined;
+      };
     }),
     loadEarlier: vi.fn(async () => undefined),
     send: vi.fn(async () => undefined),
@@ -47,15 +49,16 @@ function makeFeed(
   };
   return {
     feed,
-    push: (patch: Partial<ChatSnapshot>) => act(() => {
-      current = { ...current, ...patch };
-      listener?.(current);
-    }),
+    push: (patch: Partial<ChatSnapshot>) =>
+      act(() => {
+        current = { ...current, ...patch };
+        listener?.(current);
+      }),
   };
 }
 
 describe("ChatLiveStatusBar", () => {
-  it("renders quiet inline processing status inside the stream (never in composer dock) after an intermediate reply, and hides on waiting", () => {
+  it("renders quiet inline processing status inside the stream after 1s quiet (A2/A3) and static waiting tail on approval", () => {
     vi.useFakeTimers();
     const start = Date.now() - 10_000;
     const { feed, push } = makeFeed({
@@ -63,38 +66,61 @@ describe("ChatLiveStatusBar", () => {
       activeTurn: { id: "turn-1", userEventId: "u1", startedAt: start },
       events: [
         { id: "u1", kind: "user", text: "Deploy release" },
-        { id: "t1", kind: "tool", name: "execute", text: JSON.stringify({ CommandLine: "npm run release:oneclick" }), callID: "c1", toolStatus: "running", startedAt: start },
+        {
+          id: "t1",
+          kind: "tool",
+          name: "execute",
+          text: JSON.stringify({ CommandLine: "npm run release:oneclick" }),
+          callID: "c1",
+          toolStatus: "running",
+          startedAt: start,
+        },
         { id: "a1", kind: "assistant", text: "I have started the one-click release script." },
       ],
     });
 
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
+    // A2: While text just arrived (<1s quiet), no competing animated tail line appears.
+    expect(screen.queryByTestId("chat-live-status")).toBeNull();
+
+    // A3: After 1s without new output, live tail "正在处理" appears inline inside the stream.
+    expect(STREAM_QUIET_LABEL_MS).toBe(1_000);
+    act(() => {
+      vi.advanceTimersByTime(STREAM_QUIET_LABEL_MS);
+    });
     const bar = screen.getByTestId("chat-live-status");
     // Must live inline inside the message stream, NEVER inside .chat-view__dock above the composer!
     expect(bar.closest(".chat-turn--latest")).toBeTruthy();
     expect(bar.closest(".chat-view__dock")).toBeNull();
-    expect(bar).toHaveTextContent("正在回复");
+    const tail = bar.querySelector('[data-chat="tail"]')!;
+    expect(tail).toHaveAttribute("data-live", "true");
+    expect(tail).toHaveTextContent("正在处理");
     expect(bar).not.toHaveTextContent("npm run release:oneclick");
 
-    act(() => { vi.advanceTimersByTime(STREAM_QUIET_LABEL_MS); });
-    expect(bar).toHaveTextContent("正在处理");
+    // A3: Pauses > 30s append elapsed duration.
+    act(() => {
+      vi.advanceTimersByTime(31_000);
+    });
+    expect(tail).toHaveTextContent("正在处理 · 32 秒");
 
-    // When waiting on approval, composer dock stays clean except the permission prompt;
-    // step plan stays inline inside the stream and pauses pulsing.
+    // A2: When waiting on approval, render static "等你批准" (data-live="false") inline;
+    // composer dock stays clean except the permission prompt; step plan stays inline inside the stream.
     push({
       status: "waiting",
       activeTurn: { id: "turn-1", userEventId: "u1", startedAt: start, waitingSince: Date.now() },
       plan: [{ id: "p1", title: "Publish", status: "in_progress" }],
       prompt: { id: "perm-1", kind: "permission", title: "Approve publish?", options: [{ id: "yes", label: "Allow" }] },
     });
-    expect(screen.queryByTestId("chat-live-status")).toBeNull();
+    const waitingTail = screen.getByTestId("chat-live-status").querySelector('[data-chat="tail"]')!;
+    expect(waitingTail).toHaveAttribute("data-live", "false");
+    expect(waitingTail).toHaveTextContent("等你批准");
     const planChip = screen.getByTestId("step-plan-chip");
     expect(planChip.closest(".chat-turn--latest")).toBeTruthy();
     expect(planChip.closest(".chat-view__dock")).toBeNull();
     expect(container.querySelector(".chat-view__dock [data-testid='step-plan']")).toBeNull();
   });
 
-  it("smoothly switches streaming reply label to processing after 2.5s of quiet without changing status, and resets on new text", () => {
+  it("stays silent during active streaming (<1s), shows processing after 1s quiet and elapsed time after 30s, and resets on new text", () => {
     vi.useFakeTimers();
     const { feed } = makeFeed();
     const baseSnapshot: ChatSnapshot = {
@@ -119,11 +145,25 @@ describe("ChatLiveStatusBar", () => {
       />,
     );
 
-    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("正在回复");
-    act(() => { vi.advanceTimersByTime(STREAM_QUIET_LABEL_MS); });
-    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("正在处理");
+    expect(screen.queryByTestId("chat-live-status")).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(STREAM_QUIET_LABEL_MS - 1);
+    });
+    expect(screen.queryByTestId("chat-live-status")).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    const tail = screen.getByTestId("chat-live-status").querySelector('[data-chat="tail"]')!;
+    expect(tail).toHaveAttribute("data-live", "true");
+    expect(tail).toHaveTextContent("正在处理");
 
-    // New streaming text immediately restores "正在回复" and resets the 2.5s timer.
+    // Pausing > 30s appends elapsed time.
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(tail).toHaveTextContent("正在处理 · 31 秒");
+
+    // New streaming text immediately suppresses the competing tail line and resets the 1s timer.
     rerender(
       <ChatLiveStatusBar
         snapshot={{
@@ -141,15 +181,53 @@ describe("ChatLiveStatusBar", () => {
         onToggleRunningPopover={vi.fn()}
       />,
     );
-    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("正在回复");
+    expect(screen.queryByTestId("chat-live-status")).toBeNull();
+
+    // Waiting on question shows static "等你回答" with data-live="false".
+    rerender(
+      <ChatLiveStatusBar
+        snapshot={{
+          ...baseSnapshot,
+          status: "waiting",
+          prompt: { id: "q1", kind: "question", title: "Which option?", options: [] },
+        }}
+        feed={feed}
+        language="zh-CN"
+        visible
+        hasActiveProcessStatusRole={false}
+        runningPopoverOpen={false}
+        onToggleRunningPopover={vi.fn()}
+      />,
+    );
+    const questionTail = screen.getByTestId("chat-live-status").querySelector('[data-chat="tail"]')!;
+    expect(questionTail).toHaveAttribute("data-live", "false");
+    expect(questionTail).toHaveTextContent("等你回答");
   });
 
   it("loads running items on demand in Popover and refreshes when runningSummary.revision changes", async () => {
     const items: ChatRunningItem[] = [
-      { id: "sub-1", kind: "subagent", title: "UI Engineer", status: "running", detail: "Editing CSS", startedAt: Date.now() - 4000, inspectId: "insp-sub-1", stepCount: 3 },
-      { id: "task-1", kind: "background_task", title: "npm run build", status: "unknown", detail: "Compiling", startedAt: Date.now() - 8000, inspectId: "insp-task-1" },
+      {
+        id: "sub-1",
+        kind: "subagent",
+        title: "UI Engineer",
+        status: "running",
+        detail: "Editing CSS",
+        startedAt: Date.now() - 4000,
+        inspectId: "insp-sub-1",
+        stepCount: 3,
+      },
+      {
+        id: "task-1",
+        kind: "background_task",
+        title: "npm run build",
+        status: "unknown",
+        detail: "Compiling",
+        startedAt: Date.now() - 8000,
+        inspectId: "insp-task-1",
+      },
     ];
-    const listRunningItems = vi.fn<NonNullable<ChatFeed["listRunningItems"]>>()
+    const listRunningItems = vi
+      .fn<NonNullable<ChatFeed["listRunningItems"]>>()
       .mockResolvedValue({ chatId: "chat-1", revision: 1, items });
     const { feed } = makeFeed({}, { listRunningItems });
     const onSelectItem = vi.fn();
@@ -204,12 +282,21 @@ describe("ChatLiveStatusBar", () => {
     vi.stubGlobal("navigator", { clipboard: { writeText } });
 
     const taskItem: ChatRunningItem = {
-      id: "task-1", kind: "background_task", title: "Release build", status: "completed", inspectId: "insp-1",
+      id: "task-1",
+      kind: "background_task",
+      title: "Release build",
+      status: "completed",
+      inspectId: "insp-1",
     };
     const subagentItem: ChatRunningItem = {
-      id: "sub-1", kind: "subagent", title: "Code Reviewer", status: "completed", inspectId: "insp-2",
+      id: "sub-1",
+      kind: "subagent",
+      title: "Code Reviewer",
+      status: "completed",
+      inspectId: "insp-2",
     };
-    const inspectRunningItem = vi.fn<NonNullable<ChatFeed["inspectRunningItem"]>>()
+    const inspectRunningItem = vi
+      .fn<NonNullable<ChatFeed["inspectRunningItem"]>>()
       .mockResolvedValueOnce({
         chatId: "chat-1",
         inspectId: "insp-1",
@@ -225,9 +312,7 @@ describe("ChatLiveStatusBar", () => {
         kind: "subagent",
         title: "Code Reviewer",
         status: "completed",
-        steps: [
-          { at: "12:00:01", label: "Read chat-rows.ts", status: "done", detail: "Verified pairing" },
-        ],
+        steps: [{ at: "12:00:01", label: "Read chat-rows.ts", status: "done", detail: "Verified pairing" }],
       } satisfies StructuredChatRunningItemDetail);
 
     const { feed } = makeFeed({}, { inspectRunningItem });
@@ -260,17 +345,22 @@ describe("ChatLiveStatusBar", () => {
   });
 
   it("requires confirmation before stopping when background tasks or subagents are active", async () => {
-    const { feed } = makeFeed({
-      status: "working",
-      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 1, totalCount: 2 },
-      events: [{ id: "u1", kind: "user", text: "Run long build" }],
-    }, {
-      listRunningItems: vi.fn(async (): Promise<StructuredChatRunningItemsResult> => ({
-        chatId: "c1",
-        revision: 1,
-        items: [],
-      })),
-    });
+    const { feed } = makeFeed(
+      {
+        status: "working",
+        runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 1, totalCount: 2 },
+        events: [{ id: "u1", kind: "user", text: "Run long build" }],
+      },
+      {
+        listRunningItems: vi.fn(
+          async (): Promise<StructuredChatRunningItemsResult> => ({
+            chatId: "c1",
+            revision: 1,
+            items: [],
+          }),
+        ),
+      },
+    );
 
     render(<ChatView feed={feed} language="zh-CN" />);
     const stopBtn = screen.getByRole("button", { name: "停止" });
@@ -362,6 +452,7 @@ describe("ChatLiveStatusBar", () => {
   });
 
   it("hides duplicate inline processing text when trailing ProcessRow is active and keeps plan inline inside the stream", () => {
+    vi.useFakeTimers();
     const start = Date.now() - 11_000;
     const { feed, push } = makeFeed({
       status: "working",
@@ -394,7 +485,8 @@ describe("ChatLiveStatusBar", () => {
     expect(screen.getByTestId("running-items-trigger")).toHaveTextContent("1 个后台任务运行中");
     expect(bar).not.toHaveTextContent("正在处理");
 
-    // Once an intermediate assistant reply lands after ProcessRow, inline footer shows quiet reply/processing + running trigger!
+    // Once an intermediate assistant reply lands after ProcessRow, A2 keeps the tail silent during active
+    // streaming (<1s), then shows "正在处理" alongside the running trigger after 1s of quiet.
     push({
       events: [
         { id: "u1", kind: "user", text: "Analyze repository" },
@@ -402,7 +494,12 @@ describe("ChatLiveStatusBar", () => {
         { id: "a1", kind: "assistant", text: "已启动后台审计，请稍候。" },
       ],
     });
-    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("正在回复");
+    expect(screen.getByTestId("chat-live-status")).not.toHaveTextContent("正在处理");
+    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("1 个后台任务运行中");
+    act(() => {
+      vi.advanceTimersByTime(STREAM_QUIET_LABEL_MS);
+    });
+    expect(screen.getByTestId("chat-live-status")).toHaveTextContent("正在处理");
     expect(screen.getByTestId("chat-live-status")).toHaveTextContent("1 个后台任务运行中");
   });
 

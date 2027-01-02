@@ -84,13 +84,7 @@ describe("ChatQueueBar", () => {
   });
 
   it("toggles collapsed header while preserving expansion during active editing", () => {
-    render(
-      <ChatQueueBar
-        queuedMessages={items}
-        language="zh-CN"
-        onEdit={vi.fn(async () => undefined)}
-      />,
-    );
+    render(<ChatQueueBar queuedMessages={items} language="zh-CN" onEdit={vi.fn(async () => undefined)} />);
     const toggle = screen.getByTestId("queue-toggle");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveTextContent("排队中 (2)");
@@ -112,7 +106,9 @@ describe("ChatQueueBar", () => {
   it("renders a subtle grip handle when reorderable and runs WAAPI FLIP translateY animation on reorder while respecting reduced effects", () => {
     const onReorder = vi.fn(async () => undefined);
     const animateMock = vi.fn(() => ({ cancel: vi.fn(), onfinish: null, oncancel: null }));
-    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       if (this.matches("li.chat-queue__item") && this.parentElement) {
         const index = Array.from(this.parentElement.children).indexOf(this);
         return new DOMRect(0, index * 40, 300, 36);
@@ -127,7 +123,9 @@ describe("ChatQueueBar", () => {
         <ChatQueueBar queuedMessages={items} language="en" onReorder={onReorder} />,
       );
 
-      const initialItems = Array.from(container.querySelectorAll<HTMLLIElement>("li.chat-queue__item"));
+      const initialItems = Array.from(
+        container.querySelectorAll<HTMLLIElement>('li.chat-queue__item[data-chat="queue"]'),
+      );
       expect(initialItems).toHaveLength(2);
       expect(initialItems[0]!.querySelector(".chat-queue__grip svg")).toBeTruthy();
       expect(initialItems[1]!.querySelector(".chat-queue__grip svg")).toBeTruthy();
@@ -141,14 +139,14 @@ describe("ChatQueueBar", () => {
       rerender(<ChatQueueBar queuedMessages={[items[1]!, items[0]!]} language="en" onReorder={onReorder} />);
 
       expect(animateMock).toHaveBeenCalledTimes(2);
-      expect(animateMock).toHaveBeenCalledWith(
-        [{ transform: "translateY(40px)" }, { transform: "translateY(0)" }],
-        expect.objectContaining({ duration: 180 }),
-      );
-      expect(animateMock).toHaveBeenCalledWith(
-        [{ transform: "translateY(-40px)" }, { transform: "translateY(0)" }],
-        expect.objectContaining({ duration: 180 }),
-      );
+      expect(animateMock).toHaveBeenCalledWith([{ transform: "translateY(40px)" }, { transform: "translateY(0)" }], {
+        duration: 150,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+      });
+      expect(animateMock).toHaveBeenCalledWith([{ transform: "translateY(-40px)" }, { transform: "translateY(0)" }], {
+        duration: 150,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+      });
 
       // Under data-reduce-effects="true", subsequent reorder skips WAAPI animation.
       animateMock.mockClear();
@@ -169,7 +167,28 @@ describe("ChatQueueBar", () => {
     } finally {
       rectSpy.mockRestore();
       if (origAnimate === undefined) delete (HTMLElement.prototype as { animate?: unknown }).animate;
-      else Object.defineProperty(HTMLElement.prototype, "animate", { value: origAnimate, configurable: true, writable: true });
+      else
+        Object.defineProperty(HTMLElement.prototype, "animate", {
+          value: origAnimate,
+          configurable: true,
+          writable: true,
+        });
     }
+  });
+
+  it("guards inline queue edit Enter and Escape while IME composition is active (F22)", async () => {
+    const onEdit = vi.fn(async () => undefined);
+    render(<ChatQueueBar queuedMessages={items} language="zh-CN" onEdit={onEdit} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]!);
+    const editor = screen.getByRole("textbox", { name: "编辑排队消息" });
+    fireEvent.change(editor, { target: { value: "检查日志" } });
+    fireEvent.keyDown(editor, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(editor, { key: "Enter", isComposing: true });
+    expect(onEdit).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: "Escape", keyCode: 229 });
+    fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("textbox", { name: "编辑排队消息" })).toBeVisible();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith("q1", "检查日志"));
   });
 });

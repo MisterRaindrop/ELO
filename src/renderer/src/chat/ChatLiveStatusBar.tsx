@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import type { ChatFeed, ChatRunningItem, ChatRunningSummary, ChatSnapshot } from "./chat-feed";
+import { type ChatViewInput, deriveChatViewInputFromFeed, view } from "./chat-state-view";
 import { ChatRunningItemsPopover } from "./ChatRunningItemsPopover";
 
-export const STREAM_QUIET_LABEL_MS = 2_500;
+export const STREAM_QUIET_LABEL_MS = 1_000;
+const QUIET_ELAPSED_START_MS = 31_000;
 
 export interface ChatLiveStatusBarProps {
   snapshot: ChatSnapshot | undefined;
@@ -17,6 +19,8 @@ export interface ChatLiveStatusBarProps {
    * (e.g. "正在思考 11s >"). Suppresses the duplicate inline "正在处理" line.
    */
   hasTrailingActiveProcessRow?: boolean;
+  /** Stopping state from the view controller so `view()` projects "正在停止" / "Stopping" immediately. */
+  stopping?: boolean | { ms: number };
   runningPopoverOpen: boolean;
   selectedInspectId?: string;
   onToggleRunningPopover(): void;
@@ -28,14 +32,18 @@ function formatRunningSummaryText(summary: ChatRunningSummary, language: Languag
   const zh = language === "zh-CN";
   const parts: string[] = [];
   if (summary.subagentCount > 0) {
-    parts.push(zh
-      ? `${summary.subagentCount} 个子 Agent`
-      : `${summary.subagentCount} ${summary.subagentCount === 1 ? "subagent" : "subagents"}`);
+    parts.push(
+      zh
+        ? `${summary.subagentCount} 个子 Agent`
+        : `${summary.subagentCount} ${summary.subagentCount === 1 ? "subagent" : "subagents"}`,
+    );
   }
   if (summary.backgroundTaskCount > 0) {
-    parts.push(zh
-      ? `${summary.backgroundTaskCount} 个后台任务`
-      : `${summary.backgroundTaskCount} ${summary.backgroundTaskCount === 1 ? "task" : "tasks"}`);
+    parts.push(
+      zh
+        ? `${summary.backgroundTaskCount} 个后台任务`
+        : `${summary.backgroundTaskCount} ${summary.backgroundTaskCount === 1 ? "task" : "tasks"}`,
+    );
   }
   if (parts.length > 0) {
     return zh ? `${parts.join(" · ")}运行中` : `${parts.join(" · ")} running`;
@@ -46,25 +54,27 @@ function formatRunningSummaryText(summary: ChatRunningSummary, language: Languag
 }
 
 /**
- * Antigravity Desktop 1:1 inline stream footer:
+ * Antigravity Desktop 1:1 inline stream footer driven by `chat-state-view`'s `view()` (A1–A3):
  * - Mounted directly inside the latest turn in the message stream (never docked over the composer).
- * - Shows a quiet borderless "正在处理" / "Processing" line after an intermediate reply while working.
- * - Shows borderless muted "1 个后台任务运行中" / "1 task running" text (matching Antigravity's
- *   `idle-status-text`) with the running-items popover anchored directly above it.
+ * - Shows a single live tail status line (`data-chat="tail"`) only when nothing else is visibly moving
+ *   for >= 1s (adding `· N 秒` after 30s), or a static waiting prompt (`等你批准` / `等你回答`) with
+ *   `data-live="false"` while awaiting user input.
+ * - Shows borderless muted background-task summary text with the running-items popover anchored above it.
  */
 export function ChatLiveStatusBar({
   snapshot,
   feed,
   language,
+  visible,
   hasActiveProcessStatusRole,
   hasTrailingActiveProcessRow = false,
+  stopping,
   runningPopoverOpen,
   selectedInspectId,
   onToggleRunningPopover,
   onSelectRunningItem,
   onCloseRunningPopover,
 }: ChatLiveStatusBarProps): React.JSX.Element | null {
-  const zh = language === "zh-CN";
   const status = snapshot?.status ?? "starting";
   const runningSummary = snapshot?.runningSummary;
   const hasRunningItems = Boolean(runningSummary && runningSummary.totalCount > 0);
@@ -72,38 +82,69 @@ export function ChatLiveStatusBar({
   const backgroundWorking = status === "idle" && activeRunningCount > 0;
   const liveWorking = status === "working" || backgroundWorking;
 
-  const lastEvent = snapshot?.events.at(-1);
-  const isTrailingAssistantStreaming = status === "working"
-    && lastEvent?.kind === "assistant"
-    && lastEvent.text.trim().length > 0;
-  const lastAssistantId = isTrailingAssistantStreaming ? lastEvent.id : "";
-  const lastAssistantText = isTrailingAssistantStreaming ? lastEvent.text : "";
+  const events = snapshot?.events;
+  const lastEvent = events?.at(-1);
+  const isTrailingAssistantStreaming =
+    status === "working" &&
+    lastEvent?.kind === "assistant" &&
+    lastEvent.endedAt == null &&
+    lastEvent.text.trim().length > 0;
+  const lastEventId = lastEvent?.id ?? "";
+  const lastEventKind = lastEvent?.kind ?? "";
+  const lastEventText = lastEvent?.text ?? "";
+  const eventsLength = events?.length ?? 0;
   const turnId = snapshot?.activeTurn?.id ?? "";
+  const trackingQuiet =
+    visible && status === "working" && !hasTrailingActiveProcessRow && !snapshot?.prompt && !stopping;
 
-  // Isolated presentation-only quiet timer: switches "Replying" -> "Processing" after 2.5s of no
-  // text change on the same (feed, activeTurn, assistantEvent), without ever mutating status.
-  const [streamQuiet, setStreamQuiet] = useState(false);
+  // Presentation-only quiet timer (A3): stays silent for the first 1s of streaming/pause,
+  // then shows "正在处理" / "Working", and after 30s ticks every second with elapsed duration.
+  const [quietMs, setQuietMs] = useState(0);
   useEffect(() => {
-    setStreamQuiet(false);
-    if (!isTrailingAssistantStreaming) return;
-    const timer = setTimeout(() => {
-      setStreamQuiet(true);
+    setQuietMs(0);
+    if (!trackingQuiet) return;
+    const startedAt = Date.now();
+    let elapsedInterval: ReturnType<typeof setInterval> | undefined;
+    const quietTimer = setTimeout(() => {
+      setQuietMs(Math.max(STREAM_QUIET_LABEL_MS, Date.now() - startedAt));
     }, STREAM_QUIET_LABEL_MS);
-    return () => clearTimeout(timer);
-  }, [feed, turnId, lastAssistantId, lastAssistantText, isTrailingAssistantStreaming]);
+    const elapsedTimer = setTimeout(() => {
+      setQuietMs(Math.max(QUIET_ELAPSED_START_MS, Date.now() - startedAt));
+      elapsedInterval = setInterval(() => {
+        setQuietMs(Math.max(QUIET_ELAPSED_START_MS, Date.now() - startedAt));
+      }, 1_000);
+    }, QUIET_ELAPSED_START_MS);
+    return () => {
+      clearTimeout(quietTimer);
+      clearTimeout(elapsedTimer);
+      if (elapsedInterval !== undefined) clearInterval(elapsedInterval);
+    };
+  }, [feed, turnId, lastEventId, lastEventKind, lastEventText, eventsLength, trackingQuiet]);
 
-  const showProcessingText = status === "working" && !hasTrailingActiveProcessRow;
-  if (!showProcessingText && !hasRunningItems) return null;
+  const tailLine = useMemo(() => {
+    if (!snapshot) return null;
+    if (status === "waiting" && !snapshot.prompt) return null;
+    const baseInput = deriveChatViewInputFromFeed({
+      snapshot,
+      language,
+      quietMs,
+      stopping,
+    });
+    const viewInput: ChatViewInput = {
+      ...baseInput,
+      // A2/A3: A trailing live ProcessRow already owns the single animated indicator on screen;
+      // conversely, an earlier ProcessRow closed by a trailing assistant reply is no longer animating.
+      step: hasTrailingActiveProcessRow || (Boolean(baseInput.step) && !isTrailingAssistantStreaming),
+      thinking: hasTrailingActiveProcessRow
+        ? baseInput.thinking
+        : Boolean(baseInput.thinking) && !isTrailingAssistantStreaming,
+    };
+    return view(viewInput, language).tail;
+  }, [snapshot, status, language, quietMs, stopping, hasTrailingActiveProcessRow, isTrailingAssistantStreaming]);
 
-  const processingText = showProcessingText
-    ? (isTrailingAssistantStreaming && !streamQuiet
-        ? (zh ? "正在回复" : "Replying")
-        : (zh ? "正在处理" : "Processing"))
-    : "";
+  if (!tailLine && !hasRunningItems) return null;
 
-  const runningText = hasRunningItems && runningSummary
-    ? formatRunningSummaryText(runningSummary, language)
-    : "";
+  const runningText = hasRunningItems && runningSummary ? formatRunningSummaryText(runningSummary, language) : "";
 
   const useStatusRole = liveWorking && !hasActiveProcessStatusRole;
 
@@ -115,9 +156,13 @@ export function ChatLiveStatusBar({
       role={useStatusRole ? "status" : undefined}
       aria-live={useStatusRole ? undefined : "polite"}
     >
-      {processingText ? (
-        <div className="chat-inline-status__processing">
-          <span>{processingText}</span>
+      {tailLine ? (
+        <div
+          className={tailLine.live ? "chat-inline-status__processing" : "chat-inline-status__waiting"}
+          data-chat="tail"
+          data-live={String(tailLine.live)}
+        >
+          {tailLine.text}
         </div>
       ) : null}
 

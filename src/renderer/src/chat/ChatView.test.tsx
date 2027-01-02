@@ -21,9 +21,15 @@ const base: ChatSnapshot = { agent: "claude", status: "idle", events: [], hasEar
 function fakeFeed(initial: Partial<ChatSnapshot> = {}) {
   let listener: ((snapshot: ChatSnapshot) => void) | undefined;
   let current: ChatSnapshot = { ...base, ...initial };
-  const unsubscribe = vi.fn(() => { listener = undefined; });
+  const unsubscribe = vi.fn(() => {
+    listener = undefined;
+  });
   const feed = {
-    subscribe: vi.fn((next: (snapshot: ChatSnapshot) => void) => { listener = next; next(current); return unsubscribe; }),
+    subscribe: vi.fn((next: (snapshot: ChatSnapshot) => void) => {
+      listener = next;
+      next(current);
+      return unsubscribe;
+    }),
     loadEarlier: vi.fn(async () => undefined),
     send: vi.fn(async () => undefined),
     answer: vi.fn(async () => undefined),
@@ -31,30 +37,53 @@ function fakeFeed(initial: Partial<ChatSnapshot> = {}) {
     dispose: vi.fn(),
   } satisfies ChatFeed;
   return {
-    feed, unsubscribe,
-    push: (next: Partial<ChatSnapshot>) => act(() => { current = { ...current, ...next }; listener?.(current); }),
+    feed,
+    unsubscribe,
+    push: (next: Partial<ChatSnapshot>) =>
+      act(() => {
+        current = { ...current, ...next };
+        listener?.(current);
+      }),
   };
 }
 
 describe("ChatView", () => {
   it("opens Work Chat file links against the chat cwd with their line and cancels browser navigation", () => {
-    const { feed } = fakeFeed({ events: [
-      { id: "u", kind: "user", text: "[README.md](/repo/README.md)" },
-      { id: "a", kind: "assistant", text: [
-        "[plan.md](docs/plan.md#L12)", "[spec.md](file:///repo/spec.md#L8)", "[notes.md](notes.md:5)",
-        "[**nested**](./docs/../src/a%20b.ts:7:2)", "[web](https://example.com)", "[unsafe](javascript:alert(1))", "[section](#anchor)",
-      ].join(" ") },
-    ] });
+    const { feed } = fakeFeed({
+      events: [
+        { id: "u", kind: "user", text: "[README.md](/repo/README.md)" },
+        {
+          id: "a",
+          kind: "assistant",
+          text: [
+            "[plan.md](docs/plan.md#L12)",
+            "[spec.md](file:///repo/spec.md#L8)",
+            "[notes.md](notes.md:5)",
+            "[**nested**](./docs/../src/a%20b.ts:7:2)",
+            "[web](https://example.com)",
+            "[unsafe](javascript:alert(1))",
+            "[section](#anchor)",
+          ].join(" "),
+        },
+      ],
+    });
     const open = vi.fn();
     const bubble = vi.fn();
-    render(<div onClick={bubble}><ChatView feed={feed} language="en" cwd="/work/project" onOpenFile={open} /></div>);
+    render(
+      <div onClick={bubble}>
+        <ChatView feed={feed} language="en" cwd="/work/project" onOpenFile={open} />
+      </div>,
+    );
     for (const name of ["README.md", "plan.md", "spec.md", "notes.md", "nested", "unsafe", "section"]) {
       expect(fireEvent.click(screen.getByText(name))).toBe(false);
     }
     expect(bubble).not.toHaveBeenCalled();
     expect(open.mock.calls).toEqual([
-      ["/repo/README.md", undefined], ["/work/project/docs/plan.md", 12], ["/repo/spec.md", 8],
-      ["/work/project/notes.md", 5], ["/work/project/src/a b.ts", 7],
+      ["/repo/README.md", undefined],
+      ["/work/project/docs/plan.md", 12],
+      ["/repo/spec.md", 8],
+      ["/work/project/notes.md", 5],
+      ["/work/project/src/a b.ts", 7],
     ]);
     const web = screen.getByRole("link", { name: "web" });
     expect(web).toHaveAttribute("target", "_blank");
@@ -69,12 +98,29 @@ describe("ChatView", () => {
         { id: "k", kind: "thinking", text: "[reasoning](../design.md#L4)" },
         { id: "a", kind: "assistant", text: "Please review." },
       ],
-      prompt: { id: "p", title: "Review", kind: "question", options: [], interaction: {
-        id: "review", kind: "review", revision: 1, title: "Review", source: { agent: "codex", transport: "codex" },
-        artifact: { id: "doc", title: "Plan", revision: "1", kind: "markdown", mimeType: "text/markdown",
-          summary: "[summary](./summary.md)", inlineContent: "[draft](file:///tmp/plan.md#L3)" },
-        decisions: [{ id: "ok", label: "Approve", effect: "continue", comment: "none" }],
-      } },
+      prompt: {
+        id: "p",
+        title: "Review",
+        kind: "question",
+        options: [],
+        interaction: {
+          id: "review",
+          kind: "review",
+          revision: 1,
+          title: "Review",
+          source: { agent: "codex", transport: "codex" },
+          artifact: {
+            id: "doc",
+            title: "Plan",
+            revision: "1",
+            kind: "markdown",
+            mimeType: "text/markdown",
+            summary: "[summary](./summary.md)",
+            inlineContent: "[draft](file:///tmp/plan.md#L3)",
+          },
+          decisions: [{ id: "ok", label: "Approve", effect: "continue", comment: "none" }],
+        },
+      },
     });
     const open = vi.fn();
     render(<ChatView feed={feed} language="zh-CN" cwd="/repo/docs" onOpenFile={open} />);
@@ -84,12 +130,17 @@ describe("ChatView", () => {
     expect(fireEvent.click(screen.getByText("summary"))).toBe(false);
     fireEvent.click(screen.getByText("预览"));
     expect(fireEvent.click(screen.getByText("draft"))).toBe(false);
-    expect(open.mock.calls).toEqual([["/repo/design.md", 4], ["/repo/docs/summary.md", undefined], ["/tmp/plan.md", 3]]);
+    expect(open.mock.calls).toEqual([
+      ["/repo/design.md", 4],
+      ["/repo/docs/summary.md", undefined],
+      ["/tmp/plan.md", 3],
+    ]);
   });
 
   it("resolves cached messages in the current workspace and leaves home and drive paths absolute", () => {
-    const { feed } = fakeFeed({ events: [{ id: "a", kind: "assistant",
-      text: "[same](same.md) [home](~/notes.md) [drive](D:/docs/Hello.md#L2)" }] });
+    const { feed } = fakeFeed({
+      events: [{ id: "a", kind: "assistant", text: "[same](same.md) [home](~/notes.md) [drive](D:/docs/Hello.md#L2)" }],
+    });
     const first = vi.fn();
     const second = vi.fn();
     const { rerender } = render(<ChatView feed={feed} language="en" cwd="/first" onOpenFile={first} />);
@@ -97,7 +148,11 @@ describe("ChatView", () => {
     rerender(<ChatView feed={feed} language="en" cwd="/other" onOpenFile={second} />);
     for (const name of ["same", "home", "drive"]) fireEvent.click(screen.getByText(name));
     expect(first.mock.calls).toEqual([["/first/same.md", undefined]]);
-    expect(second.mock.calls).toEqual([["/other/same.md", undefined], ["~/notes.md", undefined], ["D:/docs/Hello.md", 2]]);
+    expect(second.mock.calls).toEqual([
+      ["/other/same.md", undefined],
+      ["~/notes.md", undefined],
+      ["D:/docs/Hello.md", 2],
+    ]);
   });
 
   it("shows a timestamp only on the last assistant row of each settled turn", () => {
@@ -113,7 +168,8 @@ describe("ChatView", () => {
     ];
     const { feed, push } = fakeFeed({ events, status: "working" });
     const { container } = render(<ChatView feed={feed} language="en" />);
-    const footers = () => [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
+    const footers = () =>
+      [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
     expect(footers()).toEqual(["a1"]);
     const middle = container.querySelector('[data-row="mid"]')!;
     expect(middle.querySelector('[data-variant="inline"]')).toBeTruthy();
@@ -134,10 +190,12 @@ describe("ChatView", () => {
     rerender(<ChatView feed={feed} language="en" />);
     expect(scroll.style.getPropertyValue("--chat-viewport-h")).toBe("600px");
     expect(scroll.querySelector('.chat-turn--latest [data-row="u"]')).toBeTruthy();
-    push({ events: [
-      { id: "u", kind: "user", text: "Start" },
-      ...Array.from({ length: 100 }, (_, i) => ({ id: `r${i}`, kind: "assistant" as const, text: `Reply ${i}` })),
-    ] });
+    push({
+      events: [
+        { id: "u", kind: "user", text: "Start" },
+        ...Array.from({ length: 100 }, (_, i) => ({ id: `r${i}`, kind: "assistant" as const, text: `Reply ${i}` })),
+      ],
+    });
     expect(scroll.querySelector('[data-row="r99"]')).toBeTruthy();
     expect(scroll.querySelector(".chat-turn--latest")).toBeNull();
   });
@@ -159,7 +217,9 @@ describe("ChatView", () => {
     try {
       const box = screen.getByRole("textbox");
       fireEvent.change(box, { target: { value: "Next turn" } });
-      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+      await act(async () => {
+        fireEvent.keyDown(box, { key: "Enter" });
+      });
       expect(feed.send).toHaveBeenCalledOnce();
       expect(animate).not.toHaveBeenCalled();
       height = 1500;
@@ -169,10 +229,10 @@ describe("ChatView", () => {
       push({ events: [user, { id: "answer", kind: "assistant", text: "Done" }] });
       expect(animate).toHaveBeenCalledTimes(reduced ? 0 : 1);
       if (!reduced) {
-        expect(animate).toHaveBeenCalledWith(
-          [{ transform: "translateY(500px)" }, { transform: "translateY(0)" }],
-          { duration: 400, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-        );
+        expect(animate).toHaveBeenCalledWith([{ transform: "translateY(500px)" }, { transform: "translateY(0)" }], {
+          duration: 400,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        });
         fireEvent.wheel(scroll, { deltaY: -1 });
         expect(cancel).toHaveBeenCalledOnce();
       }
@@ -185,7 +245,12 @@ describe("ChatView", () => {
   it("uses the pre-pin position when the turn arrives before acknowledgement and cancels on a feed switch", async () => {
     const { feed, push } = fakeFeed();
     let acknowledge!: () => void;
-    feed.send.mockImplementationOnce(() => new Promise<undefined>((resolve) => { acknowledge = () => resolve(undefined); }));
+    feed.send.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          acknowledge = () => resolve(undefined);
+        }),
+    );
     const { container, rerender } = render(<ChatView feed={feed} language="en" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
     const column = container.querySelector<HTMLElement>(".chat-view__column")!;
@@ -196,11 +261,15 @@ describe("ChatView", () => {
     scroll.scrollTop = 800;
     const box = screen.getByRole("textbox");
     fireEvent.change(box, { target: { value: "Early" } });
-    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: "Enter" });
+    });
     push({ events: [{ id: "early", kind: "user", text: "Early" }] });
     expect(scroll.scrollTop).toBe(950);
     expect(animate).not.toHaveBeenCalled();
-    await act(async () => { acknowledge(); });
+    await act(async () => {
+      acknowledge();
+    });
     expect(animate).toHaveBeenCalledWith(
       [{ transform: "translateY(150px)" }, { transform: "translateY(0)" }],
       expect.objectContaining({ duration: 400 }),
@@ -209,7 +278,7 @@ describe("ChatView", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it("releases on upward input before streaming can re-pin and reattaches within 24px", () => {
+  it("releases on upward input before streaming can re-pin, shows latest beyond 100px, and reattaches within 25px (A12)", () => {
     const { feed, push } = fakeFeed();
     const { container } = render(<ChatView feed={feed} language="en" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
@@ -218,13 +287,18 @@ describe("ChatView", () => {
     expect(scroll.style.overflowAnchor).toBe("none");
     fireEvent.wheel(scroll, { deltaY: -1 });
     expect(scroll.style.overflowAnchor).toBe("auto");
-    expect(container.querySelector(".chat-view__latest")).toBeTruthy();
+    // A12: Detached within 100px keeps the jump-to-latest button hidden until gap > 100px.
+    expect(container.querySelector(".chat-view__latest")).toBeNull();
     push({ events: [{ id: "a", kind: "assistant", text: "Incoming" }] });
     expect(scroll.scrollTop).toBe(1000);
-    scroll.scrollTop = 976;
+    scroll.scrollTop = 890;
+    fireEvent.scroll(scroll);
+    expect(container.querySelector('[data-chat="latest"].chat-view__latest')).toBeTruthy();
+    scroll.scrollTop = 974;
     fireEvent.scroll(scroll);
     expect(scroll.style.overflowAnchor).toBe("auto");
-    scroll.scrollTop = 977;
+    expect(container.querySelector(".chat-view__latest")).toBeNull();
+    scroll.scrollTop = 975;
     fireEvent.scroll(scroll);
     expect(scroll.style.overflowAnchor).toBe("none");
     expect(container.querySelector(".chat-view__latest")).toBeNull();
@@ -238,7 +312,11 @@ describe("ChatView", () => {
     const { container, rerender } = render(<ChatView feed={feed} language="en" />);
     const view = container.querySelector(".chat-view")!;
     expect(view).not.toHaveAttribute("data-chat-font");
-    for (const [fontFamily, preset] of [['"Inter Variable", sans-serif', "inter"], ["-apple-system, sans-serif", "system"], ["Custom", null]] as const) {
+    for (const [fontFamily, preset] of [
+      ['"Inter Variable", sans-serif', "inter"],
+      ["-apple-system, sans-serif", "system"],
+      ["Custom", null],
+    ] as const) {
       rerender(<ChatView feed={feed} language="en" appearance={{ ...appearance, fontFamily }} />);
       expect(view.getAttribute("data-chat-font")).toBe(preset);
     }
@@ -263,13 +341,21 @@ describe("ChatView", () => {
   it("opens the patch on its own reply and independently applies all three activity preferences", () => {
     const initial = chatSettings();
     try {
-      const { feed } = fakeFeed({ events: [
-        { id: "reply", kind: "assistant", text: "Finished" },
-        { id: "activity", kind: "notice", text: "", turnActivity: {
-          edits: [{ path: "parser.ts", patch: "@@ -1 +1 @@\n-old\n+new", added: 1, removed: 1 }],
-          pullRequests: ["https://example.test/team/proj/pull/7"], checks: [{ name: "lint", state: "success" }],
-        } },
-      ] });
+      const { feed } = fakeFeed({
+        events: [
+          { id: "reply", kind: "assistant", text: "Finished" },
+          {
+            id: "activity",
+            kind: "notice",
+            text: "",
+            turnActivity: {
+              edits: [{ path: "parser.ts", patch: "@@ -1 +1 @@\n-old\n+new", added: 1, removed: 1 }],
+              pullRequests: ["https://example.test/team/proj/pull/7"],
+              checks: [{ name: "lint", state: "success" }],
+            },
+          },
+        ],
+      });
       render(<ChatView feed={feed} language="zh-CN" />);
       const review = screen.getByText(/审本轮 Diff/u);
       fireEvent.click(review);
@@ -285,17 +371,27 @@ describe("ChatView", () => {
       act(() => setChatSettings({ ...initial, showCiResultLines: false }));
       expect(screen.queryByText("lint")).toBeNull();
       expect(screen.getByRole("button", { name: /PR #7/u })).toBeTruthy();
-    } finally { act(() => setChatSettings(initial)); }
+    } finally {
+      act(() => setChatSettings(initial));
+    }
   });
 
   it("shows the conversation: Markdown turns, a tool call as one line that opens to its input and paired result, reasoning folded", () => {
-    const { feed } = fakeFeed({ events: [
-      { id: "u", kind: "user", text: "看看 **构建**" },
-      { id: "t", kind: "tool", name: "Bash", text: '{"command":"make test","description":"run tests"}', callID: "c1" },
-      { id: "r", kind: "result", text: "2 tests failed", callID: "c1", failed: true },
-      { id: "k", kind: "thinking", text: "Maybe the cache." },
-      { id: "a", kind: "assistant", text: "有 2 个测试没过：\n\n- `a.test`" },
-    ] });
+    const { feed } = fakeFeed({
+      events: [
+        { id: "u", kind: "user", text: "看看 **构建**" },
+        {
+          id: "t",
+          kind: "tool",
+          name: "Bash",
+          text: '{"command":"make test","description":"run tests"}',
+          callID: "c1",
+        },
+        { id: "r", kind: "result", text: "2 tests failed", callID: "c1", failed: true },
+        { id: "k", kind: "thinking", text: "Maybe the cache." },
+        { id: "a", kind: "assistant", text: "有 2 个测试没过：\n\n- `a.test`" },
+      ],
+    });
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     expect(container.querySelector(".chat-row--user strong")?.textContent).toBe("构建");
     expect(container.querySelector(".chat-row--assistant li code")?.textContent).toBe("a.test");
@@ -342,7 +438,12 @@ describe("ChatView", () => {
   it("accepts the next draft and pasted image before acknowledging the previous message", async () => {
     const { feed } = fakeFeed();
     let accept!: () => void;
-    feed.send.mockImplementationOnce(() => new Promise<undefined>((resolve) => { accept = () => resolve(undefined); }));
+    feed.send.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          accept = () => resolve(undefined);
+        }),
+    );
     const view = render(<ChatView feed={feed} language="zh-CN" />);
     const box = screen.getByRole("textbox");
     fireEvent.change(box, { target: { value: "跑测试" } });
@@ -358,15 +459,26 @@ describe("ChatView", () => {
       expect(box).toHaveValue("先别提交");
       expect(screen.getByAltText("next.png")).toBeTruthy();
       fireEvent.keyDown(box, { key: "Enter" });
-      await waitFor(() => expect(feed.send).toHaveBeenLastCalledWith("先别提交", [{ name: "next.png", mimeType: "image/png", data: "Yg==" }]));
-    } finally { view.unmount(); create.mockRestore(); revoke.mockRestore(); }
+      await waitFor(() =>
+        expect(feed.send).toHaveBeenLastCalledWith("先别提交", [
+          { name: "next.png", mimeType: "image/png", data: "Yg==" },
+        ]),
+      );
+    } finally {
+      view.unmount();
+      create.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("sends a pasted screenshot with its original text when Enter is pressed before the file is read", async () => {
     const { feed } = fakeFeed();
     const readFile = FileReader.prototype.readAsDataURL;
     let finishRead!: () => void;
-    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (this: FileReader, file: Blob) {
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader,
+      file: Blob,
+    ) {
       finishRead = () => readFile.call(this, file);
     });
     const preview = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:quick-paste");
@@ -379,11 +491,19 @@ describe("ChatView", () => {
       fireEvent.keyDown(box, { key: "Enter" });
       fireEvent.change(box, { target: { value: "下一条" } });
       finishRead();
-      await waitFor(() => expect(feed.send).toHaveBeenCalledWith("看这张图", [{ name: "actual.png", mimeType: "image/png", data: "YQ==" }]));
+      await waitFor(() =>
+        expect(feed.send).toHaveBeenCalledWith("看这张图", [
+          { name: "actual.png", mimeType: "image/png", data: "YQ==" },
+        ]),
+      );
       expect(feed.send).toHaveBeenCalledTimes(1);
       expect(box).toHaveValue("下一条");
       expect(screen.queryByAltText("actual.png")).toBeNull();
-    } finally { read.mockRestore(); preview.mockRestore(); revoke.mockRestore(); }
+    } finally {
+      read.mockRestore();
+      preview.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("keeps a just-pasted image in its own chat when the user immediately switches chats", async () => {
@@ -393,7 +513,9 @@ describe("ChatView", () => {
     const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     try {
       const first = render(<ChatView feed={original} language="zh-CN" />);
-      fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [new File(["a"], "switch.png", { type: "image/png" })] } });
+      fireEvent.paste(screen.getByRole("textbox"), {
+        clipboardData: { files: [new File(["a"], "switch.png", { type: "image/png" })] },
+      });
       first.unmount();
       const other = render(<ChatView feed={{ ...feed, draftKey: "structured:other-paste-chat" }} language="zh-CN" />);
       expect(screen.queryByAltText("switch.png")).toBeNull();
@@ -401,8 +523,13 @@ describe("ChatView", () => {
       render(<ChatView feed={original} language="zh-CN" />);
       expect(await screen.findByAltText("switch.png")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "发送" }));
-      await waitFor(() => expect(feed.send).toHaveBeenCalledWith("", [{ name: "switch.png", mimeType: "image/png", data: "YQ==" }]));
-    } finally { preview.mockRestore(); revoke.mockRestore(); }
+      await waitFor(() =>
+        expect(feed.send).toHaveBeenCalledWith("", [{ name: "switch.png", mimeType: "image/png", data: "YQ==" }]),
+      );
+    } finally {
+      preview.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("recovers unsent text after recreating a feed and isolates conversations", async () => {
@@ -433,7 +560,12 @@ describe("ChatView", () => {
   it("retries only the failed delivery without replacing a newer draft", async () => {
     const { feed } = fakeFeed();
     let fail!: (reason: Error) => void;
-    feed.send.mockImplementationOnce(() => new Promise<undefined>((_, reject) => { fail = reject; }));
+    feed.send.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, reject) => {
+          fail = reject;
+        }),
+    );
     render(<ChatView feed={feed} language="zh-CN" />);
     const box = screen.getByRole("textbox");
     fireEvent.change(box, { target: { value: "A" } });
@@ -451,12 +583,19 @@ describe("ChatView", () => {
     const key = "structured:image-delivery";
     const first = fakeFeed().feed;
     let reject!: (reason: Error) => void;
-    first.send.mockImplementationOnce(() => new Promise<undefined>((_, fail) => { reject = fail; }));
+    first.send.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, fail) => {
+          reject = fail;
+        }),
+    );
     const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:held");
     const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     try {
       const view = render(<ChatView feed={{ ...first, draftKey: key }} language="zh-CN" />);
-      fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [new File(["a"], "a.png", { type: "image/png" })] } });
+      fireEvent.paste(screen.getByRole("textbox"), {
+        clipboardData: { files: [new File(["a"], "a.png", { type: "image/png" })] },
+      });
       await screen.findByAltText("a.png");
       fireEvent.click(screen.getByRole("button", { name: "发送" }));
       view.unmount();
@@ -467,8 +606,13 @@ describe("ChatView", () => {
       expect(screen.getByRole("alert")).toHaveTextContent("断开连接");
       expect(screen.getByText("a.png")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "重试上一条" }));
-      await waitFor(() => expect(second.send).toHaveBeenCalledWith("", [{ data: "YQ==", mimeType: "image/png", name: "a.png" }]));
-    } finally { create.mockRestore(); revoke.mockRestore(); }
+      await waitFor(() =>
+        expect(second.send).toHaveBeenCalledWith("", [{ data: "YQ==", mimeType: "image/png", name: "a.png" }]),
+      );
+    } finally {
+      create.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("renders supplied composer controls before the send controls and shows status and errors in place of the shortcut", async () => {
@@ -479,12 +623,18 @@ describe("ChatView", () => {
 
     rerender(<ChatView feed={feed} language="en" composerControls={<button type="button">Choose model</button>} />);
     const bar = screen.getByRole("button", { name: "Choose model" }).closest<HTMLElement>(".chat-composer__bar")!;
-    expect(within(bar).getAllByRole("button").map((button) => button.getAttribute("aria-label") ?? button.textContent)).toEqual(["Attachments and tools", "Choose model", "Send"]);
+    expect(
+      within(bar)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label") ?? button.textContent),
+    ).toEqual(["Attachments and tools", "Choose model", "Send"]);
     expect(within(bar).queryByText("⏎ send · ⇧⏎ new line")).not.toBeInTheDocument();
 
     push({ status: "working", cannotSend: "Wait for this turn" });
     expect(within(bar).getByText("Wait for this turn")).toBeInTheDocument();
-    expect(within(bar).getByRole("button", { name: "Choose model" }).nextElementSibling).toBe(within(bar).getByRole("button", { name: "Stop" }));
+    expect(within(bar).getByRole("button", { name: "Choose model" }).nextElementSibling).toBe(
+      within(bar).getByRole("button", { name: "Stop" }),
+    );
     push({ status: "idle", cannotSend: undefined });
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hello" } });
     fireEvent.click(within(bar).getByRole("button", { name: "Send" }));
@@ -492,7 +642,11 @@ describe("ChatView", () => {
   });
 
   it("offers Stop while a turn runs and holds the send with the reason; an Agent it can only read turns the box off", () => {
-    const { feed, push } = fakeFeed({ status: "working", events: [{ id: "u", kind: "user", text: "go" }], cannotSend: "Agent 正在工作。等这一轮结束再发，或者先停止它。" });
+    const { feed, push } = fakeFeed({
+      status: "working",
+      events: [{ id: "u", kind: "user", text: "go" }],
+      cannotSend: "Agent 正在工作。等这一轮结束再发，或者先停止它。",
+    });
     render(<ChatView feed={feed} language="zh-CN" />);
     expect(screen.getByRole("status").textContent).toContain("正在处理");
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
@@ -510,9 +664,18 @@ describe("ChatView", () => {
 
   it("answers a question with Submit, a permission at once, and sends a prompt only the terminal can answer there", async () => {
     const onOpenTerminal = vi.fn();
-    const { feed, push } = fakeFeed({ status: "waiting", prompt: {
-      id: "q1", kind: "question", title: "先做哪个？", options: [{ id: "1", label: "修复" }, { id: "2", label: "测试" }],
-    } });
+    const { feed, push } = fakeFeed({
+      status: "waiting",
+      prompt: {
+        id: "q1",
+        kind: "question",
+        title: "先做哪个？",
+        options: [
+          { id: "1", label: "修复" },
+          { id: "2", label: "测试" },
+        ],
+      },
+    });
     render(<ChatView feed={feed} language="zh-CN" onOpenTerminal={onOpenTerminal} />);
     const submit = screen.getByRole("button", { name: /提交/u }) as HTMLButtonElement;
     fireEvent.click(submit);
@@ -521,17 +684,38 @@ describe("ChatView", () => {
     fireEvent.click(screen.getByRole("radio", { name: "测试" }));
     fireEvent.click(submit);
     expect(feed.answer).toHaveBeenCalledWith("q1", ["2"]);
-    push({ prompt: { id: "p1", kind: "permission", title: "Agent 请求使用 Bash", detail: "rm -rf build",
-      options: [{ id: "approve", label: "允许", recommended: true }, { id: "deny", label: "拒绝" }] } });
+    push({
+      prompt: {
+        id: "p1",
+        kind: "permission",
+        title: "Agent 请求使用 Bash",
+        detail: "rm -rf build",
+        options: [
+          { id: "approve", label: "允许", recommended: true },
+          { id: "deny", label: "拒绝" },
+        ],
+      },
+    });
     fireEvent.click(await screen.findByRole("button", { name: "拒绝" }));
     expect(feed.answer).toHaveBeenLastCalledWith("p1", ["deny"]);
-    push({ prompt: { id: "p2", kind: "permission", title: "这个提示 ELO 不能代为回答，请在终端里处理。", detail: "(y/n)", options: [] } });
+    push({
+      prompt: {
+        id: "p2",
+        kind: "permission",
+        title: "这个提示 ELO 不能代为回答，请在终端里处理。",
+        detail: "(y/n)",
+        options: [],
+      },
+    });
     fireEvent.click(await screen.findByRole("button", { name: "打开终端" }));
     expect(onOpenTerminal).toHaveBeenCalledOnce();
   });
 
   it("loads earlier messages when the feed has them, and reads only while shown", async () => {
-    const { feed, unsubscribe } = fakeFeed({ hasEarlier: true, events: [{ id: "a", kind: "assistant", text: "最新" }] });
+    const { feed, unsubscribe } = fakeFeed({
+      hasEarlier: true,
+      events: [{ id: "a", kind: "assistant", text: "最新" }],
+    });
     const view = render(<ChatView feed={feed} language="zh-CN" />);
     fireEvent.click(screen.getByRole("button", { name: "加载更早的消息" }));
     await waitFor(() => expect(feed.loadEarlier).toHaveBeenCalledOnce());
@@ -552,14 +736,26 @@ describe("ChatView", () => {
       expect(process.querySelector('[role="status"]')).toHaveTextContent("正在处理");
       expect(process.querySelector("button")).toBeNull();
       expect(container.querySelector(".chat-view__dock .chat-view__status")).toBeNull();
-      const events = [user, { id: "read", kind: "tool" as const, name: "Read", text: "example.ts", startedAt: activeTurn.startedAt }];
-      push({ events, status: "waiting", activeTurn: { ...activeTurn, waitingSince: Date.now() },
-        prompt: { id: "approval", title: "Approve?", kind: "permission", options: [] } });
+      const events = [
+        user,
+        { id: "read", kind: "tool" as const, name: "Read", text: "example.ts", startedAt: activeTurn.startedAt },
+      ];
+      push({
+        events,
+        status: "waiting",
+        activeTurn: { ...activeTurn, waitingSince: Date.now() },
+        prompt: { id: "approval", title: "Approve?", kind: "permission", options: [] },
+      });
       expect(screen.getByText("Approve?")).toBeTruthy();
       expect(container.querySelector(".chat-view__dock .chat-view__status--waiting")).toBeNull();
       act(() => vi.advanceTimersByTime(5000));
       expect(process).toHaveTextContent("16s");
-      push({ status: "working", prompt: undefined, activeTurn: { ...activeTurn, waitedMs: 5000 }, permissionPendingRestart: true });
+      push({
+        status: "working",
+        prompt: undefined,
+        activeTurn: { ...activeTurn, waitedMs: 5000 },
+        permissionPendingRestart: true,
+      });
       expect(container.querySelector(".chat-view__dock .chat-view__status--warning")).toBeTruthy();
       expect(process).toHaveTextContent("正在探索16s");
       expect(process.querySelector(".chat-process__arrow svg")).toBeTruthy();
@@ -568,8 +764,11 @@ describe("ChatView", () => {
       expect(process.querySelector("[data-run-item='read']")).toBeTruthy();
       expect(process.querySelector(".chat-process__meta")).toHaveTextContent("1 步");
       fireEvent.click(process.querySelector("button")!);
-      push({ status: "idle", activeTurn: undefined, events: [user, { ...events[1]!, endedAt: Date.now() },
-        { id: "reply", kind: "assistant", text: "Done" }] });
+      push({
+        status: "idle",
+        activeTurn: undefined,
+        events: [user, { ...events[1]!, endedAt: Date.now() }, { id: "reply", kind: "assistant", text: "Done" }],
+      });
       act(() => vi.advanceTimersByTime(5000));
       expect(process).toHaveTextContent("已探索16s");
       expect(process.querySelector(".chat-process__detail")).toBeNull();
@@ -586,13 +785,21 @@ describe("ChatView", () => {
   it("pauses the working elapsed timer while hidden and catches up from its start time when shown", () => {
     vi.useFakeTimers();
     try {
-      const { feed } = fakeFeed({ status: "working", activeTurn: { id: "turn", startedAt: Date.now() }, events: [{ id: "start", kind: "thinking", text: "working" }] });
+      const { feed } = fakeFeed({
+        status: "working",
+        activeTurn: { id: "turn", startedAt: Date.now() },
+        events: [{ id: "start", kind: "thinking", text: "working" }],
+      });
       const view = render(<ChatView feed={feed} language="en" visible />);
-      act(() => { vi.advanceTimersByTime(1_000); });
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
       expect(screen.getByText("1s")).toBeInTheDocument();
 
       view.rerender(<ChatView feed={feed} language="en" visible={false} />);
-      act(() => { vi.advanceTimersByTime(5_000); });
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
       expect(screen.getByText("1s")).toBeInTheDocument();
 
       view.rerender(<ChatView feed={feed} language="en" visible />);
@@ -609,7 +816,9 @@ describe("ChatView", () => {
       callbacks.set(++nextId, callback);
       return nextId;
     });
-    const cancel = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => { callbacks.delete(id); });
+    const cancel = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      callbacks.delete(id);
+    });
     try {
       const events = (text: string) => [{ id: "reply", kind: "assistant" as const, text }];
       const { feed, push } = fakeFeed({ status: "working", events: events("start") });
@@ -637,12 +846,20 @@ describe("ChatView", () => {
   });
 
   it("shows the newest rows and keeps older loaded ones a click away", () => {
-    const events = Array.from({ length: 160 }, (_, index) => ({ id: `m${index}`, kind: "assistant" as const, text: `第 ${index} 条` }));
+    const events = Array.from({ length: 160 }, (_, index) => ({
+      id: `m${index}`,
+      kind: "assistant" as const,
+      text: `第 ${index} 条`,
+    }));
     const { feed } = fakeFeed({ events });
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
     expect(scroll.querySelector('[data-row="m159"]')).toBeTruthy();
-    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, {
+      clientWidth: { value: 800 },
+      clientHeight: { value: 480 },
+      scrollHeight: { value: 14400 },
+    });
     fireEvent.scroll(scroll);
     expect(container.querySelector(".chat-row--assistant")?.textContent).toBe("第 10 条");
     fireEvent.click(screen.getByRole("button", { name: "加载更早的消息" }));
@@ -652,13 +869,19 @@ describe("ChatView", () => {
   });
 
   it("preserves the first visible row offset when an earlier disclosure grows", () => {
-    const { feed } = fakeFeed({ events: [
-      { id: "t", kind: "thinking", text: "older thought" },
-      { id: "a", kind: "assistant", text: "reading here" },
-    ] });
+    const { feed } = fakeFeed({
+      events: [
+        { id: "t", kind: "thinking", text: "older thought" },
+        { id: "a", kind: "assistant", text: "reading here" },
+      ],
+    });
     const { container } = render(<ChatView feed={feed} language="en" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
-    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 2000 } });
+    Object.defineProperties(scroll, {
+      clientWidth: { value: 800 },
+      clientHeight: { value: 480 },
+      scrollHeight: { value: 2000 },
+    });
     scroll.scrollTop = 500;
     fireEvent.scroll(scroll);
     const first = scroll.querySelector<HTMLElement>('[data-row="a"]')!;
@@ -674,13 +897,21 @@ describe("ChatView", () => {
   });
 
   it("freezes the measured middle window while hidden, including late zero-height scroll events", () => {
-    const events = Array.from({ length: 1500 }, (_, i) => ({ id: `m${i}`, kind: "notice" as const, text: `Line ${i}` }));
+    const events = Array.from({ length: 1500 }, (_, i) => ({
+      id: `m${i}`,
+      kind: "notice" as const,
+      text: `Line ${i}`,
+    }));
     const { feed, unsubscribe } = fakeFeed({ events });
     const { container, rerender } = render(<ChatView feed={feed} language="en" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
     let height = 768;
     const measure = vi.fn(() => height);
-    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { get: measure }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, {
+      clientWidth: { value: 800 },
+      clientHeight: { get: measure },
+      scrollHeight: { value: 14400 },
+    });
     scroll.scrollTop = 4800;
     fireEvent.scroll(scroll);
     const rows = () => [...scroll.querySelectorAll<HTMLElement>("[data-row]")];
@@ -707,11 +938,16 @@ describe("ChatView", () => {
     const { feed } = fakeFeed({ events });
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
-    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, {
+      clientWidth: { value: 800 },
+      clientHeight: { value: 480 },
+      scrollHeight: { value: 14400 },
+    });
     const top = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
       const spacer = this.parentElement?.querySelector<HTMLElement>(".chat-view__virtual-spacer");
-      return spacer && (spacer.compareDocumentPosition(this) & Node.DOCUMENT_POSITION_FOLLOWING)
-        ? parseFloat(spacer.style.height) + Array.from(this.parentElement!.querySelectorAll("[data-row]")).indexOf(this) * 96
+      return spacer && spacer.compareDocumentPosition(this) & Node.DOCUMENT_POSITION_FOLLOWING
+        ? parseFloat(spacer.style.height) +
+            Array.from(this.parentElement!.querySelectorAll("[data-row]")).indexOf(this) * 96
         : 0;
     });
     try {
@@ -727,17 +963,30 @@ describe("ChatView", () => {
   });
 
   it("re-pins to the bottom synchronously when virtual row heights settle and ignores stale programmatic scroll events", () => {
-    const events = Array.from({ length: 100 }, (_, i) => ({ id: `v${i}`, kind: "assistant" as const, text: `Row ${i}` }));
+    const events = Array.from({ length: 100 }, (_, i) => ({
+      id: `v${i}`,
+      kind: "assistant" as const,
+      text: `Row ${i}`,
+    }));
     const { feed } = fakeFeed({ events });
-    const cachedFeed = { ...feed, getSnapshot: () => ({ agent: "claude", status: "idle" as const, events, hasEarlier: false }) };
+    const cachedFeed = {
+      ...feed,
+      getSnapshot: () => ({ agent: "claude", status: "idle" as const, events, hasEarlier: false }),
+    };
     let height = 10_000;
-    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       return this.classList.contains("chat-view__scroll") ? 500 : 0;
     });
-    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       return this.classList.contains("chat-view__scroll") ? height : 0;
     });
-    const offsetHeight = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    const offsetHeight = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       return this.dataset.row ? 220 : 0;
     });
     try {
@@ -771,18 +1020,27 @@ describe("ChatView", () => {
     fireEvent.paste(box, { clipboardData: { files: [image], getData: () => "" } });
     expect(await screen.findByRole("img", { name: "shot.png" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(feed.send).toHaveBeenCalledWith("", [{ name: "shot.png", mimeType: "image/png", data: "iVBORw==" }]));
+    await waitFor(() =>
+      expect(feed.send).toHaveBeenCalledWith("", [{ name: "shot.png", mimeType: "image/png", data: "iVBORw==" }]),
+    );
     vi.unstubAllGlobals();
   });
 
   it("accepts up to 30 pasted images with a count indicator and rejects the 31st", async () => {
     const { feed } = fakeFeed();
     let counter = 0;
-    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: vi.fn(() => `blob:chat-img-${++counter}`), revokeObjectURL: vi.fn() }));
+    vi.stubGlobal(
+      "URL",
+      Object.assign(class extends URL {}, {
+        createObjectURL: vi.fn(() => `blob:chat-img-${++counter}`),
+        revokeObjectURL: vi.fn(),
+      }),
+    );
     try {
       render(<ChatView feed={feed} language="zh-CN" />);
       const box = screen.getByRole("textbox");
-      const makeImage = (name: string) => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
+      const makeImage = (name: string) =>
+        new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
 
       fireEvent.paste(box, {
         clipboardData: {
@@ -808,9 +1066,14 @@ describe("ChatView", () => {
     const createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:strict-img-${++counter}`);
     const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     try {
-      const view = render(<StrictMode><ChatView feed={feed} language="zh-CN" /></StrictMode>);
+      const view = render(
+        <StrictMode>
+          <ChatView feed={feed} language="zh-CN" />
+        </StrictMode>,
+      );
       const box = screen.getByRole("textbox");
-      const makeImage = (name: string) => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
+      const makeImage = (name: string) =>
+        new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
 
       // Two 20-image pastes exceed the 30-image limit. Only accepted images own preview URLs.
       fireEvent.paste(box, {
@@ -842,8 +1105,12 @@ describe("ChatView", () => {
   });
 
   it("takes a message in a stopped chat that resumes, and not in one that cannot", async () => {
-    const { feed, push } = fakeFeed({ status: "stopped", reason: "已停止，发消息会接着这段对话继续", resumable: true,
-      events: [{ id: "u", kind: "user", text: "hi" }] });
+    const { feed, push } = fakeFeed({
+      status: "stopped",
+      reason: "已停止，发消息会接着这段对话继续",
+      resumable: true,
+      events: [{ id: "u", kind: "user", text: "hi" }],
+    });
     render(<ChatView feed={feed} language="zh-CN" />);
     const box = screen.getByRole("textbox", { name: /给 Claude Code 发消息/u });
     expect((box as HTMLTextAreaElement).disabled).toBe(false);
@@ -851,13 +1118,18 @@ describe("ChatView", () => {
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(feed.send).toHaveBeenCalledWith("go on", []));
     push({ resumable: false });
-    expect((screen.getByRole("textbox", { name: /给 Claude Code 发消息/u }) as HTMLTextAreaElement).disabled).toBe(true);
+    expect((screen.getByRole("textbox", { name: /给 Claude Code 发消息/u }) as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
   });
 
   it("answers a question with words of the user's own when it takes them", async () => {
     const { feed, push } = fakeFeed();
     render(<ChatView feed={feed} language="zh-CN" />);
-    push({ status: "waiting", prompt: { id: "q", kind: "question", title: "部署到哪里？", options: [], allowsText: true } });
+    push({
+      status: "waiting",
+      prompt: { id: "q", kind: "question", title: "部署到哪里？", options: [], allowsText: true },
+    });
     const own = screen.getByRole("textbox", { name: "部署到哪里？" });
     const submit = screen.getByRole("button", { name: /提交/u });
     fireEvent.click(submit);
@@ -870,8 +1142,20 @@ describe("ChatView", () => {
   it("lets a permission that takes words be refused with what the Agent should do instead", async () => {
     const { feed, push } = fakeFeed();
     render(<ChatView feed={feed} language="zh-CN" />);
-    push({ status: "waiting", prompt: { id: "p", kind: "permission", title: "批准这个计划？", detail: "1. Edit", allowsText: true,
-      options: [{ id: "allow", label: "批准，开始执行", recommended: true }, { id: "deny", label: "继续规划" }] } });
+    push({
+      status: "waiting",
+      prompt: {
+        id: "p",
+        kind: "permission",
+        title: "批准这个计划？",
+        detail: "1. Edit",
+        allowsText: true,
+        options: [
+          { id: "allow", label: "批准，开始执行", recommended: true },
+          { id: "deny", label: "继续规划" },
+        ],
+      },
+    });
     fireEvent.change(screen.getByRole("textbox", { name: /拒绝或修改说明/u }), { target: { value: "先写测试" } });
     fireEvent.click(screen.getByRole("button", { name: "继续规划" }));
     await waitFor(() => expect(feed.answer).toHaveBeenCalledWith("p", ["deny"], "先写测试"));
@@ -898,7 +1182,9 @@ describe("ChatView", () => {
       rerender(<ChatView feed={feed} language="zh-CN" visible={false} />);
       expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
       let escaped = false;
-      const onEsc = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) escaped = true; };
+      const onEsc = (event: KeyboardEvent) => {
+        if (event.key === "Escape" && !event.defaultPrevented) escaped = true;
+      };
       window.addEventListener("keydown", onEsc);
       fireEvent.keyDown(window, { key: "Escape" });
       window.removeEventListener("keydown", onEsc);
@@ -988,12 +1274,19 @@ describe("ChatView", () => {
       const image = new File(["a"], "a.png", { type: "image/png" });
       const oversized = new File([], "huge.png", { type: "image/png" });
       Object.defineProperty(oversized, "size", { value: 21 * 1024 * 1024 });
-      fireEvent.change(input, { target: { files: [image, oversized, new File(["b"], "b.txt", { type: "text/plain" })] } });
+      fireEvent.change(input, {
+        target: { files: [image, oversized, new File(["b"], "b.txt", { type: "text/plain" })] },
+      });
       expect(screen.getByRole("alert")).toHaveTextContent("The image is over 20 MB");
       expect(screen.getByAltText("a.png")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
-      await waitFor(() => expect(feed.send).toHaveBeenCalledWith("", [{ name: "a.png", mimeType: "image/png", data: "YQ==" }]));
-    } finally { create.mockRestore(); revoke.mockRestore(); }
+      await waitFor(() =>
+        expect(feed.send).toHaveBeenCalledWith("", [{ name: "a.png", mimeType: "image/png", data: "YQ==" }]),
+      );
+    } finally {
+      create.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("omits Window screenshot from the + menu while rendering removable hotkey snapshot chips and sending prompt + image", async () => {
@@ -1004,7 +1297,8 @@ describe("ChatView", () => {
       capturedAt: 1734000000000,
       width: 1280,
       height: 800,
-      imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      imageDataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       accessibilityText: "Error: test failed in chat.test.ts",
     };
     const { feed } = fakeFeed();
@@ -1038,14 +1332,13 @@ describe("ChatView", () => {
 
     const expectedPrefix = formatSnapShotForPrompt(sampleSnap);
     await waitFor(() => {
-      expect(feed.send).toHaveBeenCalledWith(
-        `${expectedPrefix}\n\nPlease diagnose this error`,
-        [{
+      expect(feed.send).toHaveBeenCalledWith(`${expectedPrefix}\n\nPlease diagnose this error`, [
+        {
           name: "Safari-snapshot.png",
           mimeType: "image/png",
           data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-        }],
-      );
+        },
+      ]);
     });
     expect(screen.queryByTestId("chat-composer-snapshots")).toBeNull();
   });
@@ -1068,7 +1361,8 @@ describe("ChatView", () => {
       capturedAt: 1734000012345,
       width: 1512,
       height: 982,
-      imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      imageDataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       accessibilityText: "Build Succeeded",
     };
 
@@ -1079,7 +1373,8 @@ describe("ChatView", () => {
       capturedAt: 1734000099999,
       width: 1024,
       height: 640,
-      imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      imageDataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     };
 
     try {
@@ -1119,10 +1414,20 @@ describe("ChatView", () => {
 
   it("keeps only account quota in the tools menu when the model pill displays context", () => {
     const { feed } = fakeFeed({ contextUsage: { usedTokens: 50000, maxTokens: 200000 } });
-    render(<ChatView feed={feed} language="zh-CN" composerControls={<span>模型</span>} accountQuota={{
-      provider: "claude", status: "ok", plan: "Pro", updatedAt: new Date().toISOString(),
-      windows: [{ id: "5h", label: "5h", detailLabel: "5 小时窗口", usedPercent: 32 }],
-    }} />);
+    render(
+      <ChatView
+        feed={feed}
+        language="zh-CN"
+        composerControls={<span>模型</span>}
+        accountQuota={{
+          provider: "claude",
+          status: "ok",
+          plan: "Pro",
+          updatedAt: new Date().toISOString(),
+          windows: [{ id: "5h", label: "5h", detailLabel: "5 小时窗口", usedPercent: 32 }],
+        }}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "附件与工具" }));
     expect(screen.queryByText(/25%/u)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /32%/u }));
@@ -1142,7 +1447,10 @@ describe("ChatView", () => {
         id: "p-wait",
         kind: "permission",
         title: "Run find",
-        options: [{ id: "allow_once", label: "Allow once", recommended: true }, { id: "reject_once", label: "Reject" }],
+        options: [
+          { id: "allow_once", label: "Allow once", recommended: true },
+          { id: "reject_once", label: "Reject" },
+        ],
       },
     });
     const feedWithPerm = { ...feed, setPermission };
@@ -1191,7 +1499,10 @@ describe("ChatView", () => {
   it("switches permission on a real StructuredChatFeed class instance without losing `this` binding", async () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === ipcChannels.structuredChatSnapshot) {
-        return { version: 1, snapshot: { agent: "antigravity", permission: "default", status: "idle", events: [], hasEarlier: false } };
+        return {
+          version: 1,
+          snapshot: { agent: "antigravity", permission: "default", status: "idle", events: [], hasEarlier: false },
+        };
       }
       if (channel === ipcChannels.structuredChatSetPermission) {
         return { permission: "auto" };
@@ -1209,10 +1520,12 @@ describe("ChatView", () => {
       const picker = await screen.findByRole("button", { name: "权限模式: 默认" });
       fireEvent.click(picker);
       fireEvent.click(screen.getByRole("menuitemradio", { name: /Auto/u }));
-      await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.structuredChatSetPermission, {
-        chatId: "chat-perm-test",
-        permission: "auto",
-      }));
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(ipcChannels.structuredChatSetPermission, {
+          chatId: "chat-perm-test",
+          permission: "auto",
+        }),
+      );
     } finally {
       feed.dispose();
     }
@@ -1222,23 +1535,65 @@ describe("ChatView", () => {
     const events: ChatSnapshot["events"] = [
       { id: "u1", kind: "user", text: "Audit terminal" },
       // 0..4: 3 tools + 2 thoughts (leading collapsed span)
-      { id: "t0", kind: "tool", name: "read_file", text: '{"Path":"/repo/a.ts"}', callID: "t0", toolStatus: "completed" },
+      {
+        id: "t0",
+        kind: "tool",
+        name: "read_file",
+        text: '{"Path":"/repo/a.ts"}',
+        callID: "t0",
+        toolStatus: "completed",
+      },
       { id: "k1", kind: "thinking", text: "thinking 1" },
-      { id: "t2", kind: "tool", name: "read_file", text: '{"Path":"/repo/b.ts"}', callID: "t2", toolStatus: "completed" },
+      {
+        id: "t2",
+        kind: "tool",
+        name: "read_file",
+        text: '{"Path":"/repo/b.ts"}',
+        callID: "t2",
+        toolStatus: "completed",
+      },
       { id: "k3", kind: "thinking", text: "thinking 2" },
-      { id: "t4", kind: "tool", name: "read_file", text: '{"Path":"/repo/c.ts"}', callID: "t4", toolStatus: "completed" },
+      {
+        id: "t4",
+        kind: "tool",
+        name: "read_file",
+        text: '{"Path":"/repo/c.ts"}',
+        callID: "t4",
+        toolStatus: "completed",
+      },
       // 5: failed earlier tool — must surface immediately on expand
-      { id: "t5", kind: "tool", name: "read_file", text: '{"Path":"/repo/src/main/terminal/shell-integration.ts"}', callID: "t5", toolStatus: "failed" },
+      {
+        id: "t5",
+        kind: "tool",
+        name: "read_file",
+        text: '{"Path":"/repo/src/main/terminal/shell-integration.ts"}',
+        callID: "t5",
+        toolStatus: "failed",
+      },
       { id: "r5", kind: "result", text: "file does not exist", callID: "t5", failed: true },
       // 6..7: 1 tool + 1 thought (middle collapsed span before tail 12)
-      { id: "t6", kind: "tool", name: "read_file", text: '{"Path":"/repo/d.ts"}', callID: "t6", toolStatus: "completed" },
+      {
+        id: "t6",
+        kind: "tool",
+        name: "read_file",
+        text: '{"Path":"/repo/d.ts"}',
+        callID: "t6",
+        toolStatus: "completed",
+      },
       { id: "k7", kind: "thinking", text: "thinking 3" },
       // 8..19: 12 tail items (10 tools + 2 thoughts)
-      ...Array.from({ length: 12 }, (_, idx) => (
+      ...Array.from({ length: 12 }, (_, idx) =>
         idx === 3 || idx === 11
           ? { id: `kt${idx}`, kind: "thinking" as const, text: `tail thought ${idx}` }
-          : { id: `tt${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/tail-${idx}.ts` }), callID: `tt${idx}`, toolStatus: "completed" as const }
-      )),
+          : {
+              id: `tt${idx}`,
+              kind: "tool" as const,
+              name: "read_file",
+              text: JSON.stringify({ Path: `/repo/tail-${idx}.ts` }),
+              callID: `tt${idx}`,
+              toolStatus: "completed" as const,
+            },
+      ),
       { id: "a1", kind: "assistant", text: "Audit done" },
     ];
     const { feed } = fakeFeed({ events });
@@ -1273,10 +1628,20 @@ describe("ChatView", () => {
     const overflowEvents: ChatSnapshot["events"] = [
       { id: "u1", kind: "user", text: "Batch" },
       ...Array.from({ length: 10 }, (_, idx) => ({
-        id: `f${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/f${idx}.ts` }), callID: `f${idx}`, toolStatus: "failed" as const,
+        id: `f${idx}`,
+        kind: "tool" as const,
+        name: "read_file",
+        text: JSON.stringify({ Path: `/repo/f${idx}.ts` }),
+        callID: `f${idx}`,
+        toolStatus: "failed" as const,
       })),
       ...Array.from({ length: 12 }, (_, idx) => ({
-        id: `ok${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/ok${idx}.ts` }), callID: `ok${idx}`, toolStatus: "completed" as const,
+        id: `ok${idx}`,
+        kind: "tool" as const,
+        name: "read_file",
+        text: JSON.stringify({ Path: `/repo/ok${idx}.ts` }),
+        callID: `ok${idx}`,
+        toolStatus: "completed" as const,
       })),
       { id: "a1", kind: "assistant", text: "Done" },
     ];
@@ -1305,7 +1670,9 @@ describe("ChatView", () => {
       { id: "r2", kind: "result" as const, text: "all passed", callID: "c2" },
       { id: "a1", kind: "assistant" as const, text: "测试全部通过。" },
     ];
-    const { container, rerender } = render(<ChatView feed={fakeFeed({ events: recoveredEvents }).feed} language="zh-CN" />);
+    const { container, rerender } = render(
+      <ChatView feed={fakeFeed({ events: recoveredEvents }).feed} language="zh-CN" />,
+    );
     const summary = container.querySelector<HTMLButtonElement>(".chat-process__summary")!;
     expect(summary.querySelector(".chat-line__failed")).toBeNull();
     expect(summary.querySelector(".chat-process__recovered")).toHaveTextContent("· 1 步已恢复");
@@ -1316,7 +1683,9 @@ describe("ChatView", () => {
     // English phrasing for recovered intermediate failure.
     rerender(<ChatView feed={fakeFeed({ events: recoveredEvents }).feed} language="en" />);
     expect(container.querySelector(".chat-process__summary .chat-line__failed")).toBeNull();
-    expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toHaveTextContent("· 1 recovered");
+    expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toHaveTextContent(
+      "· 1 recovered",
+    );
 
     // Unrecovered failure (last tool failed) keeps the red failure badge.
     const unrecovered = fakeFeed({
@@ -1376,9 +1745,24 @@ describe("ChatView", () => {
       runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
       events: [
         { id: "u1", kind: "user", text: "Build release" },
-        { id: "p1", kind: "tool", name: "Run update_steps", text: '{"steps":[{"title":"SECRET_PLAN_ONLY"}]}', callID: "cp1", metaTool: "plan", toolStatus: "completed" },
+        {
+          id: "p1",
+          kind: "tool",
+          name: "Run update_steps",
+          text: '{"steps":[{"title":"SECRET_PLAN_ONLY"}]}',
+          callID: "cp1",
+          metaTool: "plan",
+          toolStatus: "completed",
+        },
         { id: "pr1", kind: "result", text: "ok", callID: "cp1" },
-        { id: "t1", kind: "tool", name: "execute", text: '{"CommandLine":"npm run release:oneclick"}', callID: "c1", toolStatus: "running" },
+        {
+          id: "t1",
+          kind: "tool",
+          name: "execute",
+          text: '{"CommandLine":"npm run release:oneclick"}',
+          callID: "c1",
+          toolStatus: "running",
+        },
         { id: "a1", kind: "assistant", text: "Release script is running now." },
       ],
     });
@@ -1424,7 +1808,12 @@ describe("ChatView", () => {
         { id: "u1", kind: "user", text: "Summarize README" },
         { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000 },
         {
-          id: "p1", kind: "tool", name: "update_steps", callID: "cp1", metaTool: "plan", toolStatus: "completed",
+          id: "p1",
+          kind: "tool",
+          name: "update_steps",
+          callID: "cp1",
+          metaTool: "plan",
+          toolStatus: "completed",
           text: JSON.stringify({
             steps: [
               { title: "Inspect layout", status: "done" },
@@ -1452,9 +1841,20 @@ describe("ChatView", () => {
       ],
       events: [
         { id: "u1", kind: "user", text: "Summarize README" },
-        { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000, endedAt: Date.now() - 1_000 },
         {
-          id: "p2", kind: "tool", name: "update_steps", callID: "cp2", metaTool: "plan", toolStatus: "completed",
+          id: "th1",
+          kind: "thinking",
+          text: "Planning steps",
+          startedAt: Date.now() - 4_000,
+          endedAt: Date.now() - 1_000,
+        },
+        {
+          id: "p2",
+          kind: "tool",
+          name: "update_steps",
+          callID: "cp2",
+          metaTool: "plan",
+          toolStatus: "completed",
           text: JSON.stringify({
             steps: [
               { title: "Inspect layout", status: "done" },
@@ -1569,20 +1969,22 @@ describe("ChatView", () => {
       await waitFor(() => expect(screen.getByTestId("attachment-remote-ready")).toBeInTheDocument());
 
       fireEvent.click(screen.getByRole("button", { name: "发送" }));
-      await waitFor(() => expect(feed.send).toHaveBeenCalledWith(
-        "",
-        [],
-        expect.objectContaining({
-          attachments: [
-            expect.objectContaining({
-              kind: "folder",
-              name: "Font",
-              hostPath: "/srv/.moshi/attachments/Font",
-              entryCount: 5,
-            }),
-          ],
-        }),
-      ));
+      await waitFor(() =>
+        expect(feed.send).toHaveBeenCalledWith(
+          "",
+          [],
+          expect.objectContaining({
+            attachments: [
+              expect.objectContaining({
+                kind: "folder",
+                name: "Font",
+                hostPath: "/srv/.moshi/attachments/Font",
+                entryCount: 5,
+              }),
+            ],
+          }),
+        ),
+      );
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1614,11 +2016,13 @@ describe("ChatView", () => {
     // Once overflow exists, pinToBottom marks data-elo-auto-pin synchronously and clears it afterward.
     scrollHeight = 1400;
     scroll.scrollTop = 900;
-    push({ events: [
-      { id: "u1", kind: "user", text: "Explain" },
-      { id: "a1", kind: "assistant", text: "Streaming answer text" },
-      { id: "a2", kind: "assistant", text: "Second streaming paragraph" },
-    ] });
+    push({
+      events: [
+        { id: "u1", kind: "user", text: "Explain" },
+        { id: "a1", kind: "assistant", text: "Streaming answer text" },
+        { id: "a2", kind: "assistant", text: "Second streaming paragraph" },
+      ],
+    });
     expect(scroll.dataset.eloAutoPin).toBe("true");
     await waitFor(() => expect(scroll.dataset.eloAutoPin).toBeUndefined());
 
@@ -1627,22 +2031,33 @@ describe("ChatView", () => {
     fireEvent.pointerDown(rowButton, { button: 0 });
     expect(scroll.style.overflowAnchor).toBe("none");
 
-    // Pointerdown on non-interactive message text releases follow so drag-selecting never yanks text.
+    // Pointerdown on non-interactive message text releases follow so drag-selecting never yanks text;
+    // once streaming grows more than 100px past the viewport, Jump-to-Latest appears (A12).
     fireEvent.pointerDown(screen.getByText("Second streaming paragraph"), { button: 0 });
     expect(scroll.style.overflowAnchor).toBe("auto");
-    expect(container.querySelector(".chat-view__latest")).toBeTruthy();
+    scrollHeight = 2100;
+    push({
+      events: [
+        { id: "u1", kind: "user", text: "Explain" },
+        { id: "a1", kind: "assistant", text: "Streaming answer text" },
+        { id: "a2", kind: "assistant", text: "Second streaming paragraph" },
+        { id: "a3", kind: "assistant", text: "Third streaming paragraph" },
+      ],
+    });
+    expect(container.querySelector('[data-chat="latest"].chat-view__latest')).toBeTruthy();
   });
 
   it("pins the earliest visible step while an expanded running process grows past 12 steps and keeps failure badges visible", () => {
     const user = { id: "u1", kind: "user" as const, text: "Run checks" };
-    const makeTools = (count: number, failLast = false) => Array.from({ length: count }, (_, i) => ({
-      id: `t${i}`,
-      kind: "tool" as const,
-      name: "Read",
-      text: `file-${i}.ts`,
-      callID: `c${i}`,
-      ...(failLast && i === count - 1 ? { toolStatus: "failed" as const } : {}),
-    }));
+    const makeTools = (count: number, failLast = false) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `t${i}`,
+        kind: "tool" as const,
+        name: "Read",
+        text: `file-${i}.ts`,
+        callID: `c${i}`,
+        ...(failLast && i === count - 1 ? { toolStatus: "failed" as const } : {}),
+      }));
 
     const { feed, push } = fakeFeed({
       status: "working",
@@ -1674,7 +2089,9 @@ describe("ChatView", () => {
       const { container } = render(<ChatView feed={feed} language="en" />);
       const composer = container.querySelector<HTMLElement>(".chat-composer")!;
       const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "dropped.png", { type: "image/png" });
-      fireEvent.dragEnter(composer, { dataTransfer: { types: ["Files"], items: [{ kind: "file", type: "image/png" }] } });
+      fireEvent.dragEnter(composer, {
+        dataTransfer: { types: ["Files"], items: [{ kind: "file", type: "image/png" }] },
+      });
       expect(screen.getByTestId("attachment-drop-overlay")).toBeInTheDocument();
 
       fireEvent.drop(composer, { dataTransfer: { types: ["Files"], files: [image] } });
@@ -1695,7 +2112,9 @@ describe("ChatView", () => {
     render(<ChatView feed={feed} language="en" />);
     const box = screen.getByRole("textbox");
     fireEvent.change(box, { target: { value: "Start task" } });
-    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: "Enter" });
+    });
     push({ status: "working", events: [{ id: "u1", kind: "user", text: "Start task" }] });
 
     const stopBtn = screen.getByRole("button", { name: "Stop" });
@@ -1723,7 +2142,15 @@ describe("ChatView", () => {
     const range = document.createRange();
     range.setStart(textNode, 0);
     range.setEnd(textNode, 18);
-    range.getClientRects = () => ({ length: 1, 0: new DOMRect(60, 120, 140, 20), item: () => new DOMRect(60, 120, 140, 20), [Symbol.iterator]: function* () { yield new DOMRect(60, 120, 140, 20); } }) as unknown as DOMRectList;
+    range.getClientRects = () =>
+      ({
+        length: 1,
+        0: new DOMRect(60, 120, 140, 20),
+        item: () => new DOMRect(60, 120, 140, 20),
+        [Symbol.iterator]: function* () {
+          yield new DOMRect(60, 120, 140, 20);
+        },
+      }) as unknown as DOMRectList;
     const selSpy = vi.spyOn(window, "getSelection").mockReturnValue({
       isCollapsed: false,
       rangeCount: 1,
@@ -1777,7 +2204,15 @@ describe("ChatView", () => {
     range.setStart(textNode, 0);
     range.setEnd(textNode, 11);
     const firstLineRect = new DOMRect(90, 140, 100, 18);
-    range.getClientRects = () => ({ length: 1, 0: firstLineRect, item: () => firstLineRect, [Symbol.iterator]: function* () { yield firstLineRect; } }) as unknown as DOMRectList;
+    range.getClientRects = () =>
+      ({
+        length: 1,
+        0: firstLineRect,
+        item: () => firstLineRect,
+        [Symbol.iterator]: function* () {
+          yield firstLineRect;
+        },
+      }) as unknown as DOMRectList;
     const selSpy = vi.spyOn(window, "getSelection").mockReturnValue({
       isCollapsed: false,
       rangeCount: 1,
@@ -1793,7 +2228,9 @@ describe("ChatView", () => {
 
       fireEvent.pointerUp(window);
       expect(callbacks.length).toBeGreaterThan(0);
-      act(() => { callbacks.pop()!(0); });
+      act(() => {
+        callbacks.pop()!(0);
+      });
       const toolbar = screen.getByRole("toolbar", { name: "Cite selected text" });
       expect(toolbar).toBeVisible();
       expect(toolbar.style.top).toBe("100px");
@@ -1864,7 +2301,9 @@ describe("ChatView", () => {
       const queueRemove = vi.fn(async () => undefined);
       const { feed } = fakeFeed({
         status: "working",
-        queuedMessages: [{ id: "q-exp", text: "Temporary queued item", imageCount: 0, createdAt: "2026-01-01T00:00:00Z" }],
+        queuedMessages: [
+          { id: "q-exp", text: "Temporary queued item", imageCount: 0, createdAt: "2026-01-01T00:00:00Z" },
+        ],
       });
       render(<ChatView feed={{ ...feed, queueRemove }} language="zh-CN" />);
 
@@ -1873,10 +2312,14 @@ describe("ChatView", () => {
       });
       expect(screen.getByRole("button", { name: "撤销" })).toBeInTheDocument();
 
-      act(() => { vi.advanceTimersByTime(4999); });
+      act(() => {
+        vi.advanceTimersByTime(4999);
+      });
       expect(screen.getByRole("button", { name: "撤销" })).toBeInTheDocument();
 
-      act(() => { vi.advanceTimersByTime(1); });
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
       expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -1896,8 +2339,10 @@ describe("ChatView", () => {
     Object.defineProperties(scroll, { clientHeight: { value: 500 }, scrollHeight: { value: 1500 } });
     scroll.scrollTop = 1000;
     fireEvent.wheel(scroll, { deltaY: -1 });
+    scroll.scrollTop = 800;
+    fireEvent.scroll(scroll);
 
-    const latestBtn = container.querySelector<HTMLButtonElement>(".chat-view__latest")!;
+    const latestBtn = container.querySelector<HTMLButtonElement>('[data-chat="latest"].chat-view__latest')!;
     expect(latestBtn).toBeTruthy();
     expect(latestBtn).toHaveAttribute("data-live", "true");
     expect(latestBtn.textContent).not.toContain("↓");
@@ -1923,7 +2368,8 @@ describe("ChatView", () => {
     const { feed, push } = fakeFeed({ status: "working", events });
     const { container } = render(<ChatView feed={feed} language="en" />);
 
-    const turnEnds = () => [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
+    const turnEnds = () =>
+      [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
     expect(turnEnds()).toEqual(["a1"]);
     expect(container.querySelectorAll(".chat-turn-rail__track button")).toHaveLength(2);
 
@@ -1938,5 +2384,136 @@ describe("ChatView", () => {
     // Settling the turn promotes a2 to a turn-end footer row.
     push({ events, status: "idle" });
     expect(turnEnds()).toEqual(["a1", "a2"]);
+  });
+
+  it("emits standard data-chat markers, toggles .chat-view--virtual only when virtualized, and obeys IME/Esc/force-stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const at = new Date().toISOString();
+      const { feed, push } = fakeFeed({
+        status: "idle",
+        events: [
+          { id: "u1", kind: "user", text: "First" },
+          { id: "t1", kind: "tool", name: "Read", text: "a.ts", callID: "c1" },
+          { id: "r1", kind: "result", text: "ok", callID: "c1" },
+          { id: "a1", kind: "assistant", text: "Answer 1", at },
+          { id: "u2", kind: "user", text: "Second" },
+          { id: "a2", kind: "assistant", text: "Answer 2", at },
+        ],
+      });
+      const { container } = render(<ChatView feed={feed} language="zh-CN" />);
+      const root = container.querySelector(".chat-view")!;
+      expect(root).not.toHaveClass("chat-view--virtual");
+      expect(container.querySelector('[data-chat="scroller"]')).toBe(container.querySelector(".chat-view__scroll"));
+      const turnEls = container.querySelectorAll('[data-chat="turn"]');
+      expect(turnEls).toHaveLength(2);
+      expect(turnEls[0]).not.toHaveAttribute("data-latest");
+      expect(turnEls[1]).toHaveAttribute("data-latest");
+      expect(container.querySelectorAll('[data-chat="mine"]')).toHaveLength(2);
+      expect(container.querySelectorAll('[data-chat="step"]').length).toBeGreaterThanOrEqual(1);
+      // A7: One actions toolbar per finished turn.
+      expect(container.querySelectorAll('[data-chat="actions"]')).toHaveLength(2);
+
+      const composer = container.querySelector<HTMLTextAreaElement>('[data-chat="composer"]')!;
+      expect(composer).toBe(screen.getByRole("textbox"));
+      expect(container.querySelector('[data-chat="send"]')).toBeTruthy();
+
+      // F22: Chinese IME keyCode 229 / isComposing must NEVER trigger send.
+      fireEvent.change(composer, { target: { value: "草稿" } });
+      fireEvent.keyDown(composer, { key: "Enter", keyCode: 229 });
+      fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+      expect(feed.send).not.toHaveBeenCalled();
+
+      // Running turn exposes data-chat="stop"; Esc during IME does NOT stop, normal Esc stops while preserving draft.
+      push({ status: "working" });
+      expect(container.querySelector('[data-chat="stop"]')).toBeTruthy();
+      fireEvent.keyDown(composer, { key: "Escape", keyCode: 229 });
+      fireEvent.keyDown(composer, { key: "Escape", isComposing: true });
+      expect(feed.stop).not.toHaveBeenCalled();
+
+      await act(async () => {
+        fireEvent.keyDown(composer, { key: "Escape" });
+      });
+      expect(feed.stop).toHaveBeenCalledTimes(1);
+      expect(composer).toHaveValue("草稿");
+
+      // A9: After 10s of stopping while still running, force-stop becomes available.
+      const stopBtn = container.querySelector<HTMLButtonElement>('[data-chat="stop"]')!;
+      expect(stopBtn).toBeDisabled();
+      expect(stopBtn).toHaveAttribute("aria-label", "正在停止…");
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(stopBtn).toBeEnabled();
+      expect(stopBtn).toHaveAttribute("data-force", "true");
+      expect(stopBtn).toHaveAttribute("aria-label", "强制停止");
+      await act(async () => {
+        fireEvent.click(stopBtn);
+      });
+      expect(feed.stop).toHaveBeenCalledTimes(2);
+
+      // Virtualized long conversation adds .chat-view--virtual.
+      push({
+        status: "idle",
+        events: Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, kind: "assistant" as const, text: `Row ${i}` })),
+      });
+      expect(root).toHaveClass("chat-view--virtual");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("freezes auto-scroll during text selection, ignores shrink while following, and restores reading position on visibility toggle (A12/A13)", () => {
+    const { feed, push } = fakeFeed({
+      status: "working",
+      events: [{ id: "a1", kind: "assistant", text: "Selectable output line" }],
+    });
+    const { container, rerender } = render(<ChatView feed={feed} language="en" visible />);
+    const scroll = container.querySelector<HTMLElement>('[data-chat="scroller"]')!;
+    let scrollHeight = 1200;
+    let clientHeight = 500;
+    Object.defineProperties(scroll, {
+      clientHeight: { get: () => clientHeight, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+    });
+    scroll.scrollTop = 700;
+    fireEvent.scroll(scroll);
+
+    // A12: Shrink while following does NOT detach.
+    scrollHeight = 1000;
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    expect(scroll.style.overflowAnchor).toBe("none");
+
+    // A12: Selection inside scroller freezes auto-scroll until cleared.
+    const textNode = container.querySelector("p")?.firstChild as Text;
+    const selSpy = vi.spyOn(document, "getSelection").mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 0,
+      toString: () => "",
+      anchorNode: textNode,
+      focusNode: textNode,
+    } as unknown as Selection);
+    try {
+      fireEvent(document, new Event("selectionchange"));
+      scrollHeight = 1800;
+      push({ events: [{ id: "a1", kind: "assistant", text: "Selectable output line + more" }] });
+      expect(scroll.scrollTop).toBe(500);
+    } finally {
+      selSpy.mockRestore();
+    }
+    fireEvent(document, new Event("selectionchange"));
+    expect(scroll.scrollTop).toBe(1800);
+
+    // A13: Detached reading position survives hiding and showing synchronously on first frame.
+    scroll.scrollTop = 320;
+    fireEvent.scroll(scroll);
+    expect(scroll.style.overflowAnchor).toBe("auto");
+    rerender(<ChatView feed={feed} language="en" visible={false} />);
+    scroll.scrollTop = 0;
+    rerender(<ChatView feed={feed} language="en" visible />);
+    expect(scroll.scrollTop).toBe(320);
+    expect(scroll.style.overflowAnchor).toBe("auto");
+    expect(container.querySelector('[data-chat="latest"]')).toBeTruthy();
   });
 });

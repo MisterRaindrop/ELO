@@ -8,11 +8,33 @@ import type { Language } from "../../../shared/contracts";
 import type { ChatFeed, ChatSnapshot } from "./chat-feed";
 
 const copy = {
-  "zh-CN": { continue: "继续", retry: "重试", now: "现在继续", cancel: "不自动继续", busy: "正在继续…", region: "中断的这一轮" },
-  en: { continue: "Continue", retry: "Retry", now: "Continue now", cancel: "Don't continue automatically", busy: "Continuing…", region: "Cut-off turn" },
+  "zh-CN": {
+    continue: "继续",
+    retry: "重试",
+    now: "现在继续",
+    cancel: "不自动继续",
+    busy: "正在继续…",
+    region: "中断的这一轮",
+  },
+  en: {
+    continue: "Continue",
+    retry: "Retry",
+    now: "Continue now",
+    cancel: "Don't continue automatically",
+    busy: "Continuing…",
+    region: "Cut-off turn",
+  },
 } as const;
 
-export function ChatRecoveryBar({ snapshot, feed, language }: { snapshot: ChatSnapshot | undefined; feed: ChatFeed; language: Language }): React.JSX.Element | null {
+export function ChatRecoveryBar({
+  snapshot,
+  feed,
+  language,
+}: {
+  snapshot: ChatSnapshot | undefined;
+  feed: ChatFeed;
+  language: Language;
+}): React.JSX.Element | null {
   const t = copy[language] ?? copy["zh-CN"];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -26,11 +48,24 @@ export function ChatRecoveryBar({ snapshot, feed, language }: { snapshot: ChatSn
       .finally(() => setBusy(false));
   };
   return (
-    <div className={`chat-recovery chat-recovery--${recovery.kind}`} role="status" aria-label={t.region}>
+    <div
+      className={`chat-recovery chat-recovery--${recovery.kind}`}
+      data-chat="card"
+      role="status"
+      aria-label={t.region}
+    >
       <span className="chat-recovery__text">{recovery.text}</span>
-      {error ? <span className="chat-recovery__error" role="alert">{error}</span> : null}
+      {error ? (
+        <span className="chat-recovery__error" role="alert">
+          {error}
+        </span>
+      ) : null}
       <span className="chat-recovery__actions">
-        {recovery.continueAt ? <button type="button" disabled={busy} onClick={() => act("cancel")}>{t.cancel}</button> : null}
+        {recovery.continueAt ? (
+          <button type="button" disabled={busy} onClick={() => act("cancel")}>
+            {t.cancel}
+          </button>
+        ) : null}
         <button type="button" className="primary" disabled={busy} onClick={() => act("now")}>
           {busy ? t.busy : recovery.continueAt ? t.now : recovery.action === "retry" ? t.retry : t.continue}
         </button>

@@ -2,37 +2,79 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DailyChatCreateAndSendResponse, DailyChatModelOption, DailyChatSnapshotPatch } from "../../../shared/daily-chat";
+import type {
+  DailyChatCreateAndSendResponse,
+  DailyChatModelOption,
+  DailyChatSnapshotPatch,
+} from "../../../shared/daily-chat";
 import { useDailyChats, type DailyChatClient } from "../daily-chat/use-daily-chats";
 import {
-  clampFloatingChatBounds, defaultFloatingChatBounds, FloatingChatWindow, type FloatingChatWindowProps,
+  clampFloatingChatBounds,
+  defaultFloatingChatBounds,
+  FloatingChatWindow,
+  type FloatingChatWindowProps,
 } from "./FloatingChatWindow";
 
 const native: DailyChatModelOption = {
-  id: "codex", model: "gpt", label: "GPT", provider: "codex", driver: "codex", status: "ready", isDefault: true,
-  providerLabel: "Codex", providerLabelEn: "Codex",
+  id: "codex",
+  model: "gpt",
+  label: "GPT",
+  provider: "codex",
+  driver: "codex",
+  status: "ready",
+  isDefault: true,
+  providerLabel: "Codex",
+  providerLabelEn: "Codex",
   binding: { kind: "cli", provider: "codex", model: "gpt", accountId: "system" },
   capabilities: {
-    supportsEffort: true, supportedEfforts: ["low", "medium", "high", "xhigh"],
-    supportsImages: true, supportsTools: true, resumeMode: "native",
+    supportsEffort: true,
+    supportedEfforts: ["low", "medium", "high", "xhigh"],
+    supportsImages: true,
+    supportsTools: true,
+    resumeMode: "native",
   },
 };
 const api: DailyChatModelOption = {
-  id: "api", model: "r1", label: "DeepSeek R1", provider: "deepseek", driver: "api", status: "ready",
-  providerLabel: "DeepSeek", providerLabelEn: "DeepSeek",
+  id: "api",
+  model: "r1",
+  label: "DeepSeek R1",
+  provider: "deepseek",
+  driver: "api",
+  status: "ready",
+  providerLabel: "DeepSeek",
+  providerLabelEn: "DeepSeek",
   binding: { kind: "api", provider: "deepseek", model: "r1", endpointFingerprint: "key", endpointHost: "example.test" },
-  capabilities: { supportsEffort: false, supportedEfforts: [], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+  capabilities: {
+    supportsEffort: false,
+    supportedEfforts: [],
+    supportsImages: false,
+    supportsTools: false,
+    resumeMode: "local-jsonl",
+  },
 };
 const created: DailyChatCreateAndSendResponse = {
   chat: {
-    id: "floating", driver: "codex", binding: native.binding, title: "Chat", status: "working", pinned: false,
-    createdAt: "", updatedAt: "", lastReplySeq: 0, readReplySeq: 0, unread: false, hasPendingPrompt: false,
+    id: "floating",
+    driver: "codex",
+    binding: native.binding,
+    title: "Chat",
+    status: "working",
+    pinned: false,
+    createdAt: "",
+    updatedAt: "",
+    lastReplySeq: 0,
+    readReplySeq: 0,
+    unread: false,
+    hasPendingPrompt: false,
   },
-  turnId: "first", summaryVersion: 1,
+  turnId: "first",
+  summaryVersion: 1,
 };
 
 function mockClient(models = [api, native]) {
-  const unused = async (): Promise<never> => { throw new Error("Unexpected request"); };
+  const unused = async (): Promise<never> => {
+    throw new Error("Unexpected request");
+  };
   const listeners = new Set<(patch: DailyChatSnapshotPatch) => void>();
   const createAndSend = vi.fn<DailyChatClient["createAndSend"]>().mockResolvedValue(created);
   const client = {
@@ -41,22 +83,38 @@ function mockClient(models = [api, native]) {
     createAndSend,
     send: vi.fn<DailyChatClient["send"]>().mockResolvedValue({ ...created, turnId: "next" }),
     snapshot: vi.fn<DailyChatClient["snapshot"]>().mockImplementation(async ({ chatId }) => ({
-      chatId, snapshotVersion: 1,
+      chatId,
+      snapshotVersion: 1,
       snapshot: {
-        agent: "codex", status: "idle", hasEarlier: false,
+        agent: "codex",
+        status: "idle",
+        hasEarlier: false,
         events: [{ id: "user:first", kind: "user", text: createAndSend.mock.calls.at(-1)![0].text }],
       },
     })),
     onDailyChatSnapshotPatch(listener: (patch: DailyChatSnapshotPatch) => void) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
-    rename: unused, pin: unused, markRead: unused, delete: unused, promotePreview: unused, promoteExecute: unused,
-    stop: vi.fn<DailyChatClient["stop"]>().mockResolvedValue(undefined), recover: unused, answer: unused,
+    rename: unused,
+    pin: unused,
+    markRead: unused,
+    delete: unused,
+    promotePreview: unused,
+    promoteExecute: unused,
+    stop: vi.fn<DailyChatClient["stop"]>().mockResolvedValue(undefined),
+    recover: unused,
+    answer: unused,
   } satisfies DailyChatClient;
   return {
-    ...client, listeners,
-    push: (patch: DailyChatSnapshotPatch) => act(() => { listeners.forEach((listener) => listener(patch)); }),
+    ...client,
+    listeners,
+    push: (patch: DailyChatSnapshotPatch) =>
+      act(() => {
+        listeners.forEach((listener) => listener(patch));
+      }),
   };
 }
 
@@ -67,20 +125,38 @@ async function mount(initial: Options = {}, client = mockClient()) {
   const onOpenSettings = vi.fn();
   function View(props: Options) {
     const dailyChats = useDailyChats(client);
-    return <FloatingChatWindow language="en" open dailyChats={dailyChats} onClose={onClose} onOpenSettings={onOpenSettings}
-      {...initial} {...props} />;
+    return (
+      <FloatingChatWindow
+        language="en"
+        open
+        dailyChats={dailyChats}
+        onClose={onClose}
+        onOpenSettings={onOpenSettings}
+        {...initial}
+        {...props}
+      />
+    );
   }
   const view = await act(async () => render(<View />));
   return {
-    client, onClose, onOpenSettings, container: view.container,
-    show: (props: Options) => act(async () => { view.rerender(<View {...props} />); }),
+    client,
+    onClose,
+    onOpenSettings,
+    container: view.container,
+    show: (props: Options) =>
+      act(async () => {
+        view.rerender(<View {...props} />);
+      }),
   };
 }
 
 const dialog = () => screen.getByRole("dialog", { name: "Chat" });
 const input = () => screen.getByRole("textbox");
 const type = (value: string) => fireEvent.change(input(), { target: { value } });
-const enter = () => act(async () => { fireEvent.keyDown(input(), { key: "Enter" }); });
+const enter = () =>
+  act(async () => {
+    fireEvent.keyDown(input(), { key: "Enter" });
+  });
 const part = (name: string) => dialog().querySelector<HTMLElement>(`.floating-chat__${name}`)!;
 function drag(target: Element, dx: number, dy: number) {
   fireEvent.pointerDown(target, { button: 0, clientX: 400, clientY: 200 });
@@ -94,7 +170,10 @@ beforeEach(() => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null), setItem: vi.fn() });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("floating chat bounds", () => {
   it("leaves room around the window and accounts for wide drawers on first open", () => {
@@ -105,10 +184,18 @@ describe("floating chat bounds", () => {
   });
 
   it("clamps size before position, retaining the minimum size even in tiny viewports", () => {
-    expect(clampFloatingChatBounds({ left: 900, top: 800, width: 20, height: 0 }, 900, 800))
-      .toEqual({ left: 564, top: 514, width: 320, height: 270 });
-    expect(clampFloatingChatBounds({ left: -30, top: 200, width: 999, height: 800 }, 600, 400))
-      .toEqual({ left: 16, top: 16, width: 568, height: 368 });
+    expect(clampFloatingChatBounds({ left: 900, top: 800, width: 20, height: 0 }, 900, 800)).toEqual({
+      left: 564,
+      top: 514,
+      width: 320,
+      height: 270,
+    });
+    expect(clampFloatingChatBounds({ left: -30, top: 200, width: 999, height: 800 }, 600, 400)).toEqual({
+      left: 16,
+      top: 16,
+      width: 568,
+      height: 368,
+    });
     expect(defaultFloatingChatBounds(300, 240)).toEqual({ left: 16, top: 16, width: 320, height: 270 });
   });
 });
@@ -119,10 +206,26 @@ describe("FloatingChatWindow", () => {
     type("Start");
     await enter();
     client.push({
-      chatId: "floating", snapshotVersion: 2, head: { agent: "codex", status: "idle" },
-      upsert: [{ id: "files", kind: "user", text: "", attachments: [
-        { id: "doc", name: "summary.pdf", kind: "document", category: "pdf", sizeBytes: 10, hostPath: "/tmp/summary.pdf" },
-      ] }],
+      chatId: "floating",
+      snapshotVersion: 2,
+      head: { agent: "codex", status: "idle" },
+      upsert: [
+        {
+          id: "files",
+          kind: "user",
+          text: "",
+          attachments: [
+            {
+              id: "doc",
+              name: "summary.pdf",
+              kind: "document",
+              category: "pdf",
+              sizeBytes: 10,
+              hostPath: "/tmp/summary.pdf",
+            },
+          ],
+        },
+      ],
     });
     expect(screen.getByTestId("message-attachments")).toHaveTextContent("summary.pdf");
     expect(screen.getByTestId("message-attachments").closest(".floating-chat__bubble-user")).toBeInTheDocument();
@@ -217,7 +320,9 @@ describe("FloatingChatWindow", () => {
 
   it("sends context only on the first Enter, streams clean bubbles and resumes the same thread across projects", async () => {
     const { client, show } = await mount({ workContext: { hostName: "Mac", repo: "ELO", branch: "v6" } });
-    expect(part("empty")).toHaveTextContent("Ask a quick side question with current workspace context without interrupting the main flow.");
+    expect(part("empty")).toHaveTextContent(
+      "Ask a quick side question with current workspace context without interrupting the main flow.",
+    );
     type("  ");
     await enter();
     type("What changed?\nSummarize it.");
@@ -227,8 +332,11 @@ describe("FloatingChatWindow", () => {
     expect(client.createAndSend).not.toHaveBeenCalled();
     await enter();
     expect(client.createAndSend).toHaveBeenCalledExactlyOnceWith({
-      draftId: expect.any(String), clientMessageId: expect.any(String), binding: { ...native.binding, effort: "auto" },
-      permission: "read-only", text: "[Current workspace context: Mac / ELO (branch: v6)]\n\nWhat changed?\nSummarize it.",
+      draftId: expect.any(String),
+      clientMessageId: expect.any(String),
+      binding: { ...native.binding, effort: "auto" },
+      permission: "read-only",
+      text: "[Current workspace context: Mac / ELO (branch: v6)]\n\nWhat changed?\nSummarize it.",
     });
     expect(client.snapshot).toHaveBeenCalledWith({ chatId: "floating" });
     expect(input()).toHaveValue("");
@@ -237,8 +345,13 @@ describe("FloatingChatWindow", () => {
     const log = screen.getByRole("log");
     Object.defineProperty(log, "scrollHeight", { value: 540 });
     client.push({
-      chatId: "floating", snapshotVersion: 2, head: { agent: "codex", status: "working" },
-      upsert: [{ id: "reply", kind: "assistant", text: "One" }, { id: "hidden", kind: "thinking", text: "internal" }],
+      chatId: "floating",
+      snapshotVersion: 2,
+      head: { agent: "codex", status: "working" },
+      upsert: [
+        { id: "reply", kind: "assistant", text: "One" },
+        { id: "hidden", kind: "thinking", text: "internal" },
+      ],
     });
     expect(part("bubble-assistant")).toHaveTextContent("One");
     expect(log.scrollTop).toBe(540);
@@ -250,7 +363,9 @@ describe("FloatingChatWindow", () => {
     await enter();
     expect(client.send).not.toHaveBeenCalled();
     client.push({
-      chatId: "floating", snapshotVersion: 3, head: { agent: "codex", status: "idle" },
+      chatId: "floating",
+      snapshotVersion: 3,
+      head: { agent: "codex", status: "idle" },
       upsert: [{ id: "reply", kind: "assistant", text: "One file changed." }],
     });
     expect(log.scrollTop).toBe(100);
@@ -263,7 +378,10 @@ describe("FloatingChatWindow", () => {
     expect(input()).toHaveValue("Details?");
     await enter();
     expect(client.send).toHaveBeenCalledExactlyOnceWith({
-      chatId: "floating", text: "Details?", clientMessageId: expect.any(String), binding: { ...native.binding, effort: "auto" },
+      chatId: "floating",
+      text: "Details?",
+      clientMessageId: expect.any(String),
+      binding: { ...native.binding, effort: "auto" },
     });
     expect(client.createAndSend).toHaveBeenCalledOnce();
   });
@@ -271,7 +389,9 @@ describe("FloatingChatWindow", () => {
   it("carries the exact unsent multiline draft to a new thread with the latest context on +", async () => {
     const { client, show } = await mount();
     type("First");
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
     const first = client.createAndSend.mock.calls[0][0];
     expect(first.text).toBe("First");
     await show({ workContext: { repo: "second" } });
@@ -334,10 +454,14 @@ describe("FloatingChatWindow", () => {
     expect(screen.getByRole("status")).toHaveTextContent("等待你在 Chat 中回答");
     client.stop.mockRejectedValueOnce(new Error("Offline"));
     const stop = screen.getByRole("button", { name: "停止" });
-    await act(async () => { fireEvent.click(stop); });
+    await act(async () => {
+      fireEvent.click(stop);
+    });
     expect(screen.getByRole("alert")).toHaveTextContent("Offline");
     expect(stop).toBeEnabled();
-    await act(async () => { fireEvent.click(stop); });
+    await act(async () => {
+      fireEvent.click(stop);
+    });
     expect(client.stop).toHaveBeenCalledTimes(2);
     expect(client.stop).toHaveBeenLastCalledWith({ chatId: "floating" });
     patch(4, "stopped");
@@ -350,7 +474,11 @@ describe("FloatingChatWindow", () => {
   it("queues a single stop before the first chat ID arrives", async () => {
     const { client } = await mount();
     let finish!: (result: DailyChatCreateAndSendResponse) => void;
-    client.createAndSend.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    client.createAndSend.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     type("Question");
     await enter();
     expect(screen.getByRole("status")).toHaveTextContent("Sending…");
@@ -358,21 +486,29 @@ describe("FloatingChatWindow", () => {
     fireEvent.click(stop);
     expect(stop).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent("Stopping…");
-    await act(async () => { finish(created); });
+    await act(async () => {
+      finish(created);
+    });
     expect(client.stop).toHaveBeenCalledExactlyOnceWith({ chatId: "floating", turnId: "first" });
   });
 
   it("ignores a late first send after + and keeps the replacement draft", async () => {
     const { client } = await mount();
     let finish!: (result: DailyChatCreateAndSendResponse) => void;
-    client.createAndSend.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    client.createAndSend.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     type("Old question");
     await enter();
     await enter();
     expect(client.createAndSend).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByTitle("New chat"));
     type("New draft");
-    await act(async () => { finish(created); });
+    await act(async () => {
+      finish(created);
+    });
     expect(input()).toHaveValue("New draft");
     expect(client.snapshot).not.toHaveBeenCalled();
     expect(part("send")).toBeEnabled();
@@ -380,7 +516,9 @@ describe("FloatingChatWindow", () => {
 
   it("preserves a failed draft and retries the same delivery", async () => {
     const { client } = await mount();
-    client.createAndSend.mockRejectedValueOnce(new Error("Error invoking remote method 'daily-chat:create-and-send': Error: Offline"));
+    client.createAndSend.mockRejectedValueOnce(
+      new Error("Error invoking remote method 'daily-chat:create-and-send': Error: Offline"),
+    );
     type("Retry me");
     await enter();
     expect(screen.getByRole("alert").textContent).toBe("Offline");
@@ -398,10 +536,16 @@ describe("FloatingChatWindow", () => {
     await show({ open: false });
     expect(client.listeners.size).toBe(0);
     client.snapshot.mockResolvedValueOnce({
-      chatId: "floating", snapshotVersion: 2,
+      chatId: "floating",
+      snapshotVersion: 2,
       snapshot: {
-        agent: "codex", status: "idle", hasEarlier: false,
-        events: [{ id: "user:first", kind: "user", text: "First" }, { id: "answer", kind: "assistant", text: "Ready" }],
+        agent: "codex",
+        status: "idle",
+        hasEarlier: false,
+        events: [
+          { id: "user:first", kind: "user", text: "First" },
+          { id: "answer", kind: "assistant", text: "Ready" },
+        ],
       },
     });
     await show({});
@@ -455,15 +599,25 @@ describe("FloatingChatWindow", () => {
 
   it.each(["neon-xhigh", "missing"])("restores %s within Antigravity", async (id) => {
     const family: DailyChatModelOption = {
-      ...native, id: JSON.stringify(["antigravity", "system", "neon"]), model: "neon", label: "Neon",
-      provider: "antigravity", driver: "antigravity", variants: { xhigh: "neon-xhigh" },
+      ...native,
+      id: JSON.stringify(["antigravity", "system", "neon"]),
+      model: "neon",
+      label: "Neon",
+      provider: "antigravity",
+      driver: "antigravity",
+      variants: { xhigh: "neon-xhigh" },
       binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "neon" },
     };
-    vi.mocked(localStorage.getItem).mockReturnValue(JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }));
+    vi.mocked(localStorage.getItem).mockReturnValue(
+      JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }),
+    );
     const { client } = await mount({}, mockClient([native, family]));
     type("Question");
     await enter();
-    expect(client.createAndSend.mock.calls[0][0].binding).toEqual({ ...family.binding, effort: id === "missing" ? "auto" : "xhigh" });
+    expect(client.createAndSend.mock.calls[0][0].binding).toEqual({
+      ...family.binding,
+      effort: id === "missing" ? "auto" : "xhigh",
+    });
   });
 
   it("uses a saved model, drops unsupported effort and omits native permissions for API chats", async () => {
@@ -482,10 +636,53 @@ describe("FloatingChatWindow", () => {
     type("Keep this draft");
     expect(part("send")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Choose model" }));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh catalog" })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh catalog" }));
+    });
     expect(client.models).toHaveBeenLastCalledWith({ refresh: true });
     fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
     expect(onOpenSettings).toHaveBeenCalledWith("providerAccounts");
     expect(input()).toHaveValue("Keep this draft");
+  });
+
+  it("exposes data-chat markers, guards Escape during IME, and supports calm non-fighting scroll with Jump-to-Latest", async () => {
+    const { client, onClose } = await mount({ language: "zh-CN" });
+    expect(dialog().querySelector('[data-chat="scroller"]')).toBe(screen.getByRole("log"));
+    expect(dialog().querySelector('[data-chat="composer"]')).toBe(input());
+    expect(dialog().querySelector('[data-chat="send"]')).toBe(part("send"));
+
+    // F22: Escape while IME composing does not close the floating window.
+    fireEvent.keyDown(input(), { key: "Escape", keyCode: 229 });
+    fireEvent.keyDown(input(), { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+
+    type("看看进度");
+    await enter();
+    client.push({
+      chatId: "floating",
+      snapshotVersion: 2,
+      head: { agent: "codex", status: "working" },
+      upsert: [{ id: "a1", kind: "assistant", text: "第一段输出" }],
+    });
+    expect(dialog().querySelector('[data-chat="stop"]')).toBeTruthy();
+    expect(dialog().querySelectorAll('[data-chat="turn"]')).toHaveLength(1);
+    expect(dialog().querySelector('[data-chat="turn"]')).toHaveAttribute("data-latest");
+    expect(dialog().querySelector('[data-chat="mine"]')).toBe(part("bubble-user"));
+
+    const log = screen.getByRole("log");
+    Object.defineProperties(log, {
+      clientHeight: { value: 200, configurable: true },
+      scrollHeight: { value: 800, configurable: true },
+    });
+    log.scrollTop = 600;
+    fireEvent.wheel(log, { deltaY: -10 });
+    expect(log.style.overflowAnchor).toBe("auto");
+    log.scrollTop = 450;
+    fireEvent.scroll(log);
+    const latestBtn = dialog().querySelector<HTMLButtonElement>('[data-chat="latest"]')!;
+    expect(latestBtn).toBeTruthy();
+    fireEvent.click(latestBtn);
+    expect(log.scrollTop).toBe(800);
+    expect(dialog().querySelector('[data-chat="latest"]')).toBeNull();
   });
 });
