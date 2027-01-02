@@ -410,7 +410,7 @@ export function ThirdPartyPluginsSection({
             </button>
             <button
               type="submit"
-              className="settings-button settings-button--primary settings-button--small"
+              className="settings-button settings-button--small"
               disabled={inspecting || !caller}
             >
               {inspecting ? c.inspecting : c.inspect}
@@ -442,7 +442,7 @@ export function ThirdPartyPluginsSection({
             </label>
             <button
               type="submit"
-              className="settings-button settings-button--primary settings-button--small third-party-plugins__inspect-btn"
+              className="settings-button settings-button--small third-party-plugins__inspect-btn"
               disabled={inspecting || !caller}
             >
               {inspecting ? c.inspecting : c.inspect}

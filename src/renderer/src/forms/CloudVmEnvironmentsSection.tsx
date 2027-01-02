@@ -695,7 +695,7 @@ export function CloudVmEnvironmentsSection({
                 <span className="phase2-diagnostics-summary__label">{c.yamlSnippet}</span>
                 <button
                   type="button"
-                  className="settings-button settings-button--small settings-button--primary"
+                  className="settings-button settings-button--small"
                   onClick={() => void handleCopySnippet()}
                 >
                   {copyStatus === "copied"

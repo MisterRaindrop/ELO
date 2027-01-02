@@ -192,11 +192,12 @@ describe("SettingsWindow", () => {
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ terminalFontSize: 17 }));
   });
 
-  it("renders English copy and a breadcrumb naming the page", () => {
+  it("renders English copy and names the page once, without a path above it", () => {
     render(<SettingsWindow {...base({ language: "en" })} />);
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "Appearance" })).toBeInTheDocument();
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("Settings/Interface/Appearance");
+    expect(document.querySelector(".settings-screen__crumb")).toBeEmptyDOMElement();
+    expect(within(screen.getByRole("navigation")).getByRole("button", { name: "Appearance" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "Back to app" })).toBeInTheDocument();
   });
 
@@ -261,12 +262,12 @@ describe("SettingsWindow", () => {
     render(<SettingsWindow {...base({ initialPage: "runtime", renderCorePage, onClose, onPageChange })} />);
     expect(await screen.findByText("core:runtime", {}, { timeout: 4000 })).toBeInTheDocument();
     expect(within(nav()).getByRole("button", { name: "Bots" })).toHaveAttribute("aria-current", "page");
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/运行与恢复");
+    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(/^Bots\/运行与恢复$/);
     // Escape returns from the Bots subpage to the Bots root instead of closing SettingsWindow, and reports onPageChange("bots").
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(onPageChange).toHaveBeenLastCalledWith("bots");
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
+    expect(document.querySelector(".settings-screen__crumb")).toBeEmptyDOMElement();
     fireEvent.click(screen.getByRole("button", { name: /推进与预算/ }));
     expect(screen.getByText("core:progress")).toBeInTheDocument();
     expect(onPageChange).toHaveBeenLastCalledWith("bots:progress");
@@ -691,12 +692,12 @@ describe("SettingsWindow", () => {
 
     // Explicit deep link to bots:connectors, then back to Bots root, then re-triggered with incremented openRequest.
     view.rerender(<SettingsWindow {...props} initialPage="bots:connectors" openRequest={2} />);
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
+    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(/^Bots\/连接器$/);
     fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
+    expect(document.querySelector(".settings-screen__crumb")).toBeEmptyDOMElement();
 
     view.rerender(<SettingsWindow {...props} initialPage="bots:connectors" openRequest={3} />);
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
+    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(/^Bots\/连接器$/);
   });
 
   it("blocks Escape for modal alertdialogs but not for non-modal inline alertdialog sections", async () => {

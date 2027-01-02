@@ -65,6 +65,11 @@
   border-top: 1px solid var(--settings-line, var(--mac-separator));
 }
 
+/* The block above already draws the line between them. */
+.orca-settings-block + .terminal-settings-sessions__list > li:first-child {
+  border-top: 0;
+}
+
 .terminal-settings-sessions__list > li > strong {
   flex: 1 1 160px;
   font-size: 13px;

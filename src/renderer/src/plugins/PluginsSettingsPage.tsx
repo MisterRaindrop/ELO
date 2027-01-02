@@ -423,7 +423,7 @@ export function PluginsSettingsPage({
                     {openPlugin && usable && plugin.enabled ? (
                       <button
                         type="button"
-                        className="settings-button settings-button--small settings-button--primary"
+                        className="settings-button settings-button--small"
                         disabled={busy}
                         onClick={() => openPlugin()}
                       >
@@ -540,7 +540,7 @@ function VoiceDetailView({
       <PluginDetailHeader {...headerProps}>
         {plugin.enabled && onOpenVoice ? (
           <div className="settings-core__actions">
-            <button type="button" className="settings-button settings-button--small settings-button--primary" disabled={busy} onClick={() => onOpenVoice()}>
+            <button type="button" className="settings-button settings-button--small" disabled={busy} onClick={() => onOpenVoice()}>
               {language === "en" ? "Open Voice Assistant" : "打开语音助手"}
             </button>
           </div>

@@ -1,0 +1,118 @@
+/*
+ * ui-kit 0.1.0: the values behind ELO's shared look. Change a value in the kit first, then here.
+ *
+ * Each colour is light-dark(light, dark) and resolves against the element's own color-scheme, so a view
+ * that uses these variables sets color-scheme from [data-theme] (see .settings-screen). Defining them
+ * changes nothing by itself. Fonts point at ELO's own faces.
+ */
+:root {
+  /* Surfaces */
+  --uk-bg: light-dark(#ffffff, #08080a);
+  --uk-shell: light-dark(#fafafa, #111114);
+  --uk-raised: light-dark(#ffffff, #17171b);
+  --uk-frame: light-dark(#f8f8f8, #0f0f12);
+
+  /* Text */
+  --uk-fg: light-dark(#0a0a0c, #ffffff);
+  --uk-fg-2: light-dark(#3f3f46, #bcbdc6);
+  --uk-fg-3: light-dark(#71717a, #87888f);
+
+  /* Neutral fills: hover, selection, secondary controls */
+  --uk-fill-1: light-dark(rgb(10 10 12 / .045), rgb(255 255 255 / .05));
+  --uk-fill-2: light-dark(rgb(10 10 12 / .065), rgb(255 255 255 / .08));
+  --uk-fill-3: light-dark(rgb(10 10 12 / .08), rgb(255 255 255 / .115));
+  --uk-line: light-dark(rgb(10 10 12 / .075), rgb(255 255 255 / .085));
+  --uk-line-strong: light-dark(rgb(10 10 12 / .13), rgb(255 255 255 / .16));
+
+  /* Accent: at most one blue button per view */
+  --uk-primary: light-dark(#2f75c3, #2f71e3);
+  --uk-primary-hover: light-dark(#2868b0, #417fe9);
+  --uk-on-primary: #ffffff;
+  --uk-link: light-dark(#28629f, #7cabf7);
+  --uk-solid: light-dark(#0a0a0c, #f4f4f5);
+  --uk-on-solid: light-dark(#ffffff, #0a0a0c);
+
+  /* Status: dots, small icons and destructive buttons only */
+  --uk-running: light-dark(#2f75c3, #5b95f5);
+  --uk-waiting: light-dark(#c27a12, #e5a84b);
+  --uk-done: light-dark(#4c8a3f, #7dbb6c);
+  --uk-idle: light-dark(#a1a1aa, #63646b);
+  --uk-danger: light-dark(#c8372f, #d1443c);
+  --uk-danger-text: light-dark(#b8322b, #f27d76);
+
+  /* Radii */
+  --uk-r-full: 999px;
+  --uk-r-mini: 5px;
+  --uk-r-row: 7px;
+  --uk-r-menu: 12px;
+  --uk-r-card: 16px;
+  --uk-r-bubble: 20px;
+  --uk-r-dialog: 24px;
+
+  /* Type */
+  --uk-t-title: 20px;
+  --uk-t-head: 16px;
+  --uk-t-body: 14px;
+  --uk-t-ui: 14px;
+  --uk-t-menu: 13px;
+  --uk-t-code: 13px;
+  --uk-t-note: 12px;
+  --uk-t-tiny: 11px;
+  --uk-t-hero: 24px;
+  --uk-lh-ui: 20px;
+  --uk-lh-note: 16px;
+  --uk-lh-body: 1.64;
+  --uk-w-normal: 400;
+  --uk-w-medium: 500;
+  --uk-w-strong: 600;
+  --uk-font: var(--mac-font);
+  --uk-mono: var(--mac-mono);
+
+  /* Control and row heights */
+  --uk-h-sm: 24px;
+  --uk-h: 28px;
+  --uk-h-lg: 32px;
+  --uk-h-nav: 32px;
+  --uk-h-menu: 28px;
+  --uk-h-row: 44px;
+  --uk-icon: 14px;
+
+  /* Spacing */
+  --uk-gap-1: 4px;
+  --uk-gap-2: 8px;
+  --uk-gap-3: 12px;
+  --uk-gap-4: 16px;
+  --uk-gap-5: 24px;
+  --uk-gap-6: 32px;
+
+  /* Column widths */
+  --uk-w-sidebar: 256px;
+  --uk-w-sheet-nav: 225px;
+  --uk-w-settings: 624px;
+  --uk-w-list: 832px;
+  --uk-w-chat: 768px;
+  --uk-w-dialog: 540px;
+  --uk-w-confirm: 400px;
+
+  /* Edges and shadows: translucent ring plus a soft shadow, never a hard border */
+  --uk-ring: 0 0 0 1px var(--uk-line);
+  --uk-highlight: inset 0 1px 0 light-dark(transparent, rgb(255 255 255 / .05));
+  --uk-shadow-1: 0 1px 3px light-dark(rgb(10 10 12 / .1), rgb(0 0 0 / .4));
+  --uk-shadow-float: 0 14px 34px -10px light-dark(rgb(10 10 12 / .12), rgb(0 0 0 / .5)),
+    0 2px 6px -1px light-dark(rgb(10 10 12 / .05), rgb(0 0 0 / .3));
+  --uk-shadow-dialog: 0 24px 64px -16px light-dark(rgb(10 10 12 / .28), rgb(0 0 0 / .7)),
+    0 4px 14px -4px light-dark(rgb(10 10 12 / .1), rgb(0 0 0 / .4));
+  --uk-backdrop: light-dark(rgb(0 0 0 / .25), rgb(0 0 0 / .5));
+  --uk-focus: 0 0 0 2px var(--uk-bg), 0 0 0 4px color-mix(in srgb, var(--uk-primary) 55%, transparent);
+  --uk-focus-field: 0 0 0 1.5px light-dark(rgb(10 10 12 / .42), rgb(255 255 255 / .45));
+
+  /* Motion: one curve */
+  --uk-ease: cubic-bezier(.16, 1, .3, 1);
+  --uk-fast: 150ms;
+  --uk-open: 200ms;
+  --uk-close: 100ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --uk-fast: 1ms; --uk-open: 1ms; --uk-close: 1ms; }
+}

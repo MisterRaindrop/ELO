@@ -361,7 +361,7 @@
   display: grid;
   min-width: 0;
   grid-auto-rows: max-content;
-  gap: 10px;
+  gap: var(--uk-gap-4);
 }
 
 .session-search-settings__row > span {
@@ -385,12 +385,9 @@
   gap: 10px;
 }
 
-.session-search-settings__advanced summary {
-  width: max-content;
-  color: var(--mac-secondary);
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: default;
+/* What a <details> opens is one block, so the gap above does not reach between the title and its card. */
+.session-search-settings .session-search-settings__advanced > .settings-section-title {
+  margin: 0 0 8px;
 }
 
 .session-search-settings__error {

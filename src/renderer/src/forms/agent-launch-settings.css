@@ -2,7 +2,7 @@
 
 .agent-launch-settings {
   display: grid;
-  gap: 20px;
+  gap: var(--uk-gap-6);
   min-width: 0;
 }
 
@@ -68,8 +68,8 @@
 }
 
 .agent-open-mode__option.active {
-  background: var(--settings-ok-soft);
-  box-shadow: inset 0 0 0 1.5px var(--mac-accent);
+  background: var(--uk-fill-2);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .agent-open-mode__option:focus-visible {
@@ -270,7 +270,7 @@
 }
 
 .agent-open-mode__option.active .agent-open-mode__radio {
-  box-shadow: inset 0 0 0 4.5px var(--mac-accent);
+  box-shadow: inset 0 0 0 4.5px var(--uk-primary);
 }
 
 .agent-open-mode__meta > span {
@@ -464,8 +464,7 @@
 
 .agent-launch-settings__install-btn.active {
   color: var(--mac-text);
-  background: var(--settings-hover);
-  box-shadow: inset 0 0 0 1px var(--mac-accent);
+  background: var(--uk-fill-3);
 }
 
 .agent-launch-settings__install-drawer {
@@ -548,56 +547,6 @@
 
 .agent-launch-settings__chevron {
   color: var(--mac-tertiary);
-}
-
-/* Standalone NSSwitch-style toggle for rows & detail subpage. */
-.agent-launch-settings__switch {
-  position: relative;
-  width: 34px;
-  min-width: 34px;
-  height: 20px;
-  min-height: 20px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  color: inherit;
-  background: var(--mac-control-hover);
-  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
-  appearance: none;
-  transition: background-color 160ms ease;
-}
-
-.agent-launch-settings__switch::before {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  content: "";
-  transition: transform 160ms ease;
-}
-
-.agent-launch-settings__switch:checked {
-  border-color: transparent;
-  background: var(--mac-accent-strong);
-}
-
-.agent-launch-settings__switch:checked::before {
-  transform: translateX(14px);
-}
-
-.agent-launch-settings__switch:disabled {
-  opacity: 0.5;
-}
-
-.agent-launch-settings__switch:focus-visible {
-  outline: none;
-  box-shadow: var(--mac-focus-ring);
 }
 
 /* ── Detail subpage (AgentDetailSubpage) ────────────────── */

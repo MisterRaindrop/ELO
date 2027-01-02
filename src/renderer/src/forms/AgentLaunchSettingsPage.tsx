@@ -709,7 +709,6 @@ export function AgentLaunchSettingsPage(props: AgentLaunchSettingsPageProps): Re
                               <input
                                 type="checkbox"
                                 role="switch"
-                                className="agent-launch-settings__switch"
                                 aria-label={`${agent.label} · ${t.enabled}`}
                                 checked={!isDisabled}
                                 onChange={(event) => update(agent.id, { enabled: event.target.checked ? undefined : false })}

@@ -146,7 +146,7 @@
 
 .update-settings {
   display: grid;
-  gap: 14px;
+  gap: var(--uk-gap-4);
 }
 
 .update-settings__title-line {

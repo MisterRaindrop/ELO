@@ -138,7 +138,7 @@ describe("设置 › SSH 主机", () => {
   it("adds an entry through the editor, prefilled with private-key auth and the IdentityFile path, and saves with host:save", async () => {
     const { data } = await setup();
     fireEvent.click(await screen.findByRole("button", { name: "添加 bench-01" }));
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/远程主机/SSH 主机/添加主机");
+    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(/^SSH 主机\/添加主机$/);
     expect(screen.getByLabelText("名称")).toHaveValue("bench-01");
     expect(screen.getByLabelText("地址")).toHaveValue("bench-01");
     expect(screen.getByLabelText("用户")).toHaveValue("dev");
@@ -169,7 +169,7 @@ describe("设置 › SSH 主机", () => {
   it("edits a host with every field, its live auto-connect switch and its hooks, and goes back on Escape", async () => {
     const { data, invoke } = await setup();
     fireEvent.click(within(row("host-a")).getByRole("button", { name: "host-a" }));
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/远程主机/SSH 主机/host-a");
+    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(/^SSH 主机\/host-a$/);
     expect(screen.getByLabelText("地址")).toHaveValue("host-a.lab.example");
     expect(screen.getByRole("radio", { name: "mosh" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /^后台进程/u })).toHaveAttribute("aria-checked", "false");

@@ -199,14 +199,11 @@ export function ActivityAiSummarySettingsSection({
           aria-label={t.enable}
           aria-checked={settings.enabled}
           disabled={busy}
-          className={`activity-ai-settings__switch${settings.enabled ? " activity-ai-settings__switch--on" : ""}`}
           onClick={() => {
             if (!snapshot) return;
             void commitSettings({ ...snapshot.settings, enabled: !snapshot.settings.enabled });
           }}
-        >
-          <span className="activity-ai-settings__switch-thumb" aria-hidden="true" />
-        </button>
+        />
       </div>
 
       <div className="activity-ai-settings__row">

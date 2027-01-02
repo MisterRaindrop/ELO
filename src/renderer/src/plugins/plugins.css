@@ -158,8 +158,8 @@
 
 .plugin-catalog__chip--active {
   color: var(--mac-text);
-  background: var(--mac-control);
-  border-color: var(--mac-border);
+  background: var(--mac-selection);
+  border-color: transparent;
 }
 
 .plugin-catalog__grid {

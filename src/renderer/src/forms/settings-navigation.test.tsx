@@ -14,6 +14,14 @@ import * as catalog from "./settings-catalog";
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const props = (extra: Partial<SettingsWindowProps> = {}): SettingsWindowProps => ({ language: "zh-CN", value: defaultDisplaySettings, onChange: vi.fn(), onLanguageChange: vi.fn(), onClose: vi.fn(), ...extra });
 const nav = () => screen.getByRole("navigation");
+/** The line above a page under another one, such as "Bots/连接器"; empty on the pages in the list. */
+const crumb = () => document.querySelector(".settings-screen__crumb")?.textContent;
+const currentPage = () => nav().querySelector('[aria-current="page"] .settings-screen__item-label')?.firstChild?.textContent;
+
+it("gives every page in the list its own icon", () => {
+  const icons = catalog.settingsPageIds.map((id) => catalog.settingsPageInfo(id).icon);
+  expect(icons.filter((icon, index) => icons.indexOf(icon) !== index)).toEqual([]);
+});
 
 it("orders the supported pages under the plan's groups in both languages", () => {
   const full = props({ renderCorePage: () => null, botClient: localBotClient(), invoke: vi.fn(async () => undefined) as never, plugins: { list: [], hosts: [], onChange: vi.fn() }, hosts: { hosts: [], onSave: vi.fn(), onDelete: vi.fn(), onConnect: vi.fn(), onDisconnect: vi.fn() } });
@@ -86,7 +94,8 @@ it("redirects descriptive links and maps legacy bot sections into unified Bots s
   const full = props({ renderCorePage: (page) => <p>core:{page}</p>, onPageChange });
   const view = render(<SettingsWindow {...full} initialPage="agentAccess" />);
   expect(await screen.findByText("core:agents")).toBeInTheDocument();
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Agent 环境与分发");
+  expect(currentPage()).toBe("Agent 环境与分发");
+  expect(crumb()).toBe("");
   view.rerender(<SettingsWindow {...full} initialPage="agentLaunch" />);
   // This window has no IPC bridge, so launching Agents is not offered.
   expect(screen.getByRole("heading", { level: 1, name: "外观" })).toBeInTheDocument();
@@ -127,27 +136,30 @@ it("navigates directly to Bots subpages from search Enter and re-navigates on op
   const search = screen.getByRole("searchbox", { name: "搜索设置" });
 
   for (const [query, expectedPage, expectedCrumb] of [
-    ["保持 Mac 唤醒", "bots:runtime", "设置/准备/Bots/运行与恢复"],
-    ["restart recovery", "bots:runtime", "设置/准备/Bots/运行与恢复"],
-    ["任务边界", "bots:progress", "设置/准备/Bots/推进与预算"],
-    ["Webhook", "bots:connectors", "设置/准备/Bots/连接器"],
+    ["保持 Mac 唤醒", "bots:runtime", "Bots/运行与恢复"],
+    ["restart recovery", "bots:runtime", "Bots/运行与恢复"],
+    ["任务边界", "bots:progress", "Bots/推进与预算"],
+    ["Webhook", "bots:connectors", "Bots/连接器"],
   ] as const) {
     fireEvent.change(search, { target: { value: query } });
     fireEvent.keyDown(search, { key: "Enter" });
     expect(onPageChange).toHaveBeenLastCalledWith(expectedPage);
-    expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent(expectedCrumb);
+    expect(crumb()).toBe(expectedCrumb);
+    expect(currentPage()).toBe("Bots");
   }
 
   // Repeated deep-link with same initialPage re-navigates when openRequest increments.
   fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
   expect(onPageChange).toHaveBeenLastCalledWith("bots");
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
+  expect(currentPage()).toBe("Bots");
+  expect(crumb()).toBe("");
   view.rerender(<SettingsWindow {...full} initialPage="bots:connectors" openRequest={2} />);
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
+  expect(crumb()).toBe("Bots/连接器");
   fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
+  expect(currentPage()).toBe("Bots");
+  expect(crumb()).toBe("");
   view.rerender(<SettingsWindow {...full} initialPage="bots:connectors" openRequest={3} />);
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
+  expect(crumb()).toBe("Bots/连接器");
 });
 
 it("renders the global runtime builder via Bots deep link and the floating settings through the supplied bridge", async () => {
@@ -156,11 +168,12 @@ it("renders the global runtime builder via Bots deep link and the floating setti
   const full = props({ botClient: client, invoke: invoke as never });
   const view = render(<SettingsWindow {...full} initialPage="runtime" />);
   expect(await screen.findByRole("switch", { name: "重启后继续工作" })).toBeInTheDocument();
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/运行与恢复");
+  expect(crumb()).toBe("Bots/运行与恢复");
   view.rerender(<SettingsWindow {...full} initialPage="floating-workspace" />);
   expect(await screen.findByRole("switch", { name: "启用浮动工作区" })).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledWith(ch.get);
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/工作流/浮动工作区");
+  expect(currentPage()).toBe("浮动工作区");
+  expect(crumb()).toBe("");
 });
 
 it("hides the bottom Bots shortcut group and renders only the Enable Bots toggle when botsEnabled is false", async () => {
@@ -173,7 +186,8 @@ it("hides the bottom Bots shortcut group and renders only the Enable Bots toggle
   expect(within(nav()).queryByRole("group", { name: "Bots" })).toBeNull();
   expect(await screen.findByRole("switch", { name: "启用 Bots" })).not.toBeChecked();
   expect(screen.queryByText("core:runtime")).toBeNull();
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
+  expect(currentPage()).toBe("Bots");
+  expect(crumb()).toBe("");
 });
 
 it("loads remembered Bot ids, searches across languages, refreshes names and falls back after deletion", async () => {
@@ -185,7 +199,8 @@ it("loads remembered Bot ids, searches across languages, refreshes names and fal
   const group = await within(nav()).findByRole("group", { name: "Bots" });
   expect(within(nav()).getAllByRole("group").at(-1)).toBe(group);
   expect(await screen.findByRole("heading", { level: 1, name: "发布助手" })).toBeInTheDocument();
-  expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/Bots/发布助手");
+  expect(currentPage()).toBe("发布助手");
+  expect(crumb()).toBe("");
   const search = screen.getByRole("searchbox");
   fireEvent.change(search, { target: { value: "memory" } });
   expect(within(group).getByRole("button", { name: /发布助手/ })).toBeInTheDocument();

@@ -2,7 +2,7 @@
 
 .git-settings {
   display: grid;
-  gap: 10px;
+  gap: var(--uk-gap-4);
 }
 
 .git-settings__recipe .settings-row {

@@ -33,10 +33,9 @@
   padding: 4px 10px;
   border-radius: 999px;
   font-size: 12px;
-  font-weight: 550;
-  background: var(--settings-fill, rgba(127, 127, 127, 0.1));
-  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
-  color: var(--mac-text);
+  font-weight: var(--uk-w-medium);
+  background: var(--uk-fill-2);
+  color: var(--mac-secondary);
 }
 
 .snapshot-perm-pill__dot {
@@ -47,25 +46,25 @@
 }
 
 .snapshot-perm-pill--granted .snapshot-perm-pill__dot {
-  background: #22c55e;
+  background: var(--uk-done);
 }
 
 .snapshot-perm-pill--denied .snapshot-perm-pill__dot {
-  background: #ef4444;
+  background: var(--uk-danger);
 }
 
 .snapshot-perm-pill--not-determined .snapshot-perm-pill__dot {
-  background: #f59e0b;
+  background: var(--uk-waiting);
 }
 
 .snapshot-perm-pill--unsupported .snapshot-perm-pill__dot {
-  background: #9ca3af;
+  background: var(--uk-idle);
 }
 
 .snapshot-perm-pill__status {
-  color: var(--mac-secondary);
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-normal);
 }
 
 .snapshot-permissions__guidance {
@@ -75,12 +74,9 @@
   justify-content: space-between;
   gap: 8px;
   margin: 0;
-  padding: 8px 10px;
-  border-radius: var(--settings-radius-sm, 8px);
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--mac-text);
-  font-size: 12px;
-  line-height: 1.45;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .snapshot-permissions__deeplink {
@@ -89,14 +85,11 @@
 }
 
 .snapshot-shortcut-note {
-  margin: -4px 0 4px;
-  padding: 7px 10px;
-  border-radius: var(--settings-radius-sm, 8px);
-  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
-  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.14));
-  color: var(--mac-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
+  margin: 0;
+  padding: 0 13px 12px;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .snapshot-shortcut-controls {
@@ -115,12 +108,7 @@
 
 .snapshot-shortcut-custom input {
   width: 168px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--mac-field-border, rgba(127, 127, 127, 0.28));
-  background: var(--mac-field, transparent);
-  color: var(--mac-text);
+  height: var(--uk-h);
   font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
 }

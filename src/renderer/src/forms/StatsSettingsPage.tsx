@@ -281,7 +281,7 @@ export function StatsSettingsPage({
               </small>
               {anyFailed ? <small className="stats-warning">{t.someFailed}</small> : null}
             </div>
-            {provider ? <input type="checkbox" role="switch" className="stats-switch" aria-label={t.enable(providerName[provider])}
+            {provider ? <input type="checkbox" role="switch" aria-label={t.enable(providerName[provider])}
               checked={enabled} disabled={busy} onChange={(event) => toggle(provider, event.target.checked)} /> : null}
             <button type="button" className={`settings-icon-button${scanning ? " stats-spinning" : ""}`} aria-label={t.refresh} title={t.refresh} disabled={scanning || !anyEnabled} onClick={refresh}>
               <SettingsIcon name="sync" />
@@ -407,7 +407,7 @@ export function StatsSettingsPage({
                     </span>
                     {card.enabled && quota?.plan ? <span className="settings-chip">{quota.plan}</span> : null}
                   </span>
-                  <input type="checkbox" role="switch" className="stats-switch" aria-label={t.enable(providerName[card.provider])}
+                  <input type="checkbox" role="switch" aria-label={t.enable(providerName[card.provider])}
                     checked={card.enabled} disabled={busy} onChange={(event) => toggle(card.provider, event.target.checked)} />
                 </div>
                 {card.enabled ? (

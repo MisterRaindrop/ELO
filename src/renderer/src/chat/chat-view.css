@@ -1413,7 +1413,6 @@
 
 .chat-settings__contrast input[type="range"] {
   width: 160px;
-  accent-color: var(--mac-accent);
 }
 
 .chat-settings__contrast input:disabled {
