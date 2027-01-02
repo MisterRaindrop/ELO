@@ -68,6 +68,7 @@ const windowsPosixOnlyTests = process.platform === "win32" ? [
 const nodeTestRunnerSuites = [
   "scripts/autotest/run-index.test.mjs",
   "scripts/autotest/run-flywheel-cycle.test.mjs",
+  "scripts/autotest/nightly/nightly.test.mjs",
   "scripts/e2e/mac-preflight.test.mjs",
   "scripts/e2e/build-qa-mac.test.mjs",
   "scripts/e2e/run-ssh-pty-recovery-smoke.test.mjs",

@@ -4,7 +4,8 @@ End-to-end tests on real machines: several Linux hosts, a virtual Mac, an iPhone
 relay and the real desktop app. Every connection between them can be cut, so the tests check what
 people see when a network or a machine goes away.
 
-These tests need Docker and Xcode, so they do not run in `npm test` or in CI.
+These tests need Docker and Xcode, so they do not run in `npm test` or in CI. The
+[nightly tests](../../scripts/autotest/nightly/README.md) run them on a Mac.
 
 | Part        | What it really is                                                                                                                           |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -20,7 +21,7 @@ These tests need Docker and Xcode, so they do not run in `npm test` or in CI.
 
 ```bash
 npm run lab:build          # remote daemon, desktop app, pairing helper
-npm run lab:build-phone    # the iPhone app and its UI tests
+npm run lab:build-phone    # the iPhone app and its UI tests; needs XcodeGen and Python 3
 npm run test:lab           # everything
 
 npm run test:lab:hosts     # only the hosts, about a minute
