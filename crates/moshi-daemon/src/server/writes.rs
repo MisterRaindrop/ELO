@@ -114,6 +114,10 @@ impl Writes {
         mut request: Request,
         cold: Option<Lineage>,
     ) -> io::Result<()> {
+        // A credit-blocked fragment is not in Pty::input yet. Keep the
+        // handover fence aware of it until the entire FIFO has drained.
+        #[cfg(unix)]
+        let admission = server.input_drains.clone();
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         let notify = request.id.starts_with("notify_");
         let wait = request.method == "write" && !notify && payload["waitForWrite"] == true;
@@ -198,7 +202,11 @@ impl Writes {
             let writer = Arc::downgrade(writer);
             std::thread::Builder::new()
                 .name("daemon-write".into())
-                .spawn(move || Self::drain(pending, server, client, generation, writer, id))?;
+                .spawn(move || {
+                    #[cfg(unix)]
+                    let _drain = admission;
+                    Self::drain(pending, server, client, generation, writer, id)
+                })?;
         }
         Ok(())
     }

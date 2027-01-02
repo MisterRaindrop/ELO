@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { App } from "electron";
-import { daemonEndpointPaths, daemonRuntimeDirFor, endpointNamePrefix, isLocalRustDaemonVersion } from "../../daemon/daemon-paths";
+import { compareDaemonVersions, daemonEndpointPaths, daemonRuntimeDirFor, endpointNamePrefix, isLocalRustDaemonVersion } from "../../daemon/daemon-paths";
 import { DaemonClient } from "./daemon-client";
 import { DaemonEndpointOccupiedError, launchDaemon } from "./daemon-launcher";
 import { DaemonManager, type DaemonEndpoint, type DaemonEndpointSource, type DaemonEngine, type DaemonManagerOptions } from "./daemon-manager";
@@ -497,6 +497,9 @@ function localEndpoints(options: {
   };
   return {
     local: true,
+    isCurrentBuild: ({ engine, buildId }) => compareDaemonVersions(
+      buildId, engine === "rust" ? options.rustVersion : options.nodeVersion,
+    ) >= 0,
     own: () => launchEngine(options.preferredEngine),
     candidates: discover,
     others: discover,

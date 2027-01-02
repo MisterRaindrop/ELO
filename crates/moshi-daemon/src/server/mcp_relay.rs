@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -241,7 +240,8 @@ impl McpRelay {
                 }
             };
             // Accept only the effective UID, before reading any client data.
-            if state.subscribers.len() >= PROXY_CLIENT_LIMIT || !same_user(&socket) {
+            if state.subscribers.len() >= PROXY_CLIENT_LIMIT || !crate::endpoint::same_user(&socket)
+            {
                 continue;
             }
             if let Err(error) = self.attach_subscriber(&mut state, socket) {
@@ -680,56 +680,6 @@ fn tools(value: &Value) -> io::Result<Vec<Value>> {
 
 fn rpc_error(id: &str, code: &str, message: &str) -> Value {
     json!({"v": VERSION, "kind": "rpc_error", "id": id, "code": code, "message": message})
-}
-
-fn same_user(socket: &PeerStream) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
-        // SAFETY: the descriptor is live and the output buffer matches SO_PEERCRED.
-        unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast(),
-                &mut len,
-            ) == 0
-                && len as usize == std::mem::size_of_val(&cred)
-                && cred.uid == libc::geteuid()
-        }
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        let (mut uid, mut gid) = (0, 0);
-        // SAFETY: the descriptor is live and both output pointers are valid.
-        unsafe {
-            libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == libc::geteuid()
-        }
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        let _ = socket;
-        false
-    }
 }
 
 #[cfg(test)]

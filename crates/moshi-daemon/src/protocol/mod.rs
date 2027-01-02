@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub const VERSION: u32 = 1;
+#[cfg(unix)]
+pub const HANDOVER_CAPABILITY: &str = "terminal.handover.v1";
 pub const EPHEMERAL_PTY_CAPABILITY: &str = "ephemeral.pty.v1";
 pub const SCREEN_CAPABILITY: &str = "terminal.authoritative-screen.v1";
 pub const GUARDED_FOREGROUND_COMMAND_CAPABILITY: &str = "guarded-write.foreground-command.v1";
@@ -17,6 +19,8 @@ pub const MCP_REVERSE_CAPABILITY: &str = "mcp.reverse.v1";
 pub const AGENT_RELAY_CAPABILITY: &str = "agent_relay_v1";
 pub const CAPABILITIES: &[&str] = &[
     EPHEMERAL_PTY_CAPABILITY,
+    #[cfg(unix)]
+    HANDOVER_CAPABILITY,
     "binary-write",
     GUARDED_FOREGROUND_COMMAND_CAPABILITY,
     "terminal.program-status.v1",
@@ -29,8 +33,11 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     AGENT_RELAY_CAPABILITY,
 ];
-// Relay-only daemons omit the leading ephemeral PTY capability.
-pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_first().unwrap().1;
+// Relay-only daemons omit all leading PTY host capabilities.
+#[cfg(unix)]
+pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_at(2).1;
+#[cfg(windows)]
+pub const RELAY_CAPABILITIES: &[&str] = CAPABILITIES.split_at(1).1;
 
 pub(crate) const ASKPASS_ENDPOINT_ENV: &str = "MOSHI_EPHEMERAL_ASKPASS_SOCK";
 

@@ -22,6 +22,14 @@ mod native;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{cwd, process_name};
 
+#[cfg(unix)]
+pub(crate) fn start_stamp(pid: u32) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return native::start(pid, None);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
 
 pub struct Process {
@@ -94,6 +102,8 @@ impl TerminalBrain {
 #[derive(Default)]
 pub struct InfoCache {
     flights: Mutex<Flights>,
+    #[cfg(unix)]
+    adopted: Mutex<HashMap<u32, u64>>,
     snapshot: Mutex<Option<(Instant, Arc<Rows>)>>,
 }
 
@@ -118,7 +128,19 @@ impl InfoCache {
         pending
     }
 
-    fn rows(&self) -> Arc<Rows> {
+    #[cfg(unix)]
+    pub(crate) fn adopted(&self, pid: u32, stamp: Option<u64>) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut roots = self.adopted.lock().unwrap();
+        if let Some(stamp) = stamp {
+            roots.insert(pid, stamp);
+        } else {
+            roots.remove(&pid);
+        }
+        *snapshot = None;
+    }
+
+    pub(crate) fn rows(&self) -> Arc<Rows> {
         // Worker-only lock. Expiry starts at completion, so even a slow scan
         // is shared by the entire waiting batch.
         let mut snapshot = self.snapshot.lock().unwrap();
@@ -128,7 +150,7 @@ impl InfoCache {
             return Arc::clone(rows);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let rows = Arc::new(native::snapshot());
+        let rows = Arc::new(native::snapshot(&self.adopted.lock().unwrap()));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let rows = Arc::new(table());
         *snapshot = Some((Instant::now(), Arc::clone(&rows)));
@@ -180,12 +202,28 @@ fn foreground_process(rows: &Rows, pid: u32, group: Option<u32>) -> (Option<u32>
     (group, name)
 }
 
-// Only read argument vectors for this daemon's subtree. Keep full arguments
+// Only read argument vectors for this daemon's subtree and verified adopted roots. Keep full arguments
 // there so node/bun launchers and nested agents are still distinguishable.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn subtree(mut children: HashMap<u32, Vec<u32>>, mut command: impl FnMut(u32) -> String) -> Rows {
+fn subtree(
+    mut children: HashMap<u32, Vec<u32>>,
+    adopted: &HashMap<u32, u64>,
+    mut command: impl FnMut(u32) -> String,
+) -> Rows {
     let mut rows = Rows::new();
     let mut stack = vec![std::process::id()];
+    for (&pid, &stamp) in adopted {
+        if start_stamp(pid) == Some(stamp) {
+            rows.insert(
+                pid,
+                Process {
+                    ppid: 1,
+                    command: command(pid),
+                },
+            );
+            stack.push(pid);
+        }
+    }
     while let Some(ppid) = stack.pop() {
         if let Some(pids) = children.remove(&ppid) {
             for pid in pids {

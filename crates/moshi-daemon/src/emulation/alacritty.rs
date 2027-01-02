@@ -59,6 +59,34 @@ pub struct AlacrittyEmulator {
     pub(super) tail: String,
 }
 
+// Replay deliberately suppresses side effects. At a live cut the suffix of
+// an outstanding OSC must still be able to complete a report or shell mark.
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LiveParser {
+    osc: OscStream,
+    trimmed: u64,
+}
+
+#[cfg(unix)]
+impl AlacrittyEmulator {
+    pub(crate) fn live_parser(&self) -> LiveParser {
+        LiveParser {
+            osc: self.osc.clone(),
+            trimmed: self.history_start(),
+        }
+    }
+
+    pub(crate) fn resume_parser(&mut self, state: LiveParser) {
+        self.osc = state.osc;
+        self.backend.normal_trimmed = state.trimmed;
+    }
+
+    pub(crate) fn pending_escape(&self) -> &[u8] {
+        self.tail.as_bytes()
+    }
+}
+
 pub(super) const SCROLLBACK_ROWS: usize = 10_000;
 
 pub(crate) struct ScreenPosition {

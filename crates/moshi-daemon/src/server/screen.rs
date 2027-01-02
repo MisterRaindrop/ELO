@@ -19,6 +19,32 @@ pub(super) struct ScreenState {
     pages: VecDeque<HistorySnapshot>,
 }
 
+// History page leases belong to a particular client attachment. Marks and an
+// in-progress command, in contrast, belong to the lifetime of the shell.
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ShellState {
+    marks: VecDeque<(u64, char)>,
+    running_for: Option<std::time::Duration>,
+}
+
+#[cfg(unix)]
+impl ScreenState {
+    pub(super) fn shell_state(&self) -> ShellState {
+        ShellState {
+            marks: self.marks.clone(),
+            running_for: self.started.map(|start| start.elapsed()),
+        }
+    }
+
+    pub(super) fn resume_shell(&mut self, state: ShellState) {
+        self.marks = state.marks;
+        self.started = state
+            .running_for
+            .and_then(|elapsed| Instant::now().checked_sub(elapsed));
+    }
+}
+
 impl ScreenState {
     fn record_mark(&mut self, emulator: &AlacrittyEmulator, mark: char) {
         let position = emulator.screen_position();

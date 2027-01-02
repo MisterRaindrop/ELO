@@ -39,17 +39,21 @@ fn run_inner(args: &[String], deadline: Instant) -> io::Result<u8> {
     let Some((socket, token)) = socket.zip(token) else {
         return Ok(0);
     };
-    let connect = || Control::connect(Path::new(&socket), Path::new(&token), deadline, None);
+    let endpoint = PaneEndpoint {
+        socket: Path::new(&socket),
+        token: Path::new(&token),
+        deadline,
+    };
     match args {
         [command, mark, ..] if command == "find-bind" && hook::bind_mark(mark) => {
-            let mut control = connect()?;
-            let ids =
-                control.request("findByOption", json!({"key":"@moshi_bind", "value":mark}))?;
-            if let Some(id) = ids[0].as_str().filter(|id| named_id(id, true))
-                && let Some(pid) = terminal_pid(&mut control, id)
-            {
-                println!("{id} {pid}");
-            }
+            let (_, (id, pid)) = endpoint.locate(|control| {
+                let ids = control
+                    .request("findByOption", json!({"key":"@moshi_bind", "value":mark}))
+                    .ok()?;
+                let id = ids[0].as_str().filter(|id| named_id(id, true))?;
+                Some((id.to_owned(), terminal_pid(control, id)?))
+            })?;
+            println!("{id} {pid}");
         }
         [command, agent, event, parent, rest @ ..]
             if command == "hook"
@@ -83,26 +87,41 @@ fn run_inner(args: &[String], deadline: Instant) -> io::Result<u8> {
                 return Ok(0);
             }
 
-            let mut control = connect()?;
-            let root = terminal_pid(&mut control, &id);
             let mut origin = hook::payload_origin(agent, event, &payload);
             let mut agent_pid = None;
-            if bound {
-                // v16 already resolves session-<id> and can remove the binding
-                // before this invocation. The passed root PID fences that target.
-                if root.is_none() || root != supplied_root {
-                    return Ok(0);
+            let parent = parent.parse::<u32>().unwrap_or(0);
+            let check_tree =
+                !bound && std::env::var("MOSHI_HOOK_ANY_PROCESS").as_deref() != Ok("1");
+            let rows = std::cell::LazyCell::new(process::table);
+            let mut served = false;
+            let found = endpoint.locate(|control| {
+                let pid = terminal_pid(control, &id)?;
+                if supplied_root.is_some_and(|expected| expected != pid) {
+                    return None;
                 }
-            } else if std::env::var("MOSHI_HOOK_ANY_PROCESS").as_deref() != Ok("1") {
-                let parent = parent.parse::<u32>().unwrap_or(0);
-                let walk = process::walk(&process::table(), parent, root, agent);
-                if !walk.inside {
-                    return Ok(if walk.served && agent == "codex" && origin.is_none() {
-                        3
-                    } else {
-                        0
-                    });
-                }
+                let walk = if check_tree {
+                    let walk = process::walk(&rows, parent, Some(pid), agent);
+                    served |= walk.served;
+                    if !walk.inside {
+                        return None;
+                    }
+                    Some(walk)
+                } else {
+                    None
+                };
+                Some((pid, walk))
+            });
+            if found.is_err()
+                && agent == "codex"
+                && origin.is_none()
+                && check_tree
+                && (served || process::walk(&rows, parent, None, agent).served)
+            {
+                return Ok(3);
+            }
+            let (mut control, (pid, walk)) = found?;
+            let root = Some(pid);
+            if let Some(walk) = walk {
                 agent_pid = walk.agent;
                 if walk.nested {
                     let pid = agent_pid.unwrap_or(parent);
@@ -169,7 +188,18 @@ fn run_inner(args: &[String], deadline: Instant) -> io::Result<u8> {
                     report["payload"] = json!(raw);
                 }
             }
-            control.request("hookEvent", report)?;
+            // Only retry a confirmed missing terminal. A lost reply could mean
+            // that the event has already advanced the hook sequence.
+            match control.request("hookEvent", report.clone()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let (mut next, ()) = endpoint
+                        .locate(|control| (terminal_pid(control, &id) == root).then_some(()))?;
+                    next.request("hookEvent", report)?;
+                }
+                result => {
+                    result?;
+                }
+            }
         }
         _ => {}
     }
@@ -208,4 +238,137 @@ fn detail(event: &str, raw: &str) -> String {
                 .map(|detail| detail.chars().take(*max).collect())
         })
         .unwrap_or_default()
+}
+
+struct PaneEndpoint<'a> {
+    socket: &'a Path,
+    token: &'a Path,
+    deadline: Instant,
+}
+
+impl PaneEndpoint<'_> {
+    fn locate<T>(
+        &self,
+        mut lookup: impl FnMut(&mut Control) -> Option<T>,
+    ) -> io::Result<(Control, T)> {
+        let error = match Control::connect(self.socket, self.token, self.deadline, None) {
+            Ok(mut control) => {
+                if let Some(found) = lookup(&mut control) {
+                    return Ok((control, found));
+                }
+                io::Error::from(io::ErrorKind::NotFound)
+            }
+            Err(error) => error,
+        };
+        #[cfg(unix)]
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+        ) {
+            for (socket, token) in self.candidates() {
+                if Instant::now() >= self.deadline {
+                    break;
+                }
+                let probe = self
+                    .deadline
+                    .min(Instant::now() + Duration::from_millis(200));
+                if let Ok(mut control) = Control::connect(&socket, &token, probe, None)
+                    && let Some(found) = lookup(&mut control)
+                {
+                    control.set_deadline(self.deadline);
+                    return Ok((control, found));
+                }
+            }
+        }
+        Err(error)
+    }
+
+    #[cfg(unix)]
+    fn candidates(&self) -> Vec<(PathBuf, PathBuf)> {
+        use crate::endpoint::{Paths, files::uid};
+        use std::{
+            fs,
+            os::unix::fs::{FileTypeExt, MetadataExt},
+        };
+        // Long socket paths may have been shortened. Only accept the original
+        // token directory when it reconstructs the exact original socket.
+        let Some(runtime) = self.token.parent() else {
+            return vec![];
+        };
+        let Some(dir) = runtime.to_str() else {
+            return vec![];
+        };
+        let Some(original) = self.token.file_stem().and_then(|s| s.to_str()) else {
+            return vec![];
+        };
+        let private = |path: &Path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && m.uid() == uid() && m.mode() & 0o077 == 0)
+        };
+        if !runtime.is_absolute()
+            || runtime
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || !private(runtime)
+            || !original.starts_with("moshi-v1-")
+            || Paths::socket_for_name(dir, original).as_deref().ok() != Some(self.socket)
+        {
+            return vec![];
+        }
+        let Ok(entries) = fs::read_dir(runtime) else {
+            return vec![];
+        };
+        let mut versions = entries
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name();
+                let version = file
+                    .to_str()?
+                    .strip_prefix("moshi-v1-")?
+                    .strip_suffix(".token")?;
+                if entry.path() == self.token
+                    || version.is_empty()
+                    || !version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".+_-".contains(&b))
+                {
+                    return None;
+                }
+                let paths = Paths::new(dir, version).ok()?;
+                let token = fs::symlink_metadata(&paths.token).ok()?;
+                let socket = fs::symlink_metadata(&paths.socket).ok()?;
+                (private(paths.socket.parent()?)
+                    && token.is_file()
+                    && token.nlink() == 1
+                    && token.uid() == uid()
+                    && token.mode() & 0o777 == 0o600
+                    && socket.file_type().is_socket()
+                    && socket.uid() == uid()
+                    && socket.mode() & 0o777 == 0o600)
+                    .then(|| (version.to_owned(), (paths.socket, paths.token)))
+            })
+            .collect::<Vec<_>>();
+        versions.sort_by(|(a, _), (b, _)| version_order(b, a));
+        versions.into_iter().map(|(_, pair)| pair).collect()
+    }
+}
+
+#[cfg(unix)]
+fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = ['.', '+', '-', '_'];
+    for (left, right) in a.split(parts).zip(b.split(parts)) {
+        let order = match (left.parse::<u64>(), right.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => left.cmp(right),
+        };
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
 }

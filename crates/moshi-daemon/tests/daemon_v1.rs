@@ -747,7 +747,11 @@ fn native_pane_runs_from_the_v16_registry_and_checks_root_pid() {
     let content = fs::read_to_string(entry.path()).unwrap();
     let lines: Vec<_> = content.lines().collect();
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[0], BIN);
+    assert_eq!(Path::new(lines[0]), daemon.runtime.join("moshi-pane-bin"));
+    assert_eq!(
+        fs::canonicalize(lines[0]).unwrap(),
+        fs::canonicalize(BIN).unwrap()
+    );
     assert!(lines[1].ends_with("moshi-pane.shim") && Path::new(lines[1]).is_file());
     assert_eq!(lines[2], daemon.ready["socketPath"]);
     assert_eq!(lines[3], daemon.ready["tokenPath"]);
@@ -1010,7 +1014,11 @@ fn resume_revalidates_both_claims_and_needs_a_live_shell_prompt() {
     let registry = fs::read_to_string(entry).unwrap();
     let lines: Vec<_> = registry.lines().collect();
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[0], BIN);
+    assert_eq!(Path::new(lines[0]), original.runtime.join("moshi-pane-bin"));
+    assert_eq!(
+        fs::canonicalize(lines[0]).unwrap(),
+        fs::canonicalize(BIN).unwrap()
+    );
     assert_eq!(private_mode(Path::new(lines[1])), 0o600);
     let env_file = root.path().join("hook-env");
     ctl.ok(
@@ -2566,8 +2574,11 @@ fn final_viewport_and_closed_precede_reuse_and_old_paste_cannot_cross_generation
     let second_exit = stream.event("exit", "reuse");
     assert_eq!(second_exit["exitCode"], 17);
     stream.event("closed", "reuse");
-    let third = owner.ok("create", json!({"id":"reuse","cols":80,"rows":6,
-        "command":"printf 'ready'; read answer; printf 'final-output'; exit 17"}));
+    let third = owner.ok(
+        "create",
+        json!({"id":"reuse","cols":80,"rows":6,
+        "command":"printf 'ready'; read answer; printf 'final-output'; exit 17"}),
+    );
     assert_ne!(third["daemon"]["lineageId"], new["daemon"]["lineageId"]);
     stream.event("created", "reuse");
     let reply = ack_paste.request(
@@ -2582,4 +2593,114 @@ fn final_viewport_and_closed_precede_reuse_and_old_paste_cannot_cross_generation
 
     owner.ok("shutdown", json!({"killTerminals":true}));
     assert!(daemon.child.exited().success());
+}
+
+#[test]
+fn live_handover_preserves_shell_children_and_hooks_across_two_upgrades() {
+    let root = sandbox();
+    let mut old = Daemon::start(root.path(), "1.0.0+rust", true);
+    let mut source = old.control("old");
+    let info = source.ok("create",json!({"id":"move","cols":90,"rows":6,"command":r#"
+        trap 'echo hangup > hup; exit 71' HUP
+        export KEEP=continued
+        sleep 120 & job=$!
+        echo "$$ $job" > pids
+        for i in {1..50}; do echo row-$i; done
+        printf '\033]7501;state=working\007\033]7501;id=child:state=working\007'
+        while read action; do
+          case "$action" in
+            hook) printf '{"message":"old-env"}' | "$MOSHI_NODE" "$MOSHI_PANE_TOOL" hook claude Stop "$$";;
+            quit) kill "$job"; exit;;
+            *) kill -0 "$job" && echo "$KEEP-$action-$$-$job";;
+          esac
+        done
+    "#, "cwd":old.home}));
+    let pids = wait_for(TIMEOUT, || {
+        fs::read_to_string(old.home.join("pids"))
+            .ok()
+            .filter(|s| s.split_whitespace().count() == 2)
+    });
+    let pids = pids.trim().replace(' ', "-");
+    wait_for(TIMEOUT, || {
+        (source.ok("info", json!({"id":"move"}))["programStatus"]["children"][0]["id"] == "child")
+            .then_some(())
+    });
+    source.ok(
+        "setOptions",
+        json!({"id":"move","set":{"@moshi_bind":"abcdef012345","@moshi_label":"retained"}}),
+    );
+    source.ok("hookEvent",json!({"id":"move","agent":"claude","event":"SubagentStart","detail":"test","subagent":{"kind":"subagent","id":"worker"}}));
+    let original = source.ok("info", json!({"id":"move"}));
+    let mut client = source;
+    for (index, version) in ["1.1.0+rust", "1.2.0+rust"].into_iter().enumerate() {
+        let next = Daemon::start(root.path(), version, true);
+        let mut target = next.control("target");
+        assert_eq!(target.ok("list", Value::Null), json!([]));
+        let ticket = client.ok("prepareHandover", Value::Null);
+        assert_eq!(
+            target.ok("handover", ticket.clone())["ids"],
+            json!(["move"])
+        );
+        assert!(old.child.exited().success());
+        assert_eq!(target.request("handover", ticket)["ok"], false);
+        let after = target.ok("info", json!({"id":"move"}));
+        for field in ["pid", "daemon", "createdAtMs", "name", "coldRestored"] {
+            assert_eq!(info[field], after[field], "{field}");
+        }
+        assert_eq!(after["options"]["@moshi_label"], "retained");
+        assert_eq!(after["subagents"], original["subagents"]);
+        assert_eq!(after["programStatus"], original["programStatus"]);
+        let meta: Value =
+            serde_json::from_slice(&fs::read(next.runtime.join("history/move/meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["ownerPid"], next.child.0.id());
+        assert_eq!(meta["ownerNonce"], next.ready["launchNonce"]);
+        assert!(meta["endedAt"].is_null());
+        assert!(!next.runtime.join("history/move/tombstone").exists());
+        assert!(!next.home.join("hup").exists());
+        let snapshot = target.ok("snapshot", json!({"id":"move","scrollbackRows":200}));
+        assert!(snapshot["snapshotAnsi"].as_str().unwrap().contains("row-1"));
+        target.ok(
+            "write",
+            json!({"id":"move","data":format!("test{index}\r")}),
+        );
+        wait_for(TIMEOUT, || {
+            target.ok("capture", json!({"id":"move"}))["text"]
+                .as_str()?
+                .contains(&format!("continued-test{index}-{pids}"))
+                .then_some(())
+        });
+        let binding = Command::new(BIN)
+            .args(["pane", "find-bind", "abcdef012345"])
+            .env(
+                "MOSHI_DAEMON",
+                root.path().join("runtime/moshi-v1-1.0.0+rust.sock"),
+            )
+            .env(
+                "MOSHI_DAEMON_TOKEN_FILE",
+                root.path().join("runtime/moshi-v1-1.0.0+rust.token"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(binding.stdout).unwrap(),
+            format!("move {}\n", info["pid"])
+        );
+        old = next;
+        client = target;
+    }
+    client.ok("write", json!({"id":"move","data":"hook\r"}));
+    wait_for(TIMEOUT, || {
+        (client.ok("getOptions", json!({"id":"move"}))["@moshi_event"] == "Stop").then_some(())
+    });
+    assert_eq!(
+        client.ok("readPayload", json!({"id":"move","kind":"stop"}))["payload"],
+        r#"{"message":"old-env"}"#
+    );
+    client.ok("write", json!({"id":"move","data":"quit\r"}));
+    wait_for(TIMEOUT, || {
+        (client.ok("list", Value::Null) == json!([])).then_some(())
+    });
+    client.ok("retire", Value::Null);
+    assert!(old.child.exited().success());
 }

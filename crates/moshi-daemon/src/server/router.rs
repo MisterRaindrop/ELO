@@ -99,6 +99,8 @@ impl Server {
                     .get_or_init(|| server.process_cache.read(pid, group, brain.as_ref()))
                     .clone();
                 let current = {
+                    #[cfg(unix)]
+                    let _cut = server.hook_cut.read().unwrap();
                     let session = terminal.lock();
                     if !session.closed && session.identity == lineage {
                         // A new hook can arrive while a worker reads the previous idle turn.
@@ -187,6 +189,20 @@ impl Server {
                 r.reply(!request.id.starts_with("notify_") && payload["waitForWrite"] == true)
             }));
         }
+        // Fence both control mutations and the separate binary input path at the cut.
+        #[cfg(unix)]
+        let _transition = if matches!(method, "handover" | "ping") {
+            None
+        } else if matches!(method, "hookEvent" | "info" | "findByOption") {
+            Some(self.hook_cut.read().unwrap())
+        } else {
+            // A target may already serve new terminals. Wait for its import
+            // without telling clients that the new daemon is retiring.
+            if method == "create" && self.state.lock().unwrap().retired {
+                return Err(Error::coded("Daemon is retiring", "ERETIRING"));
+            }
+            Some(self.handover.read().unwrap())
+        };
         let mut state = self.state.lock().unwrap();
         if !state
             .clients
@@ -209,6 +225,18 @@ impl Server {
             }
         }
         match method {
+            #[cfg(unix)]
+            "prepareHandover" => {
+                drop(state);
+                return Ok(json!({"ticket": self.prepare_handover()?}));
+            }
+            #[cfg(unix)]
+            "handover" => {
+                drop(state);
+                return Ok(
+                    json!({"ids": self.receive_handover(text(&payload["ticket"], "ticket")?)?}),
+                );
+            }
             "ping" => {
                 let mut response = serde_json::to_value(&self.config.identity).unwrap();
                 response["terminals"] = json!(state.sessions.len() + state.restoring.len());
@@ -659,6 +687,8 @@ impl Server {
         expected: Option<&Lineage>,
         may_wait: bool,
     ) -> Result<Option<WriteReceipt>> {
+        #[cfg(unix)]
+        let _transition = self.handover.read().unwrap();
         object(payload, "write")?;
         let id = text(&payload["id"], "id")?;
         let state = self.state.lock().unwrap();

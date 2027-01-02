@@ -691,8 +691,18 @@ impl Server {
         Some(ids)
     }
 
-    fn run_pty(self: &Arc<Self>, id: String, terminal: Arc<Terminal>, reader: Reader) {
+    pub(super) fn run_pty(self: &Arc<Self>, id: String, terminal: Arc<Terminal>, reader: Reader) {
         let mut shell = alacritty_terminal::vte::Parser::<1024>::new();
+        #[cfg(unix)]
+        {
+            let session = terminal.lock();
+            if session.pty.adopted_start.is_some() {
+                shell.advance(
+                    &mut ShellObserver::default(),
+                    session.emulator.pending_escape(),
+                );
+            }
+        }
         let (code, signal) = reader.run(|mut data| {
             let mut session = terminal.lock();
             while !data.is_empty() {
@@ -750,6 +760,11 @@ impl Server {
             }
         });
 
+        #[cfg(unix)]
+        if terminal.lock().pty.gate.detached() {
+            return;
+        }
+
         // Keep the handle published until disk cleanup is complete, preventing
         // a reused id from inheriting a late journal or resume-record write.
         let writer = Arc::clone(&terminal.lock().journal);
@@ -760,6 +775,10 @@ impl Server {
         }
         let mut session = terminal.lock();
         session.closed = true;
+        #[cfg(unix)]
+        if session.pty.adopted_start.is_some() {
+            self.process_cache.adopted(session.pty.pid, None);
+        }
         session.invalidate_cuts();
         let keep = self.quiet_shutdown.load(Ordering::Acquire);
         if keep {

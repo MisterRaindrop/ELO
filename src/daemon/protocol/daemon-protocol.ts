@@ -60,6 +60,8 @@ export const GUARDED_FOREGROUND_COMMAND_CAPABILITY = 'guarded-write.foreground-c
  * time; a client asks only a daemon with this capability to adopt orphans.
  */
 export const OWNER_PROOF_CAPABILITY = 'history.owner-proof.v1'
+/** Advertised by Unix Rust terminal hosts only. */
+export const HANDOVER_CAPABILITY = 'terminal.handover.v1'
 export const MCP_REVERSE_CAPABILITY = 'mcp.reverse.v1'
 export const DAEMON_CAPABILITIES: readonly string[] = [
   BINARY_WRITE_CAPABILITY,
@@ -256,7 +258,7 @@ export type AttachBarrier = { generation: number; attachmentId: string; snapshot
 
 export type DaemonRequestMap = {
   /** acceptingTerminals: false once retired (absent from older daemons). */
-  ping: { request: undefined; response: DaemonIdentity & { terminals: number; acceptingTerminals?: boolean } }
+  ping: { request: undefined; response: DaemonIdentity & { terminals: number; restoring?: number; acceptingTerminals?: boolean } }
   list: { request: undefined; response: TerminalInfo[] }
   info: { request: { id: string }; response: TerminalInfo }
   create: { request: CreateTerminalRequest; response: TerminalInfo }
@@ -363,7 +365,10 @@ export type DaemonScreenRequestMap = {
   }
 }
 
-export type DaemonClientRequestMap = DaemonRequestMap & DaemonScreenRequestMap
+export type DaemonClientRequestMap = DaemonRequestMap & DaemonScreenRequestMap & {
+  prepareHandover: { request: undefined; response: { ticket: string } }
+  handover: { request: { ticket: string }; response: { ids: string[] } }
+}
 export type DaemonClientRequestType = keyof DaemonClientRequestMap
 
 export type DaemonRequestType = keyof DaemonRequestMap
@@ -378,6 +383,9 @@ export type DaemonEvent = { streamSeq?: bigint } & (
   | { type: 'event'; event: 'shell'; sessionId: string; shell: DaemonShellEvent }
   | { type: 'event'; event: 'created'; sessionId: string; info: TerminalInfo }
   | { type: 'event'; event: 'closed'; sessionId: string }
+  /** A different local Main initiated the same-engine transfer. */
+  | { type: 'event'; event: 'handoverStart' | 'handoverCancel'; sessionId: string }
+  | { type: 'event'; event: 'handover'; sessionId: string; ids: string[]; target: { pid: number; nonce: string; startedAtMs: number } }
   | { type: 'event'; event: 'options'; sessionId: string; options: TerminalOptions }
   | { type: 'event'; event: 'programStatus'; sessionId: string; programStatus?: ProgramStatusSnapshot }
   | { type: 'event'; event: 'subagents'; sessionId: string; subagents: SessionSubagent[]; observedAtMs?: number }

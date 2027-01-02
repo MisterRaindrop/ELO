@@ -14,7 +14,7 @@ import type { SpawnPty } from "../../daemon/session/session";
 import { DaemonManager, type DaemonEngine, type DaemonEndpointSource } from "./daemon-manager";
 import { DaemonClient, DaemonConnectionError, DaemonRequestError } from "./daemon-client";
 import * as daemonLauncher from "./daemon-launcher";
-import { DAEMON_CAPABILITIES, OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonClientRequestMap, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
+import { DAEMON_CAPABILITIES, HANDOVER_CAPABILITY, OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonClientRequestMap, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
 import { createRequestRouter } from "../../daemon/server/daemon-request-router";
 import { TerminalHost } from "../../daemon/server/terminal-host";
 import { createNoopDaemonLog } from "../../daemon/shared/daemon-log";
@@ -438,8 +438,8 @@ describe.skipIf(process.platform === "win32")("DaemonManager across builds of on
 
   const terminal = (id: string) => ({ id, cols: 80, rows: 24, cwd: home, env: { HOME: home, PS1: "$ " } });
 
-  it("keeps using an older build's daemon while it runs terminals, new ones included, and starts no second daemon", async () => {
-    const older = daemon("0.0.1");
+  it("keeps using a legacy daemon without owner proof while it runs terminals, new ones included, and starts no second daemon", async () => {
+    const older = daemon("0.0.1", { capabilities: [] });
     await older.start();
     older.host.create(terminal("t1"));
     const moshi = manager("0.0.2");
@@ -451,7 +451,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager across builds of on
   });
 
   it("moves new terminals to this build's daemon once the older one runs none, which then leaves", async () => {
-    const older = daemon("0.0.1");
+    const older = daemon("0.0.1", { capabilities: [] });
     await older.start();
     older.host.create(terminal("t1"));
     const moshi = manager("0.0.2");
@@ -607,9 +607,9 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
     } satisfies DaemonEndpointSource;
   }
 
-  function manager(endpoints: DaemonEndpointSource, target: DaemonEngine = "node", appVersion?: string) {
+  function manager(endpoints: DaemonEndpointSource, target: DaemonEngine = "node", appVersion?: string, daemonVersion = "1.1.0") {
     const daemon = new DaemonManager({
-      endpoints, newSessionTargetEngine: target, runtimeDir: root, daemonVersion: "1.1.0", appVersion,
+      endpoints, newSessionTargetEngine: target, runtimeDir: root, daemonVersion, appVersion,
       entryPath: "/unused", discoveryRefreshMs: 20, reconnectDelaysMs: [20], orphanRestoreDelaysMs: [20],
     });
     managers.push(daemon);
@@ -691,7 +691,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
   describe("terminal.pause-output.v1", () => {
     async function setup(binary = true) {
       const id = "park";
-      const endpoint = publish("0.21.0+rust", "rust");
+      const endpoint = publish("1.1.0+rust", "rust");
       endpoint.identity.capabilities!.push("terminal.pause-output.v1");
       endpoint.host.create(terminal(id));
       const daemon = manager(source(true), "rust");
@@ -1058,7 +1058,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
   });
 
   it("allows a new launch after a known local daemon loses its socket but its PID is reused", async () => {
-    const old = publish("1.0.0", "node");
+    const old = publish("1.0.0", "node", { ownerProof: false });
     old.host.create(terminal("existing"));
     writeFileSync(old.paths.tokenPath, "test-token");
     const prepareLaunch = vi.fn(() => { throw new Error("Ready to launch"); });
@@ -1073,8 +1073,8 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
     expect(prepareLaunch).toHaveBeenCalledOnce();
   });
 
-  it("keeps a busy Node daemon as the only accepting endpoint on upgrade", async () => {
-    const old = publish("1.0.0", "node");
+  it("keeps a busy Node daemon without owner proof as the only accepting endpoint on upgrade", async () => {
+    const old = publish("1.0.0", "node", { ownerProof: false });
     old.host.create(terminal("initial"));
     writeFileSync(old.paths.tokenPath, "test-token");
     const prepareLaunch = vi.fn(() => { throw new Error("Unexpected Node launch"); });
@@ -1091,7 +1091,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
     const old = publish("1.0.0", "node");
     const original = old.host.create(foreground("node-live")).info();
     const transport = source(local);
-    const first = manager(transport);
+    const first = manager(transport, "node", undefined, old.identity.daemonVersion);
     await first.start();
     await first.listTerminals();
     await until(() => first.request("capture", { id: original.id }), ({ text }) => text.includes("foreground-ready"));
@@ -1146,6 +1146,133 @@ describe.skipIf(process.platform === "win32")("DaemonManager engine routing with
     await until(() => rustEndpoint.host.list().map(({ id }) => id), (ids) => !ids.includes(rust.id));
     expect(old.host.get(original.id).info().pid).toBe(original.pid);
     for (const endpoint of endpoints.values()) expect(endpoint.shutdown).not.toHaveBeenCalled();
+  });
+
+  it.each(["legacy", "rejected"] as const)("drains a proven Rust owner with live PTYs (%s)", async (mode) => {
+    const old = publish("0.28.3+rust", "rust");
+    const previous = old.host.create(terminal("existing")).info();
+    const transport = source(true);
+    const prepare = vi.fn();
+    if (mode === "rejected") {
+      old.identity.capabilities!.push(HANDOVER_CAPABILITY);
+      const route = old.route;
+      old.route = async (client, request) => {
+        if (request.type === "prepareHandover") { prepare(); return { ticket: "one-use" }; }
+        return route(client, request);
+      };
+      transport.launchEngine.mockImplementationOnce(async () => {
+        const next = publish("2.0.0", "rust");
+        next.identity.capabilities!.push(HANDOVER_CAPABILITY);
+        return next.paths;
+      });
+    }
+    const daemon = manager(transport, "rust");
+    await daemon.start();
+    expect(prepare).toHaveBeenCalledTimes(mode === "rejected" ? 1 : 0);
+    expect(old.retire).toHaveBeenCalledOnce();
+    expect(old.shutdown).not.toHaveBeenCalled();
+    expect((await daemon.createTerminal(terminal("new"))).daemonVersion).toBe("2.0.0");
+    expect(await daemon.listTerminals()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "existing", pid: previous.pid, daemonVersion: "0.28.3+rust" }),
+      expect.objectContaining({ id: "new", daemonVersion: "2.0.0" }),
+    ]));
+    await daemon.request("write", { id: previous.id, data: "echo retained-$((7+8))\r" });
+    await until(() => daemon.request("capture", { id: previous.id }), (result) => result.text.includes("retained-15"));
+  });
+
+  it.each(["manager", "other desktop", "joined mid-transfer", "lost reply", "rollback", "peer rollback"])("keeps active views and pending keys across handover (%s)", async (initiator) => {
+    const old = publish("1.0.0+rust", "rust");
+    old.identity.capabilities!.push(HANDOVER_CAPABILITY);
+    const id = "active";
+    const live = old.host.create(terminal(id));
+    let current = "1.0.0+rust";
+    const transport = { ...source(true), isCurrentBuild: ({ buildId }: { buildId: string }) => buildId === current };
+    const daemon = manager(transport, "rust");
+    await daemon.listTerminals();
+    const listeners = new Map<string, (event: DaemonEvent) => void>();
+    vi.spyOn(DaemonClient.prototype, "binaryStream", "get").mockReturnValue(true);
+    vi.spyOn(DaemonClient.prototype, "authoritativeScreen", "get").mockReturnValue(true);
+    vi.spyOn(DaemonClient.prototype, "onSessionEvent").mockImplementation(function (this: DaemonClient, _id, listener) {
+      listeners.set(this.socketPath, listener);
+      return () => { listeners.delete(this.socketPath); };
+    });
+    let seq = 0;
+    const lineage = { lineageId: randomUUID(), generation: 2 };
+    let committed = false;
+    const prepare = vi.fn();
+    const attach = (endpoint: typeof old) => {
+      const route = endpoint.route;
+      endpoint.route = async (client, request) => {
+        if (initiator === "lost reply" && request.type === "list" && (endpoint === old || committed)) {
+          return [{ ...live.info(), daemon: lineage }];
+        }
+        if (request.type === "prepareHandover") { prepare(); return { ticket: "one-use" }; }
+        if (request.type === "handover") {
+          expect(request.payload).toEqual({ ticket: "one-use" });
+          expect(daemon.notify("write", { id, data: "queued" })).toBe(true);
+          if (initiator === "rollback") throw new Error("target rejected handover");
+          drop(old);
+          committed = true;
+          if (initiator === "lost reply") throw new Error("lost handover response");
+          return { ids: [id] };
+        }
+        if (request.type === "attach") {
+          const { attachmentId } = request.payload as { attachmentId: string };
+          const barrier = { attachmentId, generation: 0, snapshotSeq: ++seq };
+          listeners.get(endpoint.paths.socketPath)!({ type: "event", event: "attached", sessionId: id, streamSeq: BigInt(seq), ...barrier });
+          return { ...barrier, info: live.info(), snapshot: live.snapshot(), screen: {} };
+        }
+        return route(client, request);
+      };
+    };
+    attach(old);
+    const handlers = { onData: vi.fn(), onSnapshot: vi.fn(), onExit: vi.fn(), onDisconnect: vi.fn() };
+    const observer = vi.fn();
+    const view = await screenAttachmentObserver.run(observer, () => daemon.attach(id, handlers));
+    const second = await daemon.attach(id, handlers);
+    await nextTurn();
+    current = "2.0.0";
+    const next = publish(current, "rust");
+    next.identity.capabilities!.push(HANDOVER_CAPABILITY);
+    attach(next);
+    const writes = vi.spyOn(DaemonClient.prototype, "notify").mockImplementation(() => true);
+    if (initiator === "manager" || initiator === "lost reply" || initiator === "rollback") {
+      await daemon.createTerminal(terminal("new"));
+      expect(prepare).toHaveBeenCalledOnce();
+    } else {
+      const [client] = clients.keys();
+      const { pid, launchNonce: nonce, startedAtMs } = next.identity;
+      const emit = (event: DaemonEvent) => { for (const listener of eventListeners.get(client) ?? []) listener(event); };
+      const commit: DaemonEvent = { type: "event", event: "handover", sessionId: id, ids: [id], target: { pid, nonce, startedAtMs } };
+      if (initiator === "joined mid-transfer") emit(commit);
+      else emit({ type: "event", event: "handoverStart", sessionId: id });
+      expect(daemon.notify("write", { id, data: "queued" })).toBe(true);
+      expect(writes).not.toHaveBeenCalled();
+      if (initiator === "peer rollback") {
+        emit({ type: "event", event: "handoverCancel", sessionId: id });
+      } else {
+        if (initiator === "other desktop") emit(commit);
+        drop(old);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+    }
+    const rollback = initiator === "rollback" || initiator === "peer rollback";
+    if (!rollback) await until(() => handlers.onSnapshot.mock.calls.length, (n) => n === 2);
+    await nextTurn();
+    expect(daemon.ownPaths.daemonVersion).toBe(initiator === "peer rollback" ? old.identity.daemonVersion : current);
+    expect(observer).toHaveBeenCalledTimes(rollback ? 1 : 2);
+    expect(old.retire).toHaveBeenCalledTimes(initiator === "rollback" ? 1 : 0);
+    expect(handlers.onDisconnect).not.toHaveBeenCalled();
+    expect(handlers.onExit).not.toHaveBeenCalled();
+    const owner = rollback ? old : next;
+    expect(writes).toHaveBeenCalledExactlyOnceWith("write", { id, data: "queued" });
+    expect(writes.mock.instances.at(-1)).toBe([...clients.keys()].find((client) => client.socketPath === owner.paths.socketPath));
+    listeners.get(owner.paths.socketPath)!({ type: "event", event: "data", sessionId: id, data: "after", streamSeq: BigInt(++seq) });
+    expect(handlers.onData).toHaveBeenCalledTimes(2);
+    expect(handlers.onData).toHaveBeenCalledWith("after");
+    await view.detach();
+    await second.detach();
+    expect(listeners.size).toBe(0);
   });
 
   it("keeps an idle newer Node daemon even when this build is also present", async () => {

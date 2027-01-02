@@ -15,7 +15,7 @@ pub use std::os::unix::net::{UnixListener as EndpointListener, UnixStream as Pee
 #[cfg(unix)]
 pub use unix::{Endpoint, connect};
 #[cfg(unix)]
-pub(crate) use unix::{socket_inode, wait_for_client};
+pub(crate) use unix::{same_user, socket_inode, wait_for_client};
 #[cfg(windows)]
 pub use windows::{Endpoint, EndpointListener, PeerStream, connect, trust_socket_path};
 
@@ -152,10 +152,8 @@ impl Paths {
         #[cfg(unix)]
         let relay_dir = dir.join("agent-relay");
         #[cfg(unix)]
-        let relay_socket = Self::socket_for_name(
-            &relay_dir.to_string_lossy(),
-            &format!("{name}-relay"),
-        )?;
+        let relay_socket =
+            Self::socket_for_name(&relay_dir.to_string_lossy(), &format!("{name}-relay"))?;
         #[cfg(unix)]
         let relay_token = relay_dir.join(format!("{name}.token"));
         #[cfg(unix)]
@@ -214,7 +212,16 @@ pub struct HookTool {
 #[cfg(unix)]
 impl HookTool {
     pub fn prepare(paths: &Paths) -> io::Result<Self> {
-        let executable = std::env::current_exe()?;
+        // Already-running shells retain MOSHI_NODE across upgrades. Publish a
+        // stable entry independently of any versioned app bundle / host copy.
+        let executable = paths.runtime.join("moshi-pane-bin").absolutize()?;
+        let temporary = paths
+            .runtime
+            .join(format!(".pane-{}", files::random_hex(8)?));
+        std::os::unix::fs::symlink(std::env::current_exe()?, &temporary)?;
+        std::fs::rename(&temporary, &executable).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })?;
         let shim = paths.runtime.join("moshi-pane.shim").absolutize()?;
         atomic(&shim, b"moshi-daemon pane\n")?;
         Ok(Self { executable, shim })
@@ -230,16 +237,7 @@ pub struct Registry {
 
 #[cfg(unix)]
 impl Registry {
-    pub fn publish(
-        home: &Path,
-        runtime_argument: &str,
-        paths: &Paths,
-        tool: &HookTool,
-    ) -> io::Result<Self> {
-        ensure_moshi_dir(home)?;
-        let dir = home.join(".moshi/daemons");
-        ensure_dir(&dir, false, 0o022)?;
-        let entry = dir.join(format!("{}-{}", paths.name, hash(runtime_argument, 8)));
+    fn contents(paths: &Paths, tool: &HookTool) -> io::Result<String> {
         let socket = paths.socket.absolutize()?;
         let token = paths.token.absolutize()?;
         let mut contents = String::new();
@@ -253,12 +251,68 @@ impl Registry {
             contents.push_str(text);
             contents.push('\n');
         }
+        Ok(contents)
+    }
+
+    pub fn publish(
+        home: &Path,
+        runtime_argument: &str,
+        paths: &Paths,
+        tool: &HookTool,
+    ) -> io::Result<Self> {
+        ensure_moshi_dir(home)?;
+        let dir = home.join(".moshi/daemons");
+        ensure_dir(&dir, false, 0o022)?;
+        let entry = dir.join(format!("{}-{}", paths.name, hash(runtime_argument, 8)));
+        Self::publish_entry(entry, Self::contents(paths, tool)?)
+    }
+
+    fn publish_entry(entry: PathBuf, contents: String) -> io::Result<Self> {
         let published = atomic_file(&entry, contents.as_bytes())?;
         Ok(Self {
             entry,
             contents,
             inode: (published.dev(), published.ino()),
         })
+    }
+
+    // Shared Codex bindings store the registry *name*. A hook from tmux
+    // cannot even invoke pane if that file disappears. Redirect every name
+    // still pointing to the previous owner (including earlier hops). The old
+    // daemon's inode-checked Drop leaves the replacements alone.
+    pub(crate) fn redirect(
+        home: &Path,
+        runtime: &str,
+        version: &str,
+        target: &Paths,
+        tool: &HookTool,
+    ) -> io::Result<Vec<Self>> {
+        let dir = home.join(".moshi/daemons");
+        if !dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+        ensure_moshi_dir(home)?;
+        ensure_dir(&dir, false, 0o022)?;
+        let old = Self::contents(&Paths::new(runtime, version)?, tool)?;
+        let next = Self::contents(target, tool)?;
+        let suffix = format!("-{}", hash(runtime, 8));
+        let mut aliases = Vec::new();
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("moshi-v1-") || !name.ends_with(&suffix) {
+                continue;
+            }
+            if files::read_private(&entry.path(), 64 * 1024)
+                .is_ok_and(|bytes| bytes == old.as_bytes())
+            {
+                match Self::publish_entry(entry.path(), next.clone()) {
+                    Ok(alias) => aliases.push(alias),
+                    Err(error) => eprintln!("hook binding redirect: {error}"),
+                }
+            }
+        }
+        Ok(aliases)
     }
 }
 

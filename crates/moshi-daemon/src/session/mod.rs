@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod direct_exec;
+#[cfg(unix)]
+pub(crate) mod handover;
 pub(crate) mod input;
 pub mod keys;
 pub mod process;
@@ -141,12 +143,13 @@ struct TerminalInfo<'a> {
     options: &'a BTreeMap<String, String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct SubagentObservation {
     at_ms: u64,
     hooks: BTreeMap<String, Value>,
     children: BTreeMap<String, Value>,
     nested: Value,
+    #[serde(skip)]
     last_probe: Option<Instant>,
 }
 

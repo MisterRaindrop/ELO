@@ -782,7 +782,14 @@ it.skipIf(!canTestRustUpgrade)("keeps real PTYs through a ZIP app replacement an
 
     const afterZip = makeManager(undefined, "0.9.6");
     await afterZip.start();
-    expect(afterZip.ownPaths).toEqual(paths);
+    const movedPaths = afterZip.ownPaths;
+    expect(movedPaths.daemonVersion).toBe("0.9.6+rust");
+    const movedIdentity = readDaemonPidFile(movedPaths.pidPath)!;
+    expect(movedIdentity.pid).not.toBe(identity.pid);
+    await vi.waitFor(() => expect(processIsGone(identity.pid)).toBe(true), { timeout: 5_000 });
+    expect(parentPid()).not.toBe(identity.pid);
+    expect(realpathSync(lines[0])).toBe(realpathSync(join(hostRootDir, `rust-${updatedHash}`, "moshi-daemon")));
+    expect((await afterZip.request("info", { id: original.id })).daemon).toEqual(original.daemon);
     expect(await afterZip.request("processInfo", { id: original.id })).toEqual(foreground);
     afterZip.stop();
 
@@ -796,23 +803,23 @@ it.skipIf(!canTestRustUpgrade)("keeps real PTYs through a ZIP app replacement an
       expect(info.cwd).toBe(realpathSync(home));
       return info;
     });
-    expect((await rollback.listDaemonDiagnostics()).find(({ pid }) => pid === identity.pid)).toMatchObject({
+    expect((await rollback.listDaemonDiagnostics()).find(({ pid }) => pid === movedIdentity.pid)).toMatchObject({
       engine: "rust", terminals: 1, acceptingTerminals: false,
     });
     rollback.stop();
 
     const upgraded = makeManager("rust", "0.9.6");
     const fresh = await create(upgraded, "fresh-rust");
-    expect(fresh.daemonVersion).toBe("0.9.6+rust");
+    expect(fresh.daemonVersion).toBe("0.9.6+rust.local.1");
     expect(existsSync(join(hostRootDir, `rust-${updatedHash}`, "moshi-daemon"))).toBe(true);
     expect(await upgraded.listTerminals()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: original.id, coldRestored: false, daemonVersion: original.daemonVersion }),
+      expect.objectContaining({ id: original.id, coldRestored: false, daemonVersion: movedPaths.daemonVersion }),
       expect.objectContaining({ id: node.id, coldRestored: false, daemonVersion: node.daemonVersion }),
     ]));
-    expect(readDaemonPidFile(paths.pidPath)).toEqual(identity);
+    expect(readDaemonPidFile(movedPaths.pidPath)).toEqual(movedIdentity);
     expect(await upgraded.request("processInfo", { id: original.id })).toEqual(foreground);
     expect(await upgraded.request("processInfo", { id: node.id })).toEqual(nodeForeground);
-    expect(parentPid()).toBe(identity.pid);
+    expect(parentPid()).not.toBe(identity.pid);
     expect(existsSync(materialized)).toBe(true);
     let live = "";
     await upgraded.attach(original.id, { onData: (data) => { live += data; } });
@@ -825,7 +832,7 @@ it.skipIf(!canTestRustUpgrade)("keeps real PTYs through a ZIP app replacement an
     expect((await create(nodeAgain, "node-again")).daemonVersion).toBe("0.9.6.local.1");
     nodeAgain.stop();
     const rustAgain = makeManager("rust", "0.9.6");
-    expect((await create(rustAgain, "rust-again")).daemonVersion).toBe("0.9.6+rust.local.1");
+    expect((await create(rustAgain, "rust-again")).daemonVersion).toBe("0.9.6+rust.local.2");
     expect(await rustAgain.request("processInfo", { id: original.id })).toEqual(foreground);
   } finally {
     for (const manager of managers) await manager.shutdownDaemons({ killTerminals: true });

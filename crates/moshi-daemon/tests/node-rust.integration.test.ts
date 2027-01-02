@@ -154,6 +154,55 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
     expect(await instance.exited).toEqual([0, null])
   }
 
+  it('moves an attached PTY to the new local Rust build without a disconnect or exit', async () => {
+    const old = await start('rust', '1.0.0+rust')
+    let current = old.ready.daemonVersion
+    const paths = (version: string) => ({ ...daemonEndpointPaths(runtime, version), engine: 'rust' as const })
+    const discover = async () => [paths(old.ready.daemonVersion)]
+    const manager = new DaemonManager({
+      runtimeDir: runtime, daemonVersion: '2.0.0+rust', entryPath: rust, engine: 'rust',
+      endpoints: {
+        local: true, candidates: discover, others: discover,
+        isCurrentBuild: ({ buildId }) => buildId === current,
+        own: async () => paths(current),
+        async launchEngine() {
+          await start('rust', current)
+          return paths(current)
+        },
+        async cleanup() {},
+        close() {}
+      }
+    })
+    managers.push(manager)
+    const before = await manager.createTerminal({
+      id: 'attached', cols: 80, rows: 24, cwd: home, command: 'export KEEP=live; while read msg; do echo "$KEEP:$msg:$$"; done'
+    })
+    let output = ''
+    const errors: string[] = []
+    let snapshots = 0
+    const view = await manager.attach(before.id, {
+      onData: (data) => { output += data },
+      onDisconnect: () => { errors.push('disconnected') },
+      onExit: () => { errors.push('exit') },
+      onSnapshot: () => { snapshots++ }
+    })
+    await manager.request('write', { id: before.id, data: 'before\r' })
+    await until(() => output, (s) => s.includes('live:before:' + before.pid))
+    current = '2.0.0+rust'
+    const fresh = await manager.createTerminal({ id: 'fresh', cols: 80, rows: 24 })
+    expect(fresh.daemonVersion).toBe(current)
+    expect(await old.exited).toEqual([0, null])
+    expect(await manager.request('info', { id: before.id })).toMatchObject({
+      pid: before.pid, daemon: before.daemon, coldRestored: false
+    })
+    expect(snapshots).toBe(1)
+    await manager.request('write', { id: before.id, data: 'after\r' })
+    await until(() => output, (s) => s.includes('live:after:' + before.pid))
+    expect(errors).toEqual([])
+    await view.detach()
+    await manager.shutdownDaemons({ killTerminals: true })
+  })
+
   it('uses the unmodified DaemonManager and DaemonClient across retirement and SIGKILL recovery', async () => {
     // Compare the exact short-socket vector against the existing TS function.
     const version = `rust-${'abcd'.repeat(22)}`

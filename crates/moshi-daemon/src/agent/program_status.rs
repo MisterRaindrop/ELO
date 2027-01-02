@@ -2,7 +2,7 @@ use crate::emulation::{FeedEvents, LiveEvent};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ProgramStatus {
     records: VecDeque<Value>,
     pub snapshot: Option<Value>,

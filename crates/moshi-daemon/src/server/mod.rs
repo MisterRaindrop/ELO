@@ -3,6 +3,8 @@ pub use terminal_host::init_history;
 #[cfg(unix)]
 pub(crate) mod agent_relay;
 mod ephemeral;
+#[cfg(unix)]
+mod handover;
 mod history_writer;
 #[cfg(unix)]
 mod mcp_relay;
@@ -114,6 +116,16 @@ pub struct Server {
     state: Mutex<State>,
     audience: Mutex<Arc<[Arc<Stream>]>>,
     quiet_shutdown: AtomicBool,
+    #[cfg(unix)]
+    handover: std::sync::RwLock<()>,
+    #[cfg(unix)]
+    input_drains: Arc<()>,
+    #[cfg(unix)]
+    hook_cut: std::sync::RwLock<()>,
+    #[cfg(unix)]
+    offering: AtomicBool,
+    #[cfg(unix)]
+    hook_aliases: Mutex<Vec<crate::endpoint::Registry>>,
     recovery: Mutex<()>,
     recovered: std::sync::Condvar,
     history_writer: history_writer::Writer,
@@ -175,6 +187,16 @@ impl Server {
             agent_relay,
             config,
             claimant,
+            #[cfg(unix)]
+            handover: Default::default(),
+            #[cfg(unix)]
+            input_drains: Default::default(),
+            #[cfg(unix)]
+            hook_cut: Default::default(),
+            #[cfg(unix)]
+            offering: AtomicBool::new(false),
+            #[cfg(unix)]
+            hook_aliases: Default::default(),
             recovery: Mutex::new(()),
             recovered: Default::default(),
             history_writer: history_writer::Writer::new(),
@@ -707,6 +729,8 @@ impl Server {
     }
 
     pub fn stop(&self, kill: bool) {
+        #[cfg(unix)]
+        let _transition = self.handover.read().unwrap();
         // Finish admitting claims already in discovery before closing admission.
         let discovery = self.recovery.lock().unwrap();
         let mut state = self.state.lock().unwrap();
@@ -860,6 +884,10 @@ impl Server {
             .is_none_or(|host| host.tick(Instant::now()));
         #[cfg(not(unix))]
         let agent_relay_idle = true;
+        #[cfg(unix)]
+        let Ok(_transition) = self.handover.try_read() else {
+            return false;
+        };
         let stopping = self.state.lock().unwrap().stopping;
         let terminals = self.terminals();
         for terminal in &terminals {
@@ -900,6 +928,8 @@ impl Server {
     }
 
     pub fn close(&self) {
+        #[cfg(unix)]
+        self.hook_aliases.lock().unwrap().clear();
         #[cfg(unix)]
         if let Some(host) = &self.agent_relay {
             host.close();

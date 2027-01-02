@@ -32,14 +32,17 @@ fn live_fields(stat: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
 }
 
 pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
+    start(pid, Some(parent))
+}
+
+pub(crate) fn start(pid: u32, parent: Option<u32>) -> Option<u64> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = live_fields(&stat)?;
-    if std::str::from_utf8(fields.next()?)
+    let ppid = std::str::from_utf8(fields.next()?)
         .ok()?
         .parse::<u32>()
-        .ok()?
-        != parent
-    {
+        .ok()?;
+    if parent.is_some_and(|parent| ppid != parent) {
         return None;
     }
     // After ppid (field 4), skip fields 5..=21. starttime is in ticks since boot.
@@ -53,6 +56,10 @@ pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
     };
     // SAFETY: sysconf takes a constant selector and clock_gettime writes one timespec.
     let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    // A boot-relative birth stamp stays exact across daemon upgrades and clock changes.
+    if parent.is_none() {
+        return ticks.checked_mul(1000)?.checked_div(hz);
+    }
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut uptime) } != 0 {
         return None;
     }
@@ -62,7 +69,7 @@ pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
         .checked_add(ticks.checked_mul(1000)?.checked_div(hz)?)
 }
 
-pub(super) fn snapshot() -> Rows {
+pub(super) fn snapshot(adopted: &HashMap<u32, u64>) -> Rows {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Rows::new();
     };
@@ -81,7 +88,7 @@ pub(super) fn snapshot() -> Rows {
             children.entry(ppid).or_default().push(pid);
         }
     }
-    subtree(children, |pid| {
+    subtree(children, adopted, |pid| {
         match fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes)
                 .trim_end_matches('\0')

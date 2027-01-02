@@ -69,8 +69,12 @@ fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
 
 // Recheck after disk I/O. The shared process table can be up to 500 ms old.
 pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
+    start(pid, Some(parent))
+}
+
+pub(crate) fn start(pid: u32, parent: Option<u32>) -> Option<u64> {
     let info = bsd_info(pid.try_into().ok()?)?;
-    if info.pbi_ppid != parent || info.pbi_start_tvsec == 0 {
+    if parent.is_some_and(|parent| info.pbi_ppid != parent) || info.pbi_start_tvsec == 0 {
         return None;
     }
     info.pbi_start_tvsec
@@ -78,7 +82,7 @@ pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
         .checked_add(info.pbi_start_tvusec / 1000)
 }
 
-pub(super) fn snapshot() -> Rows {
+pub(super) fn snapshot(adopted: &HashMap<u32, u64>) -> Rows {
     let mut pids = vec![0i32; 4096];
     loop {
         // SAFETY: proc_listallpids takes a byte capacity and returns a PID count.
@@ -110,7 +114,7 @@ pub(super) fn snapshot() -> Rows {
     // SAFETY: sysconf takes a constant selector and no pointers.
     let capacity = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     let mut buf = vec![0u8; usize::try_from(capacity).unwrap_or(256 * 1024)];
-    subtree(children, |pid| {
+    subtree(children, adopted, |pid| {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
         let mut len = buf.len();
         // SAFETY: read-only sysctl, both array lengths correspond to live buffers.

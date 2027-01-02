@@ -2,12 +2,9 @@
 // older daemons of the same protocol that still run terminals, route each terminal's requests to
 // the daemon that owns it, and reconnect (relaunching, which cold-restores) when the daemon goes.
 //
-// Upgrade policy, as Orca's (one daemon per protocol): a new build keeps using the running daemon
-// of an earlier build of the same protocol while that daemon runs terminals, new terminals
-// included; this build's daemon starts only once that one runs none (it is told to retire and
-// exits). Running terminals are never interrupted by an upgrade, and no second daemon runs beside
-// a busy accepting daemon of the same engine. Across engines, coexistence requires owner proof.
-// Retired daemons exit once their last terminal closes. Other protocols are left alone.
+// Local upgrades start a replacement alongside proven owners. Compatible Rust hosts can
+// transfer live PTYs, otherwise the older daemon drains. Keep a busy legacy daemon without
+// owner proof as the only creator to prevent duplicate cold restores.
 // Nothing here imports Electron; electron-daemon.ts supplies the paths.
 //
 // The same terminal id can be listed by two daemons only after one restored a terminal the other
@@ -29,6 +26,7 @@ import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
 import {
   BINARY_WRITE_CAPABILITY,
   GUARDED_FOREGROUND_COMMAND_CAPABILITY,
+  HANDOVER_CAPABILITY,
   OWNER_PROOF_CAPABILITY,
   PROTOCOL_VERSION,
   type AttachBarrier,
@@ -129,12 +127,19 @@ export type TerminalInputWriter = {
   close(): void;
 };
 
+type HandoverEvent = Extract<DaemonEvent, { event: "handover" }>;
 type Connected = {
   paths: DaemonEndpoint;
   client: DaemonClient;
   id: DaemonEndpointId;
   identity: DaemonIdentity;
   acceptingTerminals?: boolean;
+  moving?: Promise<void>;
+  peerDecision?: (event?: HandoverEvent) => void;
+  transferred?: boolean;
+  attemptedHandover?: boolean;
+  inputWriters?: number;
+  queuedInput?: { size: number; send: (() => void)[] };
 };
 
 type DaemonState = DaemonClientRequestMap["ping"]["response"];
@@ -205,6 +210,7 @@ type View = {
   ended?: boolean;
   replied?: boolean;
   expectsMarker?: boolean;
+  rebind?: (target: Connected) => Promise<void>;
 };
 
 /** This client's subscription to one terminal in one daemon, shared by its views. */
@@ -311,6 +317,7 @@ export class DaemonManager {
   private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
   /** A caller may stop waiting for a census without cancelling another caller's list request. */
   private terminalListing: Promise<ConnectedTerminalListing> | null = null;
+  private handoverEpoch = 0;
 
   constructor(private readonly options: DaemonManagerOptions) {
     this.engine = options.engine ?? "node";
@@ -431,7 +438,7 @@ export class DaemonManager {
    */
   async attach(id: string, handlers: ViewHandlers, scrollbackRows?: number): Promise<AttachResult> {
     const observer = screenAttachmentObserver.getStore();
-    const connected = await this.ownerOf(id);
+    let connected = await this.ownerOf(id);
     // The authoritative daemon keeps earlier rows at this cut for screenHistoryPage.
     // A legacy daemon must still seed the whole local mirror or those rows would be lost.
     const options = {
@@ -439,7 +446,9 @@ export class DaemonManager {
       layered: scrollbackRows === undefined && connected.client.authoritativeScreen &&
         process.env.MOSHI_DISABLE_LAYERED_RESTORE !== "1",
     };
-    if (!observer) return this.attachTo(connected, id, handlers, options);
+    if (!observer && !connected.identity.capabilities?.includes(HANDOVER_CAPABILITY)) {
+      return this.attachTo(connected, id, handlers, options);
+    }
 
     // Keep the old subscription through recovery so an exit racing the new attach can still
     // reach the PTY. If the new cut succeeds, it gets its own ordered stream exit.
@@ -462,8 +471,16 @@ export class DaemonManager {
       callDaemonListener(close);
       callDaemonListener(handlers.onDisconnect, reason);
     };
-    const recover = async (): Promise<void> => {
+    const recover = async (target?: Connected): Promise<void> => {
+      // A gap arriving during a cut is covered by the new snapshot. Only
+      // request a separate snapshot on the old endpoint after a rollback.
+      if (!target && connected.moving) {
+        const original = connected;
+        await original.moving;
+        if (original !== connected) return;
+      }
       if (closed || recovering) return;
+      if (target) connected = target;
       recovering = true;
       try {
         const next = await attach();
@@ -474,7 +491,7 @@ export class DaemonManager {
         const previous = current;
         current = next.result;
         callDaemonListener(previous.detach);
-        observer(next.screenAttachment);
+        observer?.(next.screenAttachment);
         if (handlers.onSnapshot) callDaemonListener(handlers.onSnapshot, next.result.snapshot);
         else callDaemonListener(handlers.onData, "\x1bc" + snapshotText(next.result.snapshot));
       } catch {
@@ -488,9 +505,9 @@ export class DaemonManager {
     const attach = async () => {
       const listeners = new Set<(event: DaemonShellEvent) => void>();
       const result = await this.attachTo(connected, id, {
-        onData: handlers.onData, onExit, onDisconnect, onGap: recover,
-        onShell: (event) => { for (const listener of listeners) callDaemonListener(listener, event); },
-      }, options);
+        onData: handlers.onData, onExit, onDisconnect, onGap: observer ? recover : handlers.onGap,
+        onShell: observer ? (event) => { for (const listener of listeners) callDaemonListener(listener, event); } : handlers.onShell,
+      }, { ...options, rebind: recover });
       const screenAttachment: ScreenAttachment = { snapshot: result.snapshot, screen: result.screen };
       if (result.screen && result.barrier && connected.client.authoritativeScreen) {
         screenAttachment.authority = this.authorityScreen(connected, id, (listener) => {
@@ -502,7 +519,7 @@ export class DaemonManager {
     };
     const joined = await attach();
     current = joined.result;
-    observer(joined.screenAttachment);
+    observer?.(joined.screenAttachment);
     return { ...current, detach: close };
   }
 
@@ -510,13 +527,13 @@ export class DaemonManager {
     connected: Connected,
     id: string,
     handlers: ViewHandlers,
-    options: { scrollbackRows?: number; layered?: boolean; atCut?: () => void },
+    options: { scrollbackRows?: number; layered?: boolean; atCut?: () => void; rebind?: View["rebind"] },
   ): Promise<AttachResult & { barrier?: AttachBarrier; setOutputPaused?: AuthorityScreen["setOutputPaused"] }> {
     const subscription = this.subscriptionFor(connected, id);
     const viewId = randomUUID();
     let settleMarker!: View["settleMarker"];
     const waitMarker = new Promise<AttachedMarker | undefined>((resolve) => { settleMarker = resolve; });
-    const view: View = { handlers, held: [], heldChars: 0, settleMarker, atCut: options.atCut, gapped: false };
+    const view: View = { handlers, held: [], heldChars: 0, settleMarker, atCut: options.atCut, rebind: options.rebind, gapped: false };
     // Another attach (including a viewport cut) can resume the shared stream.
     if (subscription.outputPause) subscription.outputPause.view = undefined;
     subscription.views.set(viewId, view);
@@ -686,9 +703,14 @@ export class DaemonManager {
     const offDisconnect = connected.client.onDisconnected((error) => {
       const reason = error?.stalled ? "rpc-timeout"
         : connected.paths.transport?.signal?.aborted ? "route-changed" : "daemon-disconnected";
-      const views = [...subscription.views.values()];
-      subscription.off();
-      for (const view of views) callDaemonListener(view.handlers.onDisconnect, reason);
+      const disconnected = () => {
+        // An exporting daemon may retire before the import reply arrives.
+        const views = [...subscription.views.values()];
+        subscription.off();
+        for (const view of views) callDaemonListener(view.handlers.onDisconnect, reason);
+      };
+      if (connected.moving) void connected.moving.then(disconnected, disconnected);
+      else disconnected();
     });
     subscription.off = () => {
       offEvents();
@@ -847,6 +869,8 @@ export class DaemonManager {
 
   /** A positive match can skip SSH discovery. Only a full census can establish absence. */
   async connectedTerminal(target: string): Promise<ManagedTerminal | undefined> {
+    const pending = this.owners.get(target)?.moving;
+    if (pending) await pending;
     const owner = this.owners.get(target);
     if (owner) {
       if (!owner.client.connected) return;
@@ -909,7 +933,10 @@ export class DaemonManager {
   }
 
   private async listConnectedTerminals(listing?: { complete: boolean; signal?: AbortSignal; target?: string }): Promise<ManagedTerminal[]> {
+    const epoch = this.handoverEpoch;
     const snapshot = await waitWithSignal(this.listConnectedSnapshot(), listing?.signal);
+    // A list RPC sent to the former owner can complete after the new cut.
+    if (epoch !== this.handoverEpoch) return this.listConnectedTerminals(listing);
     listing?.signal?.throwIfAborted();
     const { answered, failed, copies } = snapshot;
     if (listing && failed.size > 0) listing.complete = false;
@@ -1006,7 +1033,7 @@ export class DaemonManager {
   }
 
   /** A request about one terminal, sent to the daemon that runs it. */
-  async request<K extends Exclude<DaemonClientRequestType, "ping" | "list" | "create" | "retire" | "shutdown" | "findByOption">>(
+  async request<K extends Exclude<DaemonClientRequestType, "ping" | "list" | "create" | "retire" | "shutdown" | "findByOption" | "prepareHandover" | "handover">>(
     type: K,
     payload: DaemonClientRequestMap[K]["request"] & { id: string },
   ): Promise<DaemonClientRequestMap[K]["response"]> {
@@ -1021,12 +1048,19 @@ export class DaemonManager {
    * drains. Never redirect a partial command to a replacement daemon.
    */
   async openInputWriter(id: string): Promise<TerminalInputWriter | undefined> {
+    const pending = this.owners.get(id)?.moving;
+    if (pending) await pending;
     const owner = this.owners.get(id);
     if (!owner?.client.connected) throw new DaemonConnectionError("Terminal disconnected before input");
     if (owner.id.engine !== "rust") return;
     const writer = new DaemonClient({ ...owner.paths, controlOnly: true });
     const unsubscribe = owner.client.onDisconnected(() => writer.disconnect());
+    owner.inputWriters = (owner.inputWriters ?? 0) + 1;
+    let closed = false;
     const close = () => {
+      if (closed) return;
+      closed = true;
+      owner.inputWriters = (owner.inputWriters ?? 1) - 1;
       unsubscribe();
       writer.disconnect();
     };
@@ -1070,6 +1104,16 @@ export class DaemonManager {
   /** Keystrokes and resizes: no reply, dropped while the owning daemon is unreachable. */
   notify(type: "write" | "resize", payload: { id: string } & Record<string, unknown>): boolean {
     const connected = this.owners.get(payload.id);
+    if (connected?.moving) {
+      // Fence keystrokes and resizes until ownership is known. A bounded queue
+      // applies the same backpressure as the normal notification path.
+      const size = String(payload.data ?? "").length + 64;
+      const queue = connected.queuedInput ??= { size: 0, send: [] };
+      if (queue.size + size > MAX_HELD_CHARS) return false;
+      queue.size += size;
+      queue.send.push(() => this.owners.get(payload.id)?.client.notify(type, payload as never));
+      return true;
+    }
     return connected ? connected.client.notify(type, payload as never) : false;
   }
 
@@ -1098,6 +1142,8 @@ export class DaemonManager {
   }
 
   private async ownerOf(id: string): Promise<Connected> {
+    const pending = this.owners.get(id)?.moving;
+    if (pending) await pending;
     const known = this.owners.get(id);
     if (known?.client.connected) return known;
     if (!known) await this.ready().catch(() => undefined);
@@ -1141,7 +1187,8 @@ export class DaemonManager {
         && compareAppVersions(this.endpointAppVersion(peer), this.endpointAppVersion(incumbent)) === 1))) {
       if (!forCreate || this.isCurrentBuild(incumbent.id)) return incumbent;
       const state = await this.ping(incumbent);
-      if (state && state.acceptingTerminals !== false && state.terminals > 0) return incumbent;
+      if (state && state.acceptingTerminals !== false && state.terminals > 0 &&
+        (source && !source.local || !incumbent.identity.capabilities?.includes(OWNER_PROOF_CAPABILITY))) return incumbent;
     }
     const candidates = await this.connectOthers(!this.adoptionLooked);
     this.adoptionLooked = true;
@@ -1219,10 +1266,22 @@ export class DaemonManager {
     );
     const busy = same.find(({ state }) => state.terminals > 0);
     const current = same.find(({ endpoint, state }) => endpoint === incumbent && state.terminals > 0);
+    // Preserve existing remote deployment arbitration and unproven legacy
+    // owners. Launch first so a failed local upgrade leaves the old host accepting.
+    if (busy && !usingBuild && !sameUnknown && (!source || source.local)
+      && same.every(({ state, endpoint }) => !state.terminals || endpoint.identity.capabilities?.includes(OWNER_PROOF_CAPABILITY))) {
+      const next = this.useEndpoint(await this.launchTarget(target));
+      for (const { endpoint, state } of same) await this.upgrade(endpoint, next, state);
+      await this.retireOtherEngines(target, opposite);
+      return next;
+    }
     const preferred = usingBuild || sameUnknown ? best : busy;
-    const selected = appVersion !== undefined && usingBuild ? best : current ?? preferred;
+    const selected = usingBuild && (appVersion !== undefined || source?.local || !source) ? best : current ?? preferred;
     if (selected) {
       const next = this.useEndpoint(selected.endpoint);
+      if (current && current.endpoint !== next && (!source || source.local)) {
+        await this.upgrade(current.endpoint, next, current.state);
+      }
       const previous = same.find(({ endpoint, state }) => endpoint === incumbent && endpoint !== next && state.terminals === 0);
       if (previous) await this.retire(previous.endpoint);
       await this.retireOtherEngines(target, opposite);
@@ -1275,6 +1334,109 @@ export class DaemonManager {
     const state = await endpoint.client.request("ping").catch(() => null);
     if (state) endpoint.acceptingTerminals = state.acceptingTerminals !== false;
     return state;
+  }
+
+  private async upgrade(source: Connected, target: Connected, state: DaemonState): Promise<void> {
+    if (source === target || source.id.engine !== target.id.engine || source.transferred) return;
+    if (source.moving) return source.moving;
+    if (source.attemptedHandover) return;
+    if (state.terminals && !source.identity.capabilities?.includes(OWNER_PROOF_CAPABILITY)) return;
+    const transferable = state.terminals && process.platform !== "win32" && source.id.engine === "rust" &&
+      [source, target].every(({ identity }) => identity.capabilities?.includes(HANDOVER_CAPABILITY));
+    if (!transferable) {
+      if (state.acceptingTerminals !== false) await this.retire(source);
+      return;
+    }
+    // An independent paste socket must finish on its original endpoint.
+    if (state.restoring || (await this.ping(target))?.restoring || source.inputWriters) return;
+    if (source.moving || source.attemptedHandover) return source.moving;
+    const views = [...this.subscriptions.values()].filter((subscription) => subscription.connected === source);
+    if (views.some(({ views }) => [...views.values()].some((view) => !view.replied))) return;
+    source.attemptedHandover = true;
+    source.moving = this.moveTerminals(source, target).finally(() => this.finishMove(source));
+    return source.moving;
+  }
+
+  private finishMove(source: Connected): void {
+    source.moving = undefined;
+    this.flushInput(source);
+  }
+
+  private flushInput(source: Connected): void {
+    const queue = source.queuedInput;
+    source.queuedInput = undefined;
+    for (const send of queue?.send ?? []) send();
+  }
+
+  private async moveTerminals(source: Connected, target: Connected): Promise<void> {
+    let ids: string[];
+    let original: TerminalInfo[] = [];
+    try {
+      original = await source.client.request("list");
+      const { ticket } = await source.client.request("prepareHandover");
+      ({ ids } = await target.client.request("handover", { ticket }, { timeoutMs: 12_000, timeoutPolicy: "request-only" }));
+    } catch {
+      // A control reply can be lost after commit. Require the original PID and
+      // lineage on the target before rebinding any view in that case.
+      const live = await target.client.request("list").catch(() => []);
+      ids = original.filter(({ id, pid, daemon }) => daemon && live.some((info) =>
+        info.id === id && info.pid === pid && info.daemon?.lineageId === daemon.lineageId &&
+        info.daemon?.generation === daemon.generation)).map(({ id }) => id);
+      if (!ids.length) {
+        await this.retire(source);
+        return;
+      }
+    }
+    await this.rebindTerminals(source, target, ids);
+  }
+
+  private awaitPeerHandover(source: Connected): void {
+    const decision = new Promise<HandoverEvent | undefined>((resolve) => {
+      const timer = setTimeout(() => source.peerDecision?.(), 12_000);
+      timer.unref?.();
+      source.peerDecision = (event) => {
+        clearTimeout(timer);
+        source.peerDecision = undefined;
+        resolve(event);
+      };
+    });
+    source.moving = decision.then((event) => event && this.followHandover(source, event))
+      .catch(() => undefined).finally(() => this.finishMove(source));
+  }
+
+  private async followHandover(source: Connected, event: HandoverEvent): Promise<void> {
+    // Another desktop can have performed the transfer. Only follow the same
+    // authenticated local instance; never take a socket name from the event.
+    await this.connectOthers(false);
+    const target = [...this.daemons.values()].find(({ id, identity }) =>
+      id.engine === "rust" && id.pid === event.target.pid && id.nonce === event.target.nonce &&
+      identity.startedAtMs === event.target.startedAtMs && identity.capabilities?.includes(HANDOVER_CAPABILITY));
+    if (!target || target === source || this.stopped) return;
+    await this.rebindTerminals(source, target, event.ids);
+  }
+
+  private async rebindTerminals(source: Connected, target: Connected, ids: string[]): Promise<void> {
+    if (this.stopped) return;
+    source.transferred = true;
+    source.acceptingTerminals = false;
+    if (this.own === source) this.own = target;
+    this.unreachable.delete(source);
+    this.handoverEpoch++;
+    this.terminalListing = null;
+    const rebind: Promise<void>[] = [];
+    for (const id of ids) {
+      const previous = this.owners.get(id);
+      if (previous && previous !== source && previous !== target) continue;
+      this.owners.set(id, target);
+      const subscription = this.subscriptions.get(`${source.paths.name}\u0000${id}`);
+      for (const view of subscription?.views.values() ?? []) {
+        if (view.rebind && !view.ended) rebind.push(view.rebind(target));
+      }
+    }
+    // Flush in the same turn as the ownership change, before newer input
+    // can overtake the queued keys while views are awaiting their barriers.
+    this.flushInput(source);
+    await Promise.all(rebind);
   }
 
   private async retire(endpoint: Connected): Promise<boolean> {
@@ -1441,6 +1603,15 @@ export class DaemonManager {
       }
     }
     client.onEvent((event) => {
+      if (event.event === "handover" || event.event === "handoverStart" || event.event === "handoverCancel") {
+        if (connected.transferred || !this.options.endpoints?.local || id.engine !== "rust" ||
+            !identity.capabilities?.includes(HANDOVER_CAPABILITY)) return;
+        // A Main that connected mid-transfer may see only the commit.
+        if (!connected.moving && event.event !== "handoverCancel") this.awaitPeerHandover(connected);
+        if (event.event === "handover") connected.peerDecision?.(event);
+        if (event.event === "handoverCancel") connected.peerDecision?.();
+        return;
+      }
       const owner = this.owners.get(event.sessionId);
       if (owner && owner !== connected) return;
       if (event.event === "created") this.owners.set(event.sessionId, connected);
@@ -1471,13 +1642,20 @@ export class DaemonManager {
     const own = this.own;
     if (own?.client.connected && own.acceptingTerminals !== false) {
       for (const endpoint of this.daemons.values()) {
-        if (endpoint !== own && endpoint.id.engine === own.id.engine && endpoint.acceptingTerminals !== false
+        const eligible = endpoint.acceptingTerminals !== false || (this.options.endpoints?.local &&
+          !endpoint.transferred && !endpoint.attemptedHandover && endpoint.identity.capabilities?.includes(HANDOVER_CAPABILITY));
+        if (endpoint !== own && endpoint.id.engine === own.id.engine && eligible
           && (this.options.appVersion !== undefined
             ? compareAppVersions(this.endpointAppVersion(own), this.endpointAppVersion(endpoint)) === 1
             : this.options.endpoints?.isCurrentBuild
             ? this.isCurrentBuild(own.id) && !this.isCurrentBuild(endpoint.id)
             : compareDaemonVersions(endpoint.id.buildId, own.id.buildId) < 0)) {
-          await this.retire(endpoint);
+          if (!this.options.endpoints || this.options.endpoints.local) {
+            const state = await this.ping(endpoint);
+            if (state) await this.upgrade(endpoint, own, state);
+          } else {
+            await this.retire(endpoint);
+          }
         }
       }
     }
@@ -1547,7 +1725,13 @@ export class DaemonManager {
 
   private handleDisconnect(connected: Connected, error?: DaemonConnectionError): void {
     if (this.daemons.get(connected.paths.name) === connected) this.daemons.delete(connected.paths.name);
-    if (this.stopped) return;
+    if (this.stopped || connected.transferred) return;
+    if (connected.moving) {
+      connected.peerDecision?.();
+      const after = () => this.handleDisconnect(connected, error);
+      void connected.moving.then(after, after);
+      return;
+    }
     this.unreachable.add(connected);
     this.options.endpoints?.invalidate?.(connected.paths, error?.stalled === true);
     if (this.own !== connected) {
