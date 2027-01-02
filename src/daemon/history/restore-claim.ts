@@ -79,7 +79,8 @@ export type RestoreClaimResult = { path: string; generation: number } | { refuse
 export async function claimRestore(
   dir: string,
   self: DaemonClaimant,
-  isAlive: (claimant: DaemonClaimant) => Promise<boolean>
+  isAlive: (claimant: DaemonClaimant) => Promise<boolean>,
+  released?: (holder: DaemonClaimant, generation: number) => Promise<boolean>
 ): Promise<RestoreClaimResult> {
   const content = `${JSON.stringify(self)}\n`
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
@@ -93,7 +94,7 @@ export async function claimRestore(
       if (sameDaemon(holder, self)) {
         return { path: claimPath(dir, highest), generation: highest }
       }
-      if (holder && await isAlive(holder)) {
+      if (holder && await isAlive(holder) && !await released?.(holder, highest)) {
         return { refused: 'claimed by a running daemon' }
       }
     }

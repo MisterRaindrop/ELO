@@ -2,7 +2,7 @@
 import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
 
 /** Bumped whenever the script body changes so status checks can offer an update. */
-export const HOOK_SCRIPT_VERSION = 19;
+export const HOOK_SCRIPT_VERSION = 21;
 
 export const HOOK_RELATIVE_PATH = MOSHI_HOME_RELATIVE.hookScript;
 export const HOOK_STATE_RELATIVE_DIR = MOSHI_HOME_RELATIVE.state;
@@ -31,6 +31,12 @@ moshi_tool() {
   [ -f "$moshi_entry" ] || return 1
   { read -r moshi_node; read -r moshi_js; read -r moshi_sock; read -r moshi_token; } < "$moshi_entry"
   [ -n "$moshi_node" ] && [ -f "$moshi_js" ] || return 1
+  # A daemon-originated shared server may only use its own runtime.
+  # Use token parents because long Unix socket paths can be relocated.
+  if [ -n "$moshi_in" ]; then
+    [ -n "$MOSHI_DAEMON_TOKEN_FILE" ] && [ -n "$moshi_token" ] &&
+      [ "$(dirname "$MOSHI_DAEMON_TOKEN_FILE")" = "$(dirname "$moshi_token")" ] || return 1
+  fi
   MOSHI_DAEMON="$moshi_sock" MOSHI_DAEMON_TOKEN_FILE="$moshi_token" ELECTRON_RUN_AS_NODE=1 "$moshi_node" "$moshi_js" "$@"
 }
 # A Moshi daemon terminal (no tmux pane): its moshi-pane tool records the event in the daemon.
@@ -63,6 +69,17 @@ export const DAEMON_MARK_LOOKUP = String.raw`            # No tmux pane has the 
                 case "$moshi_found" in *' '*) target="moshi $moshi_n $moshi_found"; break ;; esac
               done
             fi
+`;
+
+/** A shared server inherits its daemon's token path even after handover.
+ * Keep reads, updates and expiry in that runtime, including bindings to tmux. */
+export const DAEMON_BINDING_DIR = String.raw`        binddir="$dir"
+        if [ -n "$moshi_in" ]; then
+          case "$MOSHI_DAEMON_TOKEN_FILE" in /*/*) ;; *) rm -f "$tmp"; exit 0 ;; esac
+          binddir="$(dirname "$MOSHI_DAEMON_TOKEN_FILE")/hook-bindings"
+          [ ! -L "$binddir" ] && { [ -d "$binddir" ] || mkdir -m 700 "$binddir" 2>/dev/null || [ -d "$binddir" ]; } ||
+            { rm -f "$tmp"; exit 0; }
+        fi
 `;
 
 /** Reading the binding: one to a Moshi daemon terminal is checked by that daemon, not by tmux. */
@@ -294,7 +311,7 @@ ${HOOK_ROOT_AGENT_FILTER}  if [ -z "$panepid" ] || [ "$p" != "$panepid" ]; then
     if [ "$served" = 1 ] && [ "$agent" = codex ]; then
       sid=$(tr '\n' ' ' < "$tmp" | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
       if [ -n "$sid" ]; then
-        bind="$dir/session-$sid"
+${DAEMON_BINDING_DIR}        bind="$binddir/session-$sid"
         mark=""
         if [ "$event" = UserPromptSubmit ]; then
           mark=$(grep -o '\[moshi:[0-9a-f]\{12\}\]' "$tmp" | tail -n 1 | sed 's/^\[moshi:\([0-9a-f]*\)\]$/\1/')
@@ -302,7 +319,7 @@ ${HOOK_ROOT_AGENT_FILTER}  if [ -z "$panepid" ] || [ "$p" != "$panepid" ]; then
             target=$(tmux list-panes -a -F '#{@moshi_bind} #{pane_id} #{pane_pid}' 2>/dev/null | grep "^$mark " | head -n 1 | cut -d ' ' -f 2-)
 ${DAEMON_MARK_LOOKUP}            if [ -n "$target" ]; then
               printf '%s\n' "$target" > "$bind" 2>/dev/null
-              find "$dir" -name 'session-*' -mtime +14 -exec rm -f {} + 2>/dev/null
+              find "$binddir" -name 'session-*' -mtime +14 -exec rm -f {} + 2>/dev/null
             else
               # Marked for a pane that is gone: whatever the session was bound to before is not where it runs now.
               rm -f "$bind"

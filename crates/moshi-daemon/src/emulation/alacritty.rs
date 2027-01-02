@@ -64,6 +64,7 @@ pub struct AlacrittyEmulator {
 #[cfg(unix)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LiveParser {
+    pub(crate) modes: u32,
     osc: OscStream,
     trimmed: u64,
 }
@@ -72,12 +73,27 @@ pub(crate) struct LiveParser {
 impl AlacrittyEmulator {
     pub(crate) fn live_parser(&self) -> LiveParser {
         LiveParser {
+            modes: self.backend.term.mode().bits(),
             osc: self.osc.clone(),
             trimmed: self.history_start(),
         }
     }
 
-    pub(crate) fn resume_parser(&mut self, state: LiveParser) {
+    pub(crate) fn restore_live(
+        &mut self,
+        snapshot: &Snapshot,
+        state: LiveParser,
+    ) -> io::Result<()> {
+        super::snapshot::restore(
+            self,
+            snapshot,
+            Some(TermMode::from_bits_retain(state.modes)),
+        )?;
+        self.resume_parser(state);
+        Ok(())
+    }
+
+    fn resume_parser(&mut self, state: LiveParser) {
         self.osc = state.osc;
         self.backend.normal_trimmed = state.trimmed;
     }
@@ -212,7 +228,7 @@ impl AlacrittyEmulator {
     }
 
     pub(crate) fn replay_snapshot(&mut self, snapshot: &Snapshot) -> io::Result<Vec<FeedEvents>> {
-        super::snapshot::restore(self, snapshot)
+        super::snapshot::restore(self, snapshot, None)
     }
 }
 

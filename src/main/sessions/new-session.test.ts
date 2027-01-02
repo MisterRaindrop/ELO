@@ -12,7 +12,7 @@ import { ManualSessionStore } from "./ManualSessionStore";
 import { DaemonBackend, type DaemonBackendClient } from "./DaemonBackend";
 import * as agentOps from "../daemon/daemon-agent-ops";
 import { freeSessionName, parseStartSessionInput, startNewSession, type NewSessionDependencies } from "./new-session";
-import { SessionNameTakenError, type SessionBackend } from "./session-backend";
+import { CREATED_TERMINAL, SessionNameTakenError, type SessionBackend } from "./session-backend";
 import * as sessionWorktree from "./session-worktree";
 import type { NotedLaunch } from "../../daemon/protocol/daemon-protocol";
 import { CustomAgentRegistry } from "../agent-catalog/CustomAgentRegistry";
@@ -1166,6 +1166,11 @@ describe("startNewSession", () => {
 
   it("retries confirmed zero-write busy responses during shell startup, and stops if user input intervenes", async () => {
     const transient = cloudFakes({ backend: "moshi" });
+    const receipt = { id: "d0123456789", pid: 78, lineageId: "original", generation: 1 };
+    const create = transient.dependencies.backends.createSession;
+    transient.dependencies.backends.createSession = async (host, input) => ({
+      ...await create(host, input), [CREATED_TERMINAL]: receipt,
+    });
     let clock = 0;
     transient.dependencies.now = () => clock;
     transient.dependencies.sleep = vi.fn(async (ms: number) => { clock += ms; });
@@ -1174,6 +1179,7 @@ describe("startNewSession", () => {
     const outcome = await startNewSession(transient.dependencies, host, start(codexCloud));
     expect(outcome.launch).toBe("sent");
     expect(transient.backend.typeCommand).toHaveBeenCalledTimes(3);
+    for (const call of transient.backend.typeCommand.mock.calls) expect(call[4]).toBe(receipt);
 
     // If the shell was already ready at its prompt and then lost readiness (user typed), abort retry immediately.
     const intervened = cloudFakes({ backend: "moshi" });

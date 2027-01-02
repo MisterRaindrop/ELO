@@ -2240,12 +2240,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (!state || state.exited) return;
     state.write(chunk, chunk.reset ? terminal.authorityScreen?.(chunk.connectionId) : undefined, (output) => deliverTerminalChunk(state, output));
   });
-  const unsubscribeTerminalExit = terminal.onExit(({ connectionId, reason }) => {
+  const unsubscribeTerminalExit = terminal.onExit(({ connectionId, reason, exitCode, exitStatusUnknown }) => {
     cloudSessions.auto.close(connectionId);
     tmuxClientSizing.remove(connectionId);
     const state = terminalSubscriptions.get(connectionId);
     if (!state) return;
-    state.exitPayload = reason ? { connectionId, reason } : connectionId;
+    const exit = {
+      connectionId, reason: reason ?? "process-exit",
+      ...(reason === "process-exit" && !exitStatusUnknown && { exitCode }),
+      ...(exitStatusUnknown && { exitStatusUnknown: true }),
+    };
+    state.exitPayload = reason || exitStatusUnknown ? exit : connectionId;
     const finish = () => {
       terminalOutput.flushConnection(connectionId);
       for (const [senderId, subscriber] of state.subscribers) {
@@ -2253,7 +2258,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         const sendExit = (timedOut = false) => {
           if (terminalSubscriptions.get(connectionId)?.subscribers.get(senderId) !== subscriber) return;
           sendTerminalEvent(subscriber, ipcChannels.terminalExit, timedOut
-            ? { connectionId, reason: reason ?? "process-exit", outputGap: "ack-timeout" }
+            ? { ...exit, outputGap: "ack-timeout" }
             : state.exitPayload);
           removeTerminalSubscriber(connectionId, senderId);
         };

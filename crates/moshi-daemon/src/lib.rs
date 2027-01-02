@@ -6,6 +6,8 @@ mod agent;
 #[doc(hidden)]
 pub mod askpass;
 mod bridge_cli;
+#[cfg(unix)]
+mod cloexec_guard;
 pub mod daemon;
 mod endpoint;
 #[cfg(unix)]

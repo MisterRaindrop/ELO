@@ -5,6 +5,7 @@
 // the host right before it; a daemon terminal has no copy mode, so "copy_mode" is never returned.
 import { isAbsolute } from "node:path";
 import type { DaemonTerminalIdentity } from "../../shared/hook-contracts";
+import { guardedExpectation, pinArgs, type TerminalPin } from "./terminal-pin";
 import type {
   GuardedWriteExpect,
   NotedLaunch,
@@ -32,15 +33,18 @@ export { daemonStateKey } from "../../daemon/agent/hook-files";
 
 /** What the operations need of the daemon manager, which routes each request by terminal id. */
 export type DaemonOpsClient = Pick<DaemonManager, "request" | "findByOption"> &
-  Partial<Pick<DaemonManager, "supportsGuardedForegroundCommand">>;
+  Partial<Pick<DaemonManager, "supportsGuardedForegroundCommand" | "terminalIdentity" | "pinTerminal" | "pinKnownTerminal">>;
 
 /** tmux sendText: Enter this long after the paste, so the Agent sees the paste end first. */
 export const SUBMIT_DELAY_MS = 400;
 /** tmux startAgent: pause between C-c and typing the command. */
 export const START_AGENT_DELAY_MS = 100;
 
-function guarded(client: DaemonOpsClient, terminalId: string, expect: GuardedWriteExpect, steps: GuardedWriteStep[]): Promise<GuardedWriteResponse> {
-  return client.request("guardedWrite", { id: terminalId, expect, steps });
+function guarded(client: DaemonOpsClient, terminalId: string, expect: GuardedWriteExpect, steps: GuardedWriteStep[], pin?: TerminalPin): Promise<GuardedWriteResponse> {
+  const target = pin ?? client.terminalIdentity?.(terminalId);
+  return client.request("guardedWrite", {
+    id: terminalId, expect: guardedExpectation(expect, target), steps,
+  }, ...pinArgs(target));
 }
 
 /** A terminal that is not there (any more): the daemon's ENOTERMINAL or the manager not knowing it. */
@@ -55,10 +59,10 @@ function isGone(error: unknown): boolean {
  * only while the Agent is idle (or has no hook state) at sequence `expectSeq` and the foreground
  * program is not a shell.
  */
-export async function guardedSendText(client: DaemonOpsClient, terminalId: string, text: string, expectSeq: number, options: { mark?: boolean; identity?: DaemonTerminalIdentity } = {}): Promise<SendResult> {
+export async function guardedSendText(client: DaemonOpsClient, terminalId: string, text: string, expectSeq: number, options: { mark?: boolean; identity?: DaemonTerminalIdentity; terminal?: TerminalPin } = {}): Promise<SendResult> {
   const reply = await guarded(client, terminalId,
     { foreground: "agent", state: ["idle", ""], seq: expectSeq, ...(options.identity ? { identity: options.identity } : {}) },
-    [{ paste: text, ...(options.mark ? { mark: true } : {}) }, { delayMs: SUBMIT_DELAY_MS }, { keys: ["Enter"] }]);
+    [{ paste: text, ...(options.mark ? { mark: true } : {}) }, { delayMs: SUBMIT_DELAY_MS }, { keys: ["Enter"] }], options.terminal);
   switch (reply.result) {
     case "sent": return "sent";
     case "shell": return "shell";
@@ -120,17 +124,18 @@ export async function guardedChoiceKeys(client: DaemonOpsClient, terminalId: str
  * all), so cold recovery keeps the complete recipe. Only a required OS sandbox needs an acknowledgement.
  * Cloud launches disable hooks independently, so their placeholder is best effort on older daemons.
  */
-export async function noteLaunch(client: DaemonOpsClient, terminalId: string, launch: NotedLaunch | null): Promise<void> {
+export async function noteLaunch(client: DaemonOpsClient, terminalId: string, launch: NotedLaunch | null, pin?: TerminalPin): Promise<void> {
   const sandboxed = isSandboxedLaunchRecipe(launch);
   try {
     if (launch) {
       const { launchId, ...recipe } = launch;
-      const result = await client.request("noteAgentLaunch", { id: terminalId, launch: recipe, launchId });
+      const result = await client.request("noteAgentLaunch", { id: terminalId, launch: recipe, launchId }, ...pinArgs(pin));
       if (sandboxed && !result.noted) throw new Error("Cannot prevent unsandboxed recovery on this daemon");
     } else {
-      await client.request("noteAgentLaunch", { id: terminalId, launch: null });
+      await client.request("noteAgentLaunch", { id: terminalId, launch: null }, ...pinArgs(pin));
     }
-  } catch {
+  } catch (error) {
+    if ((error as { code?: string })?.code === "ESTALE") throw error;
     // An older daemon, or one that keeps no resume records.
     if (sandboxed) throw new Error("The daemon cannot record a safe recovery command for the required OS sandbox");
   }
@@ -144,6 +149,7 @@ export async function startAgent(
   model?: string,
   launchOptions: { sandboxSettingsStore?: AgentSandboxSettingsStore; local?: boolean } = {},
 ): Promise<StartAgentResult> {
+  const pin = client.pinTerminal ? await client.pinTerminal(terminalId) : client.terminalIdentity?.(terminalId);
   const options = model ? { model } : {};
   // This launch's id in the Agent's environment: only this Agent keeps the recipe.
   const launchId = newLaunchId();
@@ -156,17 +162,17 @@ export async function startAgent(
   requireLocalAgentSandbox(settings, local);
   let sandboxed: Awaited<ReturnType<typeof prepareSandboxedTerminalLaunch>>;
   if (settings && settings.mode !== "off") {
-    const { cwd } = await client.request("processInfo", { id: terminalId });
+    const { cwd } = await client.request("processInfo", { id: terminalId }, ...pinArgs(pin));
     if (!cwd || !isAbsolute(cwd)) throw new Error("Cannot determine the daemon terminal's workspace for the required OS sandbox");
     sandboxed = await prepareSandboxedTerminalLaunch(command, cwd, settings, local);
   }
   let accepted = false;
   try {
-    await noteLaunch(client, terminalId, sandboxed ? sandboxedLaunchRecipe(launch) : launch);
+    await noteLaunch(client, terminalId, sandboxed ? sandboxedLaunchRecipe(launch) : launch, pin);
     const reply = await guarded(client, terminalId,
       { foreground: "shell", command: { name: executable, path: remoteExecutablePath } },
       // Cancel any unsubmitted shell line before starting the explicitly selected Agent.
-      [{ keys: ["C-c"] }, { delayMs: START_AGENT_DELAY_MS }, { literal: sandboxed?.command ?? command }, { keys: ["Enter"] }]);
+      [{ keys: ["C-c"] }, { delayMs: START_AGENT_DELAY_MS }, { literal: sandboxed?.command ?? command }, { keys: ["Enter"] }], pin);
     if (reply.result === "sent") {
       accepted = true;
       return "started";
@@ -176,7 +182,7 @@ export async function startAgent(
   } finally {
     if (!accepted) {
       await sandboxed?.cleanup();
-      await noteLaunch(client, terminalId, null);
+      await noteLaunch(client, terminalId, null, pin);
     }
   }
 }
@@ -189,13 +195,14 @@ export const TYPE_COMMAND_DELAY_MS = 200;
  * the terminal's foreground program is a shell. Nothing is cancelled first: a new shell may still
  * be reading its startup files.
  */
-export async function typeCommand(client: DaemonOpsClient, terminalId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult> {
+export async function typeCommand(client: DaemonOpsClient, terminalId: string, command: string, launch?: NotedLaunch, expected?: TerminalPin): Promise<TypeCommandResult> {
   if (!command.trim()) throw new Error("没有要运行的命令");
+  const pin = client.pinTerminal ? await client.pinTerminal(terminalId, ...pinArgs(expected)) : expected ?? client.terminalIdentity?.(terminalId);
   let accepted = false;
   try {
-    if (launch) await noteLaunch(client, terminalId, launch);
+    if (launch) await noteLaunch(client, terminalId, launch, pin);
     const reply = await guarded(client, terminalId, { foreground: "shell" },
-      [{ paste: command }, { delayMs: TYPE_COMMAND_DELAY_MS }, { keys: ["Enter"] }]);
+      [{ paste: command }, { delayMs: TYPE_COMMAND_DELAY_MS }, { keys: ["Enter"] }], pin);
     if (reply.result === "sent") {
       accepted = true;
       return "sent";
@@ -203,7 +210,7 @@ export async function typeCommand(client: DaemonOpsClient, terminalId: string, c
     if (reply.result === "busy") return "busy";
     throw new Error(reply.result === "gone" ? "后台进程会话已经结束" : "在终端里运行命令失败");
   } finally {
-    if (launch && !accepted) await noteLaunch(client, terminalId, null);
+    if (launch && !accepted) await noteLaunch(client, terminalId, null, pin);
   }
 }
 

@@ -30,6 +30,63 @@ pub(crate) fn start_stamp(pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Alive,
+    DeadOrReused,
+    Unknown,
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_leader(pid: u32, expected: u64) -> Probe {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return classify_probe(native::probe(pid), expected);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, expected);
+        Probe::Unknown
+    }
+}
+
+#[cfg(unix)]
+fn classify_probe(result: io::Result<Option<u64>>, expected: u64) -> Probe {
+    match result {
+        Ok(Some(stamp)) if stamp == expected => Probe::Alive,
+        Ok(_) => Probe::DeadOrReused,
+        Err(e)
+            if e.raw_os_error() == Some(libc::ESRCH)
+                || cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::ENOENT) =>
+        {
+            Probe::DeadOrReused
+        }
+        Err(_) => Probe::Unknown,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn transient_probe_errors_are_not_death_proofs() {
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::EAGAIN,
+        libc::ENOMEM,
+        libc::EIO,
+    ] {
+        assert_eq!(
+            classify_probe(Err(io::Error::from_raw_os_error(errno)), 1),
+            Probe::Unknown
+        );
+    }
+    assert_eq!(
+        classify_probe(Err(io::Error::from_raw_os_error(libc::ESRCH)), 1),
+        Probe::DeadOrReused
+    );
+    assert_eq!(classify_probe(Ok(Some(2)), 1), Probe::DeadOrReused);
+    assert_eq!(classify_probe(Ok(Some(1)), 1), Probe::Alive);
+}
+
 pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
 
 pub struct Process {
@@ -246,13 +303,14 @@ pub(crate) fn ps(args: &[&str]) -> io::Result<Vec<u8>> {
     // A file lets the child produce a full process table without blocking on a pipe.
     let mut stdout = tempfile::tempfile()?;
     let spawn = |program: &str| {
-        Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(Stdio::null())
-            .spawn()
+        crate::cloexec_guard::spawn(
+            Command::new(program)
+                .args(args)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(stdout.try_clone()?)
+                .stderr(Stdio::null()),
+        )
     };
     let mut child = match spawn("ps") {
         Err(error) if error.kind() == io::ErrorKind::NotFound => spawn("/bin/ps")?,
@@ -397,10 +455,14 @@ pub fn cwd(_: u32) -> Option<String> {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn cwd(pid: u32) -> Option<String> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .ok()?;
+    let output = crate::cloexec_guard::spawn(
+        Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .stdout(Stdio::piped()),
+    )
+    .ok()?
+    .wait_with_output()
+    .ok()?;
     if !output.status.success() {
         return None;
     }

@@ -73,6 +73,7 @@ impl Server {
             return Err(Error::coded("Terminal is still restoring", "EBUSY"));
         }
         let terminal = state.session(id)?;
+        terminal.verify(id, payload)?;
         drop(state);
         let session = terminal.lock();
         let probe_started = std::time::Instant::now();
@@ -183,6 +184,14 @@ impl Server {
     ) -> Result<Value> {
         let method = request.method.as_str();
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // A deferred lane already owns admission until its last pinned job
+        // finishes. Never re-admit it against a freeze that is waiting for it.
+        let _input = if expected.is_none() && matches!(method, "resize" | "write") {
+            Some(self.input_gate.admit(request.id.starts_with("notify_"))?)
+        } else {
+            None
+        };
         if method == "write" && !self.config.relay_only {
             let receipt = self.write_request(client, generation, payload, expected, true)?;
             return Ok(receipt.map_or_else(WriteReceipt::rejected, |r| {
@@ -225,16 +234,27 @@ impl Server {
             }
         }
         match method {
-            #[cfg(unix)]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             "prepareHandover" => {
                 drop(state);
-                return Ok(json!({"ticket": self.prepare_handover()?}));
+                let (ticket, id) = self.prepare_handover()?;
+                return Ok(json!({"ticket":ticket,"transactionId":id}));
             }
-            #[cfg(unix)]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "handoverStatus" => {
+                drop(state);
+                return Ok(self
+                    .decisions
+                    .lock()
+                    .unwrap()
+                    .lookup(text(&payload["transactionId"], "transactionId")?));
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             "handover" => {
                 drop(state);
+                let terminals = self.receive_handover(text(&payload["ticket"], "ticket")?)?;
                 return Ok(
-                    json!({"ids": self.receive_handover(text(&payload["ticket"], "ticket")?)?}),
+                    json!({"ids": terminals.iter().map(|t| &t.id).collect::<Vec<_>>(), "terminals": terminals}),
                 );
             }
             "ping" => {
@@ -354,7 +374,14 @@ impl Server {
             ));
         }
         let id = text(&payload["id"], "id")?;
+        if method == "attach"
+            && payload.get("expectedLineageId").is_some()
+            && let Some(exit) = state.final_exit(id, payload)
+        {
+            return self.attach_exit(&state, client, generation, &exit, params);
+        }
         if let Some(pending) = state.restoring.get(id).cloned() {
+            pending.identity.verify_pending(payload)?;
             if method == "info" {
                 drop(state);
                 return Ok(pending.info());
@@ -383,6 +410,11 @@ impl Server {
         if let Some(identity) = expected
             && !terminal.as_ref().is_some_and(|t| &t.identity == identity)
         {
+            return Err(Error::missing(id));
+        }
+        if let Some(terminal) = &terminal {
+            terminal.verify(id, payload)?;
+        } else if payload.get("expectedLineageId").is_some() {
             return Err(Error::missing(id));
         }
         drop(state);
@@ -437,7 +469,18 @@ impl Server {
                 let _guard = lock.lock().unwrap();
                 return self.guarded(client, generation, &terminal, &lineage, expect, steps);
             }
-            "attach" => return self.attach_request(client, generation, &terminal, params),
+            "attach" => {
+                let attached = self.attach_request(client, generation, &terminal, params);
+                // Exit may have won the terminal lock between lookup and cut.
+                if attached.is_err() && payload.get("expectedLineageId").is_some() {
+                    let state = self.state.lock().unwrap();
+                    let exit = state.final_exit(id, payload);
+                    if let Some(exit) = exit {
+                        return self.attach_exit(&state, client, generation, &exit, params);
+                    }
+                }
+                return attached;
+            }
             "snapshot" => return self.snapshot_request(client, generation, &terminal, params),
             "hookEvent" => {
                 let rows = hook::process_table(payload);
@@ -517,8 +560,7 @@ impl Server {
                 }
                 let mut meta = session.meta.clone();
                 meta.name = name;
-                meta.write(&session.dir)?;
-                session.meta = meta;
+                session.write_meta(meta)?;
                 Ok(self.terminal_info(&session))
             }
             "screenText" => {
@@ -692,6 +734,9 @@ impl Server {
         object(payload, "write")?;
         let id = text(&payload["id"], "id")?;
         let state = self.state.lock().unwrap();
+        if let Some(pending) = state.restoring.get(id) {
+            pending.identity.verify_pending(payload)?;
+        }
         let state = if may_wait {
             self.await_restore(state, id)?
         } else {
@@ -699,6 +744,7 @@ impl Server {
         };
         let terminal = state.session(id)?;
         drop(state);
+        terminal.verify(id, payload)?;
         if expected.is_some_and(|identity| identity != &terminal.identity) {
             return Err(Error::missing(id));
         }
@@ -765,6 +811,52 @@ impl Server {
             }
         }
         unreachable!()
+    }
+
+    fn attach_exit(
+        &self,
+        state: &super::State,
+        client: &str,
+        generation: u64,
+        exit: &super::terminal_host::FinalExit,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
+        let attachment = params
+            .get("attachmentId")
+            .map(|v| text(v, "attachmentId"))
+            .transpose()?;
+        if attachment.is_some_and(|id| !crate::protocol::named_id(id, false)) {
+            return Err(Error::new("Invalid attachment id"));
+        }
+        let stream = state
+            .clients
+            .get(client)
+            .filter(|c| c.generation == generation)
+            .ok_or_else(|| Error::new("Client disconnected"))?
+            .stream
+            .as_ref()
+            .map(|(_, s)| s.clone());
+        let mut response = json!({"info":exit.info,"snapshot":exit.snapshot,"attachmentId":attachment,"exited":true});
+        if let Some(stream) = stream {
+            let cut = exit.seq.saturating_sub(1);
+            if stream.binary || stream.authority {
+                if attachment.is_none() {
+                    return Err(Error::new("attachmentId required for negotiated attach"));
+                }
+                response["snapshotSeq"] = json!(cut);
+                response["generation"] = json!(generation);
+            }
+            stream.replay_final_exit(
+                &exit.identity.id,
+                exit.seq,
+                attachment,
+                generation,
+                &exit.event,
+            );
+        } else {
+            response["finalExit"] = exit.event.clone();
+        }
+        Ok(response)
     }
 
     fn attach_request(
@@ -1261,18 +1353,20 @@ fn check_expectations(
 
 #[cfg(unix)]
 fn command_available(command: &Value) -> bool {
-    Command::new("/bin/sh")
-        .args([
-            "-c",
-            "command -v \"$1\"",
-            "sh",
-            command["name"].as_str().unwrap(),
-        ])
-        .env("PATH", command["path"].as_str().unwrap())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    crate::cloexec_guard::spawn(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "command -v \"$1\"",
+                "sh",
+                command["name"].as_str().unwrap(),
+            ])
+            .env("PATH", command["path"].as_str().unwrap())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .and_then(|mut c| c.wait())
+    .is_ok_and(|status| status.success())
 }
 
 #[cfg(windows)]

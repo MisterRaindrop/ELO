@@ -31,7 +31,11 @@ pub(crate) struct Transfer {
 }
 
 impl Session {
-    pub(crate) fn transfer(&self, journal: JournalCursor) -> io::Result<(File, Transfer)> {
+    pub(crate) fn transfer(&mut self, journal: JournalCursor) -> io::Result<(File, Transfer)> {
+        if self.pending_owner.is_some() {
+            // Retry publication before extending a chain of committed owners.
+            self.write_meta(self.meta.clone())?;
+        }
         if self.killing.is_some()
             || self.meta.ended_at.is_some()
             || !self.owns_history()
@@ -108,8 +112,7 @@ impl Transfer {
         meta.owner_started_at_ms = Some(target.started_at_ms);
         let journal = Journal::resume(&dir, self.journal)?;
         let mut emulator = AlacrittyEmulator::new(meta.cols, meta.rows)?;
-        emulator.restore_snapshot(&self.snapshot)?;
-        emulator.resume_parser(self.parser);
+        emulator.restore_live(&self.snapshot, self.parser)?;
         let (pty, reader) = pty::Pty::adopt(master, self.pid, self.pid_start_ms)?;
         Ok((
             Session {
@@ -128,6 +131,7 @@ impl Transfer {
                 prompt_seq: self.prompt_seq,
                 restored: self.restored,
                 claim: None,
+                pending_owner: Some(source.clone()),
                 killing: None,
                 escalated: false,
                 guarded: Arc::default(),

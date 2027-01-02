@@ -14,6 +14,43 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod handover;
+
+pub(crate) struct Recovery<'a> {
+    runtime: &'a Path,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    index: handover::Index,
+}
+
+impl<'a> Recovery<'a> {
+    pub fn load(runtime: &'a Path, history: Option<&Path>) -> io::Result<Self> {
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = history;
+        Ok(Self {
+            runtime,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            index: handover::Index::load(runtime, history)?,
+        })
+    }
+
+    pub fn meta(&self, dir: &Path) -> io::Result<Meta> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.index.resolve(dir)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Meta::read(dir)
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub fn recovery_meta(dir: &Path, runtime: &Path) -> io::Result<Meta> {
+    Recovery::load(runtime, None)?.meta(dir)
+}
+
 const CLAIM_LIMIT: usize = 4096;
 const MALFORMED_GRACE: Duration = Duration::from_secs(5);
 const START_TIME_TOLERANCE: u64 = 3000;
@@ -28,7 +65,10 @@ pub struct Claimant {
 
 impl Claimant {
     pub fn valid(&self) -> bool {
-        self.pid > 1 && self.pid <= i32::MAX as u32 && valid_nonce(&self.nonce)
+        self.pid > 1
+            && self.pid <= i32::MAX as u32
+            && self.started_at_ms < 1u64 << 53
+            && valid_nonce(&self.nonce)
     }
 
     pub fn same(&self, other: &Self) -> bool {
@@ -269,7 +309,17 @@ fn abandoned(bytes: &[u8], info: &fs::Metadata) -> bool {
 }
 
 impl RestoreClaim {
+    #[cfg(test)]
     pub fn acquire(dir: &Path, claimant: &Claimant, runtime: &Path) -> io::Result<Option<Self>> {
+        Self::acquire_in(dir, claimant, &Recovery::load(runtime, None)?)
+    }
+
+    pub(crate) fn acquire_in(
+        dir: &Path,
+        claimant: &Claimant,
+        recovery: &Recovery<'_>,
+    ) -> io::Result<Option<Self>> {
+        let runtime = recovery.runtime;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -306,7 +356,18 @@ impl RestoreClaim {
                         };
                         return Ok(claim.holds().then_some(claim));
                     }
-                    Some(holder) if !holder.dead(runtime) => return Ok(None),
+                    Some(holder) if !holder.dead(runtime) => {
+                        // A committed transfer supersedes a still-live restore claimant.
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        let released = recovery
+                            .index
+                            .claim_released(dir, runtime, generation, &holder)?;
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        let released = false;
+                        if !released {
+                            return Ok(None);
+                        }
+                    }
                     None if !abandoned(&bytes, &metadata) => return Ok(None),
                     _ => {}
                 }
@@ -352,6 +413,18 @@ mod tests {
             nonce: random_hex(8).unwrap(),
             started_at_ms: now_ms(),
         }
+    }
+
+    #[test]
+    fn claimant_requires_a_javascript_safe_start_timestamp() {
+        let mut owner = Claimant {
+            pid: 10,
+            nonce: "valid".into(),
+            started_at_ms: (1u64 << 53) - 1,
+        };
+        assert!(owner.valid());
+        owner.started_at_ms += 1;
+        assert!(!owner.valid());
     }
 
     #[test]

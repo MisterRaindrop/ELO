@@ -97,6 +97,16 @@ describe("TerminalManager", () => {
     }
   });
 
+  it("preserves an adopted PTY's unknown exit status", async () => {
+    const pty = new FakePty();
+    const manager = createManager(() => pty);
+    const exit = vi.fn();
+    manager.onExit(exit);
+    const { connectionId } = await manager.open({ hostId: "host-1", sessionId: "session-1", columns: 80, rows: 24 });
+    pty.emitExit({ exitCode: 0, reason: "process-exit", exitStatusUnknown: true });
+    expect(exit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ connectionId, exitCode: 0, exitStatusUnknown: true }));
+  });
+
   it("owns write, resize, data, exit, and cleanup for a connection", async () => {
     const pty = new FakePty();
     const manager = createManager(() => pty);

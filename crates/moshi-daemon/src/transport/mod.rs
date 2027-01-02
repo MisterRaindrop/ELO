@@ -432,14 +432,50 @@ impl Stream {
         generation: u64,
     ) {
         let mut queue = self.queue.lock().unwrap();
+        self.barrier(
+            &mut queue, session, stream_seq, attachment, generation, true,
+        );
+    }
+
+    // The registry remains locked through both frames. No subscription is
+    // installed, so this lane can be reclaimed immediately after the exit.
+    pub fn replay_final_exit(
+        &self,
+        session: &str,
+        seq: u64,
+        attachment: Option<&str>,
+        generation: u64,
+        exit: &Value,
+    ) {
+        let mut queue = self.queue.lock().unwrap();
+        self.barrier(
+            &mut queue,
+            session,
+            seq.saturating_sub(1),
+            attachment,
+            generation,
+            false,
+        );
+        self.push_control(&mut queue, session, seq, exit);
+    }
+
+    fn barrier(
+        &self,
+        queue: &mut Queue,
+        session: &str,
+        stream_seq: u64,
+        attachment: Option<&str>,
+        generation: u64,
+        attached: bool,
+    ) {
         let lane = queue.lane(session);
         lane.gapped = false;
-        lane.attached = true;
+        lane.attached = attached;
         if let Some(attachment) = attachment {
             let barrier = json!({"attachmentId": attachment, "generation": generation, "snapshotSeq": stream_seq});
             if self.binary {
                 self.push(
-                    &mut queue,
+                    queue,
                     Entry {
                         session: session.to_owned(),
                         stream_seq,
@@ -456,7 +492,7 @@ impl Stream {
                     marker["generation"] = barrier["generation"].clone();
                     marker["snapshotSeq"] = barrier["snapshotSeq"].clone();
                 }
-                self.push_control(&mut queue, session, stream_seq, &marker);
+                self.push_control(queue, session, stream_seq, &marker);
             }
         } else {
             queue.clear_data(session);
@@ -589,6 +625,24 @@ pub fn is_timeout(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_exit_barriers_release_every_lane() {
+        for binary in [false, true] {
+            let (server, _peer) = PeerStream::pair().unwrap();
+            let stream = Stream::new(server, binary, true);
+            for n in 0..100 {
+                let id = format!("exit-{n}");
+                stream.replay_final_exit(&id, 42, Some("view"), 2, &event(&id, "exit"));
+                let mut queue = stream.queue.lock().unwrap();
+                let barrier = queue.next(Instant::now()).unwrap();
+                let exit = queue.next(Instant::now()).unwrap();
+                assert_eq!((barrier.stream_seq, exit.stream_seq), (41, 42));
+                queue.complete(&[barrier, exit]);
+                assert!(queue.sessions.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn peer_read_timeout_is_recognized() {

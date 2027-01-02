@@ -46,13 +46,16 @@ fn run_inner(args: &[String], deadline: Instant) -> io::Result<u8> {
     };
     match args {
         [command, mark, ..] if command == "find-bind" && hook::bind_mark(mark) => {
-            let (_, (id, pid)) = endpoint.locate(|control| {
-                let ids = control
-                    .request("findByOption", json!({"key":"@moshi_bind", "value":mark}))
-                    .ok()?;
-                let id = ids[0].as_str().filter(|id| named_id(id, true))?;
-                Some((id.to_owned(), terminal_pid(control, id)?))
-            })?;
+            // The caller records the queried registry name alongside this
+            // result. Only direct hooks may rediscover another endpoint.
+            let mut control = Control::connect(endpoint.socket, endpoint.token, deadline, None)?;
+            let ids = control.request("findByOption", json!({"key":"@moshi_bind","value":mark}))?;
+            let Some(id) = ids[0].as_str().filter(|id| named_id(id, true)) else {
+                return Ok(0);
+            };
+            let Some(pid) = terminal_pid(&mut control, id) else {
+                return Ok(0);
+            };
             println!("{id} {pid}");
         }
         [command, agent, event, parent, rest @ ..]
@@ -115,7 +118,10 @@ fn run_inner(args: &[String], deadline: Instant) -> io::Result<u8> {
                 && agent == "codex"
                 && origin.is_none()
                 && check_tree
-                && (served || process::walk(&rows, parent, None, agent).served)
+                && (served
+                    || std::env::var_os("HOME")
+                        .is_some_and(|home| endpoint.default_namespace(Path::new(&home)))
+                        && process::walk(&rows, parent, None, agent).served)
             {
                 return Ok(3);
             }
@@ -247,6 +253,28 @@ struct PaneEndpoint<'a> {
 }
 
 impl PaneEndpoint<'_> {
+    // Without a verified terminal in this runtime the global shared-Codex
+    // registry is only appropriate for the default home namespace.
+    fn default_namespace(&self, home: &Path) -> bool {
+        let Some(runtime) = self.token.parent() else {
+            return false;
+        };
+        if !home.is_absolute()
+            || !(runtime == home.join(".moshi") || runtime == home.join(".moshi/daemon"))
+        {
+            return false;
+        }
+        let Some(name) = self.token.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        self.token.extension().is_some_and(|s| s == "token")
+            && name.starts_with("moshi-v1-")
+            && crate::endpoint::Paths::socket_for_name(&runtime.to_string_lossy(), name)
+                .as_deref()
+                .ok()
+                == Some(self.socket)
+    }
+
     fn locate<T>(
         &self,
         mut lookup: impl FnMut(&mut Control) -> Option<T>,
@@ -371,4 +399,25 @@ fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[test]
+fn isolated_runtimes_cannot_use_shared_home_on_missing_endpoint() {
+    let home = tempfile::tempdir().unwrap();
+    for (dir, default) in [
+        ("isolated-a", false),
+        ("isolated-b", false),
+        (".moshi/daemon", true),
+    ] {
+        let runtime = home.path().join(dir);
+        let name = "moshi-v1-one";
+        let socket =
+            crate::endpoint::Paths::socket_for_name(&runtime.to_string_lossy(), name).unwrap();
+        let endpoint = PaneEndpoint {
+            socket: &socket,
+            token: &runtime.join(format!("{name}.token")),
+            deadline: Instant::now() + DEADLINE,
+        };
+        assert_eq!(endpoint.default_namespace(home.path()), default);
+    }
 }

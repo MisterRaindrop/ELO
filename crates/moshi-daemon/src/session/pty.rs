@@ -37,6 +37,7 @@ pub struct Reader {
 
 enum Leader {
     Owned(Child),
+    Detached,
     Adopted {
         pid: u32,
         started_at_ms: Option<u64>,
@@ -47,6 +48,7 @@ impl Leader {
     fn id(&self) -> u32 {
         match self {
             Self::Owned(child) => child.id(),
+            Self::Detached => unreachable!(),
             Self::Adopted { pid, .. } => *pid,
         }
     }
@@ -54,7 +56,9 @@ impl Leader {
     fn owned(&mut self) -> &mut Child {
         match self {
             Self::Owned(child) => child,
-            Self::Adopted { .. } => unreachable!("adopted leaders cannot be reaped"),
+            Self::Detached | Self::Adopted { .. } => {
+                unreachable!("adopted leaders cannot be reaped")
+            }
         }
     }
 }
@@ -190,7 +194,7 @@ impl Pty {
             });
         }
         Self::open(master, ephemeral, None, || {
-            command.spawn().map(Leader::Owned)
+            crate::cloexec_guard::spawn(&mut command).map(Leader::Owned)
         })
     }
 
@@ -277,6 +281,10 @@ impl Pty {
         if self.process.lock().unwrap().reaped {
             return Err(io::Error::other("PTY already reaped"));
         }
+        if self.adopted_start.is_none() {
+            // Reserve the wait-only worker before the irreversible commit.
+            detached_reaper()?;
+        }
         let stamp = super::process::start_stamp(self.pid)
             .filter(|stamp| self.adopted_start.is_none_or(|expected| *stamp == expected))
             .ok_or_else(|| io::Error::other("PTY leader unavailable"))?;
@@ -291,8 +299,9 @@ impl Pty {
     }
 
     fn matches_leader(&self) -> bool {
-        self.adopted_start
-            .is_none_or(|stamp| super::process::start_stamp(self.pid) == Some(stamp))
+        self.adopted_start.is_none_or(|stamp| {
+            super::process::probe_leader(self.pid, stamp) == super::process::Probe::Alive
+        })
     }
 
     pub(crate) fn input(&self) -> &Arc<Input> {
@@ -324,11 +333,11 @@ impl Pty {
         (group > 0).then_some(group as u32)
     }
 
-    pub fn signal(&self, signal: i32) {
+    pub fn signal(&self, signal: i32) -> bool {
         // Serialize signals with waitpid. Once reaped, the PID can be reused.
         let process = self.process.lock().unwrap();
         if process.reaped {
-            return;
+            return true;
         }
         let root = self.pid as i32;
         if (signal == libc::SIGHUP || self.adopted_start.is_some())
@@ -336,13 +345,13 @@ impl Pty {
                 .foreground()
                 .map(|pid| pid as i32)
                 .filter(|group| *group != root && session_id(*group) == root)
-            && self.matches_leader()
         {
+            if !self.matches_leader() {
+                return false;
+            }
             signal_group(group, signal);
         }
-        if self.matches_leader() {
-            signal_group(root, signal);
-        }
+        self.matches_leader() && signal_group(root, signal)
     }
 
     pub fn signal_ephemeral(&self, signal: i32) {
@@ -389,20 +398,37 @@ impl Reader {
         Ok(status)
     }
 
-    pub fn run(mut self, mut output: impl FnMut(&[u8])) -> (i32, Option<i32>) {
+    pub fn run(self, output: impl FnMut(&[u8])) -> (i32, Option<i32>) {
+        self.run_with_probe(output, super::process::probe_leader)
+    }
+
+    fn run_with_probe(
+        mut self,
+        mut output: impl FnMut(&[u8]),
+        mut probe: impl FnMut(u32, u64) -> super::process::Probe,
+    ) -> (i32, Option<i32>) {
         let mut bytes = [0; 16 * 1024];
         let mut exited = None;
         let mut drain_deadline = None;
         let mut check = Instant::now();
         let adopted = matches!(self.child, Leader::Adopted { .. });
+        let mut eof = false;
+        let mut hung_up = false;
         loop {
             if !self.gate.proceed() {
                 return (0, None);
             }
+            // A live leader can reopen the slave after EOF. Retry the
+            // nonblocking master once per leader probe without spinning on HUP.
+            if eof && Instant::now() < check {
+                std::thread::sleep(check.saturating_duration_since(Instant::now()));
+                continue;
+            }
             if let Leader::Adopted { pid, started_at_ms } = self.child {
                 if Instant::now() >= check && drain_deadline.is_none() {
-                    if started_at_ms.is_none() || super::process::start_stamp(pid) != started_at_ms
-                    {
+                    if started_at_ms.is_some_and(|stamp| {
+                        probe(pid, stamp) == super::process::Probe::DeadOrReused
+                    }) {
                         drain_deadline = Some(Instant::now() + Duration::from_millis(100));
                     }
                     check = Instant::now() + Duration::from_millis(CHILD_CHECK_MS as u64);
@@ -417,17 +443,30 @@ impl Reader {
                     Ok(None) => {}
                 }
             }
-            match self.master.read(&mut bytes) {
-                Ok(n) if n > 0 => output(&bytes[..n]),
+            let read = match self.master.read(&mut bytes) {
+                // Linux reports a closed slave as EIO, macOS can return zero.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+                result => result,
+            };
+            match read {
+                Ok(n) if n > 0 => {
+                    eof = false;
+                    hung_up = false;
+                    output(&bytes[..n]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && drain_deadline.is_none() => {
-                    let events = poll(&self.master, libc::POLLIN, CHILD_CHECK_MS);
-                    if adopted && events & (libc::POLLHUP | libc::POLLERR) != 0 {
-                        // Drain readable bytes before treating hangup as EOF.
-                        drain_deadline = Some(Instant::now() + Duration::from_millis(100));
+                    if eof || hung_up {
+                        eof = true;
+                    } else {
+                        let events = poll(&self.master, libc::POLLIN, CHILD_CHECK_MS);
+                        // Even HUP without POLLIN can race the final output.
+                        // Try reading again before parking the master.
+                        hung_up = adopted && events & (libc::POLLHUP | libc::POLLERR) != 0;
                     }
                 }
-                _ if adopted || exited.is_some() => break,
+                _ if drain_deadline.is_some() => break,
+                Ok(0) if adopted => eof = true,
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
             if drain_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -583,18 +622,52 @@ fn session_id(pid: i32) -> i32 {
     unsafe { libc::getsid(pid) }
 }
 
-fn signal_group(group: i32, signal: i32) {
+fn signal_group(group: i32, signal: i32) -> bool {
     if group > 1 {
         // SAFETY: a negative group addresses the PTY process group, never PID 0 or -1.
-        unsafe {
-            libc::kill(-group, signal);
-        }
+        unsafe { libc::kill(-group, signal) == 0 }
+    } else {
+        false
     }
+}
+
+// Only the original parent can wait. The reaper holds no master descriptor
+// and never signals the process, even if the daemon continues serving relays.
+fn detached_reaper() -> io::Result<std::sync::mpsc::Sender<Child>> {
+    use std::sync::mpsc;
+    static REAPER: Mutex<Option<mpsc::Sender<Child>>> = Mutex::new(None);
+    let mut sender = REAPER.lock().unwrap();
+    if let Some(tx) = sender.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Child>();
+    std::thread::Builder::new()
+        .name("pty-reap".into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            loop {
+                if pending.is_empty() {
+                    let Ok(child) = rx.recv() else { break };
+                    pending.push(child);
+                }
+                pending.extend(rx.try_iter());
+                pending.retain_mut(|child| match child.try_wait() {
+                    Ok(status) => status.is_none(),
+                    Err(e) => e.raw_os_error() != Some(libc::ECHILD),
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })?;
+    *sender = Some(tx.clone());
+    Ok(tx)
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
         if self.gate.detached() {
+            if let Leader::Owned(child) = std::mem::replace(&mut self.child, Leader::Detached) {
+                let _ = detached_reaper().map(|sender| sender.send(child));
+            }
             return;
         }
         *self.gate.state.lock().unwrap() = ReadState::Exited;
@@ -619,6 +692,68 @@ impl Drop for Reader {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn adopted_probe_unknown_retries_and_preserves_delayed_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read line; echo survived-$line; exit 7"]);
+        let (pty, reader) = Pty::spawn(command, 80, 24).unwrap();
+        let (master, stamp) = pty.export().unwrap();
+        let (adopted, copy) = Pty::adopt(master, pty.pid, stamp).unwrap();
+        adopted.gate.release(false);
+        let mut count = 0;
+        let mut out = Vec::new();
+        copy.run_with_probe(
+            |chunk| out.extend_from_slice(chunk),
+            |pid, stamp| {
+                count += 1;
+                if count == 5 {
+                    assert!(adopted.write(b"probe\r".to_vec()));
+                }
+                assert!(count < 15, "adopted reader failed to observe death");
+                if count < 8 {
+                    super::super::process::Probe::Unknown
+                } else {
+                    super::super::process::probe_leader(pid, stamp)
+                }
+            },
+        );
+        assert!(count >= 8 && String::from_utf8_lossy(&out).contains("survived-probe"));
+        assert_eq!(reader.run(|_| {}).0, 7);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn detached_parent_reaps_only_its_child() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read line; exit 7"]);
+        let (pty, reader) = Pty::spawn(command, 80, 24).unwrap();
+        let (master, stamp) = pty.export().unwrap();
+        let (adopted, copy) = Pty::adopt(master, pty.pid, stamp).unwrap();
+        pty.gate.pause();
+        pty.gate.release(true);
+        drop(reader);
+        drop(pty);
+        adopted.gate.release(false);
+        assert!(adopted.write(b"quit\r".to_vec()));
+        copy.run(|_| {});
+        let timeout = Instant::now() + Duration::from_secs(3);
+        while !crate::history::owner::pid_missing(adopted.pid) {
+            assert!(Instant::now() < timeout, "child stayed a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: only query the test's own child, never wait for another pid.
+        assert_eq!(
+            unsafe { libc::waitpid(adopted.pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn reused_adopted_pid_cannot_be_signalled_or_exported() {
         let mut command = Command::new("/bin/sleep");

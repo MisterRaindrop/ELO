@@ -49,7 +49,8 @@ import {
 import type { CloudProjectStore } from "./CloudProjectStore";
 import type { ManualSessionStore } from "./ManualSessionStore";
 import type { SessionBackends } from "./SessionBackends";
-import { SessionNameTakenError, type SessionBackend } from "./session-backend";
+import { pinArgs, type TerminalPin } from "../daemon/terminal-pin";
+import { CREATED_TERMINAL, SessionNameTakenError, type SessionBackend } from "./session-backend";
 import { prepareSessionWorktree, resolveMainCheckout, type PreparedWorktree } from "./session-worktree";
 
 export interface NewSessionDependencies {
@@ -609,7 +610,7 @@ export async function startNewSession(
       });
     } catch (error) {
       // Not in the Hub, nothing typed into it yet: end it, so a retry does not leave a second one behind.
-      await backend.killSession(host, target).catch(() => undefined);
+      await backend.killSession(host, target, ...pinArgs(created[CREATED_TERMINAL])).catch(() => undefined);
       throw inWorktree(error);
     }
     await dependencies.onSessionCreated?.(session, worktree);
@@ -627,7 +628,7 @@ export async function startNewSession(
 
     try {
       const result = await typeIntoNewShell(backend, host, target, name, { ...launch, command, recipe }, input.agent,
-        dependencies, Boolean(worktree?.setup), () => { launchAccepted = true; });
+        dependencies, Boolean(worktree?.setup), () => { launchAccepted = true; }, created[CREATED_TERMINAL]);
       return { session, ...result, ...(worktree ? { worktree } : {}) };
     } catch (error) {
       return { session, launch: "failed", launchError: error instanceof Error ? error.message : String(error), ...(worktree ? { worktree } : {}) };
@@ -658,6 +659,7 @@ async function typeIntoNewShell(
   dependencies: NewSessionDependencies,
   setupFirst = false,
   onTyped?: () => void,
+  terminal?: TerminalPin,
 ): Promise<{ launch: StartSessionLaunch; launchError?: string }> {
   if (!backend.typeCommand) throw new Error("这种会话还不能自动启动 Agent");
   const { command, recipe, afterStart, customExecutable, verifyProjectBeforePrompt } = launch;
@@ -698,8 +700,9 @@ async function typeIntoNewShell(
   let busyAttempts = 0;
   const busyDeadline = promptProbeSupported ? deadline : Math.min(deadline, waitStartedAt + SHELL_INTEGRATION_GRACE_MS);
   for (;;) {
-    typed = recipe && "launchId" in recipe
-      ? await backend.typeCommand(host, paneId, command, recipe)
+    const noted = recipe && "launchId" in recipe ? recipe : undefined;
+    typed = noted || terminal
+      ? await backend.typeCommand(host, paneId, command, noted, ...pinArgs(terminal))
       : await backend.typeCommand(host, paneId, command);
     if (typed !== "busy") break;
     busyAttempts += 1;
@@ -757,7 +760,7 @@ async function typeIntoNewShell(
   }
   if (!afterStart) return { launch: "sent" };
   if (started || verifyProjectBeforePrompt) {
-    return deliverAfterStart(backend, host, paneId, afterStart, agent, dependencies, verifyProjectBeforePrompt);
+    return deliverAfterStart(backend, host, paneId, afterStart, agent, dependencies, verifyProjectBeforePrompt, terminal);
   }
   return {
     launch: "sent",
@@ -809,6 +812,7 @@ async function deliverAfterStart(
   agent: NewSessionAgent,
   dependencies: NewSessionDependencies,
   project?: string,
+  terminal?: TerminalPin,
 ): Promise<{ launch: StartSessionLaunch; launchError?: string }> {
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = dependencies.now ?? Date.now;
@@ -845,7 +849,8 @@ async function deliverAfterStart(
     } else if (SHELL_COMMAND.test(pane.currentCommand)) {
       return notSent(`${label} 已经退出，`);
     }
-    const sent = await backend.sendText(host, paneId, text, pane.seq).catch(() => "failed" as const);
+    const sent = await (terminal ? backend.sendText(host, paneId, text, pane.seq, { terminal })
+      : backend.sendText(host, paneId, text, pane.seq)).catch(() => "failed" as const);
     if (sent === "sent") return { launch: "sent" };
     return notSent(sent === "copy_mode" ? "终端正在滚动查看历史，" : `没能把内容填进 ${label}，`);
   }

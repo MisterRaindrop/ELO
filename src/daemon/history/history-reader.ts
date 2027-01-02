@@ -9,6 +9,7 @@
 import { existsSync, opendirSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { HandoverIndex } from './history-owner'
 import type { TerminalCheckpointFile } from '../protocol/daemon-checkpoint-file'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
 import { decodeTerminalHistoryLog, LOG_HEADER_BYTES } from './terminal-history-log'
@@ -37,7 +38,13 @@ export class HistoryReader {
   constructor(readonly basePath: string) {}
 
   /** Sessions whose meta says they never ended: their daemon died or was stopped with them. */
-  listUnended(): { sessionId: string; meta: SessionMeta }[] {
+  unendedMeta(sessionId: string, index?: HandoverIndex): SessionMeta | undefined {
+    const read = readTerminalHistoryMeta(this.basePath, sessionId)
+    if (read.status !== 'readable' || read.meta.endedAt !== null) return
+    return index ? index.resolve(sessionId, read.meta) : read.meta
+  }
+
+  listUnended(index?: HandoverIndex): { sessionId: string; meta: SessionMeta }[] {
     if (!existsSync(this.basePath)) {
       return []
     }
@@ -59,10 +66,8 @@ export class HistoryReader {
         } catch {
           continue
         }
-        const read = readTerminalHistoryMeta(this.basePath, sessionId)
-        if (read.status === 'readable' && read.meta.endedAt === null) {
-          found.push({ sessionId, meta: read.meta })
-        }
+        const meta = this.unendedMeta(sessionId, index)
+        if (meta) found.push({ sessionId, meta })
       }
     } finally {
       try {

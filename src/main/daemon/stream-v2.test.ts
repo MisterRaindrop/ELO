@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
 import {
-  AUTHORITATIVE_SCREEN_CAPABILITY, BINARY_STREAM_CAPABILITY, type DaemonIdentity,
+  AUTHORITATIVE_SCREEN_CAPABILITY, BINARY_STREAM_CAPABILITY, INPUT_RECEIPT_CAPABILITY, type DaemonIdentity,
 } from "../../daemon/protocol/daemon-protocol";
 import { daemonEndpointPaths } from "../../daemon/daemon-paths";
 import { DaemonBackend } from "../sessions/DaemonBackend";
@@ -131,7 +131,8 @@ async function mockDaemon(options: {
         const answer = (payload: object) => socket.write(JSON.stringify({ id: message.id, ok: true, payload }) + "\n");
         if (message.type === "attach") {
           attachments.push(message.payload);
-          options.attach?.(message.payload.attachmentId, answer, stream, message.payload.id);
+          const info = infos.find((terminal) => terminal.id === message.payload.id);
+          options.attach?.(message.payload.attachmentId, (view) => answer({ info, ...view }), stream, message.payload.id);
         } else if (message.type === "write" && options.onWrite) options.onWrite(message.payload, answer, socket);
         else if (message.type === "list") answer(infos);
         else if (message.type === "create") answer(infos[0]);
@@ -278,7 +279,10 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
     expect(client.binaryStream).toBe(true);
     expect(client.authoritativeScreen).toBe(!keepMirror);
     const screen = keepMirror ? [] : [AUTHORITATIVE_SCREEN_CAPABILITY];
-    expect(daemon.messages.map(({ capabilities }) => capabilities)).toEqual([screen, [...screen, BINARY_STREAM_CAPABILITY]]);
+    expect(daemon.messages.map(({ capabilities }) => capabilities)).toEqual([
+      [...screen, INPUT_RECEIPT_CAPABILITY],
+      [...screen, BINARY_STREAM_CAPABILITY],
+    ]);
   });
 
   it("opens a paged viewport at the first cut, respecting explicit row counts and the full restore switch", async () => {
@@ -418,7 +422,7 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
         const barrier = { generation: 3, attachmentId, snapshotSeq };
         const attached = { event: "attached", ...barrier };
         stream.write(binary ? jsonFrame(StreamKind.ATTACH_BARRIER, snapshotSeq, barrier) : ndjson(attached));
-        reply({ ...barrier, info: { id }, snapshot: frame(current === 1 ? "first" : "recovered"), ...(useAuthority ? { screen: {} } : {}) });
+        reply({ ...barrier, snapshot: frame(current === 1 ? "first" : "recovered"), ...(useAuthority ? { screen: {} } : {}) });
         if (current === 2) {
           const tail = "HX\x1b[?2026l";
           stream.write(binary ? data(snapshotSeq + 1, tail) : ndjson({ event: "data", data: tail }));
@@ -477,7 +481,7 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
         if (++attaches === 2) return;
         const barrier = { generation: 3, attachmentId, snapshotSeq: 10 };
         stream.write(jsonFrame(StreamKind.ATTACH_BARRIER, 10, barrier));
-        reply({ ...barrier, info: { id }, snapshot, screen: {} });
+        reply({ ...barrier, snapshot, screen: {} });
       },
       onScreenRequest: screenRequests,
     });
@@ -521,7 +525,7 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
         const snapshotSeq = round === 1 ? 10 : 30;
         const barrier = { generation: 3, attachmentId, snapshotSeq };
         const sendCut = () => stream.write(jsonFrame(StreamKind.ATTACH_BARRIER, snapshotSeq, barrier, sessionId));
-        const answer = () => reply({ ...barrier, info: { id: sessionId }, snapshot: { ...snapshot, snapshotAnsi: `snapshot-${round}` } });
+        const answer = () => reply({ ...barrier, snapshot: { ...snapshot, snapshotAnsi: `snapshot-${round}` } });
         if (sessionId === id && round === 1) {
           if (afterCut) sendCut();
           finishAttach = () => {
@@ -578,7 +582,7 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
         const snapshotSeq = round * 10;
         const barrier = { generation: 3, attachmentId, snapshotSeq };
         const replyToAttach = () => reply({
-          ...barrier, info: { id }, snapshot: { ...snapshot, snapshotAnsi: round === 1 ? "snapshot-1" : "snapshot-2" },
+          ...barrier, snapshot: { ...snapshot, snapshotAnsi: round === 1 ? "snapshot-1" : "snapshot-2" },
         });
         const sendBarrier = () => stream.write(Buffer.concat([
           data(snapshotSeq - 1, "before cut"),

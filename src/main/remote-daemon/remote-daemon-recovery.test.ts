@@ -39,7 +39,7 @@ it.skipIf(process.platform === "win32").each(["uplink", "direct"] as const)(
     const backend = new DaemonBackend(manager, { remote: {
       client: () => manager, wanted: () => true, list: () => manager.listTerminals(), gitRoot: vi.fn(), directoryExists: vi.fn(),
     } });
-    const info = { id: "d0123456789", name: "work" };
+    const info = { id: "d0123456789", name: "work", pid: 4242 };
     const daemon = { pid: 1, launchNonce: "same", daemonVersion: paths.daemonVersion, protocolVersion: PROTOCOL_VERSION };
     const snapshot = { cols: 80, rows: 24, scrollbackAnsi: "", rehydrateSequences: "", snapshotAnsi: "initial" };
     const terminal = new TerminalManager({

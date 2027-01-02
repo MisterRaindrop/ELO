@@ -853,6 +853,27 @@ fn native_pane_runs_from_the_v16_registry_and_checks_root_pid() {
         "shared app-server fixture did not finish exec: {ready:?}"
     );
     let pid = shared.0.id().to_string();
+    // These isolated runtimes share the real fixture registry in HOME, but
+    // neither owns the terminal. A dead endpoint must not hand it exit 3.
+    for name in ["isolated-one", "isolated-two"] {
+        let runtime = root.path().join(name);
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(BIN)
+            .args(["pane", "hook", "codex", "Stop", &pid])
+            .env("HOME", &daemon.home)
+            .env("MOSHI_PANE", "pane")
+            .env("MOSHI_DAEMON", runtime.join("moshi-v1-old.sock"))
+            .env(
+                "MOSHI_DAEMON_TOKEN_FILE",
+                runtime.join("moshi-v1-old.token"),
+            )
+            .env("MOSHI_HOOK_ANY_PROCESS", "0")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+    }
     assert_eq!(
         pane(&["hook", "codex", "Stop", &pid], raw, false)
             .status
@@ -2595,6 +2616,7 @@ fn final_viewport_and_closed_precede_reuse_and_old_paste_cannot_cross_generation
     assert!(daemon.child.exited().success());
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn live_handover_preserves_shell_children_and_hooks_across_two_upgrades() {
     let root = sandbox();
@@ -2616,9 +2638,15 @@ fn live_handover_preserves_shell_children_and_hooks_across_two_upgrades() {
         done
     "#, "cwd":old.home}));
     let pids = wait_for(TIMEOUT, || {
-        fs::read_to_string(old.home.join("pids"))
-            .ok()
-            .filter(|s| s.split_whitespace().count() == 2)
+        fs::read_to_string(old.home.join("pids")).ok().filter(|s| {
+            s.strip_suffix('\n')
+                .and_then(|line| line.split_once(' '))
+                .is_some_and(|(pid, job)| {
+                    [pid, job]
+                        .into_iter()
+                        .all(|n| n.parse::<u32>().is_ok_and(|v| v > 1))
+                })
+        })
     });
     let pids = pids.trim().replace(' ', "-");
     wait_for(TIMEOUT, || {
@@ -2636,6 +2664,17 @@ fn live_handover_preserves_shell_children_and_hooks_across_two_upgrades() {
         let next = Daemon::start(root.path(), version, true);
         let mut target = next.control("target");
         assert_eq!(target.ok("list", Value::Null), json!([]));
+        // Query the live empty daemon while the *other* endpoint owns the mark.
+        let unbound = Command::new(BIN)
+            .args(["pane", "find-bind", "abcdef012345"])
+            .env("MOSHI_DAEMON", next.ready["socketPath"].as_str().unwrap())
+            .env(
+                "MOSHI_DAEMON_TOKEN_FILE",
+                next.ready["tokenPath"].as_str().unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(unbound.stdout.is_empty());
         let ticket = client.ok("prepareHandover", Value::Null);
         assert_eq!(
             target.ok("handover", ticket.clone())["ids"],
@@ -2682,8 +2721,21 @@ fn live_handover_preserves_shell_children_and_hooks_across_two_upgrades() {
             )
             .output()
             .unwrap();
+        assert!(
+            binding.stdout.is_empty(),
+            "find-bind must not cross registry entries"
+        );
+        let current = Command::new(BIN)
+            .args(["pane", "find-bind", "abcdef012345"])
+            .env("MOSHI_DAEMON", next.ready["socketPath"].as_str().unwrap())
+            .env(
+                "MOSHI_DAEMON_TOKEN_FILE",
+                next.ready["tokenPath"].as_str().unwrap(),
+            )
+            .output()
+            .unwrap();
         assert_eq!(
-            String::from_utf8(binding.stdout).unwrap(),
+            String::from_utf8(current.stdout).unwrap(),
             format!("move {}\n", info["pid"])
         );
         old = next;

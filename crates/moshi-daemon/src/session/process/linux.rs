@@ -37,7 +37,25 @@ pub(super) fn child_start_ms(pid: u32, parent: u32) -> Option<u64> {
 
 pub(crate) fn start(pid: u32, parent: Option<u32>) -> Option<u64> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = live_fields(&stat)?;
+    parse_stamp(&stat, parent)
+}
+
+pub(super) fn probe(pid: u32) -> std::io::Result<Option<u64>> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let state = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .and_then(|at| stat[at + 1..].iter().find(|c| !c.is_ascii_whitespace()));
+    if matches!(state, Some(b'Z' | b'X' | b'x')) {
+        return Ok(None);
+    }
+    parse_stamp(&stat, None)
+        .map(Some)
+        .ok_or_else(|| std::io::Error::other("invalid process stat"))
+}
+
+fn parse_stamp(stat: &[u8], parent: Option<u32>) -> Option<u64> {
+    let mut fields = live_fields(stat)?;
     let ppid = std::str::from_utf8(fields.next()?)
         .ok()?
         .parse::<u32>()

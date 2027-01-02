@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod direct_exec;
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod handover;
 pub(crate) mod input;
 pub mod keys;
@@ -58,6 +58,8 @@ pub struct Session {
     prompt_seq: u64,
     pub restored: bool,
     pub claim: Option<RestoreClaim>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pending_owner: Option<Claimant>,
     pub killing: Option<Instant>,
     pub escalated: bool,
     pub guarded: Arc<Mutex<()>>,
@@ -281,6 +283,8 @@ impl Session {
                 prompt_seq: 0,
                 restored,
                 claim,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                pending_owner: None,
                 killing: None,
                 escalated: false,
                 guarded: Arc::new(Mutex::new(())),
@@ -468,6 +472,19 @@ impl Session {
 
     pub(crate) fn resize_generation(&self) -> u64 {
         self.resize_generation
+    }
+
+    pub(crate) fn write_meta(&mut self, next: Meta) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(source) = &self.pending_owner {
+            self.claim = crate::history::owner::handover::publish(&self.dir, source, &next)?;
+            self.pending_owner = None;
+            self.meta = next;
+            return Ok(());
+        }
+        next.write(&self.dir)?;
+        self.meta = next;
+        Ok(())
     }
 
     pub fn owns_history(&self) -> bool {

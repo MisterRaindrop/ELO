@@ -94,8 +94,7 @@ fn extract_client_response_id(payload: &str) -> Option<String> {
                 return Some(id);
             }
         }
-        if obj.get("method").is_none()
-            && (obj.contains_key("result") || obj.contains_key("error"))
+        if obj.get("method").is_none() && (obj.contains_key("result") || obj.contains_key("error"))
         {
             if let Some(id) = obj.get("id").and_then(json_id_key) {
                 return Some(id);
@@ -113,10 +112,7 @@ fn write_json_line(stream: &Arc<Mutex<PeerStream>>, value: &Value) -> io::Result
     guard.flush()
 }
 
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> io::Result<Option<String>> {
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf()?;
@@ -150,9 +146,9 @@ fn read_bounded_line<R: BufRead>(
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf).map(Some).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "Frame is not valid UTF-8")
-    })
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Frame is not valid UTF-8"))
 }
 
 struct SpoolRecord {
@@ -204,7 +200,10 @@ struct RelayInner {
 
 impl RelayInner {
     fn is_reclaimable(&self) -> bool {
-        !self.live && self.stdout_ended && self.attachment.is_none() && self.acked_seq + 1 >= self.next_seq
+        !self.live
+            && self.stdout_ended
+            && self.attachment.is_none()
+            && self.acked_seq + 1 >= self.next_seq
     }
 
     fn summary(&self) -> Value {
@@ -391,9 +390,10 @@ impl AgentRelayHost {
                         }
                     } else if inner.attachment.is_none()
                         && inner.idle_stop_seconds > 0
-                        && inner
-                            .detached_since
-                            .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(inner.idle_stop_seconds))
+                        && inner.detached_since.is_some_and(|since| {
+                            now.duration_since(since)
+                                >= Duration::from_secs(inner.idle_stop_seconds)
+                        })
                     {
                         idle_stop = true;
                     }
@@ -460,7 +460,11 @@ impl AgentRelayHost {
         let entries: Vec<Arc<RelayEntry>> = self.relays.lock().unwrap().values().cloned().collect();
         for entry in entries {
             let mut inner = entry.inner.lock().unwrap();
-            if inner.attachment.as_ref().is_some_and(|a| a.conn_id == conn_id) {
+            if inner
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.conn_id == conn_id)
+            {
                 inner.attachment = None;
                 inner.chunks.clear();
                 inner.detached_since = Some(Instant::now());
@@ -489,7 +493,8 @@ impl AgentRelayHost {
             }
         };
         let kind_ok = hello.get("type").and_then(Value::as_str) == Some("relay.hello");
-        let version_ok = hello.get("version").and_then(Value::as_u64) == Some(RELAY_PROTOCOL_VERSION);
+        let version_ok =
+            hello.get("version").and_then(Value::as_u64) == Some(RELAY_PROTOCOL_VERSION);
         let token_ok = hello
             .get("token")
             .and_then(Value::as_str)
@@ -530,7 +535,9 @@ impl AgentRelayHost {
 
             let (reply, post_send_frames) = self.dispatch(conn_id, &writer, method, &params);
             let envelope = match reply {
-                Ok(result) => json!({ "type": "relay.response", "id": req_id, "ok": true, "result": result }),
+                Ok(result) => {
+                    json!({ "type": "relay.response", "id": req_id, "ok": true, "result": result })
+                }
                 Err((code, message, extra)) => {
                     let mut err = json!({ "code": code, "message": message });
                     if let (Some(map), Some(extra_map)) = (err.as_object_mut(), extra.as_object()) {
@@ -575,7 +582,11 @@ impl AgentRelayHost {
             "relay.set_meta" => (self.handle_set_meta(params), Vec::new()),
             "relay.stop" => (self.handle_stop(params), Vec::new()),
             _ => (
-                Err(("METHOD_NOT_FOUND", format!("Unknown relay method: {method}"), json!({}))),
+                Err((
+                    "METHOD_NOT_FOUND",
+                    format!("Unknown relay method: {method}"),
+                    json!({}),
+                )),
                 Vec::new(),
             ),
         }
@@ -591,7 +602,11 @@ impl AgentRelayHost {
             .get("operationId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or(("INVALID_PARAMS", "Missing operationId".to_owned(), json!({})))?;
+            .ok_or((
+                "INVALID_PARAMS",
+                "Missing operationId".to_owned(),
+                json!({}),
+            ))?;
         let command = params
             .get("command")
             .and_then(Value::as_str)
@@ -615,7 +630,10 @@ impl AgentRelayHost {
             .get("idleStopSeconds")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let handshake_meta = params.get("handshakeMeta").cloned().unwrap_or_else(|| json!({}));
+        let handshake_meta = params
+            .get("handshakeMeta")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
 
         // Enforce atomic single active relay per chatId + idempotency on (chatId, operationId).
         let mut reservation = {
@@ -691,9 +709,13 @@ impl AgentRelayHost {
             });
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ("SPAWN_FAILED", format!("Failed to spawn {command}: {e}"), json!({})))?;
+        let mut child = crate::cloexec_guard::spawn(&mut cmd).map_err(|e| {
+            (
+                "SPAWN_FAILED",
+                format!("Failed to spawn {command}: {e}"),
+                json!({}),
+            )
+        })?;
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -815,10 +837,13 @@ impl AgentRelayHost {
                 bytes: line_bytes,
             });
 
-            let live_target = inner
-                .attachment
-                .as_ref()
-                .map(|att| (att.id.clone(), Arc::clone(&att.writer), inner.relay_id.clone()));
+            let live_target = inner.attachment.as_ref().map(|att| {
+                (
+                    att.id.clone(),
+                    Arc::clone(&att.writer),
+                    inner.relay_id.clone(),
+                )
+            });
             drop(inner);
 
             if let Some((_att_id, writer, relay_id)) = live_target {
@@ -898,7 +923,10 @@ impl AgentRelayHost {
         params: &Value,
     ) -> (Result<Value, (&'static str, String, Value)>, Vec<Value>) {
         let Some(relay_id) = params.get("relayId").and_then(Value::as_str) else {
-            return (Err(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({}))), Vec::new());
+            return (
+                Err(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({}))),
+                Vec::new(),
+            );
         };
         let from_seq = params.get("fromSeq").and_then(Value::as_u64).unwrap_or(0);
         let entry = {
@@ -906,7 +934,14 @@ impl AgentRelayHost {
             relays.get(relay_id).cloned()
         };
         let Some(entry) = entry else {
-            return (Err(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({}))), Vec::new());
+            return (
+                Err((
+                    "NOT_FOUND",
+                    format!("Relay {relay_id} not found"),
+                    json!({}),
+                )),
+                Vec::new(),
+            );
         };
         let attachment_id = match random_hex(16) {
             Ok(id) => id,
@@ -966,21 +1001,21 @@ impl AgentRelayHost {
     }
 
     fn handle_detach(&self, params: &Value) -> Result<Value, (&'static str, String, Value)> {
-        let relay_id = params
-            .get("relayId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({})))?;
-        let attachment_id = params
-            .get("attachmentId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing attachmentId".to_owned(), json!({})))?;
-        let entry = self
-            .relays
-            .lock()
-            .unwrap()
-            .get(relay_id)
-            .cloned()
-            .ok_or(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({})))?;
+        let relay_id = params.get("relayId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing relayId".to_owned(),
+            json!({}),
+        ))?;
+        let attachment_id = params.get("attachmentId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing attachmentId".to_owned(),
+            json!({}),
+        ))?;
+        let entry = self.relays.lock().unwrap().get(relay_id).cloned().ok_or((
+            "NOT_FOUND",
+            format!("Relay {relay_id} not found"),
+            json!({}),
+        ))?;
         let mut inner = entry.inner.lock().unwrap();
         if inner
             .attachment
@@ -995,33 +1030,37 @@ impl AgentRelayHost {
     }
 
     fn handle_write_chunk(&self, params: &Value) -> Result<Value, (&'static str, String, Value)> {
-        let relay_id = params
-            .get("relayId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({})))?;
-        let attachment_id = params
-            .get("attachmentId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing attachmentId".to_owned(), json!({})))?;
+        let relay_id = params.get("relayId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing relayId".to_owned(),
+            json!({}),
+        ))?;
+        let attachment_id = params.get("attachmentId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing attachmentId".to_owned(),
+            json!({}),
+        ))?;
         let stream_id = params
             .get("streamId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or(("INVALID_PARAMS", "Missing streamId".to_owned(), json!({})))?;
-        let chunk_index = params.get("chunkIndex").and_then(Value::as_u64).unwrap_or(0);
-        let data = params
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing data".to_owned(), json!({})))?;
+        let chunk_index = params
+            .get("chunkIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let data = params.get("data").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing data".to_owned(),
+            json!({}),
+        ))?;
         let eof = params.get("eof").and_then(Value::as_bool).unwrap_or(true);
 
-        let entry = self
-            .relays
-            .lock()
-            .unwrap()
-            .get(relay_id)
-            .cloned()
-            .ok_or(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({})))?;
+        let entry = self.relays.lock().unwrap().get(relay_id).cloned().ok_or((
+            "NOT_FOUND",
+            format!("Relay {relay_id} not found"),
+            json!({}),
+        ))?;
         let mut inner = entry.inner.lock().unwrap();
         if !inner
             .attachment
@@ -1035,7 +1074,11 @@ impl AgentRelayHost {
             ));
         }
         if !inner.live || inner.stdin_tx.is_none() {
-            return Err(("RELAY_EXITED", "Relay process is no longer running".to_owned(), json!({})));
+            return Err((
+                "RELAY_EXITED",
+                "Relay process is no longer running".to_owned(),
+                json!({}),
+            ));
         }
 
         let expected_index = {
@@ -1103,23 +1146,23 @@ impl AgentRelayHost {
     }
 
     fn handle_ack(&self, params: &Value) -> Result<Value, (&'static str, String, Value)> {
-        let relay_id = params
-            .get("relayId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({})))?;
-        let attachment_id = params
-            .get("attachmentId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing attachmentId".to_owned(), json!({})))?;
+        let relay_id = params.get("relayId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing relayId".to_owned(),
+            json!({}),
+        ))?;
+        let attachment_id = params.get("attachmentId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing attachmentId".to_owned(),
+            json!({}),
+        ))?;
         let seq = params.get("seq").and_then(Value::as_u64).unwrap_or(0);
 
-        let entry = self
-            .relays
-            .lock()
-            .unwrap()
-            .get(relay_id)
-            .cloned()
-            .ok_or(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({})))?;
+        let entry = self.relays.lock().unwrap().get(relay_id).cloned().ok_or((
+            "NOT_FOUND",
+            format!("Relay {relay_id} not found"),
+            json!({}),
+        ))?;
         let mut inner = entry.inner.lock().unwrap();
         if !inner
             .attachment
@@ -1158,26 +1201,27 @@ impl AgentRelayHost {
     }
 
     fn handle_set_meta(&self, params: &Value) -> Result<Value, (&'static str, String, Value)> {
-        let relay_id = params
-            .get("relayId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({})))?;
-        let attachment_id = params
-            .get("attachmentId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing attachmentId".to_owned(), json!({})))?;
-        let meta = params
-            .get("handshakeMeta")
-            .cloned()
-            .ok_or(("INVALID_PARAMS", "Missing handshakeMeta".to_owned(), json!({})))?;
+        let relay_id = params.get("relayId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing relayId".to_owned(),
+            json!({}),
+        ))?;
+        let attachment_id = params.get("attachmentId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing attachmentId".to_owned(),
+            json!({}),
+        ))?;
+        let meta = params.get("handshakeMeta").cloned().ok_or((
+            "INVALID_PARAMS",
+            "Missing handshakeMeta".to_owned(),
+            json!({}),
+        ))?;
 
-        let entry = self
-            .relays
-            .lock()
-            .unwrap()
-            .get(relay_id)
-            .cloned()
-            .ok_or(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({})))?;
+        let entry = self.relays.lock().unwrap().get(relay_id).cloned().ok_or((
+            "NOT_FOUND",
+            format!("Relay {relay_id} not found"),
+            json!({}),
+        ))?;
         let mut inner = entry.inner.lock().unwrap();
         if !inner
             .attachment
@@ -1195,21 +1239,20 @@ impl AgentRelayHost {
     }
 
     fn handle_stop(&self, params: &Value) -> Result<Value, (&'static str, String, Value)> {
-        let relay_id = params
-            .get("relayId")
-            .and_then(Value::as_str)
-            .ok_or(("INVALID_PARAMS", "Missing relayId".to_owned(), json!({})))?;
+        let relay_id = params.get("relayId").and_then(Value::as_str).ok_or((
+            "INVALID_PARAMS",
+            "Missing relayId".to_owned(),
+            json!({}),
+        ))?;
         let grace_ms = params
             .get("graceMs")
             .and_then(Value::as_u64)
             .unwrap_or(2_000);
-        let entry = self
-            .relays
-            .lock()
-            .unwrap()
-            .get(relay_id)
-            .cloned()
-            .ok_or(("NOT_FOUND", format!("Relay {relay_id} not found"), json!({})))?;
+        let entry = self.relays.lock().unwrap().get(relay_id).cloned().ok_or((
+            "NOT_FOUND",
+            format!("Relay {relay_id} not found"),
+            json!({}),
+        ))?;
         entry.stop_group(grace_ms);
         Ok(json!({ "stopping": true }))
     }
@@ -1223,7 +1266,9 @@ mod tests {
 
     fn connect_and_hello(socket: &Path, token: &str) -> (BufReader<UnixStream>, UnixStream, Value) {
         let stream = UnixStream::connect(socket).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
         let hello = json!({ "type": "relay.hello", "version": 1, "token": token });
@@ -1234,7 +1279,13 @@ mod tests {
         (reader, writer, reply)
     }
 
-    fn rpc(reader: &mut BufReader<UnixStream>, writer: &mut UnixStream, id: u64, method: &str, params: Value) -> Value {
+    fn rpc(
+        reader: &mut BufReader<UnixStream>,
+        writer: &mut UnixStream,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
         let req = json!({ "id": id, "method": method, "params": params });
         writeln!(writer, "{req}").unwrap();
         writer.flush().unwrap();
@@ -1250,7 +1301,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_token_and_strips_sensitive_child_env_and_supports_detach_reattach_and_pending_requests() {
+    fn rejects_wrong_token_and_strips_sensitive_child_env_and_supports_detach_reattach_and_pending_requests()
+     {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_str().unwrap(), "test-1").unwrap();
         let host = AgentRelayHost::start(&paths).unwrap();
@@ -1316,31 +1368,75 @@ done
         thread::sleep(Duration::from_millis(120));
 
         // 4. First client attaches, sees both lines + pending permission request, then detaches (simulating restart).
-        let attach1 = rpc(&mut r1, &mut w1, 3, "relay.attach", json!({ "relayId": relay_id, "fromSeq": 0 }));
+        let attach1 = rpc(
+            &mut r1,
+            &mut w1,
+            3,
+            "relay.attach",
+            json!({ "relayId": relay_id, "fromSeq": 0 }),
+        );
         assert_eq!(attach1["ok"], true);
-        let att1 = attach1["result"]["attachmentId"].as_str().unwrap().to_owned();
-        assert_eq!(attach1["result"]["pendingRequests"].as_array().unwrap().len(), 1);
+        let att1 = attach1["result"]["attachmentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            attach1["result"]["pendingRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Read the 2 replayed frames and verify MOSHI_* was stripped while SAFE_VAR survived!
-        let f1: Value = serde_json::from_str(&read_bounded_line(&mut r1, 64 * 1024).unwrap().unwrap()).unwrap();
-        let f2: Value = serde_json::from_str(&read_bounded_line(&mut r1, 64 * 1024).unwrap().unwrap()).unwrap();
+        let f1: Value =
+            serde_json::from_str(&read_bounded_line(&mut r1, 64 * 1024).unwrap().unwrap()).unwrap();
+        let f2: Value =
+            serde_json::from_str(&read_bounded_line(&mut r1, 64 * 1024).unwrap().unwrap()).unwrap();
         let env_line: Value = serde_json::from_str(f1["line"].as_str().unwrap()).unwrap();
         assert_eq!(env_line["env_moshi"], "");
         assert_eq!(env_line["env_ok"], "kept-ok");
-        assert!(f2["line"].as_str().unwrap().contains("session/request_permission"));
+        assert!(
+            f2["line"]
+                .as_str()
+                .unwrap()
+                .contains("session/request_permission")
+        );
 
         // Ack only seq 1 so seq 2 must still be replayed on reattach!
-        let ack1 = rpc(&mut r1, &mut w1, 4, "relay.ack", json!({ "relayId": relay_id, "attachmentId": att1, "seq": 1 }));
+        let ack1 = rpc(
+            &mut r1,
+            &mut w1,
+            4,
+            "relay.ack",
+            json!({ "relayId": relay_id, "attachmentId": att1, "seq": 1 }),
+        );
         assert_eq!(ack1["ok"], true);
 
         // 5. Second client (restarted app) attaches -> supersedes att1, replays seq 2 + preserves pendingRequest!
         let (mut r2, mut w2, _) = connect_and_hello(host.socket_path(), host.token());
-        let attach2 = rpc(&mut r2, &mut w2, 10, "relay.attach", json!({ "relayId": relay_id, "fromSeq": 1 }));
+        let attach2 = rpc(
+            &mut r2,
+            &mut w2,
+            10,
+            "relay.attach",
+            json!({ "relayId": relay_id, "fromSeq": 1 }),
+        );
         assert_eq!(attach2["ok"], true);
-        let att2 = attach2["result"]["attachmentId"].as_str().unwrap().to_owned();
+        let att2 = attach2["result"]["attachmentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert_ne!(att1, att2);
-        assert_eq!(attach2["result"]["pendingRequests"].as_array().unwrap().len(), 1);
-        let replayed: Value = serde_json::from_str(&read_bounded_line(&mut r2, 64 * 1024).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            attach2["result"]["pendingRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let replayed: Value =
+            serde_json::from_str(&read_bounded_line(&mut r2, 64 * 1024).unwrap().unwrap()).unwrap();
         assert_eq!(replayed["seq"], 2);
 
         // Stale att1 write is strictly rejected!
@@ -1384,7 +1480,13 @@ done
         assert_eq!(host.tick(Instant::now()), false);
 
         // Stop & cleanup.
-        let stop = rpc(&mut r2, &mut w2, 14, "relay.stop", json!({ "relayId": relay_id, "graceMs": 100 }));
+        let stop = rpc(
+            &mut r2,
+            &mut w2,
+            14,
+            "relay.stop",
+            json!({ "relayId": relay_id, "graceMs": 100 }),
+        );
         assert_eq!(stop["ok"], true);
         host.close();
     }

@@ -6,10 +6,11 @@ mod wire;
 use super::{Server, Terminal, screen::ShellState};
 use crate::endpoint::{
     self, EndpointListener,
-    files::{ensure_dir, exclusive, random_hex, uid},
+    files::{ensure_dir, random_hex, uid},
 };
-use crate::history::owner::Claimant;
+use crate::history::owner::{Claimant, handover::Transaction};
 use crate::protocol;
+use crate::protocol::TerminalIdentity;
 use crate::session::{
     handover::{HookState, Transfer},
     pty::ReadGate,
@@ -39,11 +40,41 @@ fn exclusive_cut(lock: &RwLock<()>, deadline: Instant) -> io::Result<RwLockWrite
     Err(io::ErrorKind::TimedOut.into())
 }
 
+// Short-lived decisions are independent of the live registry and the exit
+// cache. A reconnecting client must get the entire manifest, even after exit.
+#[derive(Default)]
+pub(super) struct Decisions(std::collections::VecDeque<(String, Instant, serde_json::Value)>);
+
+impl Decisions {
+    fn record(&mut self, id: &str, decision: &str, terminals: &[TerminalIdentity]) {
+        self.0
+            .retain(|(key, at, _)| key != id && at.elapsed() < Duration::from_secs(60));
+        while self.0.len() >= 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back((
+            id.to_owned(),
+            Instant::now(),
+            serde_json::json!({"decision":decision,"terminals":terminals}),
+        ));
+    }
+    pub fn lookup(&self, id: &str) -> serde_json::Value {
+        self.0
+            .iter()
+            .find(|(key, at, _)| key == id && at.elapsed() < Duration::from_secs(60))
+            .map(|(_, _, status)| status.clone())
+            .unwrap_or_else(|| serde_json::json!({"decision":"unknown"}))
+    }
+}
+
 struct Ticket {
+    id: String,
     socket: PathBuf,
     pending: PathBuf,
     committed: PathBuf,
     secret: String,
+    #[cfg(test)]
+    crash_at: Option<String>,
 }
 
 impl Ticket {
@@ -53,12 +84,25 @@ impl Ticket {
         }
         ensure_dir(runtime, false, 0o077)?;
         let name = format!(".h{}", endpoint::hash(secret, 16));
+        let socket = endpoint::Paths::socket_for_name(&runtime.to_string_lossy(), &name)?;
+        endpoint::trust_socket_path(&socket)?;
         Ok(Self {
-            socket: runtime.join(&name[..12]),
+            id: name.clone(),
+            socket,
             pending: runtime.join(format!("{name}.pending")),
             committed: runtime.join(format!("{name}.committed")),
             secret: secret.to_owned(),
+            #[cfg(test)]
+            crash_at: None,
         })
+    }
+
+    #[cfg(test)]
+    fn checkpoint(&self, point: &str) {
+        if self.crash_at.as_deref() == Some(point) {
+            // Subprocess-only fault injection. Do not run any Rust destructors.
+            std::process::exit(73);
+        }
     }
 
     fn check_socket(&self) -> io::Result<(u64, u64)> {
@@ -91,6 +135,32 @@ impl Ticket {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    ConfirmedCommitted,
+    ConfirmedRevoked,
+    Unknown,
+}
+
+// After C, only successful unlink proves that rename can never succeed.
+// D is authoritative even when the directory subsequently becomes unreadable.
+fn decide(
+    ack: bool,
+    revoke: impl FnOnce() -> io::Result<()>,
+    committed: impl FnOnce() -> io::Result<bool>,
+) -> Decision {
+    if ack {
+        return Decision::ConfirmedCommitted;
+    }
+    match revoke() {
+        Ok(()) => Decision::ConfirmedRevoked,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(committed(), Ok(true)) => {
+            Decision::ConfirmedCommitted
+        }
+        Err(_) => Decision::Unknown,
+    }
+}
+
 // On every early return wake the source's original reader threads and discard
 // the target's unopened readers. No rollback path needs to allocate a thread.
 struct Readers {
@@ -104,6 +174,25 @@ impl Drop for Readers {
             gate.release(self.detach);
         }
     }
+}
+
+fn manifest_frame(
+    id: &str,
+    terminals: &[TerminalIdentity],
+    target: &Claimant,
+) -> io::Result<serde_json::Value> {
+    let session = terminals.first().map_or("handover", |t| &t.id);
+    let mut frame = crate::transport::event(session, "handoverUnknown");
+    frame["transactionId"] = serde_json::json!(id);
+    frame["terminals"] = serde_json::json!(terminals);
+    frame["target"] = serde_json::json!(target);
+    frame["ids"] = serde_json::json!(terminals.iter().map(|t| &t.id).collect::<Vec<_>>());
+    if protocol::encoded_len(&frame)? > protocol::stream_v2::Kind::ControlJson.max_payload() {
+        return Err(io::Error::other(
+            "handover manifest exceeds stream frame limit",
+        ));
+    }
+    Ok(frame)
 }
 
 struct Offer {
@@ -141,7 +230,23 @@ impl Drop for Offer {
 }
 
 impl Server {
-    pub(super) fn prepare_handover(self: &Arc<Self>) -> io::Result<String> {
+    fn cancel_pending(&self, ticket: &Ticket) {
+        let mut decisions = self.decisions.lock().unwrap();
+        if decisions.lookup(&ticket.id)["decision"] != "pending" {
+            return;
+        }
+        decisions.record(&ticket.id, "cancel", &[]);
+        drop(decisions);
+        // Authentication, freeze or lock acquisition can fail before there is
+        // any session to broadcast on. Use a separate control lane.
+        let mut frame = crate::transport::event("handover", "handoverCancel");
+        frame["transactionId"] = serde_json::json!(ticket.id);
+        for stream in self.audience.lock().unwrap().iter() {
+            stream.control("handover", 0, &frame);
+        }
+    }
+
+    pub(super) fn prepare_handover(self: &Arc<Self>) -> io::Result<(String, String)> {
         let secret = random_hex(32)?;
         let ticket = Ticket::new(&self.config.paths.runtime, &secret)?;
         if self.offering.swap(true, Ordering::AcqRel) {
@@ -159,17 +264,23 @@ impl Server {
         };
         fs::set_permissions(&offer.ticket.socket, fs::Permissions::from_mode(0o600))?;
         offer.listener.set_nonblocking(true)?;
+        let id = offer.ticket.id.clone();
+        self.decisions.lock().unwrap().record(&id, "pending", &[]);
         std::thread::Builder::new()
             .name("pty-handover".into())
             .spawn(move || {
                 if let Err(error) = offer.accept() {
-                    eprintln!("terminal handover cancelled: {error}");
+                    offer.server.cancel_pending(&offer.ticket);
+                    eprintln!("terminal handover: {error}");
                 }
             })?;
-        Ok(secret)
+        Ok((secret, id))
     }
 
-    pub(super) fn receive_handover(self: &Arc<Self>, secret: &str) -> io::Result<Vec<String>> {
+    pub(super) fn receive_handover(
+        self: &Arc<Self>,
+        secret: &str,
+    ) -> io::Result<Vec<TerminalIdentity>> {
         let ticket = Ticket::new(&self.config.paths.runtime, secret)?;
         let deadline = Instant::now() + TIMEOUT;
         let inode = ticket.check_socket()?;
@@ -186,32 +297,52 @@ impl Server {
         if !target.valid() || self.claimant.same(&target) {
             return Err(io::Error::other("invalid handover target"));
         }
+        // An admitted write may need a handover read lock to finish.
+        let mut freeze = self.input_gate.freeze(
+            wire.deadline
+                .min(Instant::now() + Duration::from_millis(500)),
+        )?;
         let _transition = exclusive_cut(&self.handover, wire.deadline)?;
-        let (terminals, retired) = {
+        let (terminals, retired, frame) = {
             let mut state = self.state.lock().unwrap();
             if !state.restoring.is_empty()
                 || state.stopping.is_some()
                 || state.displaced
-                || Arc::strong_count(&self.input_drains) != 1
                 || state.sessions.len() > MAX_TERMINALS
             {
                 return Err(io::Error::other("daemon busy"));
             }
+            let identities: Vec<_> = state
+                .sessions
+                .iter()
+                .map(|(id, t)| t.descriptor(id))
+                .collect();
+            // Validate the longest possible decision before parking any reader
+            // or broadcasting start. Every subsequent frame is no larger.
+            let frame = manifest_frame(&ticket.id, &identities, &target)?;
             let retired = state.retired;
             state.retired = true;
-            (state.sessions.clone(), retired)
+            (state.sessions.clone(), retired, frame)
         };
         // Other local desktop instances may have active views too. Let them
         // buffer input while the PTY is parked, including during a rollback.
         let announce = |event: &str| {
-            if let Some(terminal) = terminals.values().next() {
-                let mut session = terminal.lock();
-                let mut frame = crate::transport::event(&session.id, event);
-                if event == "handover" {
-                    frame["target"] = serde_json::json!(target);
-                    frame["ids"] = serde_json::json!(terminals.keys().collect::<Vec<_>>());
-                }
-                session.broadcast(self, &frame);
+            let mut frame = frame.clone();
+            frame["event"] = serde_json::json!(event);
+            if event != "handoverStart" {
+                let decision = match event {
+                    "handover" => "committed",
+                    "handoverCancel" => "cancel",
+                    _ => "unknown",
+                };
+                let identities: Vec<_> = terminals.iter().map(|(id, t)| t.descriptor(id)).collect();
+                self.decisions
+                    .lock()
+                    .unwrap()
+                    .record(&ticket.id, decision, &identities);
+            }
+            if let Some(terminal) = terminals.get(frame["sessionId"].as_str().unwrap()) {
+                terminal.lock().broadcast(self, &frame);
             }
         };
         announce("handoverStart");
@@ -256,7 +387,7 @@ impl Server {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("missing journal"))?
                         .cursor()?;
-                    let session = terminal.lock();
+                    let mut session = terminal.lock();
                     session.pty.drain(deadline)?;
                     let (master, state) = session.transfer(cursor)?;
                     (master, (state, session.screen.shell_state()))
@@ -278,50 +409,46 @@ impl Server {
             if &ack != b"ACK" {
                 return Err(io::Error::other("target rejected handover"));
             }
-            if Arc::strong_count(&self.input_drains) != 1 {
-                return Err(io::Error::other("input arrived during handover"));
-            }
-            // The target now has every reader parked and every journal open.
-            // Publish the new claimant on its behalf while we still have all
-            // original metadata available for rollback.
-            let mut changed = Vec::new();
-            let mut publish = || -> io::Result<()> {
-                for terminal in terminals.values() {
-                    wire.remaining()?;
-                    let session = terminal.lock();
-                    let mut next = session.meta.clone();
-                    next.owner_pid = target.pid;
-                    next.owner_nonce.clone_from(&target.nonce);
-                    next.owner_started_at_ms = Some(target.started_at_ms);
-                    changed.push((session.dir.clone(), session.meta.clone()));
-                    next.write(&session.dir)?;
-                }
-                // Only a live receiver can commit. Race revocation against
-                // rename if the final acknowledgement is lost.
-                let decision = wire.send(b"C").and_then(|()| wire.expect(b'D'));
-                if fs::remove_file(&ticket.pending).is_ok() || !ticket.committed.try_exists()? {
-                    decision?;
-                    return Err(io::Error::other("handover rolled back"));
-                }
-                let _ = fs::remove_file(&ticket.committed);
-                Ok(())
-            };
-            if let Err(error) = publish() {
-                for (dir, meta) in changed {
-                    if let Err(e) = meta.write(&dir) {
-                        eprintln!("restore terminal owner: {e}");
-                    }
-                }
-                return Err(error);
-            }
             Ok(())
         };
         if let Err(error) = prepare() {
+            // C was never sent, so the receiver cannot commit.
+            let _ = fs::remove_file(&ticket.pending);
             self.state.lock().unwrap().retired = retired;
+            drop(freeze);
             announce("handoverCancel");
             return Err(error);
         }
 
+        // Fail closed from the instant C might reach the receiver.
+        readers.detach = true;
+        #[cfg(test)]
+        ticket.checkpoint("before-C");
+        let ack = wire
+            .send(b"C")
+            .and_then(|()| {
+                #[cfg(test)]
+                ticket.checkpoint("after-C");
+                wire.expect(b'D')
+            })
+            .is_ok();
+        let decision = decide(
+            ack,
+            || fs::remove_file(&ticket.pending),
+            || ticket.committed.try_exists(),
+        );
+        if decision == Decision::ConfirmedRevoked {
+            readers.detach = false;
+            self.state.lock().unwrap().retired = retired;
+            drop(freeze);
+            announce("handoverCancel");
+            return Err(io::Error::other("handover revoked"));
+        }
+        freeze.seal();
+        if ack {
+            // The target sends D only after all owner writes are durable.
+            let _ = fs::remove_file(&ticket.committed);
+        }
         // No fallible work after the decision. The target owns the open file
         // descriptions. Bypass the exit path, including SIGHUP and tombstones.
         for terminal in terminals.values() {
@@ -331,6 +458,7 @@ impl Server {
         }
         {
             let mut state = self.state.lock().unwrap();
+            state.handed_over = true;
             for id in terminals.keys() {
                 state.sessions.remove(id);
                 state.attached_counts.remove(id);
@@ -339,10 +467,18 @@ impl Server {
                 }
             }
         }
-        announce("handover");
-        readers.detach = true;
+        announce(if decision == Decision::Unknown {
+            "handoverUnknown"
+        } else {
+            "handover"
+        });
         drop(readers);
         drop(hooks);
+        if decision == Decision::Unknown {
+            return Err(io::Error::other(
+                "ambiguous handover decision; verify target ownership",
+            ));
+        }
         Ok(())
     }
 
@@ -350,7 +486,7 @@ impl Server {
         self: &Arc<Self>,
         ticket: &Ticket,
         wire: &mut Wire,
-    ) -> io::Result<Vec<String>> {
+    ) -> io::Result<Vec<TerminalIdentity>> {
         ticket.authenticate(wire, false)?;
         let _transition = exclusive_cut(&self.handover, wire.deadline)?;
         {
@@ -411,25 +547,47 @@ impl Server {
             ids.push(hooks.id.clone());
             terminal.lock().apply_hook_state(hooks);
         }
-        if ticket.committed.try_exists()? || !exclusive(&ticket.pending, b"ready")? {
+        let tx = Transaction {
+            source,
+            target: self.claimant.clone(),
+            terminals: ids.iter().map(|id| staged[id].descriptor(id)).collect(),
+        };
+        if ticket.committed.try_exists()? {
             return Err(io::Error::other("handover decision already exists"));
         }
-        // Rename is the commit point. Before it, disconnect or timeout drops
-        // only the staged copies. A late commit cannot beat source revocation.
-        let commit = wire
-            .send(b"ACK")
-            .and_then(|()| wire.expect(b'C'))
-            .and_then(|()| fs::rename(&ticket.pending, &ticket.committed));
-        if let Err(error) = commit {
-            let _ = fs::remove_file(&ticket.pending);
-            return Err(error);
+        tx.stage(&ticket.pending)?;
+        // Only the sender may revoke after ACK. If it dies before C, no
+        // owner has changed and the pending ticket has no authority.
+        wire.send(b"ACK")?;
+        wire.expect(b'C')?;
+        fs::rename(&ticket.pending, &ticket.committed)?;
+        #[cfg(test)]
+        ticket.checkpoint("after-commit");
+        // Irreversible. Never abandon a staged PTY after this point, even
+        // if a metadata write fails. The transaction then remains authoritative.
+        let mut published = fs::File::open(&self.config.paths.runtime)
+            .and_then(|d| d.sync_all())
+            .is_ok();
+        readers.detach = false;
+        for terminal in staged.values() {
+            let mut s = terminal.lock();
+            let next = s.meta.clone();
+            if let Err(error) = s.write_meta(next) {
+                eprintln!("publish terminal handover owner: {error}");
+                published = false;
+            }
+            #[cfg(test)]
+            ticket.checkpoint("after-first-owner");
         }
         for terminal in staged.values() {
             let s = terminal.lock();
             self.process_cache.adopted(s.pty.pid, s.pty.adopted_start);
         }
         self.state.lock().unwrap().sessions.extend(staged);
-        readers.detach = false;
+        self.decisions
+            .lock()
+            .unwrap()
+            .record(&ticket.id, "committed", &tx.terminals);
         drop(readers);
         if count > 0 {
             match endpoint::Registry::redirect(
@@ -443,8 +601,8 @@ impl Server {
                 Err(error) => eprintln!("hook registry redirect: {error}"),
             }
         }
-        let _ = wire.send(b"D");
-        Ok(ids)
+        let _ = wire.send(if published { b"D" } else { b"M" });
+        Ok(tx.terminals)
     }
 }
 
