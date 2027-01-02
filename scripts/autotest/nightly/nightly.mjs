@@ -17,7 +17,8 @@ import { countNoise, headline, lastRun, pruneRuns, readJson, renderRun } from ".
 const HERE = fileURLToPath(import.meta.url);
 const ROOT = resolve(dirname(HERE), "../../..");
 const REPOSITORY = "MisterRaindrop/ELO";
-const HOME = process.env.ELO_NIGHTLY_HOME ?? join(homedir(), ".elo-nightly");
+// Not a hidden folder: ELO refuses pictures below one, so its tests would fail there and nowhere else.
+const HOME = process.env.ELO_NIGHTLY_HOME ?? join(homedir(), "Library", "elo-nightly");
 const CHECKOUT = join(HOME, "checkout");
 const LABELS = { run: "com.misterraindrop.elo.nightly", morning: "com.misterraindrop.elo.nightly-morning" };
 const MINUTE = 60_000;
@@ -174,7 +175,7 @@ function plist(label, hour, args) {
     // Awake until the run ends, with the screen on: a dark screen slows down the windows under test.
     ProgramArguments: [...(label === LABELS.run ? ["/usr/bin/caffeinate", "-disu"] : []), node, join(CHECKOUT, "scripts/autotest/nightly/nightly.mjs"), ...args],
     // Not the PATH of the shell that installs this, which may hold folders that are gone tomorrow.
-    EnvironmentVariables: { PATH: testEnvironment({}).PATH, LANG: "zh_CN.UTF-8", ...proxies(process.env) },
+    EnvironmentVariables: { PATH: testEnvironment({}).PATH, LANG: "zh_CN.UTF-8", ELO_NIGHTLY_HOME: HOME, ...proxies(process.env) },
     StartCalendarInterval: { Hour: hour, Minute: 0 },
     StandardOutPath: join(HOME, `${args[0]}.log`), StandardErrorPath: join(HOME, `${args[0]}.log`),
   };

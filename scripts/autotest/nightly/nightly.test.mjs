@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { cargoReport, confirmFailures, isGreen, packagesInstalled, prepare, runChecks, runSuite, SUITES, testEnvironment } from "./checks.mjs";
 import { attemptFix, changedTests, issueBody, publicText, pullBody, repairAll } from "./repair.mjs";
 import { withoutDeadProxy } from "./nightly.mjs";
@@ -19,6 +20,16 @@ test("starts in a fresh checkout, before any package is installed", () => {
   cpSync(new URL("../../", import.meta.url), join(scratch, "fresh", "scripts"), { recursive: true });
   const shown = execFileSync(process.execPath, [join(scratch, "fresh", "scripts/autotest/nightly/nightly.mjs")], { encoding: "utf8" });
   assert.match(shown, /nightly\.mjs/u);
+});
+
+test("keeps its folder out of hidden ones, and tells the job where it is", { skip: process.platform !== "darwin" }, () => {
+  const script = fileURLToPath(new URL("nightly.mjs", import.meta.url));
+  const plan = (env) => execFileSync(process.execPath, [script, "install", "--dry-run"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: "/Users/me", ...env } });
+  const places = (text) => [...text.matchAll(/"(?:WorkingDirectory|ELO_NIGHTLY_HOME)": "([^"]+)"/gu)].map(([, path]) => path);
+  const usual = places(plan({}));
+  assert.equal(usual.length, 4);
+  for (const path of usual) assert.match(path, /^\/Users\/me\/(?!.*\/\.)[^.]/u);
+  assert.deepEqual(places(plan({ ELO_NIGHTLY_HOME: "/elsewhere" })), ["/elsewhere/checkout", "/elsewhere", "/elsewhere/checkout", "/elsewhere"]);
 });
 
 const vitestReport = (...cases) => ({ testResults: Object.entries(Object.groupBy(cases, ([file]) => file)).map(([name, tests]) => ({
