@@ -6,7 +6,9 @@ use ts_rs::TS;
 
 /// Domain identifiers used for dual-track Settings routing between legacy Electron Main
 /// and the native Rust `elo-core` engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum DomainId {

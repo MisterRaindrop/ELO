@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::DomainId;
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::rpc::{RpcRequest, RpcResponse};
 use crate::snapshot::HostRecord;
 
@@ -120,6 +120,18 @@ pub trait ShellServicesApi: Send + Sync {
         params: serde_json::Value,
         timeout_ms: u32,
     ) -> CoreResult<serde_json::Value>;
+    /// Runs one plugin host method in the app, under that plugin's permissions and limits.
+    /// The answer is the app's own outcome: `{ok: true, value}` or `{ok: false, code, error}`.
+    async fn plugin_host_call(
+        &self,
+        plugin_key: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: u32,
+    ) -> CoreResult<serde_json::Value> {
+        let _ = (plugin_key, method, params, timeout_ms);
+        Err(CoreError::retryable(ErrorCode::Unavailable, "ui_offline"))
+    }
 }
 
 /// Uniform trait implemented by every domain crate mounted inside `elo-core`.

@@ -23,7 +23,10 @@ mod tests {
     #[test]
     fn domain_routing_defaults_to_legacy_node() {
         let mut cfg = DomainRoutingConfig::default();
-        assert_eq!(cfg.target_for(DomainId::Knowledge), EngineTarget::LegacyNode);
+        assert_eq!(
+            cfg.target_for(DomainId::Knowledge),
+            EngineTarget::LegacyNode
+        );
         cfg.domains.insert(DomainId::Knowledge, EngineTarget::Rust);
         assert_eq!(cfg.target_for(DomainId::Knowledge), EngineTarget::Rust);
     }

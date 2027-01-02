@@ -7,7 +7,7 @@ use std::{
 };
 
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{Error, Result, files};
 
@@ -24,6 +24,7 @@ pub struct RecordSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RawRecord {
+    #[serde(deserialize_with = "whole_ms")]
     pub ts: i64,
     pub role: String,
     pub text: String,
@@ -42,6 +43,23 @@ pub struct RawRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
     pub source: RecordSource,
+}
+
+/// The Node engine gave a record without a time its file's time, fraction of a millisecond included.
+pub(crate) fn whole_ms<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<i64, D::Error> {
+    Ok(maybe_whole_ms(deserializer)?.unwrap_or(0))
+}
+
+pub(crate) fn maybe_whole_ms<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    let value = Option::<serde_json::Number>::deserialize(deserializer)?;
+    Ok(value.map(|ms| {
+        ms.as_i64()
+            .unwrap_or_else(|| ms.as_f64().unwrap_or(0.0) as i64)
+    }))
 }
 
 impl RawRecord {

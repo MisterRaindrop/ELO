@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -17,7 +17,6 @@ use elo_protocol::{
     rpc::{RpcRequest, RpcResponse},
     traits::{CoreModule, RemoteCommandRunnerApi, ShellServicesApi},
 };
-use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -29,30 +28,35 @@ use uuid::Uuid;
 pub use crate::collection::{CollectionHost, WrittenFileReader};
 use crate::{
     Error, Result,
+    app::{self, App, AppConfig, Live},
+    coded,
     collection::Collector,
+    drafting::{DraftQueue, stop_reason},
     engine::{Engine, lock},
-    files,
     knowledge::{
-        self, CommitOutcome, DAY_MS, DraftRules, EntryKind, KnowledgeModel, PendingEdits,
-        PendingItem, ProposeResult, ReportDraft, SessionCommands, command_runs, date_label,
-        fail_then_succeed, repeated_sequences,
+        self, CommitOutcome, DAY_MS, DraftRules, EntryKind, KnowledgeModel, ModelRequest,
+        PendingEdits, PendingItem, ProposeResult, ReportDraft, command_runs, fail_then_succeed,
     },
     mcp::{
         self, McpCallerInfo, McpToolResult, McpWriteAllowance, entry_kind, integer, optional,
-        required, time,
+        required,
     },
     now_ms,
     pr_distill::{
         distill_pr_review_with_count, format_recalled_lessons_prompt, recall_lessons_for_context,
     },
-    prefix, rawfiles,
+    prefix,
     redactor::{Redactor, RedactorOptions},
     store::{self, DocumentFilter, SessionFilter},
 };
 
+pub type SaveKey = Arc<dyn Fn(&str) -> CoreResult<()> + Send + Sync>;
+
 pub struct KnowledgeOptions {
     pub data_dir: PathBuf,
     pub redact_key: String,
+    /// Keeps the key the app handed over, so the next start redacts the same way from the beginning.
+    pub save_redact_key: Option<SaveKey>,
     pub redaction: RedactorOptions,
     pub collect_hosts: Vec<CollectionHost>,
     pub collect_since_days: u32,
@@ -72,6 +76,7 @@ impl KnowledgeOptions {
         Self {
             data_dir: data_dir.into(),
             redact_key: redact_key.into(),
+            save_redact_key: None,
             redaction: RedactorOptions {
                 contacts: true,
                 ..RedactorOptions::default()
@@ -102,14 +107,18 @@ pub(crate) struct Inner {
     shell: Option<Arc<dyn ShellServicesApi>>,
     model: Option<Arc<dyn KnowledgeModel>>,
     written_files: Option<Arc<dyn WrittenFileReader>>,
-    hosts: Vec<CollectionHost>,
-    collect_since_days: u32,
+    live: RwLock<Arc<Live>>,
+    /// The settings of the app that is connected, as stored under `APP_CONFIG`.
+    attached: Mutex<Option<String>>,
+    redact_key: Mutex<String>,
+    save_redact_key: Option<SaveKey>,
     quiet_ms: i64,
-    disk_cap_bytes: u64,
-    pub(crate) report_utc_offset: time::UtcOffset,
     storage: Arc<AsyncMutex<()>>,
     collecting: AsyncMutex<()>,
+    saving: AsyncMutex<()>,
     jobs: Mutex<Jobs>,
+    pub(crate) drafts: Mutex<DraftQueue>,
+    pub(crate) drafting: Mutex<Option<JoinHandle<()>>>,
     stop: watch::Sender<bool>,
     background: Mutex<Option<JoinHandle<()>>>,
     shutdown: AsyncMutex<()>,
@@ -126,6 +135,8 @@ struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     finished_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<&'static str>,
@@ -135,18 +146,6 @@ struct Job {
 struct Jobs {
     states: Vec<Job>,
     handles: BTreeMap<String, JoinHandle<()>>,
-}
-
-enum DraftPreparation {
-    Merged(Box<PendingItem>),
-    Evidence(String),
-}
-
-enum SummaryOutcome {
-    Saved,
-    Stale,
-    Failed,
-    Stop(&'static str),
 }
 
 impl KnowledgeModule {
@@ -171,13 +170,26 @@ impl KnowledgeModule {
                 "Collection hosts require distinct nonempty IDs".into(),
             ));
         }
-        let redactor = Redactor::new(options.redact_key, options.redaction);
-        let engine = Engine::new(
+        let redactor = Redactor::new(&options.redact_key, options.redaction);
+        let mut engine = Engine::new(
             options.data_dir,
             redactor,
             options.search_include_pending,
             options.knowledge_remote,
         )?;
+        let mut live = Live {
+            hosts: options.collect_hosts,
+            collect_since_days: options.collect_since_days,
+            disk_cap_bytes: options.raw_disk_cap_bytes,
+            report_utc_offset: options.report_utc_offset,
+        };
+        // Until the app connects, what it last said still holds.
+        if let Some(config) = store::get_meta(engine.db.connection(), APP_CONFIG)?
+            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+        {
+            live = Live::from(&config);
+            configure(&mut engine, &config, &options.redact_key);
+        }
         let (stop, _) = watch::channel(false);
         let module = Self {
             inner: Arc::new(Inner {
@@ -187,14 +199,17 @@ impl KnowledgeModule {
                 shell,
                 model: options.model,
                 written_files: options.written_files,
-                hosts: options.collect_hosts,
-                collect_since_days: options.collect_since_days,
+                live: RwLock::new(Arc::new(live)),
+                attached: Mutex::new(None),
+                redact_key: Mutex::new(options.redact_key),
+                save_redact_key: options.save_redact_key,
                 quiet_ms: i64::try_from(options.quiet_period.as_millis()).unwrap_or(i64::MAX),
-                disk_cap_bytes: options.raw_disk_cap_bytes,
-                report_utc_offset: options.report_utc_offset,
                 storage: Arc::new(AsyncMutex::new(())),
                 collecting: AsyncMutex::new(()),
+                saving: AsyncMutex::new(()),
                 jobs: Mutex::new(Jobs::default()),
+                drafts: Mutex::new(DraftQueue::default()),
+                drafting: Mutex::new(None),
                 stop,
                 background: Mutex::new(None),
                 shutdown: AsyncMutex::new(()),
@@ -245,29 +260,224 @@ impl KnowledgeModule {
         mcp::invoke(self, tool, args, caller).await
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn live(&self) -> Arc<Live> {
+        self.inner
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn app(&self) -> Option<App> {
+        let attached = lock(&self.inner.attached).is_ok_and(|app| app.is_some());
+        self.inner.shell.clone().filter(|_| attached).map(App)
+    }
+
+    pub(crate) fn model(&self) -> Option<Arc<dyn KnowledgeModel>> {
+        let supplied = self.inner.model.clone();
+        supplied.or_else(|| {
+            self.app()
+                .map(|app| Arc::new(app) as Arc<dyn KnowledgeModel>)
+        })
+    }
+
+    /// Every model call goes through here, which is what the Wiki shows as the last inference.
+    pub(crate) async fn complete(&self, request: ModelRequest) -> Result<String> {
+        let model = self.model().ok_or_else(no_model)?;
+        let result = model.complete(request).await;
+        let mut run = json!({"at": now_ms()});
+        if let Err(error) = &result {
+            run["errorCode"] = json!(match stop_reason(error) {
+                Some("config_error") => "model_unavailable",
+                Some(reason) => reason,
+                None => panel_error(error),
+            });
+        }
+        self.with_engine(move |engine| {
+            store::set_meta(
+                engine.db.connection(),
+                app::LAST_INFERENCE,
+                &run.to_string(),
+            )
+        })
+        .await?;
+        result
+    }
+
+    pub(crate) async fn redact_error(&self, error: String) -> Result<String> {
+        self.with_engine(move |engine| Ok(engine.redactor.redact(&error)))
+            .await
+    }
+
+    /// Takes over the app's settings. Requests carry them, so a restarted core has them again
+    /// before it does anything. The first request of an app also carries what only it stored.
+    async fn attach(&self, input: &Value) -> Result<()> {
+        let config: AppConfig = serde_json::from_value(input.clone())?;
+        let raw = serde_json::to_string(&config)?;
+        let saved = input["saved"].as_object().cloned().unwrap_or_default();
+        let key = config.redact_key.clone().filter(|key| !key.is_empty());
+        if saved.is_empty()
+            && lock(&self.inner.attached)?.as_ref() == Some(&raw)
+            && key.as_ref().is_none_or(|key| {
+                lock(&self.inner.redact_key).is_ok_and(|current| *current == *key)
+            })
+        {
+            return Ok(());
+        }
+        let first = self
+            .storage_task(move |module| {
+                let mut engine = lock(&module.inner.engine)?;
+                let mut current = lock(&module.inner.redact_key)?;
+                if let Some(key) = key.filter(|key| *key != *current) {
+                    if let Some(save) = &module.inner.save_redact_key {
+                        save(&key)?;
+                    }
+                    *current = key;
+                }
+                configure(&mut engine, &config, &current);
+                engine.db.transaction(|tx| {
+                    store::set_meta(tx, APP_CONFIG, &raw)?;
+                    saved
+                        .iter()
+                        .try_for_each(|(name, value)| import_saved(tx, name, value))
+                })?;
+                *module
+                    .inner
+                    .live
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Arc::new(Live::from(&config));
+                Ok(lock(&module.inner.attached)?.replace(raw).is_none())
+            })
+            .await?;
+        if first {
+            self.review_changed().await;
+            self.schedule_drafts();
+        }
+        Ok(())
+    }
+
+    /// Lets go of the data, for the Node engine to take over: nothing runs or writes afterwards.
+    async fn release(&self) -> Result<()> {
+        self.stop_tasks()?;
+        let _collection = self.inner.collecting.lock().await;
+        self.save_to_app().await;
+        *lock(&self.inner.attached)? = None;
+        self.with_engine(checkpoint).await
+    }
+
+    /// Abandons background work. Each step commits by itself, so the next run carries on from there.
+    fn stop_tasks(&self) -> Result<()> {
+        let handles = std::mem::take(&mut lock(&self.inner.jobs)?.handles);
+        let drafting = lock(&self.inner.drafting)?.take();
+        for task in handles.into_values().chain(drafting) {
+            task.abort();
+        }
+        *lock(&self.inner.drafts)? = DraftQueue::default();
+        for job in &mut lock(&self.inner.jobs)?.states {
+            if job.running {
+                job.running = false;
+                job.finished_at = Some(now_ms());
+                job.error_code = Some("cancelled");
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores in the app what this engine changed, for the Node engine to find.
+    pub(crate) async fn save_to_app(&self) {
+        let Some(app) = self.app() else {
+            return;
+        };
+        let _order = self.inner.saving.lock().await;
+        let changed = self
+            .with_engine(|engine| {
+                let db = engine.db.connection();
+                let mut changed = Vec::new();
+                for name in app::SHARED_KEYS {
+                    let value = store::get_meta(db, name)?;
+                    if value != store::get_meta(db, &synced(name))? {
+                        changed.extend(value.map(|value| (name, value)));
+                    }
+                }
+                Ok(changed)
+            })
+            .await
+            .unwrap_or_default();
+        for (name, raw) in changed {
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let stored = app
+                .call("storage.set", json!({"key": name, "value": value}))
+                .await;
+            let noted = match stored {
+                Ok(_) => {
+                    self.with_engine(move |engine| {
+                        store::set_meta(engine.db.connection(), &synced(name), &raw)
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = noted {
+                tracing::debug!(%error, name, "Could not store a Knowledge Base value in the app");
+            }
+        }
+    }
+
     pub async fn collect(&self, hosts: Option<HashSet<String>>) -> Result<Value> {
         let _collection = self.inner.collecting.lock().await;
+        let live = self.live();
+        let app = self.app();
         let collector = Collector {
             module: self,
-            runner: self.inner.runner.as_deref(),
-            documents: self.inner.written_files.as_deref(),
+            runner: match &app {
+                Some(app) => Some(app),
+                None => self.inner.runner.as_deref(),
+            },
+            local_files: app.is_some(),
+            documents: match (&self.inner.written_files, &app) {
+                (Some(files), _) => Some(files.as_ref()),
+                (None, Some(app)) => Some(app),
+                (None, None) => None,
+            },
             quiet_ms: self.inner.quiet_ms,
-            since_days: self.inner.collect_since_days,
-            disk_cap_bytes: self.inner.disk_cap_bytes,
+            since_days: live.collect_since_days,
+            disk_cap_bytes: live.disk_cap_bytes,
         };
-        let result = collector.collect(&self.inner.hosts, hosts.as_ref()).await?;
-        if self.inner.model.is_some() {
-            self.summarize_backlog(now_ms() - 7 * DAY_MS, 10, false)
-                .await?;
-            self.draft_backlog().await?;
-        }
+        let result = collector.collect(&live.hosts, hosts.as_ref()).await?;
+        self.schedule_drafts();
         self.post("status.changed", Value::Null).await;
         Ok(
-            json!({"changedSessions":result.changed_sessions,"bytesRead":result.bytes_read,"errorCount":result.errors.len(),"errors":result.errors,"hostResults":result.host_results}),
+            json!({"changedSessions":result.changed_sessions,"bytesRead":result.bytes_read,"errors":result.errors,
+                "errorCount":result.errors.len(),"hostResults":result.host_results}),
         )
     }
 
-    async fn post(&self, event: &str, payload: Value) {
+    pub(crate) async fn notify(&self, title: &str, body: &str) {
+        let shown = if let Some(app) = self.app() {
+            app.call("notifications.show", json!({"title": title, "body": body}))
+                .await
+                .map(drop)
+        } else if let Some(shell) = &self.inner.shell {
+            shell
+                .show_notification(title, Some(body))
+                .await
+                .map_err(Error::from)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = shown {
+            tracing::debug!(%error, "Could not show a Knowledge Base notification");
+        }
+    }
+
+    pub(crate) async fn post(&self, event: &str, payload: Value) {
         if let Some(shell) = &self.inner.shell
             && let Err(error) = shell.push_panel_event("knowledge", event, payload).await
         {
@@ -275,17 +485,12 @@ impl KnowledgeModule {
         }
     }
 
-    pub(crate) async fn review_changed(&self, notify: bool) {
+    pub(crate) async fn review_changed(&self) {
         let count = self
             .with_engine(|engine| Ok(engine.queue.list()?.len() as u32))
             .await;
         if let (Some(shell), Ok(count)) = (&self.inner.shell, count) {
             let _ = shell.set_badge("knowledge", count).await;
-            if notify {
-                let _ = shell
-                    .show_notification("Knowledge Base: Draft ready for review", None)
-                    .await;
-            }
             self.post("pending.changed", json!({"count":count})).await;
         }
         self.post("status.changed", Value::Null).await;
@@ -298,15 +503,48 @@ impl KnowledgeModule {
                     queue,
                     redactor,
                     db,
+                    repo,
                     ..
                 } = engine;
+                let mut item = item;
+                if item.action == "update" {
+                    let target = match item.target_id.as_deref() {
+                        Some(id) => repo.get(id)?,
+                        None => None,
+                    };
+                    let target = target
+                        .filter(|target| {
+                            target.kind == item.kind
+                                && item
+                                    .target_updated_at
+                                    .is_none_or(|stamp| stamp == target.updated)
+                        })
+                        .ok_or_else(|| {
+                            Error::Conflict("The target entry changed. Create a new draft.".into())
+                        })?;
+                    item.target_id = Some(target.id);
+                    item.target_updated_at = Some(target.updated);
+                    item.project = item.project.or(target.project);
+                } else {
+                    item.target_id = None;
+                    item.target_updated_at = None;
+                    if item.kind == EntryKind::Skill
+                        && item.signature.is_some()
+                        && repo.list()?.iter().any(|entry| {
+                            entry.kind == EntryKind::Skill && entry.signature == item.signature
+                        })
+                    {
+                        return Ok(ProposeResult::Exists {
+                            message: "A skill already exists for this workflow".into(),
+                        });
+                    }
+                }
                 queue.add_with_sources(item, redactor, |id| {
                     Ok(store::session(db.connection(), id, None, None)?.is_some())
                 })
             })
             .await?;
-        self.review_changed(matches!(result, ProposeResult::Added { .. }))
-            .await;
+        self.review_changed().await;
         Ok(result)
     }
 
@@ -315,13 +553,8 @@ impl KnowledgeModule {
         from: i64,
         to: i64,
     ) -> Result<(ReportDraft, CommitOutcome)> {
-        if to <= from || to.saturating_sub(from) > 366 * DAY_MS {
-            return Err(Error::Invalid(
-                "Provide an increasing time range of at most one year".into(),
-            ));
-        }
-        let model = self.inner.model.as_ref().ok_or_else(no_model)?;
-        let offset = self.inner.report_utc_offset;
+        knowledge::check_range(from, to)?;
+        let offset = self.live().report_utc_offset;
         let mut report = self
             .with_engine(move |engine| {
                 let sessions = engine.summaries(
@@ -336,7 +569,7 @@ impl KnowledgeModule {
                 knowledge::prepare_report_with_offset(from, to, sessions, offset)
             })
             .await?;
-        let answer = model.complete(report.request.clone()).await?;
+        let answer = self.complete(report.request.clone()).await?;
         let saved = self
             .with_engine(move |engine| {
                 report
@@ -365,511 +598,6 @@ impl KnowledgeModule {
         Ok(saved)
     }
 
-    fn prepare_draft(
-        &self,
-        id: &str,
-        item: &mut PendingItem,
-        force: bool,
-    ) -> Result<Option<DraftPreparation>> {
-        let (summary, records, rules, target) = {
-            let mut engine = lock(&self.inner.engine)?;
-            let row = store::session(engine.db.connection(), id, None, None)?
-                .ok_or_else(|| Error::NotFound("Session not found".into()))?;
-            let rules = engine.rules()?;
-            if !force && (!rules.auto_draft_enabled || !row.ended || row.raw_evicted) {
-                return Ok(None);
-            }
-            let summary = store::session_summary(
-                engine.db.connection(),
-                &engine.root,
-                &row,
-                &DocumentFilter::default(),
-            )?;
-            if !force
-                && rules.ignored_bot(
-                    text(&summary, "title"),
-                    row.cwd.as_deref(),
-                    row.project.as_deref(),
-                )
-            {
-                engine.record_draft_stat("skippedBots")?;
-                return Ok(None);
-            }
-            let target = item
-                .target_id
-                .as_deref()
-                .map(|id| engine.repo.get(id))
-                .transpose()?
-                .flatten();
-            (
-                summary,
-                engine
-                    .excerpt(
-                        &row,
-                        None,
-                        if item.kind == EntryKind::Skill {
-                            200_000
-                        } else {
-                            120_000
-                        },
-                    )?
-                    .0,
-                rules,
-                target,
-            )
-        };
-        let mut evidence = format!(
-            "Session: {} · Host: {} · Project: {}\nWork done: {}\nProblems: {}\n",
-            text(&summary, "title"),
-            text(&summary, "hostId"),
-            text(&summary, "project"),
-            knowledge::string_list(&summary["did"]).join("; "),
-            knowledge::string_list(&summary["problems"]).join("; ")
-        );
-        if let Some(target) = target {
-            if item.project.is_none() {
-                item.project = target.project.clone();
-            }
-            evidence.push_str(&format!(
-                "Existing entry {}. Return a complete revision.\n{}\n",
-                target.id,
-                prefix(&target.body, 8000)
-            ));
-        }
-        if item.kind == EntryKind::Skill {
-            let mut commands: Vec<_> = records
-                .iter()
-                .filter_map(|record| record.command.as_deref())
-                .take(60)
-                .collect();
-            let saved = knowledge::string_list(&summary["keyCommands"]);
-            if commands.is_empty() {
-                commands.extend(saved.iter().map(String::as_str));
-            }
-            if commands.is_empty() {
-                return Err(Error::Invalid(
-                    "This session contains no executed commands".into(),
-                ));
-            }
-            let mut templates: Vec<_> = commands
-                .into_iter()
-                .map(knowledge::template_command)
-                .collect();
-            templates.dedup();
-            evidence.push_str(&templates.join("\n"));
-        } else {
-            let runs = command_runs(&records);
-            let pairs = fail_then_succeed(&runs);
-            if !force && pairs.is_empty() {
-                return Ok(None);
-            }
-            let pairs: Vec<_> = pairs
-                .into_iter()
-                .filter(|(failed, _)| force || !rules.noise_failure(failed.command, failed.output))
-                .collect();
-            if !force && pairs.is_empty() {
-                lock(&self.inner.engine)?.record_draft_stat("skippedNoise")?;
-                return Ok(None);
-            }
-            if !pairs.is_empty() {
-                let signature = pairs
-                    .iter()
-                    .take(6)
-                    .map(|(failed, success)| {
-                        format!(
-                            "{} -> {}",
-                            knowledge::template_command(failed.command),
-                            knowledge::template_command(success.command)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                item.command_signature = Some(knowledge::hash(&signature)[..16].into());
-            }
-            for (failed, success) in pairs.into_iter().take(8) {
-                evidence.push_str(&format!(
-                    "Failed: {}\nOutput: {}\nSucceeded: {}\n",
-                    prefix(failed.command, 400),
-                    prefix(failed.output, 1000),
-                    prefix(success.command, 400)
-                ));
-            }
-        }
-        if item.sources.iter().all(|source| source != id) {
-            item.sources.insert(0, id.into());
-        }
-        if item.hosts.is_empty() {
-            item.hosts.push(text(&summary, "hostId").into());
-        }
-        if item.project.is_none() {
-            item.project = summary["project"].as_str().map(str::to_owned);
-        }
-        if !force && rules.merge_pending_duplicates {
-            let merged = {
-                let mut engine = lock(&self.inner.engine)?;
-                let similar = engine.queue.list()?.into_iter().find(|draft| {
-                    draft.kind == item.kind
-                        && draft.origin != "mcp"
-                        && knowledge::normalize(draft.project.as_deref().unwrap_or(""))
-                            == knowledge::normalize(item.project.as_deref().unwrap_or(""))
-                        && ((item.command_signature.is_some()
-                            && item.command_signature == draft.command_signature)
-                            || knowledge::title_similarity(&draft.title, text(&summary, "title"))
-                                >= 0.65)
-                });
-                if let Some(similar) = similar {
-                    let updated =
-                        engine
-                            .queue
-                            .merge_sources(&similar.id, &item.sources, &item.hosts)?;
-                    engine.record_draft_stat("mergedDuplicates")?;
-                    updated
-                } else {
-                    None
-                }
-            };
-            if let Some(merged) = merged {
-                return Ok(Some(DraftPreparation::Merged(Box::new(merged))));
-            }
-        }
-        if lock(&self.inner.engine)?.queue.list()?.len() >= 500 {
-            return Err(Error::Conflict(
-                "The review queue is full (500 drafts)".into(),
-            ));
-        }
-        Ok(Some(DraftPreparation::Evidence(evidence)))
-    }
-
-    pub(crate) async fn draft_session(
-        &self,
-        id: &str,
-        mut item: PendingItem,
-        force: bool,
-    ) -> Result<Option<ProposeResult>> {
-        let id = id.to_owned();
-        let (mut item, prepared) = self
-            .storage_task(move |module| {
-                let prepared = module.prepare_draft(&id, &mut item, force)?;
-                Ok((item, prepared))
-            })
-            .await?;
-        let evidence = match prepared {
-            None => return Ok(None),
-            Some(DraftPreparation::Merged(item)) => {
-                self.review_changed(false).await;
-                return Ok(Some(ProposeResult::Duplicate {
-                    item,
-                    message: "Merged into a similar draft pending review".into(),
-                }));
-            }
-            Some(DraftPreparation::Evidence(evidence)) => evidence,
-        };
-        let model = self.inner.model.as_ref().ok_or_else(no_model)?;
-        let keywords = item.keywords.take();
-        let answer = model
-            .complete(knowledge::proposal_request(item.kind, &evidence))
-            .await?;
-        if !knowledge::apply_model_proposal(&answer, &mut item)? {
-            return Ok(None);
-        }
-        if let Some(keywords) = keywords {
-            item.keywords = Some(keywords);
-        }
-        if !force && item.target_id.is_none() {
-            item = self
-                .with_engine(move |engine| {
-                    if let Some(target) = engine
-                        .repo
-                        .list()?
-                        .iter()
-                        .filter(|entry| entry.kind == item.kind && entry.project == item.project)
-                        .find(|entry| knowledge::title_similarity(&entry.title, &item.title) >= 0.7)
-                    {
-                        item.action = "update".into();
-                        item.target_id = Some(target.id.clone());
-                        item.target_updated_at = Some(target.updated);
-                    }
-                    Ok(item)
-                })
-                .await?;
-        }
-        Ok(Some(self.add_pending(item).await?))
-    }
-
-    async fn draft_backlog(&self) -> Result<()> {
-        let queued = self
-            .with_engine(|engine| {
-                if !engine.rules()?.auto_draft_enabled {
-                    return Ok(Vec::new());
-                }
-                store::queued_sessions(engine.db.connection(), i64::MIN, 10, true)
-            })
-            .await?;
-        for row in queued {
-            if self
-                .with_engine(|engine| Ok(engine.queue.list()?.len()))
-                .await?
-                >= 500
-            {
-                break;
-            }
-            let draft = PendingItem {
-                origin: "session-end".into(),
-                ..PendingItem::default()
-            };
-            let result = self.draft_session(&row.id, draft, false).await;
-            let update = match result {
-                Err(Error::Unavailable(_) | Error::BudgetExhausted) => break,
-                Err(Error::Core(ref error))
-                    if matches!(
-                        error.code,
-                        ErrorCode::Unavailable | ErrorCode::Timeout | ErrorCode::Cancelled
-                    ) =>
-                {
-                    break;
-                }
-                Err(_) => "UPDATE sessions SET draft_failures=draft_failures+1,
-                        needs_draft=CASE WHEN draft_failures+1>=3 THEN 0 ELSE needs_draft END WHERE id=?1 AND updated_at=?2",
-                Ok(_) => "UPDATE sessions SET needs_draft=0,draft_failures=0 WHERE id=?1 AND updated_at=?2",
-            };
-            self.with_engine(move |engine| {
-                engine
-                    .db
-                    .connection()
-                    .execute(update, params![row.id, row.updated_at])?;
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn summarize_backlog(&self, since: i64, max: usize, reset: bool) -> Result<Value> {
-        let Some(model) = self.inner.model.as_ref() else {
-            return Ok(
-                json!({"attempted":0,"succeeded":0,"failed":0,"skipped":0,"errorCount":0,"stoppedReason":"unavailable"}),
-            );
-        };
-        let queued = self.with_engine(move |engine| {
-            let db = engine.db.connection();
-            if reset {
-                db.execute("UPDATE sessions SET needs_summary=1,summary_failures=0 WHERE ended=1 AND raw_evicted=0
-                    AND summary_failures>0 AND COALESCE(ended_at,last_activity)>=?1",[since])?;
-            }
-            store::queued_sessions(db, since, max, false)
-        }).await?;
-        let (mut attempted, mut succeeded, mut failed, mut skipped) = (0, 0, 0, 0);
-        let mut stop = "completed";
-        for row in queued {
-            let snapshot = row.clone();
-            let request = self
-                .storage_task(move |module| {
-                    let row = &snapshot;
-                    let (path, previous) = {
-                        let engine = lock(&module.inner.engine)?;
-                        let path = files::inside(&engine.root, &row.raw_path)?;
-                        let previous = if row.evicted_before {
-                            store::summary(engine.db.connection(), &row.id)?
-                        } else {
-                            None
-                        };
-                        (path, previous)
-                    };
-                    Ok(
-                        rawfiles::iter_records(&path, Some(row.raw_bytes)).and_then(|records| {
-                            knowledge::summary_request(row, records, previous.as_ref())
-                        }),
-                    )
-                })
-                .await?;
-            attempted += 1;
-            let answer = match request {
-                Ok(request) => model.complete(request).await,
-                Err(error) => Err(error),
-            };
-            let outcome = self
-                .with_engine(move |engine| Self::save_summary(engine, row, answer))
-                .await?;
-            match outcome {
-                SummaryOutcome::Saved => succeeded += 1,
-                SummaryOutcome::Stale => skipped += 1,
-                SummaryOutcome::Failed => failed += 1,
-                SummaryOutcome::Stop(reason) => {
-                    stop = reason;
-                    skipped += 1;
-                    break;
-                }
-            }
-        }
-        Ok(
-            json!({"attempted":attempted,"succeeded":succeeded,"failed":failed,"skipped":skipped,"errorCount":failed,"stoppedReason":stop}),
-        )
-    }
-
-    fn save_summary(
-        engine: &mut Engine,
-        row: store::SessionRow,
-        answer: Result<String>,
-    ) -> Result<SummaryOutcome> {
-        let result =
-            answer.and_then(|answer| knowledge::parse_summary(&answer, &row, &engine.redactor));
-        match result {
-            Ok(summary) => engine.db.transaction(|tx| {
-                let changed = tx.execute(
-                    "UPDATE sessions SET needs_summary=0,summary_failures=0,needs_draft=1,draft_failures=0
-                     WHERE id=?1 AND updated_at=?2 AND record_count=?3 AND needs_summary=1 AND ended=1 AND raw_evicted=0",
-                     params![row.id, row.updated_at, row.record_count],
-                )?;
-                if changed == 0 {
-                    return Ok(SummaryOutcome::Stale);
-                }
-                let searchable = format!("{}\n{}\n{}\n{}", summary.title, summary.did, summary.problems, summary.key_commands);
-                store::save_summary(tx, &summary, &searchable)?;
-                Ok(SummaryOutcome::Saved)
-            }),
-            Err(Error::BudgetExhausted) => Ok(SummaryOutcome::Stop("budget_exhausted")),
-            Err(Error::Unavailable(_)) => Ok(SummaryOutcome::Stop("unavailable")),
-            Err(Error::Core(error)) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::Timeout | ErrorCode::Cancelled | ErrorCode::Unauthorized) => {
-                Ok(SummaryOutcome::Stop(match error.code {
-                    ErrorCode::Cancelled => "cancelled",
-                    ErrorCode::Unauthorized => "config_error",
-                    _ => "unavailable",
-                }))
-            }
-            Err(_) => engine.db.transaction(|tx| {
-                let changed = tx.execute(
-                    "UPDATE sessions SET summary_failures=summary_failures+1 WHERE id=?1 AND updated_at=?2",
-                    params![row.id, row.updated_at],
-                )?;
-                if changed > 0 && row.summary_failures >= 2 && store::summary(tx, &row.id)?.is_none() {
-                    let title = row.title.or(row.first_user).unwrap_or(row.agent_session_id);
-                    let summary = store::SummaryRow {
-                        session_id: row.id,
-                        title: title.clone(),
-                        did: "[]".into(),
-                        outcome: "unknown".into(),
-                        problems: json!(["The model repeatedly failed to summarize this session. The original record is available."]).to_string(),
-                        key_commands: "[]".into(),
-                        created_at: now_ms(),
-                    };
-                    store::save_summary(tx, &summary, &title)?;
-                }
-                Ok(SummaryOutcome::Failed)
-            }),
-        }
-    }
-
-    async fn discover_skills(&self, input: &Value) -> Result<Value> {
-        let days = integer(input, "days", 28, 1, 90)? as i64;
-        let top = integer(input, "top", 3, 1, 10)?;
-        let candidates = self
-            .with_engine(move |engine| {
-                let rules = engine.rules()?;
-                let filter = SessionFilter {
-                    from: Some(now_ms() - days * DAY_MS),
-                    to: Some(now_ms()),
-                    limit: Some(300),
-                    ..SessionFilter::default()
-                };
-                let mut sessions = Vec::new();
-                for row in store::list_sessions(engine.db.connection(), &filter)? {
-                    if rules.ignored_bot(
-                        row.title
-                            .as_deref()
-                            .or(row.first_user.as_deref())
-                            .unwrap_or(""),
-                        row.cwd.as_deref(),
-                        row.project.as_deref(),
-                    ) {
-                        continue;
-                    }
-                    let records = engine.excerpt(&row, None, 200_000)?.0;
-                    let mut templates: Vec<_> = records
-                        .iter()
-                        .filter_map(|record| record.command.as_deref())
-                        .take(400)
-                        .map(knowledge::template_command)
-                        .collect();
-                    if templates.is_empty()
-                        && let Some(summary) = store::summary(engine.db.connection(), &row.id)?
-                    {
-                        templates = store::parse_list(&summary.key_commands)
-                            .iter()
-                            .take(400)
-                            .map(|command| knowledge::template_command(command))
-                            .collect();
-                    }
-                    templates.retain(|command| !command.is_empty());
-                    templates.dedup();
-                    if templates.len() >= 3 {
-                        sessions.push(SessionCommands {
-                            id: row.id,
-                            day: date_label(row.started_at.unwrap_or(row.last_activity)),
-                            templates,
-                        });
-                    }
-                }
-                Ok(repeated_sequences(&sessions))
-            })
-            .await?;
-        let total = candidates.len();
-        let mut added = 0usize;
-        let mut calls = 0usize;
-        for candidate in candidates {
-            if added >= top || calls >= 10 {
-                break;
-            }
-            let signature = candidate.signature.clone();
-            let duplicate = self
-                .with_engine(move |engine| {
-                    let pending = engine.queue.list()?;
-                    if pending.len() >= 500 {
-                        return Ok(None);
-                    }
-                    Ok(Some(
-                        pending
-                            .iter()
-                            .any(|item| item.signature.as_deref() == Some(&signature))
-                            || engine.queue.dismissed_signature(&signature)?
-                            || engine
-                                .repo
-                                .list()?
-                                .iter()
-                                .any(|entry| entry.signature.as_deref() == Some(&signature)),
-                    ))
-                })
-                .await?;
-            match duplicate {
-                None => break,
-                Some(true) => continue,
-                Some(false) => {}
-            }
-            let model = self.inner.model.as_ref().ok_or_else(no_model)?;
-            let evidence = format!(
-                "Repeated in {} sessions. Commands:\n{}",
-                candidate.sessions.len(),
-                candidate.steps.join("\n")
-            );
-            calls += 1;
-            let answer = model
-                .complete(knowledge::proposal_request(EntryKind::Skill, &evidence))
-                .await?;
-            let mut draft = PendingItem {
-                kind: EntryKind::Skill,
-                sources: candidate.sessions,
-                signature: Some(candidate.signature),
-                origin: "skills.discover".into(),
-                ..PendingItem::default()
-            };
-            if knowledge::apply_model_proposal(&answer, &mut draft)?
-                && matches!(self.add_pending(draft).await?, ProposeResult::Added { .. })
-            {
-                added += 1;
-            }
-        }
-        Ok(json!({"candidates":total,"added":added}))
-    }
-
     fn start_job(&self, kind: &str, input: Value) -> Result<Value> {
         let mut jobs = lock(&self.inner.jobs)?;
         if self.inner.closed.load(Ordering::Acquire) {
@@ -895,6 +623,7 @@ impl KnowledgeModule {
             running: true,
             started_at: now_ms(),
             finished_at: None,
+            progress: None,
             result: None,
             error_code: None,
         };
@@ -903,7 +632,7 @@ impl KnowledgeModule {
         let mut task = job.clone();
         let handle = tokio::spawn(async move {
             instance.post("job.state", json!(task)).await;
-            match instance.run_job(&task.kind, &input).await {
+            match instance.run_job(&task.job_id, &task.kind, &input).await {
                 Ok(result) => task.result = Some(result),
                 Err(error) => {
                     task.error_code = Some(panel_error(&error));
@@ -912,9 +641,11 @@ impl KnowledgeModule {
             }
             task.running = false;
             task.finished_at = Some(now_ms());
+            instance.save_to_app().await;
             if let Ok(mut jobs) = lock(&instance.inner.jobs) {
                 if let Some(current) = jobs.states.iter_mut().find(|job| job.job_id == task.job_id)
                 {
+                    task.progress = current.progress.take();
                     *current = task.clone();
                 }
                 while jobs.states.iter().filter(|job| !job.running).count() > 10 {
@@ -930,46 +661,77 @@ impl KnowledgeModule {
         Ok(json!(job))
     }
 
-    async fn run_job(&self, kind: &str, args: &Value) -> Result<Value> {
+    async fn progress(&self, id: &str, progress: Value) {
+        let job = lock(&self.inner.jobs).ok().and_then(|mut jobs| {
+            let job = jobs.states.iter_mut().find(|job| job.job_id == id)?;
+            job.progress = Some(progress);
+            Some(job.clone())
+        });
+        if let Some(job) = job {
+            self.post("job.state", json!(job)).await;
+        }
+    }
+
+    async fn run_job(&self, id: &str, kind: &str, args: &Value) -> Result<Value> {
         match kind {
-            "collect.now" => self.collect(selected_hosts(args)).await,
+            "collect.now" => {
+                let result = self.collect(None).await?;
+                Ok(
+                    json!({"changedSessions":result["changedSessions"],"bytesRead":result["bytesRead"],"errorCount":result["errorCount"]}),
+                )
+            }
             "summaries.backfill" => {
-                let _collection = self.inner.collecting.lock().await;
-                let result = self
-                    .summarize_backlog(
-                        time(args, "sinceMs")?.unwrap_or_else(|| now_ms() - 7 * DAY_MS),
-                        integer(args, "max", 100, 1, 1000)?,
-                        args["resetFailures"] == true,
-                    )
-                    .await?;
-                if self.inner.model.is_some() {
-                    self.draft_backlog().await?;
-                }
+                let since = args["sinceMs"]
+                    .as_f64()
+                    .map_or_else(|| now_ms() - 7 * DAY_MS, |ms| ms as i64);
+                let max = args["max"].as_f64().map(|max| max as usize);
+                let result = {
+                    let _collection = self.inner.collecting.lock().await;
+                    self.summarize_backlog(since, max, args["resetFailures"] == true)
+                        .await?
+                        .report
+                };
+                let stage = json!({"stage":"drafting","completed":result["succeeded"],"total":result["attempted"]});
+                self.progress(id, stage).await;
+                self.schedule_drafts();
+                self.drafts_settled().await;
                 Ok(result)
             }
-            "skills.discover" => self.discover_skills(args).await,
+            "skills.discover" => self.discover_skills(28, 3).await,
             "pending.approveBatch" | "pending.rejectBatch" => {
                 let approve = kind == "pending.approveBatch";
                 let items = review_items(approve, args)?;
+                let stage = json!({"completed":0,"total":items.len()});
+                self.progress(id, stage).await;
                 let result = self
                     .storage_task(move |module| module.batch_review(approve, items))
                     .await?;
-                self.review_changed(false).await;
+                self.review_changed().await;
+                self.schedule_drafts();
                 Ok(result)
             }
             "report.generate" => {
-                let (from, to) = report_range(args, self.inner.report_utc_offset)?;
+                let (from, to) = report_range(args, self.live().report_utc_offset)?;
                 let (report, outcome) = self.generate_report(from, to).await?;
                 Ok(
                     json!({"id":report.entry.id,"path":report.entry.path,"sessionCount":report.session_count,
-                    "pendingSummaryCount":report.pending_summary_count,"pushed":outcome.pushed,"pushError":outcome.push_error}),
+                    "pendingSummaryCount":report.pending_summary_count,"pushed":outcome.pushed,"pushError":public_push_error(&outcome)}),
                 )
             }
             "repo.retryPush" => {
                 let outcome = self.storage_task(Self::push_approved).await?;
-                Ok(json!({"pushed":outcome.pushed,"pushError":outcome.push_error}))
+                Ok(json!({"pushed":outcome.pushed,"pushError":public_push_error(&outcome)}))
             }
             _ => Err(Error::NotFound("Unknown Knowledge Base job".into())),
+        }
+    }
+
+    /// Waits for the drafting task that runs now.
+    async fn drafts_settled(&self) {
+        while lock(&self.inner.drafting)
+            .is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1033,7 +795,7 @@ impl KnowledgeModule {
             CommitOutcome::default()
         };
         Ok(
-            json!({"succeeded":succeeded,"failed":failed,"pushed":outcome.pushed,"pushError":outcome.push_error}),
+            json!({"succeeded":succeeded,"failed":failed,"pushed":outcome.pushed,"pushError":public_push_error(&outcome)}),
         )
     }
 
@@ -1122,7 +884,15 @@ impl KnowledgeModule {
                     Some(ProposeResult::Dismissed { message }) => {
                         json!({"status":"dismissed","message":message})
                     }
-                    None => json!({"status":"skipped","message":"No reusable draft was generated"}),
+                    Some(ProposeResult::Exists { message }) => {
+                        json!({"status":"exists","message":message})
+                    }
+                    None if skill => {
+                        json!({"status":"skipped","message":"This session does not contain a reusable workflow"})
+                    }
+                    None => {
+                        json!({"status":"skipped","message":"No lesson draft was generated"})
+                    }
                 })
             }
             _ => {
@@ -1132,8 +902,13 @@ impl KnowledgeModule {
                     .storage_task(move |module| module.panel_storage(&method, &input))
                     .await?;
                 match name {
-                    "pending.approve" | "pending.reject" | "pending.update" => {
-                        self.review_changed(false).await
+                    "pending.approve" | "pending.reject" => {
+                        self.review_changed().await;
+                        self.schedule_drafts();
+                    }
+                    "pending.update" => self.review_changed().await,
+                    "draftRules.set" if result["rules"]["autoDraftEnabled"] == true => {
+                        self.schedule_drafts();
                     }
                     "document.delete" => self.post("status.changed", Value::Null).await,
                     _ => {}
@@ -1162,12 +937,22 @@ impl KnowledgeModule {
             }
             "pending.update" => {
                 let item = {
+                    let id = required(input, "id", 64)?;
                     let mut engine = lock(&self.inner.engine)?;
                     let Engine {
-                        queue, redactor, ..
+                        queue,
+                        redactor,
+                        repo,
+                        ..
                     } = &mut *engine;
+                    if repo.committed_pending(id)?.is_some() {
+                        queue.remove(id)?;
+                        return Err(Error::Conflict(
+                            "This draft was already saved to the knowledge layer. Refresh the review list.".into(),
+                        ));
+                    }
                     queue.update(
-                        required(input, "id", 64)?,
+                        id,
                         parse_edits(input)?.unwrap_or_default(),
                         expected_revision(input)?,
                         redactor,
@@ -1186,7 +971,7 @@ impl KnowledgeModule {
                 let stats = {
                     let mut engine = lock(&self.inner.engine)?;
                     engine.db.transaction(|tx| {
-                        store::set_meta(tx, "knowledge.draftRules", &serde_json::to_string(&rules)?)
+                        store::set_meta(tx, app::DRAFT_RULES, &serde_json::to_string(&rules)?)
                     })?;
                     engine.draft_stats()?
                 };
@@ -1197,16 +982,20 @@ impl KnowledgeModule {
     }
 
     fn panel_read(&self, name: &str, input: &Value) -> Result<Value> {
+        let live = self.live();
         let mut engine = lock(&self.inner.engine)?;
         match name {
             "overview" => {
                 let count = engine.repo.list()?.len();
                 let pending = engine.queue.list()?.len();
                 let remote = !engine.knowledge_remote.trim().is_empty();
+                if !remote {
+                    forget_push_error(&engine)?;
+                }
                 let push = push_status(&engine)?;
                 let tab = take_open_tab(&mut engine)?;
                 Ok(
-                    json!({"pendingCount":pending,"entryCount":count,"remoteSet":remote,"lastPushError":if remote {push["pushError"].clone()} else {Value::Null},
+                    json!({"pendingCount":pending,"entryCount":count,"remoteSet":remote,"lastPushError":push["lastPushError"],
                     "lastPushAt":push["lastPushAt"],"openTab":tab}),
                 )
             }
@@ -1214,24 +1003,23 @@ impl KnowledgeModule {
                 let limit = integer(input, "limit", 40, 1, 100)?;
                 let mut items=engine.summaries(&SessionFilter{limit:Some(limit),..SessionFilter::default()},&DocumentFilter::default())?
                     .into_iter().map(|summary|json!({"type":"session","at":summary["endedAt"],"id":summary["id"],"title":summary["title"],
-                        "hostId":self.host_label(text(&summary,"hostId")),"project":summary["project"],"outcome":summary["outcome"]})).collect::<Vec<_>>();
+                        "hostId":live.label(text(&summary,"hostId")),"project":summary["project"],"outcome":summary["outcome"]})).collect::<Vec<_>>();
                 items.extend(engine.repo.list()?.iter().take(limit).map(|entry|json!({"type":entry.kind,"at":entry.updated,"id":entry.id,"title":entry.title,"tags":entry.tags,"created":entry.created})));
                 items.sort_by_key(|item| std::cmp::Reverse(item["at"].as_i64()));
                 items.truncate(limit);
                 Ok(json!({"items":items}))
             }
             "sessions.list" => {
-                let host = optional(input, "hostId", 200)?.map(|host| {
-                    self.inner
-                        .hosts
+                let host = optional(input, "hostId", 400)?.map(|host| {
+                    live.hosts
                         .iter()
                         .find(|row| row.label == host)
                         .map_or(host, |row| &row.id)
                         .into()
                 });
                 let filter = SessionFilter {
-                    from: time(input, "from")?,
-                    to: time(input, "to")?,
+                    from: panel_time(input, "from"),
+                    to: panel_time(input, "to"),
                     host_id: host,
                     project: optional(input, "project", 500)?.map(str::to_owned),
                     limit: Some(integer(input, "limit", 200, 1, 500)?),
@@ -1241,9 +1029,13 @@ impl KnowledgeModule {
                     .summaries(&filter, &DocumentFilter::default())?
                     .into_iter()
                     .map(|mut row| {
-                        row["hostId"] = json!(self.host_label(text(&row, "hostId")));
+                        row["hostId"] = json!(live.label(text(&row, "hostId")));
                         row["title"] = json!(prefix(text(&row, "title"), 300));
                         row["documents"] = json!([]);
+                        // The rest of the summary comes with session.get.
+                        if let Some(row) = row.as_object_mut() {
+                            row.retain(|key, _| SESSION_ROW.contains(&key.as_str()));
+                        }
                         row
                     })
                     .collect::<Vec<_>>();
@@ -1264,7 +1056,7 @@ impl KnowledgeModule {
                     &session,
                     &DocumentFilter::default(),
                 )?;
-                summary["hostId"] = json!(self.host_label(&session.host_id));
+                summary["hostId"] = json!(live.label(&session.host_id));
                 let (records, truncated) = engine.excerpt(&session, around, 60_000)?;
                 Ok(json!({"summary":summary,"records":records,"truncated":truncated}))
             }
@@ -1288,10 +1080,15 @@ impl KnowledgeModule {
                     .repo
                     .get(required(input, "id", 300)?)?
                     .ok_or_else(|| Error::NotFound("Knowledge entry not found".into()))?;
-                let body = clip_json(&entry.body, 640 * 1024)?;
+                let visible = if input["redactSaved"] == true {
+                    engine.redactor.redact(&entry.body)
+                } else {
+                    entry.body.clone()
+                };
+                let body = clip_json(&visible, 640 * 1024)?;
                 let mut value = serde_json::to_value(&entry)?;
                 value["body"] = json!(body);
-                value["bodyTruncated"] = json!(body != entry.body);
+                value["bodyTruncated"] = json!(body != visible);
                 Ok(json!({"entry":value}))
             }
             "pending.list" => {
@@ -1310,17 +1107,27 @@ impl KnowledgeModule {
                     .ok_or_else(|| {
                         Error::NotFound("This pending draft is no longer available".into())
                     })?;
-                let sources = self.pending_sources(&engine, &item.sources)?;
+                let brief = input["includeSources"] == false;
+                let sources = if brief {
+                    Vec::new()
+                } else {
+                    pending_sources(&engine, &live, &item.sources)?
+                };
                 for source in &mut item.sources {
                     if store::session(engine.db.connection(), source, None, None)?.is_none() {
                         *source = engine.redactor.redact(source);
                     }
                 }
                 knowledge::sanitize(&mut item, &engine.redactor);
-                let target = if let Some(id) = &item.target_id {
-                    engine.repo.get(id)?.map(|entry|json!({"id":entry.id,"title":entry.title,"body":prefix(&entry.body,25_000)}))
-                } else {
-                    None
+                let target = match item.target_id.as_deref().filter(|_| !brief) {
+                    Some(id) => engine.repo.get(id)?,
+                    None => None,
+                };
+                let target = match &target {
+                    Some(entry) => {
+                        json!({"id":entry.id,"title":entry.title,"body":clip_json(&entry.body, 100_000)?})
+                    }
+                    None => Value::Null,
                 };
                 let body = clip_json(&item.body, 640 * 1024)?;
                 let mut value = serde_json::to_value(&item)?;
@@ -1336,7 +1143,7 @@ impl KnowledgeModule {
                 })?;
                 for doc in &mut docs {
                     if let Some(host) = doc["hostId"].as_str() {
-                        doc["hostId"] = json!(self.host_label(host));
+                        doc["hostId"] = json!(live.label(host));
                     }
                 }
                 Ok(json!({"documents":docs,"total":total}))
@@ -1369,7 +1176,9 @@ impl KnowledgeModule {
                 let knowledge = if scope == "raw" {
                     Vec::new()
                 } else {
-                    engine.knowledge_search(query, None, None, 50, false)?
+                    let limit = input["limit"].as_f64().unwrap_or(50.0).clamp(1.0, 50.0) as usize;
+                    let drafts = input["includeDrafts"].as_bool();
+                    engine.knowledge_search(query, None, None, limit, false, drafts)?
                 };
                 let raw = if scope == "knowledge" {
                     Vec::new()
@@ -1396,125 +1205,90 @@ impl KnowledgeModule {
         }
     }
 
-    fn pending_sources(&self, engine: &Engine, ids: &[String]) -> Result<Vec<Value>> {
-        let mut sources = Vec::new();
-        for id in ids.iter().take(5) {
-            let row = store::session(engine.db.connection(), id, None, None)?;
-            if let Some(row) = row {
-                let mut summary = store::session_summary(
-                    engine.db.connection(),
-                    &engine.root,
-                    &row,
-                    &DocumentFilter {
-                        limit: Some(10),
-                        ..DocumentFilter::default()
-                    },
-                )?;
-                summary["hostId"] = json!(self.host_label(&row.host_id));
-                let (records, truncated) = engine.excerpt(&row, None, 120_000).unwrap_or_default();
-                let runs = command_runs(&records);
-                let evidence=fail_then_succeed(&runs).into_iter().take(3).map(|(failed,success)|json!({
-                    "failedCommand":prefix(failed.command,260),"failedOutput":prefix(failed.output,700),"succeededCommand":prefix(success.command,260)
-                })).collect::<Vec<_>>();
-                let mut payload = json!({"id":id,"summary":summary,"evidence":evidence,"records":[],"truncated":truncated});
-                let mut kept = Vec::new();
-                let mut bytes = 0;
-                for record in &records {
-                    bytes += serde_json::to_vec(record)?.len();
-                    if bytes > 12_000 {
-                        payload["truncated"] = json!(true);
-                        break;
-                    }
-                    kept.push(record);
-                }
-                payload["records"] = json!(kept);
-                sources.push(payload);
-            } else {
-                let id = engine.redactor.redact(id);
-                sources.push(
-                    json!({"id":id,"missing":true,"redactedLegacy":id.starts_with("[已脱敏:")}),
-                );
-            }
-        }
-        Ok(sources)
-    }
-
-    fn host_label<'a>(&'a self, id: &'a str) -> &'a str {
-        self.inner
-            .hosts
-            .iter()
-            .find(|host| host.id == id && !host.label.is_empty())
-            .map_or(id, |host| &host.label)
-    }
-
     fn dashboard_storage(&self, section: Option<&str>) -> Result<Value> {
         let only = |name| section.is_none_or(|section| section == name);
         let mut dashboard = json!({"assets":{}});
-        {
-            let mut engine = lock(&self.inner.engine)?;
-            if only("knowledge") {
-                let entries = engine.repo.list()?;
-                for kind in [EntryKind::Experience, EntryKind::Skill, EntryKind::Report] {
-                    dashboard["assets"][kind.as_str()] =
-                        json!(entries.iter().filter(|entry| entry.kind == kind).count());
-                }
-            }
-            let raw = engine.raw_status()?;
-            if only("stats") {
-                dashboard["assets"]["sessions"] = raw["sessionCount"].clone();
-                dashboard["assets"]["documents"] = raw["documentCount"].clone();
-                dashboard["assets"]["pending"] = json!(engine.queue.list()?.len());
-                let push = push_status(&engine)?;
-                dashboard["push"] = json!({"value":{"remoteSet":!engine.knowledge_remote.trim().is_empty(),"lastPushAt":push["lastPushAt"],"errorCode":push["pushError"]}});
-                dashboard["openTab"] = json!(take_open_tab(&mut engine)?);
-                dashboard["jobs"] = json!(
-                    lock(&self.inner.jobs)?
-                        .states
-                        .iter()
-                        .filter(|job| job.running)
-                        .collect::<Vec<_>>()
-                );
-            }
-            if only("collection") {
-                let offline_ids: HashSet<_> = raw["lastCollect"]["hostResults"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|host| host["status"] == "unreachable")
-                    .filter_map(|host| host["hostId"].as_str())
-                    .collect();
-                let host_info = |host: &CollectionHost| json!({"hostId":host.id,"name":self.host_label(&host.id)});
-                let selected = self.inner.hosts.iter().map(host_info).collect::<Vec<_>>();
-                let online = self
-                    .inner
-                    .hosts
-                    .iter()
-                    .filter(|host| !offline_ids.contains(host.id.as_str()))
-                    .map(host_info)
-                    .collect::<Vec<_>>();
-                let offline = self
-                    .inner
-                    .hosts
-                    .iter()
-                    .filter(|host| offline_ids.contains(host.id.as_str()))
-                    .map(host_info)
-                    .collect::<Vec<_>>();
-                let mut last = raw["lastCollect"].clone();
-                if let Some(object) = last.as_object_mut() {
-                    object.remove("errors");
-                }
-                if let Some(hosts) = last.get_mut("hostResults").and_then(Value::as_array_mut) {
-                    for host in hosts {
-                        if let Some(host) = host.as_object_mut() {
-                            host.remove("error");
-                        }
+        let mut engine = lock(&self.inner.engine)?;
+        if only("knowledge") {
+            match engine.repo.list() {
+                Ok(entries) => {
+                    for kind in [EntryKind::Experience, EntryKind::Skill, EntryKind::Report] {
+                        dashboard["assets"][kind.as_str()] =
+                            json!(entries.iter().filter(|entry| entry.kind == kind).count());
                     }
                 }
-                dashboard["collection"] = json!({"value":{"selected":selected,"online":online,"offline":offline,"invalid":[],"lastCollect":last}});
+                Err(error) => {
+                    dashboard["knowledgeError"] =
+                        json!(probe_error(&error, "repository_unavailable"));
+                }
             }
-            if only("model") {
-                dashboard["model"] = json!({"backlog":raw["needingSummaryCount"],"recentBacklog":raw["needingSummaryRecent7dCount"],
+        }
+        if section == Some("knowledge") || section == Some("mcp") {
+            return Ok(dashboard);
+        }
+        let raw = engine.raw_status()?;
+        if only("stats") {
+            dashboard["assets"]["sessions"] = raw["sessionCount"].clone();
+            dashboard["assets"]["documents"] = raw["documentCount"].clone();
+            match engine.queue.list() {
+                Ok(pending) => dashboard["assets"]["pending"] = json!(pending.len()),
+                Err(error) => {
+                    dashboard["pendingError"] = json!(probe_error(&error, "pending_unavailable"));
+                }
+            }
+            let push = push_status(&engine)?;
+            let remote = !engine.knowledge_remote.trim().is_empty();
+            dashboard["push"] =
+                json!({"value":{"remoteSet":remote,"lastPushAt":push["lastPushAt"]}});
+            if remote && !push["lastPushError"].is_null() {
+                dashboard["push"]["value"]["errorCode"] = json!("push_failed");
+            }
+            dashboard["openTab"] = json!(take_open_tab(&mut engine)?);
+            let jobs = lock(&self.inner.jobs)?;
+            let running: Vec<_> = jobs.states.iter().filter(|job| job.running).collect();
+            dashboard["jobs"] = json!(running);
+        }
+        if only("collection") {
+            let live = self.live();
+            let chosen = || live.hosts.iter().filter(|host| host.collect);
+            let named = |wanted: &dyn Fn(&CollectionHost) -> bool| {
+                chosen()
+                    .filter(|host| wanted(host))
+                    .map(|host| json!({"hostId":host.id,"name":live.label(&host.id)}))
+                    .collect::<Vec<_>>()
+            };
+            let reachable = |host: &CollectionHost| host.local || host.connected;
+            let mut last = raw["lastCollect"].clone();
+            if let Some(last) = last.as_object_mut() {
+                last.remove("errors");
+            }
+            for host in last["hostResults"].as_array_mut().into_iter().flatten() {
+                let code = match text(host, "status") {
+                    "ok" => None,
+                    "unreachable" => Some("host_unreachable"),
+                    _ => Some("collect_failed"),
+                };
+                if let Some(host) = host.as_object_mut() {
+                    host.remove("error");
+                    host.extend(code.map(|code| ("errorCode".to_owned(), json!(code))));
+                }
+            }
+            dashboard["collection"] = json!({"value":{
+                "selected":named(&|_| true),
+                "online":named(&|host| !host.missing && reachable(host)),
+                "offline":named(&|host| !host.missing && !reachable(host)),
+                "invalid":named(&|host| host.missing),
+                "lastCollect":last,
+            }});
+        }
+        if only("model") {
+            dashboard["model"] = json!({"backlog":raw["needingSummaryCount"],"recentBacklog":raw["needingSummaryRecent7dCount"],
                 "unrecoverable":raw["unrecoverableSummaryCount"]});
+            if let Some(run) = store::get_meta(engine.db.connection(), app::LAST_INFERENCE)?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(|run| !run.is_null())
+            {
+                dashboard["model"]["lastInference"] = run;
             }
         }
         Ok(dashboard)
@@ -1527,14 +1301,27 @@ impl KnowledgeModule {
             .storage_task(move |module| module.dashboard_storage(requested.as_deref()))
             .await?;
         if only("model") {
-            dashboard["model"]["value"] = if let Some(model) = &self.inner.model {
-                model.status().await?
-            } else {
-                json!({"ready":false,"mode":"none","reasonCode":"missing_model","provider":"","model":""})
+            let status = match self.model() {
+                Some(model) => model.status().await,
+                None => Err(no_model()),
             };
+            match status {
+                Ok(status) => dashboard["model"]["value"] = status,
+                Err(error) => {
+                    dashboard["model"]["errorCode"] =
+                        json!(probe_error(&error, "model_unavailable"));
+                }
+            }
         }
         if only("mcp") {
-            dashboard["mcp"] = json!({"errorCode":"mcp_unavailable"});
+            let status = match self.app() {
+                Some(app) => app.call("mcp.status", json!({})).await,
+                None => Err(Error::Unavailable("The app is not connected".into())),
+            };
+            dashboard["mcp"] = match status {
+                Ok(status) => json!({"value":status}),
+                Err(error) => json!({"errorCode":probe_error(&error, "mcp_unavailable")}),
+            };
         }
         Ok(dashboard)
     }
@@ -1542,6 +1329,16 @@ impl KnowledgeModule {
     pub async fn invoke_command(&self, name: &str, input: &Value) -> Result<Value> {
         match name {
             "collect.now" => self.collect(selected_hosts(input)).await,
+            "report.generate" => {
+                let (from, to) = report_range(input, self.live().report_utc_offset)?;
+                let (report, _) = self.generate_report(from, to).await?;
+                self.notify("Knowledge Base: Work report generated", &report.entry.title)
+                    .await;
+                Ok(
+                    json!({"id":report.entry.id,"path":report.entry.path,"sessionCount":report.session_count}),
+                )
+            }
+            "skills.discover" => self.discover_skills(28, 3).await,
             "review.open" => {
                 self.with_engine(|engine| {
                     store::set_meta(engine.db.connection(), "knowledge.openTab", "pending")
@@ -1549,7 +1346,6 @@ impl KnowledgeModule {
                 .await?;
                 Ok(json!({"panel":"wiki","tab":"pending"}))
             }
-            "report.generate" | "skills.discover" => self.run_job(name, input).await,
             _ => Err(Error::NotFound(format!(
                 "Unknown Knowledge Base command: {name}"
             ))),
@@ -1563,7 +1359,21 @@ impl KnowledgeModule {
             .or_else(|| req.method.strip_prefix("knowledge/"))
             .ok_or_else(|| Error::NotFound("Unknown Knowledge RPC namespace".into()))?;
         let input = &req.params;
+        if let Some(app) = input.get("app").filter(|app| !app.is_null()) {
+            self.attach(app).await?;
+        }
+        let result = self.dispatch(method, input).await;
+        self.save_to_app().await;
+        result
+    }
+
+    async fn dispatch(&self, method: &str, input: &Value) -> Result<Value> {
         match method {
+            "app.attach" => Ok(Value::Null),
+            "app.release" => {
+                self.release().await?;
+                Ok(Value::Null)
+            }
             "pr-distill" => {
                 let input = serde_json::from_value(input.clone())?;
                 let (drafts, skipped_duplicates) =
@@ -1681,7 +1491,7 @@ impl CoreModule for KnowledgeModule {
                     id: req.id,
                     ok: false,
                     result: None,
-                    error: Some(CoreError::new(error_code(&error), message)),
+                    error: Some(wire_error(&error, message)),
                 }
             }
         }
@@ -1696,28 +1506,178 @@ impl CoreModule for KnowledgeModule {
             let _ = task.await;
         }
         let handles = std::mem::take(&mut lock(&self.inner.jobs).map_err(to_core)?.handles);
-        for (_, task) in handles {
+        let drafting = lock(&self.inner.drafting).map_err(to_core)?.take();
+        for task in handles.into_values().chain(drafting) {
             let _ = task.await;
         }
         let _collection = self.inner.collecting.lock().await;
-        self.with_engine(|engine| {
-            engine
-                .db
-                .connection()
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-            Ok(())
-        })
-        .await
-        .map_err(to_core)?;
-        Ok(())
+        self.with_engine(checkpoint).await.map_err(to_core)
     }
 }
 
-fn text<'a>(input: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(input: &'a Value, key: &str) -> &'a str {
     input[key].as_str().unwrap_or("")
 }
+
 fn no_model() -> Error {
-    Error::Unavailable("No Knowledge Base model service is configured".into())
+    coded(
+        "config_error",
+        "No Knowledge Base model service is configured",
+    )
+}
+
+const APP_CONFIG: &str = "knowledge.app";
+
+/// What a row of the session list shows.
+const SESSION_ROW: [&str; 11] = [
+    "id",
+    "hostId",
+    "agent",
+    "project",
+    "title",
+    "startedAt",
+    "endedAt",
+    "ended",
+    "outcome",
+    "rawEvicted",
+    "documents",
+];
+
+fn configure(engine: &mut Engine, config: &AppConfig, redact_key: &str) {
+    engine.redactor = config.redactor(redact_key);
+    engine.include_pending = config.settings.search_include_pending;
+    engine.knowledge_remote = config.settings.knowledge_remote.trim().to_owned();
+}
+
+fn checkpoint(engine: &mut Engine) -> Result<()> {
+    engine
+        .db
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+/// The value both engines last agreed on.
+fn synced(name: &str) -> String {
+    format!("synced:{name}")
+}
+
+/// Takes over a value the Node engine changed since this one last stored it.
+fn import_saved(tx: &rusqlite::Transaction<'_>, name: &str, value: &Value) -> Result<()> {
+    if !app::SHARED_KEYS.contains(&name) || value.is_null() {
+        return Ok(());
+    }
+    let parse = |raw: Option<String>| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let ours = parse(store::get_meta(tx, name)?);
+    if parse(store::get_meta(tx, &synced(name))?).as_ref() == Some(value) {
+        return Ok(());
+    }
+    store::set_meta(tx, &synced(name), &value.to_string())?;
+    let merged = match &ours {
+        // Both engines only ever add to this list.
+        Some(ours) if name == app::DRAFTED_SESSIONS => {
+            let mut all = knowledge::string_list(value);
+            for id in knowledge::string_list(ours) {
+                if !all.contains(&id) {
+                    all.push(id);
+                }
+            }
+            all.drain(..all.len().saturating_sub(app::MAX_DRAFTED));
+            json!(all)
+        }
+        _ => value.clone(),
+    };
+    store::set_meta(tx, name, &merged.to_string())
+}
+
+fn public_push_error(outcome: &CommitOutcome) -> Option<&'static str> {
+    outcome.push_error.as_ref().map(|_| "push_failed")
+}
+
+/// The Wiki sends whole milliseconds and leaves out what it has no date for.
+fn panel_time(input: &Value, key: &str) -> Option<i64> {
+    input[key].as_f64().map(|time| time as i64)
+}
+
+fn clip_lines(summary: &mut Value, key: &str, max: usize, length: usize) {
+    if let Some(lines) = summary[key].as_array_mut() {
+        lines.truncate(max);
+        for line in lines {
+            *line = json!(prefix(line.as_str().unwrap_or(""), length));
+        }
+    }
+}
+
+/// What a draft was made from, small enough for five sources to fit in one answer.
+fn pending_sources(engine: &Engine, live: &Live, ids: &[String]) -> Result<Vec<Value>> {
+    let flat = |text: &str, max| {
+        prefix(&text.split_whitespace().collect::<Vec<_>>().join(" "), max).to_owned()
+    };
+    let size = |value: &Value| serde_json::to_vec(value).map(|body| body.len());
+    let mut sources = Vec::new();
+    for id in ids.iter().take(5) {
+        let Some(row) = store::session(engine.db.connection(), id, None, None)? else {
+            let id = engine.redactor.redact(id);
+            let hidden = id.starts_with("[已脱敏:") && id.ends_with(']');
+            sources.push(json!({"id":id,"missing":true,"redactedLegacy":hidden}));
+            continue;
+        };
+        let mut summary = store::session_summary(
+            engine.db.connection(),
+            &engine.root,
+            &row,
+            &DocumentFilter::default(),
+        )?;
+        summary["hostId"] = json!(live.label(&row.host_id));
+        for (key, max, length) in [
+            ("did", 12, 400),
+            ("problems", 12, 400),
+            ("keyCommands", 20, 300),
+        ] {
+            clip_lines(&mut summary, key, max, length);
+        }
+        let (records, mut truncated) = engine.excerpt(&row, None, 120_000).unwrap_or_default();
+        let runs = command_runs(&records);
+        let mut evidence: Vec<_> = fail_then_succeed(&runs)
+            .into_iter()
+            .take(3)
+            .map(|(failed, succeeded)| {
+                json!({"failedCommand":prefix(failed.command,260),"failedOutput":flat(failed.output,240),
+                "succeededCommand":prefix(succeeded.command,260),"succeededOutput":flat(succeeded.output,180)})
+            })
+            .collect();
+        let units = |text: &str| text.encode_utf16().count();
+        let (mut used, mut kept) = (0, Vec::new());
+        for record in &records {
+            let size = units(&record.text) + record.command.as_deref().map_or(0, units) + 120;
+            if !kept.is_empty() && used + size > 12_000 {
+                truncated = true;
+                break;
+            }
+            used += size;
+            kept.push(record);
+        }
+        let source = json!({"id":id,"summary":summary,"evidence":evidence,"records":kept,"truncated":truncated});
+        if size(&source)? <= 48 * 1024 {
+            sources.push(source);
+            continue;
+        }
+        let source =
+            json!({"id":id,"summary":summary,"evidence":evidence,"records":[],"truncated":true});
+        if size(&source)? <= 42 * 1024 {
+            sources.push(source);
+            continue;
+        }
+        clip_lines(&mut summary, "did", 5, 400);
+        clip_lines(&mut summary, "problems", 5, 400);
+        summary["keyCommands"] = json!([]);
+        summary["documents"] = json!([]);
+        evidence.truncate(2);
+        sources.push(
+            json!({"id":id,"summary":summary,"evidence":evidence,"records":[],"truncated":true}),
+        );
+    }
+    Ok(sources)
 }
 fn selected_hosts(input: &Value) -> Option<HashSet<String>> {
     input["hostIds"].as_array().map(|ids| {
@@ -1743,18 +1703,41 @@ fn parse_edits(input: &Value) -> Result<Option<PendingEdits>> {
     let Some(edits) = input.get("edits") else {
         return Ok(None);
     };
-    if !edits.is_object() {
-        return Err(Error::Invalid("Invalid pending edits".into()));
+    let Some(edits) = edits.as_object() else {
+        return Ok(Some(PendingEdits::default()));
+    };
+    let text = |key: &str, filled: bool, problem: &str| match edits.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) if !filled || !text.trim().is_empty() => Ok(Some(text.clone())),
+        Some(_) => Err(coded("invalid_edits", problem)),
+    };
+    let strings = |value: &Value| -> Vec<String> {
+        let items = value.as_array().map(Vec::as_slice).unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    };
+    let keywords = edits.get("keywords");
+    if keywords.is_some_and(|value| {
+        !value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    }) {
+        return Err(coded(
+            "invalid_edits",
+            "Keywords must be an array of strings",
+        ));
     }
-    for (key, max) in [
-        ("title", 200),
-        ("body", 100_000),
-        ("name", 80),
-        ("project", 500),
-    ] {
-        optional(edits, key, max)?;
-    }
-    Ok(Some(serde_json::from_value(edits.clone())?))
+    Ok(Some(PendingEdits {
+        title: text("title", true, "Title is required")?,
+        body: text("body", true, "Body is required")?,
+        name: text("name", true, "Skill name is required")?,
+        project: text("project", false, "Project must be a string")?,
+        tags: edits.get("tags").map(strings),
+        keywords: keywords.map(strings),
+        hosts: None,
+    }))
 }
 
 fn review_items(approve: bool, input: &Value) -> Result<Vec<Value>> {
@@ -1779,8 +1762,8 @@ fn review_items(approve: bool, input: &Value) -> Result<Vec<Value>> {
 
 fn report_range(input: &Value, offset: time::UtcOffset) -> Result<(i64, i64)> {
     let now = now_ms();
-    if let Some(from) = mcp::report_time(input, "from", offset)? {
-        return Ok((from, mcp::report_time(input, "to", offset)?.unwrap_or(now)));
+    if let Some(from) = mcp::time(input, "from", offset)? {
+        return Ok((from, mcp::time(input, "to", offset)?.unwrap_or(now)));
     }
     let zone = i64::from(offset.whole_seconds()) * 1000;
     let today = (now + zone).div_euclid(DAY_MS) * DAY_MS - zone;
@@ -1808,22 +1791,41 @@ fn clip_json(text: &str, max: usize) -> Result<&str> {
 
 fn persist_push(engine: &Engine, outcome: &CommitOutcome) -> Result<()> {
     if outcome.pushed || outcome.push_error.is_some() {
-        let push = json!({"pushError":outcome.push_error,"lastPushAt":now_ms()});
-        store::set_meta(
-            engine.db.connection(),
-            "knowledge.pushStatus",
-            &push.to_string(),
-        )?;
+        let last = if outcome.pushed {
+            json!(now_ms())
+        } else {
+            push_status(engine)?["lastPushAt"].clone()
+        };
+        save_push_status(engine, outcome.push_error.as_deref(), last)?;
     }
     Ok(())
 }
 
-fn push_status(engine: &Engine) -> Result<Value> {
-    Ok(
-        store::get_meta(engine.db.connection(), "knowledge.pushStatus")?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default(),
+/// Leaves out what is not known, as the Node engine does.
+fn save_push_status(engine: &Engine, error: Option<&str>, last: Value) -> Result<()> {
+    let mut status = serde_json::Map::new();
+    status.extend(error.map(|error| ("lastPushError".into(), json!(error))));
+    status.extend((!last.is_null()).then(|| ("lastPushAt".into(), last)));
+    store::set_meta(
+        engine.db.connection(),
+        app::PUSH_STATUS,
+        &Value::Object(status).to_string(),
     )
+}
+
+fn push_status(engine: &Engine) -> Result<Value> {
+    Ok(store::get_meta(engine.db.connection(), app::PUSH_STATUS)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
+}
+
+/// An error about a repository that is no longer set up means nothing.
+fn forget_push_error(engine: &Engine) -> Result<()> {
+    let status = push_status(engine)?;
+    if status["lastPushError"].is_null() {
+        return Ok(());
+    }
+    save_push_status(engine, None, status["lastPushAt"].clone())
 }
 
 fn take_open_tab(engine: &mut Engine) -> Result<Option<String>> {
@@ -1837,8 +1839,10 @@ fn take_open_tab(engine: &mut Engine) -> Result<Option<String>> {
 }
 
 fn panel_error(error: &Error) -> &'static str {
-    if matches!(error, Error::BudgetExhausted) {
-        return "budget_exhausted";
+    match error {
+        Error::BudgetExhausted => return "budget_exhausted",
+        Error::Coded { code, .. } => return code,
+        _ => {}
     }
     match error_code(error) {
         ErrorCode::InvalidArgument => "invalid_params",
@@ -1847,7 +1851,16 @@ fn panel_error(error: &Error) -> &'static str {
         ErrorCode::Unavailable => "unavailable",
         ErrorCode::Timeout => "timeout",
         ErrorCode::Cancelled => "cancelled",
+        ErrorCode::Forbidden => "not_permitted",
         _ => "action_failed",
+    }
+}
+
+/// A failed part of the dashboard names itself unless the cause is more precise.
+fn probe_error(error: &Error, part: &'static str) -> &'static str {
+    match panel_error(error) {
+        "action_failed" => part,
+        code => code,
     }
 }
 
@@ -1858,11 +1871,32 @@ fn error_code(error: &Error) -> ErrorCode {
         Error::Invalid(_) | Error::Json(_) => ErrorCode::InvalidArgument,
         Error::NotFound(_) => ErrorCode::NotFound,
         Error::Conflict(_) => ErrorCode::Conflict,
-        Error::Unavailable(_) | Error::BudgetExhausted => ErrorCode::Unavailable,
+        Error::Unavailable(_) => ErrorCode::Unavailable,
+        Error::BudgetExhausted => ErrorCode::Internal,
+        Error::Coded { code, .. } => match *code {
+            "invalid_range" | "invalid_edits" => ErrorCode::InvalidArgument,
+            "no_summaries" => ErrorCode::NotFound,
+            "queue_full" => ErrorCode::Conflict,
+            _ => ErrorCode::Internal,
+        },
         Error::Core(error) => error.code.clone(),
     }
 }
 
 fn to_core(error: Error) -> CoreError {
-    CoreError::new(error_code(&error), error.to_string())
+    wire_error(&error, error.to_string())
+}
+
+fn wire_error(error: &Error, message: String) -> CoreError {
+    CoreError {
+        // The app tells a busy model from other failures by this.
+        retryable: matches!(
+            error,
+            Error::Coded {
+                code: "rate_limited",
+                ..
+            }
+        ),
+        ..CoreError::new(error_code(error), message)
+    }
 }

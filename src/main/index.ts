@@ -268,6 +268,7 @@ import { registerAutopilotIpc } from "./autopilot/register-autopilot-ipc";
 import { autopilotFocusChannel } from "../shared/autopilot-contracts";
 import { CoreBridge } from "./shell/core-bridge";
 import { CoreRpcError } from "./shell/core-launcher";
+import { CoreKnowledge } from "./plugins/core-knowledge-worker";
 import { installDualTrackIpcRouter, type DualTrackIpcRouterHandle } from "./shell/ipc-domain-proxy";
 import { registerPluginInstallIpc, ThirdPartyPluginInstaller } from "./shell/plugin-installer";
 import { registerWindowSnapshotIpc, WindowSnapshotService } from "./snapshots/WindowSnapshotService";
@@ -360,6 +361,8 @@ const { testRoot, runtimeProfile, productIdentity, recordTestRuntime, logWindow 
 // (tests/lab). Then it talks to that lab's throwaway hosts and, through a relay, to its phone.
 const labSshClient = testRoot && existsSync(join(testRoot, "ssh-client")) ? join(testRoot, "ssh-client") : undefined;
 const offline = Boolean(testRoot) && !labSshClient;
+// Nor does it start Bots or plugins, unless the test put its own agents in the profile's home (tests/harness).
+const testAgents = Boolean(testRoot) && existsSync(join(testRoot!, "home", ".local", "bin"));
 
 // Plugin panels load from moshi-plugin://; Electron accepts privileged schemes only before ready.
 registerPluginFrameScheme();
@@ -425,9 +428,21 @@ app.whenReady().then(async () => {
   void baseLoginEnvironment();
   const voiceInstaller = app.isPackaged && process.platform === "darwin"
     ? loadVoiceInstaller() : Promise.resolve(undefined);
+  const coreKnowledge = new CoreKnowledge();
+  const notInShell = async (): Promise<never> => { throw new CoreRpcError("UNAVAILABLE", "ui_offline"); };
   coreBridge = new CoreBridge({
     dataDirectory,
     ipcMain,
+    launcherOptions: {
+      shellServices: {
+        ...coreKnowledge.shellServices,
+        notify: async ({ title, body }) => { if (!testRoot && Notification.isSupported()) new Notification({ title, ...(body ? { body } : {}) }).show(); },
+        openExternal: notInShell, showOpenDialog: notInShell, clipboardRead: notInShell, clipboardWrite: notInShell, browserRequest: notInShell,
+      },
+    },
+    onDomainEngineChange: (domain) => {
+      if (domain === "knowledge") void pluginService?.resetWorker(knowledgePluginKey).catch((error: unknown) => console.error("切换知识库引擎失败", error));
+    },
     isTrustedSender: (event) => trustedMainWindowSender(event as Electron.IpcMainInvokeEvent),
     binaryResolution: {
       resourcesPath: process.resourcesPath,
@@ -1126,6 +1141,7 @@ app.whenReady().then(async () => {
     stateDirectory: join(dataDirectory, "plugin-state"),
     dataDirectory: (manifest) => join(dataDirectory, "plugins", manifest.id),
     scheduleFile: join(dataDirectory, "plugin-schedules.json"),
+    startWorker: (options) => coreKnowledge.startWorker(coreBridge, options),
     services: {
       hosts: async () => coordinator.getSnapshot().hosts.map((entry) => ({
         hostId: entry.host.id, name: entry.host.displayName, kind: isLocalHost(entry.host, localUser) ? "local" as const : "ssh" as const,
@@ -3362,7 +3378,18 @@ app.whenReady().then(async () => {
   void coordinator.initialize((host) => isLocalHost(host, localUser)).then((snapshot) => {
     recordTestRuntime("snapshot-ready");
     if (quitting || resourcesDisposed) return;
-    if (testRoot) return;
+    if (testRoot && !testAgents) return;
+    const startBots = (): void => {
+      botSupervisor.start();
+      void runtimeLoop.start().catch((error) => console.error("Bot 运行时循环启动失败", error));
+      botRuntimeStarted = true;
+    };
+    if (testRoot) {
+      startBots();
+      scheduler.start();
+      void plugins.start().catch((error) => console.error("插件启动失败", error));
+      return;
+    }
     void auditLegacyTmux(snapshot).catch(() => runtimeLogger.warn("migration", "legacy_tmux_audit_failed"));
     if (rateLimits) {
       const rl = rateLimits;
@@ -3375,9 +3402,7 @@ app.whenReady().then(async () => {
       .then(({ moved, kept }) => { if (moved.length || kept.length) console.info("临时工作区迁移", { moved, kept }); })
       .catch((error) => console.error("临时工作区迁移失败", error));
     // Local sessions are ready. Remote recovery waits only for its own probe.
-    botSupervisor.start();
-    void runtimeLoop.start().catch((error) => console.error("Bot 运行时循环启动失败", error));
-    botRuntimeStarted = true;
+    startBots();
     void autopilotRuntime?.start(coordinator.pendingInitialProbes).catch((error) => console.error("Autopilot Core 启动失败", error));
     void desktopControlServer?.start().catch((error) => console.error("ELO DesktopControlServer 启动失败", error));
     // Structured chats a quit, crash or update cut mid-turn: continued once, or offered (重启后继续工作).

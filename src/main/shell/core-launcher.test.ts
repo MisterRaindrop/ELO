@@ -380,6 +380,15 @@ describe("ShellServicesDispatcher & single-responder enforcement", () => {
       params: { action: "focus", params: { id: "tab-1" } },
     });
     expect(browserRes).toEqual({ id: "r6", ok: true, result: { handled: "focus" } });
+
+    const hostCall = { pluginKey: "knowledge", method: "host.hosts.list", params: { all: true } };
+    expect(await dispatcher.dispatch({ id: "r7", method: "shell-services.v1.plugin-host-call", params: hostCall }))
+      .toMatchObject({ id: "r7", ok: false, error: { code: "NOT_FOUND" } });
+    const pluginHostCall = vi.fn(async () => ({ ok: true as const, value: [] }));
+    expect(await new ShellServicesDispatcher({ ...handler, pluginHostCall })
+      .dispatch({ id: "r8", method: "shell-services.v1.plugin-host-call", params: hostCall }))
+      .toEqual({ id: "r8", ok: true, result: { ok: true, value: [] } });
+    expect(pluginHostCall).toHaveBeenCalledWith(hostCall, expect.any(AbortSignal));
   });
 
   it("enforces timeout and peer cancellation on reverse-RPC calls", async () => {
@@ -480,6 +489,43 @@ describe("CoreLauncher supervision, ERETIRING upgrade, crash backoff, health pin
     await expect(launcher.start()).resolves.toMatchObject({ instanceId: "replacement" });
     expect(spawnCore).toHaveBeenCalledTimes(2);
     await launcher.stop();
+  });
+
+  it("does not wait for a core that ended while starting, unless another one answers", async () => {
+    vi.useFakeTimers();
+    const ended = (instanceId?: string) => {
+      const child = createFakeProcess();
+      const startedAt = Date.now();
+      return new CoreLauncher({
+        binaryPath: "/fake/elo-core",
+        runtimeDir: createTempDir(),
+        attachExisting: false,
+        healthIntervalMs: 0,
+        startupTimeoutMs: 60_000,
+        readBearerToken: () => VALID_TOKEN,
+        spawnCore: () => {
+          setTimeout(() => child.emitExit(1), 20);
+          return child;
+        },
+        connectSocket: async () => {
+          if (!instanceId || Date.now() - startedAt < 500) throw new Error("socket unavailable");
+          const [client, server] = createMemoryDuplexPair();
+          attachFakeCoreServer(server, { instanceId });
+          return client;
+        },
+      });
+    };
+    const failed = ended();
+    const failure = expect(failed.start()).rejects.toThrow("socket unavailable");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await failure;
+    expect(failed.currentState).toBe("failed");
+
+    const other = ended("other-core");
+    const connected = other.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await connected).instanceId).toBe("other-core");
+    await other.stop();
   });
 
   it("publishes stopped only after the child exits following SIGKILL", async () => {

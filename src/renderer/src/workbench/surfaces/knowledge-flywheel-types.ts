@@ -133,11 +133,11 @@ export async function invokeKnowledgeRecall(
   const caller = resolveKnowledgeInvoke(invoke);
   if (!caller) return [];
   try {
-    const result = await caller<RecalledLesson[] | null | undefined>(
+    const result = await caller<{ lessons?: RecalledLesson[] } | null | undefined>(
       KNOWLEDGE_FLYWHEEL_IPC_CHANNELS.recall,
       query,
     );
-    return Array.isArray(result) ? result : [];
+    return Array.isArray(result?.lessons) ? result.lessons : [];
   } catch {
     return [];
   }

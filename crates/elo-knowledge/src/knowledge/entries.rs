@@ -570,6 +570,18 @@ fn flatten(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) fn query_terms(query: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    for term in
+        normalize(query).split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '、' | ';'))
+    {
+        if !term.is_empty() && terms.len() < 12 {
+            terms.insert(term.to_owned());
+        }
+    }
+    terms
+}
+
 pub fn title_similarity(left: &str, right: &str) -> f64 {
     let grams = |value: &str| {
         let clean = normalize(value);

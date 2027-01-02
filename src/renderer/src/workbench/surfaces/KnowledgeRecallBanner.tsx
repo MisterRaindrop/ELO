@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { ipcChannels, type Language } from "../../../../shared/contracts";
 import {
   formatRecalledLessonsPrompt,
-  KNOWLEDGE_FLYWHEEL_IPC_CHANNELS,
+  invokeKnowledgeRecall,
   resolveKnowledgeInvoke,
   type KnowledgeFlywheelInvoke,
   type LessonCategory,
@@ -97,9 +97,7 @@ export function KnowledgeRecallBanner({
     let active = true;
     setLoading(true);
 
-    const request = onRecall
-      ? onRecall(query)
-      : caller!<RecalledLesson[]>(KNOWLEDGE_FLYWHEEL_IPC_CHANNELS.recall, query);
+    const request = onRecall ? onRecall(query) : invokeKnowledgeRecall(query, caller);
 
     void request
       .then((result) => {

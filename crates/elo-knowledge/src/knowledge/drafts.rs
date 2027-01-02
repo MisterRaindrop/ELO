@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Error, Result, files, now_ms,
+    Error, Result, coded, files, now_ms,
     pr_distill::{PrDraftStatus, PrLessonMetadata},
-    prefix, re,
+    prefix,
+    rawfiles::{maybe_whole_ms, whole_ms},
+    re,
     redactor::Redactor,
 };
 
@@ -109,7 +111,10 @@ pub struct PendingItem {
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "maybe_whole_ms"
+    )]
     pub target_updated_at: Option<i64>,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,9 +139,19 @@ pub struct PendingItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed_by: Option<String>,
     pub original_keys: Vec<String>,
+    #[serde(deserialize_with = "whole_ms")]
     pub created_at: i64,
+    #[serde(deserialize_with = "whole_ms")]
     pub updated_at: i64,
+    #[serde(deserialize_with = "whole_revision")]
     pub revision: u64,
+}
+
+/// A draft without a usable revision starts at 1, see `PendingStore::get`.
+fn whole_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    Ok(Value::deserialize(deserializer)?.as_u64().unwrap_or(0))
 }
 
 impl Default for PendingItem {
@@ -192,6 +207,10 @@ pub enum ProposeResult {
         message: String,
     },
     Dismissed {
+        message: String,
+    },
+    /// The workflow was published before.
+    Exists {
         message: String,
     },
 }
@@ -273,7 +292,7 @@ impl PendingStore {
         let keys = dismissal_keys(&item);
         if self.dismissed()?.iter().any(|key| keys.contains(key)) {
             return Ok(ProposeResult::Dismissed {
-                message: "A matching draft was previously rejected.".into(),
+                message: "This content was previously rejected".into(),
             });
         }
         let items = self.list()?;
@@ -301,12 +320,13 @@ impl PendingStore {
             }
             return Ok(ProposeResult::Duplicate {
                 item: Box::new(existing),
-                message: "A matching draft is already awaiting review.".into(),
+                message: "This content is already pending review".into(),
             });
         }
         if items.len() >= 500 {
-            return Err(Error::Conflict(
-                "The review queue is full (500 drafts)".into(),
+            return Err(coded(
+                "queue_full",
+                "The review queue is full. Review some drafts before submitting more.",
             ));
         }
         item.id = Uuid::new_v4().to_string();
@@ -502,6 +522,8 @@ pub struct KnowledgeSearch<'a> {
     pub limit: usize,
     pub include_pending: bool,
     pub include_mcp_pending: bool,
+    /// Redact saved entries too, for readers that must not see what was committed by hand.
+    pub redact_saved: bool,
     pub remote: bool,
 }
 
@@ -514,14 +536,20 @@ pub fn search_knowledge(
 ) -> Result<Vec<SearchHit>> {
     let limit = search.limit.clamp(1, 100);
     let filter = |kind| search.kind.is_none_or(|wanted| kind == wanted);
-    let mut hits = search_entries(
-        repo.list()?.iter().filter(|entry| {
-            filter(entry.kind) && (!search.remote || entry.kind != EntryKind::Report)
-        }),
-        query,
-        search.project,
-        limit,
-    );
+    let wanted =
+        |entry: &&Entry| filter(entry.kind) && (!search.remote || entry.kind != EntryKind::Report);
+    let saved = repo.list()?.iter().filter(wanted);
+    let mut hits = if search.redact_saved {
+        let clean: Vec<_> = saved
+            .map(|entry| Entry {
+                body: redactor.redact(&entry.body),
+                ..entry.clone()
+            })
+            .collect();
+        search_entries(&clean, query, search.project, limit)
+    } else {
+        search_entries(saved, query, search.project, limit)
+    };
     if !search.include_pending
         || search.remote
         || hits.len() >= limit

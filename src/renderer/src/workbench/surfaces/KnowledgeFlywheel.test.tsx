@@ -295,7 +295,8 @@ describe("Knowledge Base x PR Review Flywheel UI", () => {
           },
         ];
       }
-      if (channel === KNOWLEDGE_FLYWHEEL_IPC_CHANNELS.recall) return sampleRecalledLessons;
+      // As elo-core answers; see "recall" in crates/elo-knowledge/src/module.rs.
+      if (channel === KNOWLEDGE_FLYWHEEL_IPC_CHANNELS.recall) return { lessons: sampleRecalledLessons, promptMarkdown: "" };
       if (channel === KNOWLEDGE_FLYWHEEL_IPC_CHANNELS.prDistill) return [sampleDrafts[0]!];
       return null;
     });

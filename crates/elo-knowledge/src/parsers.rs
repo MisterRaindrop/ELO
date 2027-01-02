@@ -38,7 +38,7 @@ impl ParseContext {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         let mut context = Self {
-            last_ts: value["lastTs"].as_i64().unwrap_or(fallback),
+            last_ts: value["lastTs"].as_f64().map_or(fallback, |ts| ts as i64),
             ..Self::default()
         };
         if let Some(pairs) = value["toolNames"].as_array() {

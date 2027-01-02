@@ -52,13 +52,31 @@ pub(super) fn knowledge() -> impl Iterator<Item = MethodRoute> {
                 MethodRoute::main_window(format!("knowledge/{method}")),
             ]
         })
-        .chain(
-            KNOWLEDGE_FLYWHEEL
-                .iter()
-                .copied()
-                .map(MethodRoute::main_window),
-        )
+        .chain(KNOWLEDGE_FLYWHEEL.iter().copied().map(|method| {
+            let route = MethodRoute::main_window(method);
+            // Recall reads approved lessons. Distilling adds to a queue that the plugin may own.
+            if method == "knowledge.recall" {
+                route.native_only()
+            } else {
+                route
+            }
+        }))
+        .chain(KNOWLEDGE_APP.into_iter().map(|(method, native_only)| {
+            let route = MethodRoute::main_window(method);
+            if native_only {
+                route.native_only()
+            } else {
+                route
+            }
+        }))
 }
+
+/// How the app hands its settings over, and how it takes the data back for the Node engine. The
+/// second has to work after the domain went back to Node.
+const KNOWLEDGE_APP: [(&str, bool); 2] = [
+    ("knowledge.app.attach", false),
+    ("knowledge.app.release", true),
+];
 
 const KNOWLEDGE_FLYWHEEL: &[&str] = &["knowledge.pr-distill", "knowledge.recall"];
 

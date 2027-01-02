@@ -58,10 +58,11 @@ export function isEngineTarget(value: unknown): value is EngineTarget {
   return value === "rust" || value === "legacy-node";
 }
 
+/** The Knowledge Base runs on Rust unless the user chose Node for it. */
 export function defaultEngineRolloutSettings(): EngineRolloutSettings {
   return {
     defaultEngine: "legacy-node",
-    domains: {},
+    domains: { knowledge: "rust" },
   };
 }
 
@@ -75,7 +76,7 @@ export function normalizeEngineRolloutSettings(input: unknown): EngineRolloutSet
   const defaultEngine: EngineTarget = isEngineTarget(candidate.defaultEngine)
     ? candidate.defaultEngine
     : "legacy-node";
-  const domains: Partial<Record<EngineRolloutDomainId, EngineTarget>> = {};
+  const domains = base.domains;
   if (candidate.domains && typeof candidate.domains === "object" && !Array.isArray(candidate.domains)) {
     for (const [key, value] of Object.entries(candidate.domains as Record<string, unknown>)) {
       if (VALID_DOMAINS.has(key) && isEngineTarget(value)) {
@@ -133,7 +134,7 @@ export function hasAnyRustEnabled(settings: EngineRolloutSettings): boolean {
 }
 
 export function rollbackAllToLegacyNode(): EngineRolloutSettings {
-  return defaultEngineRolloutSettings();
+  return { defaultEngine: "legacy-node", domains: { knowledge: "legacy-node" } };
 }
 
 export type DaemonFallbackStatus =

@@ -4,11 +4,51 @@ use std::{collections::HashMap, path::Path, time::Duration};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, named_params, params,
+    types::{FromSqlResult, ValueRef},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Result, files};
+
+/// The Node engine stores times as JavaScript numbers, so a file's modification time keeps its
+/// fraction of a millisecond and SQLite returns a real from an INTEGER column.
+pub(crate) fn whole_ms(value: ValueRef<'_>) -> FromSqlResult<i64> {
+    match value {
+        ValueRef::Real(value) => Ok(value as i64),
+        value => value.as_i64(),
+    }
+}
+
+trait Column: Sized {
+    fn read(row: &Row<'_>, name: &str) -> rusqlite::Result<Self>;
+}
+
+impl Column for i64 {
+    fn read(row: &Row<'_>, name: &str) -> rusqlite::Result<Self> {
+        Ok(whole_ms(row.get_ref(name)?)?)
+    }
+}
+
+impl Column for Option<i64> {
+    fn read(row: &Row<'_>, name: &str) -> rusqlite::Result<Self> {
+        match row.get_ref(name)? {
+            ValueRef::Null => Ok(None),
+            value => Ok(Some(whole_ms(value)?)),
+        }
+    }
+}
+
+macro_rules! plain_column {
+    ($($ty:ty),*) => {$(
+        impl Column for $ty {
+            fn read(row: &Row<'_>, name: &str) -> rusqlite::Result<Self> {
+                row.get(name)
+            }
+        }
+    )*}
+}
+plain_column!(String, Option<String>, bool, u32, u64, Option<u64>);
 
 macro_rules! row_type {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
@@ -17,7 +57,7 @@ macro_rules! row_type {
         pub struct $name { $(pub $field: $ty,)* }
         impl $name {
             fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-                Ok(Self { $($field: row.get(stringify!($field))?,)* })
+                Ok(Self { $($field: Column::read(row, stringify!($field))?,)* })
             }
         }
     }
@@ -373,7 +413,7 @@ pub(crate) fn session_summaries(
                row_number() OVER (PARTITION BY d.session_id ORDER BY d.updated_at DESC,d.id DESC) AS pos
         FROM documents d LEFT JOIN sessions s ON s.id=d.session_id
         WHERE d.session_id IN (SELECT value FROM json_each(?5)) AND {DOCUMENT_SCOPE})
-        WHERE pos>?6 AND (?7 IS NULL OR pos-?6<=?7) ORDER BY session_id,pos");
+        WHERE pos>?6 AND (?7 IS NULL OR pos-?6<=?7) ORDER BY session_id,name,id");
     let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![
         filter.origin,
@@ -519,7 +559,7 @@ pub fn search(db: &Connection, query: &str, filter: &SessionFilter) -> Result<Ve
     let terms: Vec<_> = query
         .split_whitespace()
         .filter(|term| !term.contains('\0'))
-        .take(8)
+        .take(12)
         .collect();
     if terms.is_empty() {
         return Ok(Vec::new());
@@ -628,7 +668,9 @@ fn search_table(
             )
         })
         .collect();
-    const LIKE_PARAMS: [&str; 8] = [":l0", ":l1", ":l2", ":l3", ":l4", ":l5", ":l6", ":l7"];
+    const LIKE_PARAMS: [&str; 12] = [
+        ":l0", ":l1", ":l2", ":l3", ":l4", ":l5", ":l6", ":l7", ":l8", ":l9", ":l10", ":l11",
+    ];
     for (name, pattern) in LIKE_PARAMS.into_iter().zip(&likes) {
         clauses.push(format!("{text} LIKE {name} ESCAPE '\\'"));
         args.push((name, pattern));
@@ -655,7 +697,7 @@ fn search_table(
             Ok(RawSearchHit {
                 session_id: r.get(0)?,
                 record_index: r.get(1)?,
-                ts: r.get(2)?,
+                ts: whole_ms(r.get_ref(2)?)?,
                 snippet,
                 in_summary: summary,
             })
@@ -663,23 +705,41 @@ fn search_table(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// The full-text index marks its hits; this does the same for terms too short for it.
 fn short_snippet(text: &str, term: &str) -> String {
-    let text_search = text.to_ascii_lowercase();
-    let at = text_search.find(&term.to_ascii_lowercase()).unwrap_or(0);
-    let start = text[..at]
+    const AROUND: usize = 40;
+    let lower = |text: &str| text.to_lowercase();
+    let wanted = lower(term);
+    let hit = text.char_indices().find_map(|(at, _)| {
+        let end = text[at..]
+            .char_indices()
+            .nth(term.chars().count())
+            .map_or(text.len(), |(i, _)| at + i);
+        (lower(&text[at..end]) == wanted).then_some((at, end))
+    });
+    let Some((at, end)) = hit else {
+        return crate::prefix(text, 120).to_owned();
+    };
+    let before = text[..at]
         .char_indices()
         .rev()
-        .nth(80)
-        .map_or(0, |(i, _)| i);
-    let end = text[at..]
-        .char_indices()
-        .nth(120)
-        .map_or(text.len(), |(i, _)| at + i);
+        .scan(0, |units, (i, ch)| {
+            *units += ch.len_utf16();
+            (*units <= AROUND).then_some(i)
+        })
+        .last()
+        .unwrap_or(at);
+    let after = crate::prefix(&text[end..], AROUND);
     format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        &text[start..end],
-        if end < text.len() { "…" } else { "" }
+        "{}{}【{}】{after}{}",
+        if before > 0 { "…" } else { "" },
+        &text[before..at],
+        &text[at..end],
+        if end + after.len() < text.len() {
+            "…"
+        } else {
+            ""
+        }
     )
 }
 
@@ -719,6 +779,18 @@ pub(crate) fn queued_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_search_term_is_marked_like_a_long_one() {
+        assert_eq!(short_snippet("检查头文件", "文件"), "检查头【文件】");
+        assert_eq!(short_snippet("Run CI now", "ci"), "Run 【CI】 now");
+        let long = format!("{}😀文件{}", "前".repeat(60), "后".repeat(60));
+        assert_eq!(
+            short_snippet(&long, "文件"),
+            format!("…{}😀【文件】{}…", "前".repeat(38), "后".repeat(40))
+        );
+        assert_eq!(short_snippet("nothing here", "zz"), "nothing here");
+    }
 
     #[test]
     fn summary_fts_migrates_in_place_and_refreshes_the_short_search_window() -> Result<()> {

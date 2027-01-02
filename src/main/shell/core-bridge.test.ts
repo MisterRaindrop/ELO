@@ -293,10 +293,14 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
     const dataDir = createTempDir();
     const settingsPath = join(dataDir, "core-runtime", "settings.json");
 
+    // The Knowledge Base runs on Rust until the user chooses Node for it.
     expect(readDomainRoutingSettingsFile(settingsPath)).toEqual({
       defaultEngine: "legacy-node",
-      domains: {},
+      domains: { knowledge: "rust" },
     });
+    const onNode = { defaultEngine: "legacy-node", domains: { knowledge: "legacy-node" } } as const;
+    expect(writeDomainRoutingSettingsFileAtomic(settingsPath, onNode)).toEqual(onNode);
+    expect(readDomainRoutingSettingsFile(settingsPath)).toEqual(onNode);
 
     const saved = writeDomainRoutingSettingsFileAtomic(settingsPath, {
       defaultEngine: "legacy-node",
@@ -326,10 +330,15 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
     const { ipcMain, invoke, handlers } = createFakeIpcMain();
     const rpcCalls: Array<{ method: string; params: unknown }> = [];
     const spawnedArgs: string[][] = [];
+    const onDomainEngineChange = vi.fn();
+    writeDomainRoutingSettingsFileAtomic(join(dataDir, "core-runtime", "settings.json"), {
+      defaultEngine: "legacy-node", domains: { knowledge: "legacy-node" },
+    });
 
     const bridge = new CoreBridge({
       dataDirectory: dataDir,
       binaryPath: "/fake/elo-core",
+      onDomainEngineChange,
       ipcMain,
       isTrustedSender: (event) => (event as { trusted?: boolean })?.trusted === true,
       env: {},
@@ -388,6 +397,7 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
     expect(updated).toEqual({ defaultEngine: "legacy-node", domains: { knowledge: "rust" } });
     expect(bridge.isDomainRust("knowledge")).toBe(true);
     expect(spawnedArgs).toEqual([["--profile-dir", dataDir]]);
+    expect(onDomainEngineChange.mock.calls).toEqual([["knowledge"]]);
     expect(rpcCalls).toContainEqual({
       method: "core.set-domain-routing",
       params: { domain: "knowledge", target: "rust" },
@@ -426,6 +436,7 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
       method: "core.set-domain-routing",
       params: { domain: "knowledge", target: "legacy-node" },
     });
+    expect(onDomainEngineChange).toHaveBeenCalledTimes(2);
 
     await bridge.shutdown();
     expect(handlers.size).toBe(0);
@@ -547,6 +558,52 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
     expect(channel.emitter.listenerCount("message")).toBe(0);
     // Dormant legacy-node mode must not push a false "disconnected" lifecycle event.
     expect(channel.posted).toEqual([]);
+    await bridge.shutdown();
+  });
+
+  it("keeps the reconnect banner away while only the Knowledge Base runs on elo-core", async () => {
+    const channel = createFakeMessageChannel();
+    const { webContents } = createFakeWebContents();
+    const processes: CoreProcessHandle[] = [];
+    const bridge = new CoreBridge({
+      dataDirectory: createTempDir(),
+      binaryPath: "/fake/elo-core",
+      env: {},
+      createMessageChannel: () => channel.pair,
+      launcherOptions: {
+        attachExisting: false,
+        healthIntervalMs: 0,
+        connectPollIntervalMs: 5,
+        initialBackoffMs: 5,
+        readBearerToken: () => VALID_TOKEN,
+        verifySocket: () => {},
+        spawnCore: () => {
+          const child = createFakeProcess();
+          processes.push(child);
+          return child;
+        },
+        connectSocket: async () => {
+          const [client, server] = createMemoryDuplexPair();
+          attachFakeServer(server, { instanceId: `core-${processes.length}` });
+          return client;
+        },
+      },
+    });
+    const states = () => channel.posted
+      .filter((frame) => (frame as { channel?: string }).channel === CORE_BRIDGE_LIFECYCLE_CHANNEL)
+      .map((frame) => (frame as { payload: { state: string } }).payload.state);
+
+    expect(bridge.getRoutingSettings().domains).toEqual({ knowledge: "rust" });
+    bridge.attachWindow(webContents);
+    await bridge.initialize();
+    processes[0]!.kill();
+    await vi.waitFor(() => expect(bridge.getStatus().handshake?.instanceId).toBe("core-2"));
+    expect(new Set(states())).toEqual(new Set(["connected"]));
+
+    // With another domain on elo-core, a window does need to know.
+    await bridge.setRoutingSettings({ domain: "worktrees", target: "rust" });
+    processes[1]!.kill();
+    await vi.waitFor(() => expect(states()).toContain("reconnecting"));
     await bridge.shutdown();
   });
 });
