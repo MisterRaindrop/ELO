@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -247,6 +247,17 @@ describe("WorktreeRuntime (local)", () => {
 
     await expect(runtime.prepare(project, "setup-failure", false)).rejects.toThrow(/Setup command failed.*worktree rollback: removed/u);
     expect(gitSync(repo, ["worktree", "list", "--porcelain"])).not.toContain(root);
+    expect(gitSync(repo, ["branch", "--list", "moshi/*"])).toBe("");
+  });
+
+  it("removes the read-only directories a failed setup left, too", async () => {
+    const repo = await initGitRepo();
+    const root = await makeTempDir("moshi-wt-root-");
+    const runtime = new WorktreeRuntime({ worktreeRoot: root });
+    const project = makeProject({ path: repo, setupCommands: ["mkdir -p node_modules/a/b; touch node_modules/a/b/c; chmod -R a-w node_modules/a; exit 7"] });
+
+    await expect(runtime.prepare(project, "read-only", false)).rejects.toThrow(/Setup command failed.*worktree rollback: removed/u);
+    expect(readdirSync(root)).toEqual([]);
     expect(gitSync(repo, ["branch", "--list", "moshi/*"])).toBe("");
   });
 

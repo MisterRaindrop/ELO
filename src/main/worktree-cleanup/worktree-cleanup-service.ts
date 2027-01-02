@@ -164,7 +164,7 @@ interface StoredCandidate {
   /** Stopped structured chats whose directory lies inside this worktree, forgotten once removed. */
   stoppedChatIds: string[];
   /** Nested repository or mount point found during a targeted preflight before ending sessions. */
-  nestedBlocker?: { code: "nested" | "mount" | "nested-unknown"; path?: string };
+  nestedBlocker?: { code: "nested" | "mount" | "undeletable" | "nested-unknown"; path?: string };
 }
 
 interface HostScanInput {
@@ -698,7 +698,7 @@ export class WorktreeCleanupService {
       for (const [name, ms] of Object.entries(answer.stages ?? {})) detail[`${name}Ms`] = ms;
       if (!answer.ok) {
         detail.refused = answer.code !== undefined && REMOVE_REFUSALS.has(answer.code) ? answer.code : "unknown";
-        const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running";
+        const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running" || answer.code === "left";
         return fail(removeRefusal(answer.code, answer.error), stale, ended);
       }
       removed = true;
@@ -1092,11 +1092,13 @@ function removeRefusal(code: string | undefined, detail: string | undefined): st
     case "nested": return detail ? `里面还有别的仓库或 worktree（${detail.slice(0, 300)}），没有删除` : "里面还有别的 worktree，没有删除";
     case "nested-unknown": return "没能检查完里面是否还有别的仓库（文件太多或有读不了的目录），没有删除；请在主机上自己删除它";
     case "mount": return `里面有挂载的目录（${(detail ?? "").slice(0, 300)}），git 会把挂载的内容一起删掉，没有删除`;
+    case "undeletable": return `里面有别的用户的文件（${(detail ?? "").slice(0, 300)}），ELO 没有权限删除，所以整个 worktree 都没有删除`;
     case "too-many": return "改动或 Git 忽略的文件太多，无法核对确认之后的变化，没有删除";
     case "running": return "有不在确认列表里的 tmux 会话在这个 worktree 里运行，没有删除";
     case "tmux": return "无法读取主机上的 tmux 会话，没有删除";
     case "protected": return "这个目录是根目录、主目录或其上级，或是一个符号链接，Moshi 不会删除它";
     case "quarantined": return `没有删完，也没法放回原来的位置。文件都还在 ${(detail ?? "").slice(0, 500)}，请自己检查后处理`;
+    case "left": return `git 已经去掉它的记录，但有些文件删不掉，还在 ${(detail ?? "").slice(0, 500)}，请自己检查后删除`;
     case "git": return `git 没能删除它：${(detail ?? "").slice(0, 300)}`;
     default: return "删除请求无效";
   }

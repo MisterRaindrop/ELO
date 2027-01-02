@@ -23,6 +23,7 @@ export async function worktreeBystanders(
   const nested = worktree.nested[0] ?? (worktree.nestedBlocker?.code === "nested" ? worktree.nestedBlocker.path : undefined);
   if (nested !== undefined) return `The worktree contains another repository: ${nested}`;
   if (worktree.nestedBlocker?.code === "mount") return `The worktree contains a mounted directory: ${worktree.nestedBlocker.path ?? ""}`;
+  if (worktree.nestedBlocker?.code === "undeletable") return `The worktree contains files of another user: ${worktree.nestedBlocker.path ?? ""}`;
   if (worktree.nestedBlocker || worktree.protected) return unchecked;
   if (worktree.submodules && worktree.submoduleCommits !== 0) return "A submodule in the worktree may have commits that exist nowhere else";
   return undefined;

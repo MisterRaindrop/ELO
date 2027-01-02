@@ -42,9 +42,10 @@
  * - `remove`: one worktree. It is looked up again, its evidence gathered again and compared with
  *   what the user confirmed (HEAD, branch, commits only a detached HEAD holds, submodules, status and
  *   at-risk ignored files, each with the inode, size and times of the files behind it); any
- *   difference, a lock, a tmux pane the user did not see, another repository or a mount point
- *   anywhere inside it refuses the removal. Then
- *   `git worktree remove` (--force only when asked) of that one worktree, and the branch deleted only
+ *   difference, a lock, a tmux pane the user did not see, another repository, a mount point or files
+ *   this user may not delete anywhere inside it refuses the removal. Then
+ *   `git worktree remove` (--force only when asked) of that one worktree, what git could not delete of
+ *   it (files in read-only directories) after git has dropped its record, and the branch deleted only
  *   when every commit is in the base branch or on a remote ref, compare-and-delete on its OID.
  *   `git worktree prune` is never run: it drops the records of every worktree whose directory is
  *   missing, not only the one the user chose.
@@ -607,7 +608,8 @@ def nested_repository(path,common):
     """What a removal of the worktree would take along besides its own files: ("nested", path) for
     another repository below it (a .git file, directory or link, or a bare repository's HEAD, objects
     and refs), ("mount", path) for a directory on another filesystem (git deletes recursively without
-    stopping at mount points), ("unknown", None) when the walk could not finish, None otherwise. Only
+    stopping at mount points), ("undeletable", path) for a directory whose files only another user can
+    delete (what a container wrote as root), ("unknown", None) when the walk could not finish, None otherwise. Only
     a declared submodule whose git file points into this repository, or a gitignored SwiftPM/Xcode
     dependency cache, is the worktree's own."""
     try: root_dev=os.lstat(path).st_dev
@@ -622,6 +624,8 @@ def nested_repository(path,common):
         d=stack.pop()
         try: entries=list(os.scandir(d))
         except OSError: return ("unknown",None)
+        # One of this user's own is made writable when it comes to that.
+        if entries and not os.access(d,os.W_OK|os.X_OK) and os.stat(d).st_uid!=os.geteuid(): return ("undeletable",d)
         if d!=path:
             names=set(entry.name for entry in entries)
             if b"HEAD" in names and b"objects" in names and b"refs" in names:
@@ -1030,9 +1034,17 @@ def op_remove():
     if trash is not None and remove_by_moving(common,entry,expect,trash): return
     args=[b"--git-dir="+common,b"worktree",b"remove"]
     if req.get("force") is True: args.append(b"--force")
+    checkout=inode(path); admin=record_dir(common,path); link=git_link(path)
     rc,o,e=git(*(args+[b"--",path]),timeout=300)
+    if rc!=0:
+        # Git stops at the first file it cannot delete, and drops its record of the worktree all the same.
+        # Without its record for another reason, the directory may be a repository of its own by now.
+        another=os.path.lexists(os.path.join(path,b".git")) and git_link(path)!=link
+        if admin is None or inode(admin) is not None or another: return refuse("git",oneline(e) or "git worktree remove")
+        try: done=inode(path)!=checkout or delete_directory(path,checkout)
+        except OSError: done=False
+        if not done: return refuse("left",u(path))
     stage("gitRemove")
-    if rc!=0: return refuse("git",oneline(e) or "git worktree remove")
     return finish(common,branch,ev.get("head"),req.get("deleteBranch") is True)
 
 def finish(common,branch,head,delete_branch,moved=False):
@@ -1128,17 +1140,28 @@ def op_gc():
     try: os.nice(10)
     except OSError: pass
     try:
-        if os.path.lexists(trash.ready):
-            if mount_in(trash.ready) is not None: return refuse("gc","mount")
-            if inode(trash.ready)==trash.facts["checkout"]: os.chmod(trash.ready,0o700)
-            top=os.open(trash.ready,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-            # By the open directory itself: whatever becomes of the path, this is the one that was checked.
-            if os.fstat(top).st_ino!=trash.facts["checkout"]: return refuse("gc","another directory")
-            if not empty(top): return out({"v":1,"ok":True,"done":False})
-            os.close(top); os.rmdir(trash.ready)
+        if os.path.lexists(trash.ready) and not delete_directory(trash.ready,trash.facts["checkout"]): return out({"v":1,"ok":True,"done":False})
         trash.drop()
-    except OSError as error: return refuse("gc",os.strerror(error.errno) if error.errno else "error")
+    except OSError as error: return refuse("gc",os.strerror(error.errno) if error.errno else str(error) or "error")
     out({"v":1,"ok":True,"done":True})
+
+def delete_directory(path,ino):
+    """Deletes a directory that is gone from git, if it is still the one of this inode; False when the time is up first."""
+    if mount_in(path) is not None: raise OSError("mount")
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    try: top=os.open(path,flags)
+    except PermissionError:
+        if inode(path)!=ino: raise
+        os.chmod(path,0o700); top=os.open(path,flags)
+    try:
+        # By the open directory itself: whatever becomes of the path, this is the one that was checked.
+        if os.fstat(top).st_ino!=ino: raise OSError("another directory")
+        os.fchmod(top,0o700)
+        if not empty(top): return False
+    finally: os.close(top)
+    if inode(path)!=ino: raise OSError("another directory")
+    os.rmdir(path)
+    return True
 
 def empty(top):
     """Deletes all there is in the directory open at top; False when the time is up first. It follows no link

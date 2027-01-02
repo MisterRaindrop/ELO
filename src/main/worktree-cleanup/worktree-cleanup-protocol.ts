@@ -14,7 +14,7 @@ export interface ScriptWorktree {
   locked?: string;
   missing: boolean;
   nested: string[];
-  nestedBlocker?: { code: "nested" | "mount" | "nested-unknown"; path?: string };
+  nestedBlocker?: { code: "nested" | "mount" | "undeletable" | "nested-unknown"; path?: string };
   /** `/`, the home directory or above it, or a symlink. */
   protected: boolean;
   activity?: number;
@@ -62,7 +62,7 @@ export type ScriptSettle = { removed: true; branch?: ScriptRemove["branch"]; mov
 /** What op_remove times, and every reason it gives not to remove: nothing else a host says is logged. */
 const REMOVE_STAGES = ["evidence", "nested", "recheck", "move", "verify", "gitRemove", "branch"] as const;
 export const REMOVE_REFUSALS: ReadonlySet<string> = new Set([
-  "request", "git", "missing", "main", "locked", "changed", "protected", "too-many", "nested", "nested-unknown", "mount", "tmux", "running", "quarantined",
+  "request", "git", "missing", "main", "locked", "changed", "protected", "too-many", "nested", "nested-unknown", "mount", "undeletable", "tmux", "running", "quarantined", "left",
 ]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -116,7 +116,7 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
   const branch = text(value.branch);
   const locked = typeof value.locked === "string" ? value.locked.slice(0, 500) : undefined;
   const rawBlocker = isRecord(value.nestedBlocker) ? value.nestedBlocker : undefined;
-  const blockerCode = rawBlocker?.code === "nested" || rawBlocker?.code === "mount" || rawBlocker?.code === "nested-unknown" ? rawBlocker.code : undefined;
+  const blockerCode = (["nested", "mount", "undeletable", "nested-unknown"] as const).find((code) => code === rawBlocker?.code);
   const blockerPath = blockerCode ? text(rawBlocker?.path) : undefined;
   return {
     common,

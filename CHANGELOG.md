@@ -17,6 +17,7 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A worktree with read-only directories, such as a Go module cache, is now deleted completely. Git used to stop half-way and drop its record, which left the directory behind. A worktree with files that belong to another user is refused before anything is deleted.
 - An Autopilot run whose branch was merged is now marked as merged even if its worktree cannot be deleted, and the result says why the worktree was kept.
 - A failed Autopilot run no longer deletes other repositories or unpushed submodule commits inside its worktree when it is rolled back.
 - Deleting a worktree on Linux no longer empties a directory that is bind-mounted into it from the same file system. The deletion is refused, as for other mounts.

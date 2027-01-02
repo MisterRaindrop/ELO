@@ -1,7 +1,9 @@
-import { cpSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect } from "vitest";
 import { cleanupTest as it, type CleanupFixture } from "./worktree-cleanup-fixture";
+import { worktreeCleanupScript } from "./worktree-cleanup-script";
 
 type Worktree = Record<string, any>;
 
@@ -413,6 +415,63 @@ describe.concurrent("worktree cleanup host script: remove", { timeout: 30_000 },
     expect(await fixture.run(removeRequest(gone))).toMatchObject({ ok: false, code: "changed", error: "submodules" });
     expect(existsSync(join(records, "wt-gone", "modules"))).toBe(true);
     for (const row of (await scan(fixture, [repo])).worktrees.filter((w) => w.path.endsWith("wt-gone"))) expect(row.submodules).toBe(true);
+  });
+
+  it("deletes read-only directories too, which git gives up on once it has started", async ({ fixture, repository: { repo, wt } }) => {
+    // As in Go's module cache.
+    for (const name of ["a", "b", "c"]) fixture.write(join(wt("wt-ignored"), "node_modules", name, "deep", "file.js"), name);
+    for (const name of ["a", "b", "c"]) for (const dir of [`${name}/deep`, name]) chmodSync(join(wt("wt-ignored"), "node_modules", dir), 0o555);
+    const ignored = byName((await scan(fixture, [repo])).worktrees, "wt-ignored");
+    expect(await fixture.run(removeRequest(ignored, { force: true }))).toMatchObject({ ok: true, branch: { name: "ignored", outcome: "deleted" } });
+    expect(existsSync(wt("wt-ignored"))).toBe(false);
+    expect(await fixture.git(repo, "worktree", "list")).not.toContain("wt-ignored");
+  });
+
+  it("refuses, before anything is deleted, when a directory in it is another user's", async ({ fixture, repository: { repo, wt } }) => {
+    // Whoever runs it owns nothing, as with what a container wrote as root.
+    const script = worktreeCleanupScript.replace("os.geteuid()", "-1");
+    expect(script).not.toBe(worktreeCleanupScript);
+    const theirs = join(wt("wt-ignored"), "node_modules", "x");
+    mkdirSync(join(wt("wt-merged"), "empty"));
+    for (const dir of [theirs, join(wt("wt-merged"), "empty")]) chmodSync(dir, 0o555);
+    const { worktrees } = await fixture.run({ op: "scan", dirs: [repo], checkNested: true }, { script }) as { worktrees: Worktree[] };
+    expect(byName(worktrees, "wt-ignored").nestedBlocker).toEqual({ code: "undeletable", path: theirs });
+    expect(await fixture.run(removeRequest(byName(worktrees, "wt-ignored"), { force: true }), { script })).toEqual({ v: 1, ok: false, code: "undeletable", error: theirs });
+    expect(existsSync(join(theirs, "index.js"))).toBe(true);
+    // An empty one goes with the directory it is in.
+    expect(await fixture.run(removeRequest(byName(worktrees, "wt-merged")), { script })).toMatchObject({ ok: true });
+    chmodSync(theirs, 0o755);
+  });
+
+  it("leaves a repository that took the worktree's place while git was being started", async ({ fixture, repository: { repo, wt } }) => {
+    const merged = byName((await scan(fixture, [repo])).worktrees, "wt-merged");
+    const bin = join(fixture.root, "swapping");
+    mkdirSync(bin);
+    // The same directory, but its record is gone and it is a repository of its own by then.
+    writeFileSync(join(bin, "git"), `#!/bin/sh
+PATH=\${PATH#*:}
+case "$*" in *worktree\\ remove*) rm '${wt("wt-merged")}/.git'; git -C '${repo}' worktree prune; git init -q '${wt("wt-merged")}'; echo new > '${wt("wt-merged")}/new.txt' ;; esac
+exec git "$@"
+`);
+    chmodSync(join(bin, "git"), 0o755);
+    expect(await fixture.run(removeRequest(merged), { path: bin })).toMatchObject({ ok: false, code: "git" });
+    expect(existsSync(join(wt("wt-merged"), "new.txt"))).toBe(true);
+    expect(existsSync(join(wt("wt-merged"), ".git", "HEAD"))).toBe(true);
+  });
+
+  it.runIf(process.platform === "darwin")("says where the rest is when a file cannot be deleted at all", async ({ fixture, repository: { repo, wt } }) => {
+    const kept = join(wt("wt-ignored"), "node_modules", "x", "index.js");
+    fixture.write(join(wt("wt-ignored"), "node_modules", "z", "index.js"), "z\n");
+    const ignored = byName((await scan(fixture, [repo])).worktrees, "wt-ignored");
+    execFileSync("chflags", ["uchg", kept]);
+    try {
+      expect(await fixture.run(removeRequest(ignored, { force: true }))).toEqual({ v: 1, ok: false, code: "left", error: wt("wt-ignored") });
+      expect(await fixture.git(repo, "worktree", "list")).not.toContain("wt-ignored");
+      // All but that file is gone; the directory it was in may have moved up.
+      expect(readdirSync(wt("wt-ignored"), { recursive: true }).filter((name) => String(name).endsWith("index.js"))).toHaveLength(1);
+    } finally {
+      execFileSync("chflags", ["-R", "nouchg", wt("wt-ignored")]);
+    }
   });
 
   it("never removes the main checkout, a locked worktree or one with another worktree inside", async ({ fixture, repository: { repo, wt } }) => {

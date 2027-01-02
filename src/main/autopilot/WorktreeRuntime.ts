@@ -802,6 +802,10 @@ export class WorktreeRuntime {
       if (bystanders) return { status: "preserved", reason: bystanders };
       // That look can take a while: a HEAD detached meanwhile may hold commits no branch has.
       if ((await list()).pathEntry?.join("\0") !== pathEntry.join("\0")) return { status: "preserved", reason: "The worktree changed during the rollback" };
+      if (exists && !(project.location.kind === "local" && process.platform === "win32")) {
+        // Git would stop at the first read-only directory, and drop its record of the worktree all the same.
+        await this.runShellCommand(project, rootPath, "find . -xdev -type d ! -perm -700 -exec chmod u+rwx {} +");
+      }
       await this.runGit(project, repoPath, ["worktree", "remove", "--force", "--", rootPath]);
     }
 
