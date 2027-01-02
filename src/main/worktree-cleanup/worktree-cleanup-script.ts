@@ -176,13 +176,12 @@ def record_dir(common,path):
         if target and os.path.normpath(os.path.join(d,target))==link: found.append(d)
     return found[0] if len(found)==1 else None
 
-def record_id(common,path):
-    """Which record of the repository the worktree has: its name and inode. Moving the worktree, another
-    branch or a new commit leave it as it is, and git deletes it with the worktree."""
+def record_name(common,path):
+    """What git's own record of the worktree is called. Moving the worktree, another branch or a new commit
+    leave that as it is, and git deletes the record with the worktree."""
     d=admin_dir(path)
     if d is None or real(os.path.dirname(os.path.normpath(d)))!=real(os.path.join(common,b"worktrees")): d=record_dir(common,path)
-    ino=inode(d) if d is not None else None
-    return None if ino is None else {"name":u(os.path.basename(os.path.normpath(d))),"inode":str(ino)}
+    return None if d is None or inode(d) is None else u(os.path.basename(os.path.normpath(d)))
 
 def lock_reason(entry,common):
     if "locked" in entry: return entry["locked"]
@@ -467,7 +466,7 @@ def mtime(p):
 def evidence(entry,common,main,bases,all_reals,options=()):
     path=entry["path"]; branch=short_branch(entry.get("branch"))
     ev={"path":u(path),"utf8":strict(path),"head":entry.get("head"),"branch":u(branch) if branch is not None else None,
-        "detached":branch is None,"locked":lock_reason(entry,common),"missing":not os.path.isdir(path),"record":record_id(common,path)}
+        "detached":branch is None,"locked":lock_reason(entry,common),"missing":not os.path.isdir(path),"record":record_name(common,path)}
     if ev["missing"]:
         ev["real"]=u(path)
         if ev["head"]: commit_facts(ev,common,ev["head"],branch,bases)
@@ -1136,8 +1135,8 @@ def op_settle():
     here=any(entry["path"]==path for entry in entries)
     if ended is None and (here or os.path.lexists(path)): return out({"v":1,"ok":True,"removed":False,"listed":here})
     # Gone from its path only: git still has its record, so it was moved. Without one to look for, that cannot be told.
-    record=req.get("record"); name=record.get("name") if isinstance(record,dict) else None
-    if ended is None and (not isinstance(name,str) or "/" in name or str(inode(os.path.join(common,b"worktrees",fsb(name))))==record.get("inode")):
+    record=req.get("record")
+    if ended is None and (not isinstance(record,str) or "/" in record or inode(os.path.join(common,b"worktrees",fsb(record))) is not None):
         return out({"v":1,"ok":True,"removed":False,"listed":False,"elsewhere":True})
     result={"v":1,"ok":True,"removed":True}
     if ended=="moved": result["moved"]=True

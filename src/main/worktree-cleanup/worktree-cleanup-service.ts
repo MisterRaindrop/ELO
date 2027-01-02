@@ -52,7 +52,7 @@ import {
 import { MOSHI_WORKTREE_ROOT } from "../../shared/worktrees";
 import { WorktreeTimer, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
-import { parseRemoveAnswer, parseScanAnswer, parseSettleAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptSettle, type ScriptWorktree, type WorktreeRecord } from "./worktree-cleanup-protocol";
+import { parseRemoveAnswer, parseScanAnswer, parseSettleAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptSettle, type ScriptWorktree } from "./worktree-cleanup-protocol";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import type { WorktreeCleanupStore } from "./worktree-cleanup-store";
 import type { WorktreeTrash, WorktreeTrashPlace } from "./worktree-trash";
@@ -113,8 +113,8 @@ export interface WorktreeRemovalTarget {
   path: string;
   head?: string;
   branch?: string;
-  /** Told apart by this from one that was moved: absent when git's record of it could not be found. */
-  record?: WorktreeRecord;
+  /** The name of git's record of it, which tells it from one that was moved; absent when that could not be found. */
+  record?: string;
   deleteBranch: boolean;
   /** Where it goes before its files are deleted, when the host script finds that possible. */
   trash?: WorktreeTrashPlace;
@@ -157,7 +157,7 @@ interface RemovalInput {
 interface StoredCandidate {
   candidate: WorktreeCleanupCandidate;
   common: string;
-  record?: WorktreeRecord;
+  record?: string;
   statusDigest?: string;
   ignoredDigest?: string;
   machine: string;
