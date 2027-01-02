@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AppSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { commandLabels, createPaletteSearch } from "../menu";
 import { buildPaletteCommands, type BuildPaletteCommandsInput } from "./command-palette-builder";
 import { appCopy } from "./workspace-helpers";
 
@@ -44,6 +45,7 @@ function createBaseInput(overrides: Partial<BuildPaletteCommandsInput> = {}): Bu
 
   return {
     paletteOpen: true,
+    paletteSearch: createPaletteSearch(),
     language: "en",
     copy: appCopy.en,
     displayHosts,
@@ -136,12 +138,14 @@ describe("buildPaletteCommands", () => {
 
     expect(commands.some((cmd) => cmd.id === "bot:bot-1")).toBe(true);
 
-    const titledCommands = buildPaletteCommands(createBaseInput({
-      sessionTitlesById: new Map([
-        ["sess-1", "iOS UI Redesign Planning"],
-        ["chat:chat-1", "Agy 桌面端语音调整"],
-      ]),
-    }));
+    const titledCommands = buildPaletteCommands(
+      createBaseInput({
+        sessionTitlesById: new Map([
+          ["sess-1", "iOS UI Redesign Planning"],
+          ["chat:chat-1", "Agy 桌面端语音调整"],
+        ]),
+      }),
+    );
     expect(titledCommands.find((cmd) => cmd.id === "session:sess-1")).toMatchObject({
       label: "iOS UI Redesign Planning",
       detail: expect.stringContaining("dev"),
@@ -152,7 +156,9 @@ describe("buildPaletteCommands", () => {
     });
     expect(commands.some((cmd) => cmd.id === "view:bots")).toBe(true);
 
-    const withoutBots = buildPaletteCommands(createBaseInput({ botsEnabled: false, language: "zh-CN", copy: appCopy["zh-CN"] }));
+    const withoutBots = buildPaletteCommands(
+      createBaseInput({ botsEnabled: false, language: "zh-CN", copy: appCopy["zh-CN"] }),
+    );
     expect(withoutBots.some((cmd) => cmd.id === "bot:bot-1")).toBe(false);
     expect(withoutBots.some((cmd) => cmd.id === "view:bots")).toBe(false);
     expect(withoutBots.find((cmd) => cmd.id === "daily-chat:new")?.label).toBe("新聊天");
@@ -171,4 +177,88 @@ describe("buildPaletteCommands", () => {
     expect(input.setSettingsOpen).not.toHaveBeenCalled();
     expect(input.openSettings).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("registry-backed palette actions", () => {
+  it.each(["zh-CN", "en"] as const)("uses full labels and only live shortcuts in %s", (language) => {
+    const input = createBaseInput({ language, copy: appCopy[language] });
+    const commands = buildPaletteCommands(input);
+    for (const id of [
+      "daily-chat:new",
+      "view:search",
+      "view:board",
+      "runtime-center",
+      "settings",
+      "sidebar",
+    ] as const) {
+      const labels = commandLabels(id, language);
+      expect(commands.find((command) => command.id === id)).toMatchObject({ label: labels.full, shortcut: labels.key });
+    }
+    expect(commands.find((command) => command.id === "view:search")?.shortcut).toBe("⇧⌘F");
+    expect(commands.find((command) => command.id === "sidebar")?.shortcut).toBeUndefined();
+    expect(commands.find((command) => command.id === "settings")?.shortcut).toBe("⌘,");
+    expect(new Set(commands.map(({ id }) => id)).size).toBe(commands.length);
+  });
+
+  it("tracks executed dynamic and static ids across openings and rebinds the current destinations", () => {
+    const paletteSearch = createPaletteSearch();
+    const input = createBaseInput({ paletteSearch });
+    const commands = buildPaletteCommands(input);
+    expect(paletteSearch.recent).toEqual([]);
+    for (const id of [
+      "daily-chat:dc-1",
+      "session:sess-1",
+      "view:board",
+      "view:search",
+      "settings",
+      "chat:chat-1",
+      "view:board",
+    ]) {
+      commands.find((command) => command.id === id)?.run();
+    }
+    const next = createBaseInput({ paletteSearch, language: "zh-CN", copy: appCopy["zh-CN"] });
+    const reopened = buildPaletteCommands(next);
+    expect(reopened.slice(0, 5).map(({ id }) => id)).toEqual([
+      "view:board",
+      "chat:chat-1",
+      "settings",
+      "view:search",
+      "session:sess-1",
+    ]);
+    expect(reopened[0].label).toBe("工作区看板");
+    reopened[0].run();
+    expect(next.openBoard).toHaveBeenCalledOnce();
+    expect(input.openBoard).toHaveBeenCalledTimes(2);
+    expect(buildPaletteCommands({ ...next, structuredChats: [] })[1].id).toBe("settings");
+  });
+
+  it("routes less frequent settings pages directly without closing the current settings window", () => {
+    const input = createBaseInput();
+    const commands = buildPaletteCommands(input);
+    const editor = commands.find(({ id }) => id === "set.codeEditor");
+    expect(editor?.label).toBe("Settings · Code editor");
+    editor?.run();
+    expect(input.openSettings).toHaveBeenCalledWith("codeEditor");
+    expect(input.setSettingsOpen).not.toHaveBeenCalled();
+  });
+});
+
+it("loads recent ids from storage, drops invalid values and still activates on a failed write", () => {
+  const getItem = vi.fn(() => JSON.stringify([123, "missing", "settings", "view:board", "settings"]));
+  const setItem = vi.fn(() => {
+    throw new Error("storage unavailable");
+  });
+  vi.stubGlobal("window", { localStorage: { getItem, setItem } });
+  try {
+    const input = createBaseInput({ paletteSearch: undefined });
+    const commands = buildPaletteCommands(input);
+    expect(commands.slice(0, 2).map(({ id }) => id)).toEqual(["settings", "view:board"]);
+    commands[1].run();
+    expect(input.openBoard).toHaveBeenCalledOnce();
+    expect(setItem).toHaveBeenCalledWith("elo.palette.recent", JSON.stringify(["view:board", "missing", "settings"]));
+    expect(buildPaletteCommands(input)[0].id).toBe("view:board");
+    expect(getItem).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
