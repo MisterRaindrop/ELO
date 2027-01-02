@@ -61,8 +61,7 @@
   gap: 8px;
   padding: 12px 14px;
   border-radius: var(--settings-radius-md, var(--mac-radius-md, 10px));
-  background: color-mix(in srgb, var(--mac-accent) 6%, var(--settings-card, var(--mac-card)));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 26%, var(--settings-line, var(--mac-separator)));
+  background: var(--settings-fill, var(--mac-fill));
 }
 
 .uplink-quick-import__head {
@@ -334,55 +333,6 @@
   color: var(--mac-tertiary);
   font-size: 11.5px;
   line-height: 1.45;
-}
-
-.uplink-switch-row input[role="switch"] {
-  position: relative;
-  width: 38px;
-  min-width: 38px;
-  height: 22px;
-  min-height: 22px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  color: inherit;
-  background: var(--mac-control-hover);
-  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
-  appearance: none;
-  transition: background-color 160ms ease;
-}
-
-.uplink-switch-row input[role="switch"]::before {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  content: "";
-  transition: transform 160ms ease;
-}
-
-.uplink-switch-row input[role="switch"]:checked {
-  border-color: transparent;
-  background: var(--mac-accent-strong);
-}
-
-.uplink-switch-row input[role="switch"]:checked::before {
-  transform: translateX(16px);
-}
-
-.uplink-switch-row input[role="switch"]:disabled {
-  opacity: 0.5;
-}
-
-.uplink-switch-row input[role="switch"]:focus-visible {
-  outline: none;
-  box-shadow: var(--mac-focus-ring);
 }
 
 /* ── Checkboxes inside Modals (overrides .dialog-card label) */

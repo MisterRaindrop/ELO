@@ -513,7 +513,7 @@ export function SandboxSettingsSection({
             />
             <button
               type="submit"
-              className="settings-button settings-button--primary"
+              className="settings-button"
               disabled={inspecting || !caller}
             >
               {inspecting ? c.inspecting : t(language, "contract.validate")}

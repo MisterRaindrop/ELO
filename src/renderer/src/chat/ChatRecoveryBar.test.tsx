@@ -9,9 +9,22 @@ afterEach(cleanup);
 
 function feedWith(snapshot: Partial<ChatSnapshot>, recover?: ChatFeed["recover"]) {
   let listener: ((next: ChatSnapshot) => void) | undefined;
-  let current: ChatSnapshot = { agent: "claude", status: "stopped", resumable: true, events: [], hasEarlier: false, ...snapshot };
+  let current: ChatSnapshot = {
+    agent: "claude",
+    status: "stopped",
+    resumable: true,
+    events: [],
+    hasEarlier: false,
+    ...snapshot,
+  };
   const feed: ChatFeed = {
-    subscribe: (next) => { listener = next; next(current); return () => { listener = undefined; }; },
+    subscribe: (next) => {
+      listener = next;
+      next(current);
+      return () => {
+        listener = undefined;
+      };
+    },
     loadEarlier: async () => undefined,
     send: async () => undefined,
     answer: async () => undefined,
@@ -19,14 +32,25 @@ function feedWith(snapshot: Partial<ChatSnapshot>, recover?: ChatFeed["recover"]
     dispose: () => undefined,
     ...(recover ? { recover } : {}),
   };
-  return { feed, push: (next: Partial<ChatSnapshot>) => act(() => { current = { ...current, ...next }; listener?.(current); }) };
+  return {
+    feed,
+    push: (next: Partial<ChatSnapshot>) =>
+      act(() => {
+        current = { ...current, ...next };
+        listener?.(current);
+      }),
+  };
 }
 
 describe("a turn cut short in the chat", () => {
   it("offers 继续 for a turn a restart cut, and leaves once it is picked up", async () => {
     const recover = vi.fn(async () => undefined);
-    const { feed, push } = feedWith({ recovery: { kind: "restart", action: "continue", text: "Moshi 上次退出时这一轮还没做完。" } }, recover);
-    render(<ChatView feed={feed} language="zh-CN" />);
+    const { feed, push } = feedWith(
+      { recovery: { kind: "restart", action: "continue", text: "Moshi 上次退出时这一轮还没做完。" } },
+      recover,
+    );
+    const { container } = render(<ChatView feed={feed} language="zh-CN" />);
+    expect(container.querySelector('.chat-recovery[data-chat="card"]')).toBeTruthy();
     expect(screen.getByText("Moshi 上次退出时这一轮还没做完。")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "继续" }));
     expect(recover).toHaveBeenCalledWith("now");
@@ -35,8 +59,13 @@ describe("a turn cut short in the chat", () => {
   });
 
   it("offers 重试 for a failed turn and shows why picking it up failed", async () => {
-    const recover = vi.fn(async () => { throw new Error("主机连不上"); });
-    const { feed } = feedWith({ status: "idle", recovery: { kind: "failed", action: "retry", text: "这一轮出错了：API Error。" } }, recover);
+    const recover = vi.fn(async () => {
+      throw new Error("主机连不上");
+    });
+    const { feed } = feedWith(
+      { status: "idle", recovery: { kind: "failed", action: "retry", text: "这一轮出错了：API Error。" } },
+      recover,
+    );
     render(<ChatView feed={feed} language="zh-CN" />);
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", "主机连不上");
@@ -44,7 +73,17 @@ describe("a turn cut short in the chat", () => {
 
   it("says when Moshi continues by itself, with 现在继续 and 不自动继续, in English too", async () => {
     const recover = vi.fn(async () => undefined);
-    const { feed } = feedWith({ recovery: { kind: "usage_limit", action: "continue", text: "Claude 用量已达上限。", continueAt: "2026-11-24T11:01:00.000Z" } }, recover);
+    const { feed } = feedWith(
+      {
+        recovery: {
+          kind: "usage_limit",
+          action: "continue",
+          text: "Claude 用量已达上限。",
+          continueAt: "2026-11-24T11:01:00.000Z",
+        },
+      },
+      recover,
+    );
     render(<ChatView feed={feed} language="en" />);
     fireEvent.click(screen.getByRole("button", { name: "Don't continue automatically" }));
     expect(recover).toHaveBeenCalledWith("cancel");

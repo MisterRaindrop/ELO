@@ -76,10 +76,10 @@ describe("App workspace containment styles", () => {
     expect(missing(notice, ...files, "Google Sans Flex", "Google Sans Code", "SIL OPEN FONT LICENSE Version 1.1")).toEqual([]);
   });
 
-  it("sets the chat in light Google Sans Flex, with its own axes for headings, bold, italics and code", () => {
+  it("sets the chat in Google Sans Flex with ui-kit weights and axes for headings, bold, italics and code", () => {
     const axes = 'font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth) var(--gsf-wght,);';
-    expect(missing(rule(".chat-view", chat), `--chat-font: ${fontPresets["google-sans"]};`, "--gsf-rond: 0;", "--gsf-wdth: 94;",
-      "--gsf-wght: initial;", "font-weight: 350;", axes, "font-variant-ligatures: no-contextual;", "-webkit-font-smoothing: auto;")).toEqual([]);
+    expect(missing(rule(".chat-view", chat), `--chat-font: var(--uk-font, ${fontPresets["google-sans"]});`, "--gsf-rond: 0;", "--gsf-wdth: 94;",
+      "--gsf-wght: initial;", "font-weight: var(--uk-w-normal, 400);", axes, "font-variant-ligatures: no-contextual;", "-webkit-font-smoothing: auto;")).toEqual([]);
     expect(missing(rule(":is(h1, h2)"), "--gsf-rond: 20;", "--gsf-wdth: 100;", "letter-spacing: -0.015em;")).toEqual([]);
     expect(missing(rule(":is(h3, h4, h5, h6)"), "--gsf-rond: 20;", "--gsf-wdth: 96;", "letter-spacing: -0.008em;")).toEqual([]);
     // An axis changed through its variable does nothing until the settings are declared again.
@@ -95,7 +95,7 @@ describe("App workspace containment styles", () => {
   });
 
   it("shares compact text metrics across the transcript and composer", () => {
-    expect(rule(".chat-view", chat)).toContain("--chat-line-height: 1.58;");
+    expect(rule(".chat-view", chat)).toContain("--chat-line-height: var(--uk-lh-body, 1.64);");
     expect(defaultDisplaySettings.messageLineHeight).toBe(1.58);
     const storage = { getItem: () => JSON.stringify(defaultDisplaySettings), setItem: () => {} };
     expect(loadDisplaySettings(storage).messageLineHeight).toBe(1.58);
@@ -103,17 +103,18 @@ describe("App workspace containment styles", () => {
   });
 
   it("recesses the content as a rounded sheet in the shell, with no line under the title bar", () => {
-    expect(missing(rule(":root", tokens), "--elo-shell: #111114;", "--elo-sidebar: #111114;", "--elo-bg: #08080a;")).toEqual([]);
-    expect(missing(rule('[data-theme="light"]', tokens), "--elo-shell: #f5f5f7;", "--elo-bg: #ffffff;", "--elo-card-edge: rgba(0, 0, 0, 0.08);")).toEqual([]);
+    expect(styles).toContain('@import "./ui-kit/tokens.css";');
+    expect(missing(rule(":root", tokens), "--elo-shell: var(--uk-shell);", "--elo-sidebar: var(--uk-shell);", "--elo-bg: var(--uk-bg);", "--elo-card-edge: var(--uk-line);")).toEqual([]);
+    expect(missing(rule('[data-theme="light"]', tokens), "color-scheme: light;", "--elo-sidebar: #fafafa;", "--elo-muted: #71717a;")).toEqual([]);
     // The chat's canvas is the same well.
-    expect(rule(":root")).toContain("--mac-window: #08080a;");
-    expect(rule(".chat-view", chat)).toContain("--chat-source: #ffffff;");
+    expect(rule(":root")).toContain("--mac-window: var(--uk-bg);");
+    expect(rule(".chat-view", chat)).toContain("--chat-source: var(--uk-fg);");
     const titlebar = rule(".workspace__titlebar", shell);
     expect(titlebar).toContain("background: var(--elo-shell");
     expect(titlebar).not.toContain("border");
-    expect(missing(rule(".workspace__content"), "position: relative;", "margin: 0 8px 8px 0;", "border-radius: 12px;", "overflow: hidden;", "background: var(--elo-bg")).toEqual([]);
+    expect(missing(rule(".workspace__content"), "position: relative;", "margin: 0 8px 8px 0;", "border-radius: var(--uk-r-menu);", "overflow: hidden;", "background: var(--elo-bg")).toEqual([]);
     const edge = rule(".workspace__content::after");
-    expect(missing(edge, "inset: 0;", "border-radius: inherit;", "box-shadow: inset 0 0 0 0.5px var(--elo-card-edge", "pointer-events: none;", "z-index: 45;")).toEqual([]);
+    expect(missing(edge, "inset: 0;", "border-radius: inherit;", "box-shadow: inset 0 0 0 1px var(--elo-card-edge", "pointer-events: none;", "z-index: 45;")).toEqual([]);
     expect(rule(".hub-layout--sidebar-hidden .workspace__content")).toContain("margin: 0 8px 8px 8px;");
     // An open title bar menu hangs over the sheet's edge and over a chat pane.
     const level = (body: string) => Number(body.match(/z-index: (\d+);/)?.[1]);
@@ -121,27 +122,28 @@ describe("App workspace containment styles", () => {
       .toBeGreaterThan(Math.max(level(edge), level(rule(".structured-chat-pane", chat))));
   });
 
-  it("draws the prompt bubble and the composer as glass, without borders", () => {
-    expect(rule("\n.chat-row--user", chat)).toContain("max-width: 80%;");
-    expect(missing(rule(".chat-row__bubble", chat), "border: 0;", "border-radius: 20px;", "padding: 9px 14px;", "box-shadow: var(--chat-bubble-shadow);")).toEqual([]);
-    expect(missing(rule(".chat-composer", chat), "border: 0;", "border-radius: 20px;", "box-shadow: var(--chat-composer-shadow);",
-      "transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);")).toEqual([]);
+  it("draws the prompt bubble and the composer with ui-kit neutral rings, without hard borders", () => {
+    expect(rule("\n.chat-row--user", chat)).toContain("max-width: 78%;");
+    expect(missing(rule('.chat-row__bubble,\n[data-chat="mine"]', chat), "border: 0;", "border-radius: var(--uk-r-bubble, 20px);", "padding: 8px 14px;", "box-shadow: var(--chat-bubble-shadow);")).toEqual([]);
+    expect(missing(rule(".chat-composer", chat), "border: 0;", "border-radius: var(--uk-r-bubble, 20px);", "box-shadow: var(--chat-composer-shadow);",
+      "transition: box-shadow var(--uk-fast, 150ms) var(--uk-ease, ease);")).toEqual([]);
     expect(rule(".chat-composer:focus-within", chat)).toContain("box-shadow: var(--chat-composer-shadow-focus);");
-    expect(missing(rule(".chat-view", chat), "0 20px 44px -12px rgb(0 0 0 / 0.24)", "0 3px 10px -2px rgb(0 0 0 / 0.275)", "--chat-composer-fill: #15151a;",
-      "0 0 0 1px rgb(255 255 255 / 0.06)", "0 0 0 4px #0d0d11", "0 0 0 5px rgb(255 255 255 / 0.065)")).toEqual([]);
-    // Light, a skin and 匹配终端外观 each bring their own glass; none may inherit the dark one.
+    expect(missing(rule(".chat-view", chat), "--chat-bubble-fill: var(--uk-fill-1);", "--chat-bubble-shadow: var(--uk-ring), var(--uk-shadow-1);",
+      "--chat-composer-fill: var(--uk-raised);", "--chat-composer-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);",
+      "--chat-composer-shadow-focus: var(--uk-focus-field), var(--uk-highlight), var(--uk-shadow-1);")).toEqual([]);
+    // Light flips color-scheme for light-dark() --uk-* tokens; skins and 匹配终端外观 override surface tokens explicitly.
     const glass = ["--chat-bubble-fill:", "--chat-bubble-shadow:", "--chat-float-fill:", "--chat-composer-fill:", "--chat-composer-shadow:", "--chat-composer-shadow-focus:"];
-    expect(missing(rule('[data-theme="light"] .chat-view', chat), ...glass)).toEqual([]);
+    expect(rule('[data-theme="light"] .chat-view', chat)).toContain("color-scheme: light;");
     expect(missing(rule("way round. The glass, its shade, the links and the focus ring are mixed from that palette. */\n.hub-layout[data-skin] .chat-view,\n.chat-view[data-matching-terminal]", chat), ...glass)).toEqual([]);
-    expect(rule(".chat-view__scroll", chat)).toContain("linear-gradient(to bottom, #000 calc(100% - 24px), transparent)");
+    expect(rule('.chat-view__scroll,\n[data-chat="scroller"]', chat)).toContain("linear-gradient(to bottom, #000 calc(100% - 24px), transparent)");
   });
 
   it("sets turns apart and keeps a prompt's actions beside its bubble, out of the flow", () => {
-    expect(missing(rule(".chat-view", chat), "--chat-row-gap: 10px;", "--chat-column-top: 22px;", "--chat-column-bottom: 28px;", "--chat-dock-top: 8px;", "--chat-dock-bottom: 18px;")).toEqual([]);
-    expect(missing(rule("\n.chat-row--user", chat), "flex-direction: column;", "align-items: flex-end;", "margin: 8px 0 10px;", "scroll-margin-top: 24px;")).toEqual([]);
-    expect(rule(".chat-row--user:not(:first-child),\n.chat-turn--latest:not(:first-child) > .chat-row--user:first-child", chat)).toContain("margin-top: 28px;");
-    const latest = rule(".chat-turn--latest", chat);
-    expect(missing(latest, "gap: var(--chat-row-gap);", "min-height: max(0px, calc(0.75 * var(--chat-viewport-h, 0px) - 50px));")).toEqual([]);
+    expect(missing(rule(".chat-view", chat), "--chat-row-gap: var(--uk-gap-3, 12px);", "--chat-column-top: var(--uk-gap-5, 24px);", "--chat-column-bottom: var(--uk-gap-6, 32px);", "--chat-dock-top: var(--uk-gap-2, 8px);", "--chat-dock-bottom: var(--uk-gap-4, 16px);")).toEqual([]);
+    expect(missing(rule("\n.chat-row--user", chat), "flex-direction: column;", "align-items: flex-end;", "margin: var(--uk-gap-2, 8px) 0 var(--uk-gap-3, 12px);", "scroll-margin-top: var(--uk-gap-5, 24px);")).toEqual([]);
+    expect(rule('.chat-row--user:not(:first-child),\n.chat-turn--latest:not(:first-child) > .chat-row--user:first-child,\n[data-chat="turn"] + [data-chat="turn"]', chat)).toContain("margin-top: var(--uk-gap-6, 32px);");
+    const latest = rule('.chat-turn--latest,\n[data-chat="turn"][data-latest]', chat);
+    expect(missing(latest, "gap: var(--chat-row-gap, var(--uk-gap-3, 12px));", "min-height: max(0px, calc(0.75 * var(--chat-viewport-h, 75cqh) - 50px));")).toEqual([]);
     // ChatView finds rows by offsetTop from the scroller, which a positioned turn would break.
     expect(latest).not.toContain("position");
     expect(missing(rule(".chat-row--user .chat-row-actions-wrap", chat), "position: absolute;", "inset-inline-end: 100%;", "padding-inline-end: 6px;", "top: 50%;", "translate: 0 -50%;", "margin: 0;")).toEqual([]);
@@ -152,23 +154,23 @@ describe("App workspace containment styles", () => {
       .filter(([, selector, body]) => selector!.includes(".chat-row-actions") && body!.includes("opacity: 1;"))
       .flatMap(([, selector]) => selector!.split(",").map((part) => part.trim()));
     expect(revealing).toEqual([".chat-row--turn-end .chat-row-actions", ".chat-row:hover .chat-row-actions", ".chat-row:focus-within .chat-row-actions"]);
-    expect(rule(".chat-row-actions__btn", chat)).toContain("height: 24px;");
+    expect(rule(".chat-row-actions__btn", chat)).toContain("height: var(--uk-h-sm, 24px);");
   });
 
   it("rests the turn rail behind the text and marks the current turn by brightness alone", () => {
-    expect(missing(rule(".chat-turn-rail__track", turnRail), "opacity: 0.55;", "transition: opacity 300ms ease;")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track", turnRail), "opacity: 0.55;", "transition: opacity var(--uk-open, 200ms) var(--uk-ease, ease);")).toEqual([]);
     expect(rule(".chat-turn-rail:is(:hover, :focus-within) .chat-turn-rail__track", turnRail)).toContain("opacity: 1;");
     expect(rule(".chat-turn-rail__track button", turnRail)).toContain("height: 12px;");
-    expect(missing(rule(".chat-turn-rail__track button::before", turnRail), "width: 4px;", "height: 4px;", "border-radius: 999px;", "200ms cubic-bezier(0.16, 1, 0.3, 1)")).toEqual([]);
-    expect(missing(rule(".chat-turn-rail__track button[aria-current]::before", turnRail), "width: 6px;", "height: 6px;", "background: var(--chat-text);", "scale: 1;", "box-shadow: none;")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track button::before", turnRail), "width: 4px;", "height: 4px;", "border-radius: var(--uk-r-full, 999px);", "var(--uk-open, 200ms) var(--uk-ease, cubic-bezier(0.16, 1, 0.3, 1))")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track button[aria-current]::before", turnRail), "width: 6px;", "height: 6px;", "background: var(--chat-text", "scale: 1;", "box-shadow: none;")).toEqual([]);
     expect(missing(rule(".chat-turn-rail__track button:is(:hover, :focus-visible)::before", turnRail), "width: 6px;", "height: 6px;")).toEqual([]);
-    expect(missing(rule(".chat-turn-rail__preview", turnRail), "left: calc(100% + 10px);", "border-radius: 16px;", "border: 0;")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__preview", turnRail), "left: calc(100% + 10px);", "border-radius: var(--uk-r-card, 16px);", "border: 0;")).toEqual([]);
   });
 
   it("keeps focus rings, links and small chrome calm", () => {
     const light = rule('\n[data-theme="light"]');
-    expect(missing(rule(":root"), "--mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);", "--mac-link: #7aa2ff;")).toEqual([]);
-    expect(missing(light, "--mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);", "--mac-link: #3e63d8;")).toEqual([]);
+    expect(missing(rule(":root"), "color-scheme: dark;", "--mac-focus-color: light-dark(rgb(10 10 12 / .42), rgb(255 255 255 / .45));", "--mac-link: var(--uk-link);")).toEqual([]);
+    expect(missing(light, "color-scheme: light;")).toEqual([]);
     for (const sheet of [styles, shell, chat, turnRail, panel, board, settingsPage, dialogs]) {
       const green = [...sheet.matchAll(/([^{}]*:focus[^{}]*)\{([^}]*)}/g)].filter(([, , body]) => body!.includes("--mac-accent"));
       expect(green.map(([, selector]) => selector!.trim())).toEqual([]);
@@ -176,10 +178,10 @@ describe("App workspace containment styles", () => {
     expect(rule(".bot-markdown a", rich)).toContain("color: var(--mac-link");
     expect(rule(".bot-markdown a:hover", rich)).toContain("text-decoration: underline;");
     expect(missing(rule(".workspace-breadcrumb__host", shell), "border: 0;", "border-radius: 999px;", "background: transparent;", "font-family: inherit;")).toEqual([]);
-    expect(missing(rule(".chat-status__action", chat), "border: 0;", "border-radius: 999px;", "padding: 3px 10px;")).toEqual([]);
+    expect(missing(rule(".chat-status__action", chat), "border: 0;", "border-radius: var(--uk-r-full, 999px);", "padding: 0 10px;")).toEqual([]);
     const ring = chat.slice(chat.indexOf(".chat-model-ring {"), chat.indexOf(".chat-model-popover {"));
     expect(rule(".chat-model-ring__track", chat)).toContain("stroke-width: 1.9");
-    expect(rule(".chat-model-ring__arc", chat)).toContain("stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(rule(".chat-model-ring__arc", chat)).toContain("stroke-dashoffset var(--uk-open, 200ms) var(--ease)");
     expect(rule(".chat-model-ring[data-empty] .chat-model-ring__arc", chat)).toContain("opacity: 0");
     expect(ring).toContain("chat-context-breathe");
     expect(ring).toContain("chat-context-halo");

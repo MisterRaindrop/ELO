@@ -79,14 +79,16 @@ const copy = {
     rewindTitle: "Undo to this message & edit",
     loadingDiff: "Checking workspace changes…",
     noFileChanges: "Workspace matches this turn's snapshot; no file changes to restore.",
-    diffStats: (files: number, add: number, del: number) => `${files} file${files === 1 ? "" : "s"} changed since then (+${add} / -${del})`,
+    diffStats: (files: number, add: number, del: number) =>
+      `${files} file${files === 1 ? "" : "s"} changed since then (+${add} / -${del})`,
     diffTruncatedWarning: "Diff preview is truncated; not all file changes are shown. Verify before restoring.",
     showDiff: "Show diff preview",
     hideDiff: "Hide diff preview",
     restoreToggle: "Also restore workspace files",
     restoreHint: "A safety backup snapshot is automatically saved before restoring.",
     rewindConversationToggle: "Also rewind conversation from here",
-    rewindConversationHint: "Truncates turns from this message onward and resets agent context with prior background preserved.",
+    rewindConversationHint:
+      "Truncates turns from this message onward and resets agent context with prior background preserved.",
     confirmRewind: "Restore & edit",
     confirmRewindConversation: "Rewind & edit",
     confirmEditOnly: "Put in composer",
@@ -99,19 +101,22 @@ const copy = {
 } as const;
 
 function defaultFetchDiff(checkpointId: string): Promise<CheckpointDiffResult> {
-  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } }).window?.moshi?.invoke;
+  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } })
+    .window?.moshi?.invoke;
   if (!invoke) return Promise.reject(new Error("ELO window bridge is unavailable"));
   return invoke<CheckpointDiffResult>(checkpointChannels.diff, { checkpointId });
 }
 
 function defaultRestore(checkpointId: string): Promise<CheckpointRestoreResult> {
-  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } }).window?.moshi?.invoke;
+  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } })
+    .window?.moshi?.invoke;
   if (!invoke) return Promise.reject(new Error("ELO window bridge is unavailable"));
   return invoke<CheckpointRestoreResult>(checkpointChannels.restore, { checkpointId });
 }
 
 async function writeClipboardText(text: string): Promise<void> {
-  const browserWrite = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard?.writeText;
+  const browserWrite = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } })
+    .navigator?.clipboard?.writeText;
   if (typeof browserWrite === "function") {
     try {
       await browserWrite.call(navigator.clipboard, text);
@@ -120,7 +125,8 @@ async function writeClipboardText(text: string): Promise<void> {
       // Unfocused Electron windows reject navigator.clipboard.writeText; fall back to Electron's native clipboard IPC.
     }
   }
-  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } }).window?.moshi?.invoke;
+  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } })
+    .window?.moshi?.invoke;
   if (!invoke) throw new Error("Clipboard unavailable");
   await invoke(ipcChannels.clipboardWriteText, { text });
 }
@@ -277,7 +283,12 @@ export function ChatMessageActions({
 
   return (
     <div className="chat-row-actions-wrap" data-variant={isAssistant ? variant : undefined}>
-      <div className="chat-row-actions" role="toolbar" aria-label={isUser ? t.userActions : t.replyActions}>
+      <div
+        className="chat-row-actions"
+        data-chat={isAssistant && variant === "turn-end" ? "actions" : undefined}
+        role="toolbar"
+        aria-label={isUser ? t.userActions : t.replyActions}
+      >
         <button
           type="button"
           className="chat-row-actions__btn"
@@ -285,8 +296,20 @@ export function ChatMessageActions({
           aria-label={copied ? t.copied : copyLabel}
           title={copied ? t.copied : copyLabel}
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.34" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            {copied ? <path d="M2.5 8.5 6 12l7.5-8.5" /> : (
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.34"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            {copied ? (
+              <path d="M2.5 8.5 6 12l7.5-8.5" />
+            ) : (
               <>
                 <rect x="5.45" y="5.5" width="8.5" height="8.8" rx="2" />
                 <path d="M10.25 3.65Q10.25 1.6 8.2 1.6H3.8Q1.65 1.6 1.65 3.75V8.1Q1.65 10.3 3.8 10.3" />
@@ -303,7 +326,17 @@ export function ChatMessageActions({
             title={t.undoToHere}
             onClick={() => void openRewind()}
           >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.36" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.36"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
               <path d="M5.65 3.6 2.5 6.75 5.65 9.9M2.7 6.75H9.35C14.4 6.75 14.4 14.1 9.35 14.1H7.25" />
             </svg>
           </button>
@@ -317,7 +350,17 @@ export function ChatMessageActions({
             title={forking ? t.forking : t.forkSideChat}
             onClick={() => void triggerFork()}
           >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.34" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.34"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
               <path d="M10.6 13.45V3M8.25 5.4 10.6 3l2.35 2.4M10.6 10.9H8.5Q4.4 10.9 4.4 6.8V5.6M2.4 7.6 4.4 5.6l2 2" />
             </svg>
           </button>
@@ -333,17 +376,39 @@ export function ChatMessageActions({
               setFeedback(t.insertedToParentDraft);
             }}
           >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
               <path d="M6.5 4.5 3 8l3.5 3.5" />
               <path d="M3 8h7a3 3 0 0 1 3 3v1.5" />
             </svg>
           </button>
         ) : null}
-        {time ? <span className="chat-row-actions__time" title={event.at}>{time}</span> : null}
+        {time ? (
+          <span className="chat-row-actions__time" title={event.at}>
+            {time}
+          </span>
+        ) : null}
       </div>
 
-      {feedback ? <p className="chat-row-actions__feedback" role="status">{feedback}</p> : null}
-      {!rewindOpen && error ? <p className="chat-row-actions__error" role="alert">{error}</p> : null}
+      {feedback ? (
+        <p className="chat-row-actions__feedback" role="status">
+          {feedback}
+        </p>
+      ) : null}
+      {!rewindOpen && error ? (
+        <p className="chat-row-actions__error" role="alert">
+          {error}
+        </p>
+      ) : null}
 
       {rewindOpen ? (
         <div className="chat-rewind-panel" role="dialog" aria-label={t.rewindTitle}>
@@ -409,15 +474,14 @@ export function ChatMessageActions({
             </label>
           ) : null}
 
-          {error ? <p className="chat-row-actions__error" role="alert">{error}</p> : null}
+          {error ? (
+            <p className="chat-row-actions__error" role="alert">
+              {error}
+            </p>
+          ) : null}
 
           <div className="chat-rewind-panel__actions">
-            <button
-              type="button"
-              className="chat-button"
-              disabled={restoring}
-              onClick={() => setRewindOpen(false)}
-            >
+            <button type="button" className="chat-button" disabled={restoring} onClick={() => setRewindOpen(false)}>
               {t.cancel}
             </button>
             <button

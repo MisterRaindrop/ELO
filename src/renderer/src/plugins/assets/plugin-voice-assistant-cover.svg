@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="240" viewBox="0 0 640 240">
+  <defs>
+    <linearGradient id="voice-sky" x1=".14" y1="0" x2=".75" y2="1">
+      <stop stop-color="#f1ebff"/>
+      <stop offset=".38" stop-color="#ddd9ff"/>
+      <stop offset=".7" stop-color="#bbbcfa"/>
+      <stop offset="1" stop-color="#a2c9fa"/>
+    </linearGradient>
+    <radialGradient id="voice-air">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="voice-indigo">
+      <stop stop-color="#4931bd"/>
+      <stop offset="1" stop-color="#624ae9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="voice-coral">
+      <stop stop-color="#ffbaf3"/>
+      <stop offset="1" stop-color="#ffb8ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="voice-ice">
+      <stop stop-color="#a2ffff"/>
+      <stop offset="1" stop-color="#aeffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="voice-stream" gradientUnits="userSpaceOnUse" x2="640" y2="0">
+      <stop stop-color="#a077ff" stop-opacity=".26"/>
+      <stop offset=".17" stop-color="#cf6bff"/>
+      <stop offset=".34" stop-color="#6653ed"/>
+      <stop offset=".6" stop-color="#4963fa"/>
+      <stop offset=".81" stop-color="#28affc"/>
+      <stop offset="1" stop-color="#6d62f2" stop-opacity=".37"/>
+    </linearGradient>
+    <linearGradient id="voice-glass" gradientUnits="userSpaceOnUse" x2="640" y2="0">
+      <stop stop-color="#ffd3f3"/>
+      <stop offset=".18" stop-color="#8665ff"/>
+      <stop offset=".39" stop-color="#d7cbff"/>
+      <stop offset=".58" stop-color="#cbfaff"/>
+      <stop offset=".8" stop-color="#1fb5eb"/>
+      <stop offset="1" stop-color="#dffeff"/>
+    </linearGradient>
+    <linearGradient id="voice-contour" x1=".14" y1="0" x2=".8" y2=".84">
+      <stop stop-color="#fff" stop-opacity=".16"/>
+      <stop offset=".27" stop-color="#fff"/>
+      <stop offset=".55" stop-color="#f0eaff" stop-opacity=".45"/>
+      <stop offset=".78" stop-color="#f7ffff"/>
+      <stop offset="1" stop-color="#dafdff" stop-opacity=".42"/>
+    </linearGradient>
+    <radialGradient id="voice-core" cx=".36" cy=".21" r=".82">
+      <stop stop-color="#ceceff"/>
+      <stop offset=".3" stop-color="#856aff"/>
+      <stop offset=".54" stop-color="#5533ef"/>
+      <stop offset=".79" stop-color="#2530c1"/>
+      <stop offset="1" stop-color="#619eff"/>
+    </radialGradient>
+    <radialGradient id="voice-ocean" cx=".94" cy=".61" r=".57">
+      <stop stop-color="#dbffff"/>
+      <stop offset=".4" stop-color="#37fbff" stop-opacity=".87"/>
+      <stop offset=".73" stop-color="#2a90ff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#537bff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="voice-pearl">
+      <stop offset=".63" stop-color="#fcd9ff" stop-opacity="0"/>
+      <stop offset=".85" stop-color="#b5ccff" stop-opacity=".18"/>
+      <stop offset=".97" stop-color="#ebefff" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".96"/>
+    </radialGradient>
+    <linearGradient id="voice-orchid" x1=".31" y1=".08" x2=".76" y2=".96">
+      <stop stop-color="#ffdbfc"/>
+      <stop offset=".2" stop-color="#f299ff"/>
+      <stop offset=".64" stop-color="#ab62ff"/>
+      <stop offset=".88" stop-color="#5d48ff"/>
+      <stop offset="1" stop-color="#b0a6ff"/>
+    </linearGradient>
+    <linearGradient id="voice-sea" x1=".26" y1="1" x2=".65" y2="0">
+      <stop stop-color="#5284ff"/>
+      <stop offset=".22" stop-color="#02baff"/>
+      <stop offset=".61" stop-color="#75faff"/>
+      <stop offset=".87" stop-color="#5fe8ff"/>
+      <stop offset="1" stop-color="#bfffff"/>
+    </linearGradient>
+    <linearGradient id="voice-note">
+      <stop stop-color="#ffd4ff"/>
+      <stop offset=".29" stop-color="#fff"/>
+      <stop offset=".57" stop-color="#f8ffff"/>
+      <stop offset=".88" stop-color="#a6ffff"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <linearGradient id="voice-glint" x1=".28" y1="0" x2=".45" y2=".91">
+      <stop stop-color="#fff"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity=".46"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="voice-dots" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="6" cy="6" r=".95" fill="#fff"/>
+    </pattern>
+    <mask id="voice-falloff">
+      <ellipse cx="316" cy="142" rx="420" ry="125" fill="url(#voice-air)"/>
+    </mask>
+    <clipPath id="voice-lens"><circle cx="316" cy="119" r="78"/></clipPath>
+    <filter id="voice-blur" x="-.3" y="-.5" width="1.6" height="2"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+
+  <rect width="640" height="240" fill="url(#voice-sky)"/>
+  <ellipse cx="87" cy="53" rx="229" ry="110" fill="url(#voice-air)" opacity=".84"/>
+  <ellipse cx="36" cy="171" rx="266" ry="140" fill="url(#voice-coral)"/>
+  <ellipse cx="289" cy="159" rx="247" ry="153" fill="url(#voice-indigo)" opacity=".65"/>
+  <ellipse cx="559" cy="143" rx="237" ry="113" fill="url(#voice-ice)"/>
+  <ellipse cx="312" cy="198" rx="125" ry="25" fill="url(#voice-indigo)" opacity=".66"/>
+  <ellipse cx="340" cy="205" rx="112" ry="11" fill="url(#voice-ice)" opacity=".57"/>
+  <rect width="640" height="240" fill="url(#voice-dots)" mask="url(#voice-falloff)"/>
+  <g fill="none" stroke="url(#voice-contour)">
+    <circle cx="316" cy="119" r="115" opacity=".52"/>
+    <circle cx="316" cy="119" r="105" stroke-dasharray=".3 5.2" stroke-linecap="round" stroke-width="2"/>
+    <circle cx="316" cy="119" r="96" stroke-width="1.4"/>
+    <circle cx="316" cy="119" r="88" opacity=".7"/>
+    <path d="M192 63A136 136 0 0 0 231 225M430 44A136 136 0 0 1 418 209" opacity=".54"/>
+  </g>
+  <!-- Broad translucent folds with fine, independently drawn wave fronts. -->
+  <path d="M-8 121C49 147 61 53 125 71S196 183 262 105L393 119C445 62 473 120 516 144S587 94 650 117V142C594 121 556 205 502 161S448 97 386 129L234 125C177 183 151 91 103 89S47 163-8 133Z" fill="url(#voice-stream)" opacity=".49"/>
+  <path d="M-9 102C66 77 98 187 146 173S209 116 250 117L391 121C438 126 474 203 534 151S603 69 653 98V125C594 93 574 193 516 187S438 110 390 120H249C198 117 175 207 113 183S48 111-9 120Z" fill="url(#voice-glass)" opacity=".62"/>
+  <path d="M-7 166C47 170 112 79 154 87S202 123 248 119H395C475 109 461 57 531 89S579 169 654 145V159C566 194 552 84 497 106S443 137 374 121H251C195 102 176 129 145 120S52 176-7 175Z" fill="url(#voice-stream)" opacity=".37"/>
+  <g fill="none" stroke-linecap="round">
+    <g stroke="url(#voice-stream)" stroke-width="1.35" opacity=".66">
+      <path d="M-6 118C64 144 74 29 135 61S195 178 256 110M384 127C468 12 499 239 579 146Q612 108 656 122"/>
+      <path d="M-9 95C54 67 84 154 133 163S210 117 243 119M393 119C443 117 454 197 519 178S601 67 655 106"/>
+      <path d="M-6 154C55 173 87 51 159 76S190 124 251 119M383 119C456 137 476 19 555 119Q606 181 662 141" stroke-dasharray="1 5"/>
+    </g>
+    <g stroke="#fff">
+      <path d="M-8 121C49 147 61 53 125 71S196 183 251 107M390 119C445 62 473 120 516 144S587 94 650 117" stroke-width="2" opacity=".89"/>
+      <path d="M-5 127C55 146 64 57 124 76S196 175 246 115M390 122C446 71 466 119 513 149S588 99 650 122" opacity=".74"/>
+      <path d="M-6 130C56 146 65 65 124 82S196 167 246 115M390 122C446 81 469 129 511 155S587 106 650 129" opacity=".53"/>
+      <path d="M-9 102C66 77 98 187 146 173S209 116 250 117M391 121C438 126 474 203 534 151S603 69 653 98" stroke-width="1.7"/>
+      <path d="M-6 108C64 87 98 199 151 177S209 115 250 118M391 121C442 123 468 211 536 158S603 78 653 104" opacity=".73"/>
+      <path d="M-8 113C54 96 100 209 153 182S209 119 250 118M391 121C444 125 468 222 539 163S603 87 653 113" opacity=".58"/>
+      <path d="M-7 166C47 170 112 79 154 87S202 123 248 119M395 119C475 109 461 57 531 89S579 169 654 145" stroke-width="1.5"/>
+      <path d="M-6 174C49 194 78 101 136 114S219 159 248 116M385 114C447 128 468 85 504 94S588 179 646 155" stroke-width="1.7" stroke-dasharray=".25 5"/>
+      <path d="M-6 139C52 113 84 123 114 137S185 169 242 119M390 119C440 119 488 139 523 121S580 118 650 136" opacity=".85"/>
+    </g>
+  </g>
+  <g fill="white">
+    <circle cx="116" cy="69" r="3.4"/>
+    <circle cx="187" cy="146" r="2.2"/>
+    <circle cx="211" cy="72" r="2.7"/>
+    <circle cx="384" cy="51" r="3"/>
+    <circle cx="442" cy="171" r="2.8"/>
+    <circle cx="506" cy="166" r="3.5"/>
+    <circle cx="558" cy="107" r="2.4"/>
+  </g>
+  <circle cx="316" cy="119" r="80" stroke="#fff" stroke-width="5" fill="none" filter="url(#voice-blur)" opacity=".84"/>
+  <g clip-path="url(#voice-lens)">
+    <circle cx="316" cy="119" r="78" fill="url(#voice-core)"/>
+    <circle cx="316" cy="119" r="78" fill="url(#voice-ocean)"/>
+    <ellipse cx="250" cy="104" rx="52" ry="67" fill="url(#voice-coral)" opacity=".57"/>
+    <path d="M234 120C255 112 260 73 281 73 313 73 320 157 352 157 371 157 369 120 398 119 369 132 378 174 347 174 303 174 302 93 272 95 258 96 254 117 234 120Z" fill="url(#voice-orchid)"/>
+    <path d="M234 120C258 119 257 149 279 149 308 148 311 67 346 67 370 67 368 116 398 119 368 122 368 88 347 88 323 88 318 167 275 166 250 165 254 125 234 120Z" fill="url(#voice-sea)"/>
+    <g fill="none" stroke="url(#voice-contour)" stroke-width="1.2">
+      <path d="M235 119C255 112 260 73 281 73 313 73 320 157 352 157 371 157 369 120 398 119" stroke-width="2.4"/>
+      <path d="M235 119C256 114 257 82 280 82 314 82 312 161 351 161 369 161 374 121 398 119"/>
+      <path d="M235 119C255 117 257 89 277 89 308 89 310 167 350 167 375 167 371 121 398 119" opacity=".68"/>
+      <path d="M235 119C258 119 257 149 279 149 308 148 311 67 346 67 370 67 368 116 398 119" stroke-width="2"/>
+      <path d="M235 119C259 121 255 155 277 155 312 155 314 74 347 74 369 74 370 118 398 119"/>
+      <path d="M235 119C256 120 253 161 276 161 315 161 320 80 347 80 369 80 368 118 398 119" opacity=".74"/>
+      <path d="M238 116C253 133 271 125 284 137S309 171 338 148 367 114 394 119" stroke-dasharray="1 4"/>
+    </g>
+    <path d="M234 119C267 119 268 134 284 108S306 74 322 122 349 148 359 123 373 118 397 119" stroke="#b4ffff" stroke-width="12" filter="url(#voice-blur)" fill="none" opacity=".8"/>
+    <path d="M232 119C260 117 262 130 275 115 286 102 287 85 300 85 324 85 324 143 340 143 355 143 354 105 370 105 382 105 384 118 399 119 381 122 380 112 371 113 361 115 361 154 339 154 313 154 312 97 300 97 290 97 286 131 267 131 251 131 249 121 232 119Z" fill="url(#voice-note)"/>
+    <path d="M236 119C253 122 262 139 280 126S296 101 302 103 315 154 335 158 357 143 363 130 375 119 395 119" fill="none" stroke="#fff" stroke-opacity=".7"/>
+    <circle cx="316" cy="119" r="78" fill="url(#voice-pearl)"/>
+    <path d="M247 108A70 70 0 0 1 365 69C310 33 282 117 247 108Z" fill="url(#voice-glint)" opacity=".78"/>
+    <path d="M267 71A69 69 0 0 1 326 50M286 181Q345 209 378 153" stroke="url(#voice-contour)" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+  </g>
+  <circle cx="316" cy="119" r="78" fill="none" stroke="#fff" stroke-width="1.5"/>
+</svg>

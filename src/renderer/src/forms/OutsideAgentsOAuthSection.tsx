@@ -563,7 +563,7 @@ export function OutsideAgentsOAuthSection({
           control={
             <button
               type="button"
-              className="settings-button settings-button--primary settings-button--small"
+              className="settings-button settings-button--small"
               disabled={generating}
               onClick={() => void handleGeneratePairing()}
             >

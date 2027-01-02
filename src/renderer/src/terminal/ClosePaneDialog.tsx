@@ -2,7 +2,9 @@ import { useRef } from "react";
 import type { Language, SessionRecord } from "../../../shared/contracts";
 import { useFocusScope } from "../focus-scope";
 import { Presence } from "../Presence";
+import "../ui-kit/tokens.css";
 import "./terminal-split.css";
+import "../forms/dialogs.css";
 
 /**
  * Closing a pane closes only the pane; what runs in it keeps running unless the user also ends the
@@ -33,19 +35,20 @@ export function ClosePaneDialog({ open = true, session, name, language, busy, on
   // A ccmux session is not Moshi's to end or remove from here.
   const canEnd = session?.provider !== "ccmux";
   return (
-    <Presence open={active} ms={140}>
+    <Presence open={active} ms={100}>
       {session ? (
-        <div className="close-pane-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+        <div className="close-pane-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
           <section
             ref={dialogRef}
-            className="close-pane-dialog"
+            className="close-pane-dialog dialog-uk dialog-uk--confirm"
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="close-pane-title"
+            aria-describedby="close-pane-desc"
             tabIndex={-1}
           >
             <h2 id="close-pane-title">{zh ? `关闭分格「${name}」` : `Close pane "${name}"`}</h2>
-            <p>
+            <p id="close-pane-desc">
               {!canEnd
                 ? zh ? "只关闭这个分格，会话本身不受影响。" : "Only the pane closes; the session itself is not affected."
                 : daemon
@@ -65,7 +68,13 @@ export function ClosePaneDialog({ open = true, session, name, language, busy, on
               )}
               <span />
               <button type="button" disabled={busy} onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
-              <button type="button" className="close-pane-dialog__primary" ref={keepRef} disabled={busy} onClick={onKeep}>
+              <button
+                type="button"
+                className={canEnd ? "close-pane-dialog__keep" : "close-pane-dialog__primary"}
+                ref={keepRef}
+                disabled={busy}
+                onClick={onKeep}
+              >
                 {zh ? "只关闭分格" : "Close pane only"}
               </button>
             </div>

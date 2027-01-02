@@ -1,43 +1,105 @@
 /*
- * 设置 as a page over the whole window. Colors come from the --mac-* tokens (styles.css); tokens
- * that land with the theme rework fall back to ones that exist today. The page stays opaque over
- * the app: a skin's translucent base is layered over the window color.
+ * 设置 as a page over the whole window, drawn with ui-kit (ui-kit/tokens.css).
+ *
+ * The first rule points the app's --mac-* names at the kit inside 设置 only, so every settings page takes
+ * the kit's colours, radii and shadows without naming them. The frame keeps the app's own --mac-panel,
+ * so it matches the window behind. A skin replaces the surfaces further down.
  */
-.settings-screen {
+.settings-screen,
+.settings-menu--portal {
+  color-scheme: dark;
+  --mac-window: var(--uk-bg);
+  --mac-card: var(--uk-bg);
+  --mac-elevated: var(--uk-raised);
+  --mac-menu: var(--uk-raised);
+  --mac-fill: var(--uk-fill-1);
+  --mac-hover: var(--uk-fill-1);
+  --mac-control: var(--uk-fill-2);
+  --mac-control-hover: var(--uk-fill-3);
+  --mac-selection: var(--uk-fill-3);
+  --mac-separator: var(--uk-line);
+  --mac-separator-strong: var(--uk-line);
+  --mac-field-border: var(--uk-line);
+  --mac-text: var(--uk-fg);
+  --mac-secondary: var(--uk-fg-2);
+  --mac-tertiary: var(--uk-fg-3);
+  --mac-link: var(--uk-link);
+  --mac-primary: var(--uk-primary);
+  --mac-primary-hover: var(--uk-primary-hover);
+  --mac-on-primary: var(--uk-on-primary);
+  /* State colours reach dots, icons and text; the tinted fills behind them turn neutral. */
+  --mac-accent: var(--uk-done);
+  --mac-accent-strong: var(--uk-done);
+  --mac-accent-soft: var(--uk-fill-2);
+  --mac-accent-text: var(--uk-done);
+  --mac-blue: var(--uk-running);
+  --mac-blue-soft: var(--uk-fill-2);
+  --mac-blue-text: var(--uk-link);
+  --mac-orange: var(--uk-waiting);
+  --mac-orange-soft: var(--uk-fill-2);
+  --mac-orange-text: var(--uk-waiting);
+  --mac-danger: var(--uk-danger-text);
+  --mac-danger-text: var(--uk-danger-text);
+  --mac-danger-fill: var(--uk-danger);
+  --mac-danger-soft: color-mix(in srgb, var(--uk-danger) 10%, transparent);
+  --mac-radius-xs: var(--uk-r-mini);
+  --mac-radius-sm: var(--uk-r-row);
+  --mac-radius: var(--uk-r-menu);
+  --mac-radius-md: var(--uk-r-menu);
+  --mac-radius-lg: var(--uk-r-card);
+  --mac-radius-xl: var(--uk-r-dialog);
+  --mac-shadow-card: var(--uk-ring);
+  --mac-shadow-popover: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  --mac-shadow-sheet: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-dialog);
+  --mac-backdrop: var(--uk-backdrop);
+  --mac-focus-color: light-dark(rgb(10 10 12 / .42), rgb(255 255 255 / .45));
+  --mac-focus-ring: 0 0 0 2px color-mix(in srgb, var(--uk-primary) 55%, transparent);
+  --ease-out: var(--uk-ease);
+  --dur-pop: var(--uk-fast);
+  --dur-sheet: var(--uk-open);
+  --dur-sheet-out: var(--uk-close);
+
   --settings-bg: var(--mac-window);
-  --settings-nav: var(--mac-panel, color-mix(in srgb, var(--mac-control) 70%, var(--mac-window)));
+  --settings-nav: var(--mac-panel);
   --settings-card: var(--mac-card);
-  --settings-fill: var(--mac-fill, var(--mac-control));
-  --settings-hover: var(--mac-hover, var(--mac-control));
+  --settings-fill: var(--mac-fill);
+  --settings-hover: var(--mac-hover);
   --settings-active: var(--mac-selection);
   --settings-line: var(--mac-separator);
-  --settings-ring: var(--mac-separator-strong, var(--mac-field-border));
-  --settings-primary: var(--mac-primary, var(--mac-text));
-  --settings-primary-hover: var(--mac-primary-hover, var(--settings-primary));
-  --settings-on-primary: var(--mac-on-primary, var(--mac-window));
-  --settings-ok: var(--mac-accent-strong);
+  --settings-ring: var(--mac-separator-strong);
+  --settings-primary: var(--mac-primary);
+  --settings-primary-hover: var(--mac-primary-hover);
+  --settings-on-primary: var(--mac-on-primary);
+  --settings-ok: var(--mac-accent);
   --settings-ok-soft: var(--mac-accent-soft);
-  --settings-ok-text: var(--mac-accent-text, var(--mac-accent-strong));
-  --settings-blue-soft: var(--mac-blue-soft, color-mix(in srgb, var(--mac-blue) 14%, transparent));
-  --settings-blue-text: var(--mac-blue-text, var(--mac-blue));
-  --settings-warn-soft: var(--mac-orange-soft, color-mix(in srgb, var(--mac-orange) 16%, transparent));
-  --settings-warn-text: var(--mac-orange-text, var(--mac-orange));
-  --settings-danger-soft: var(--mac-danger-soft, color-mix(in srgb, var(--mac-danger) 12%, transparent));
-  --settings-radius-sm: var(--mac-radius-sm, 6px);
-  --settings-radius: var(--mac-radius, 8px);
-  --settings-radius-md: var(--mac-radius-md, 10px);
-  --settings-radius-lg: var(--mac-radius-lg, 12px);
+  --settings-ok-text: var(--mac-accent-text);
+  --settings-blue-soft: var(--mac-blue-soft);
+  --settings-blue-text: var(--mac-blue-text);
+  --settings-warn-soft: var(--mac-orange-soft);
+  --settings-warn-text: var(--mac-orange-text);
+  --settings-danger-soft: var(--mac-danger-soft);
+  --settings-radius-sm: var(--mac-radius-sm);
+  --settings-radius: var(--mac-radius);
+  --settings-radius-md: var(--mac-radius-md);
+  --settings-radius-lg: var(--mac-radius-lg);
+}
+
+[data-theme="light"] :is(.settings-screen, .settings-menu--portal) {
+  color-scheme: light;
+}
+
+.settings-screen {
   position: fixed;
   /* Leaves room for a status bar along the bottom when the layout has one. */
   inset: 0 0 var(--status-bar-height, 0px) 0;
   z-index: 80;
   display: grid;
-  grid-template-columns: var(--settings-nav-width, 272px) minmax(0, 1fr);
+  grid-template-columns: var(--settings-nav-width, var(--uk-w-sidebar)) minmax(0, 1fr);
   min-height: 0;
   color: var(--mac-text);
-  background: linear-gradient(var(--settings-bg), var(--settings-bg)), var(--mac-window);
-  font-size: 13px;
-  line-height: 1.45;
+  background: linear-gradient(var(--settings-nav), var(--settings-nav)), var(--mac-window);
+  font-size: var(--uk-t-ui);
+  line-height: 1.43;
   outline: none;
   animation: settings-screen-in var(--dur-sheet, 200ms) var(--ease-out, ease-out);
 }
@@ -72,45 +134,43 @@
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-  border-right: 1px solid var(--settings-line);
-  background: linear-gradient(var(--settings-nav), var(--settings-nav)), var(--mac-window);
 }
 
 /* As tall as the traffic lights' band; the window is dragged from here. */
 .settings-screen__titlebar {
-  height: 38px;
+  height: var(--elo-topbar-height, 46px);
   flex: none;
   -webkit-app-region: drag;
 }
 
 .settings-screen__back {
   display: flex;
-  height: 32px;
+  height: var(--uk-h);
+  flex: none;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin: 0 8px;
-  padding: 0 10px;
+  padding: 0 9px;
   border: 0;
-  border-radius: var(--settings-radius);
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--mac-secondary);
   background: transparent;
-  font-size: 13.5px;
+  font-size: var(--uk-t-ui);
   text-align: left;
   cursor: default;
 }
 
 .settings-screen__back:hover {
+  color: var(--mac-text);
   background: var(--settings-hover);
 }
 
 .settings-screen__back kbd,
 .settings-screen__keys kbd,
 .settings-kbd {
-  padding: 3px 5px;
-  border-radius: var(--mac-radius-xs, 4px);
   color: var(--mac-tertiary);
-  background: var(--settings-fill);
-  font: 500 10.5px/1 var(--mac-font);
+  font: var(--uk-w-normal) var(--uk-t-note) / 1 var(--mac-font);
+  letter-spacing: 0.04em;
   white-space: nowrap;
 }
 
@@ -120,19 +180,21 @@
 
 .settings-screen__search {
   display: flex;
-  height: 34px;
+  height: var(--uk-h-lg);
+  flex: none;
   align-items: center;
   gap: 8px;
-  margin: 10px 10px 8px;
-  padding: 0 6px 0 10px;
-  border-radius: 9px;
+  margin: 8px 8px 12px;
+  padding: 0 11px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-tertiary);
-  background: var(--settings-card);
+  background: var(--settings-fill);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
+  transition: box-shadow var(--uk-fast);
 }
 
 .settings-screen__search:focus-within {
-  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .settings-screen__search input {
@@ -141,11 +203,12 @@
   flex: 1;
   padding: 0;
   border: 0;
+  border-radius: 0;
   outline: none;
   color: var(--mac-text);
   background: transparent;
+  box-shadow: none;
   font: inherit;
-  font-size: 13px;
 }
 
 .settings-screen__search input::-webkit-search-cancel-button {
@@ -154,38 +217,43 @@
 
 .settings-screen__keys {
   display: flex;
-  gap: 3px;
+  gap: 1px;
 }
 
 .settings-screen__groups {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 8px 20px;
-  border-top: 1px solid var(--settings-line);
+  padding: 0 8px 20px;
 }
 
 .settings-screen__group h2 {
-  margin: 0;
-  padding: 16px 10px 6px;
+  margin: var(--uk-gap-4) 0 2px;
+  padding: 2px 9px;
   color: var(--mac-tertiary);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  letter-spacing: 0;
+  line-height: var(--uk-lh-note);
+}
+
+.settings-screen__group:first-child h2 {
+  margin-top: 0;
 }
 
 .settings-screen__item {
   display: flex;
   width: 100%;
-  min-height: 32px;
+  min-height: var(--uk-h);
   align-items: center;
-  gap: 10px;
-  padding: 4px 10px;
+  gap: 8px;
+  margin-bottom: 2px;
+  padding: 4px 9px;
   border: 0;
-  border-radius: var(--settings-radius);
+  border-radius: var(--uk-r-row);
   color: var(--mac-secondary);
   background: transparent;
-  font-size: 13.5px;
+  font-size: var(--uk-t-ui);
   text-align: left;
   cursor: default;
 }
@@ -198,7 +266,16 @@
 .settings-screen__item.active {
   color: var(--mac-text);
   background: var(--settings-active);
-  font-weight: 550;
+}
+
+.settings-screen :is(.settings-screen__item, .settings-screen__back) .settings-icon {
+  width: var(--uk-icon);
+  height: var(--uk-icon);
+  color: var(--mac-tertiary);
+}
+
+.settings-screen .settings-screen__item.active .settings-icon {
+  color: inherit;
 }
 
 .settings-screen__item:focus-visible,
@@ -215,8 +292,7 @@
 .settings-screen__item-label small {
   overflow: hidden;
   color: var(--mac-tertiary);
-  font-size: 11px;
-  font-weight: 400;
+  font-size: var(--uk-t-note);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -227,13 +303,12 @@
   flex: none;
   align-items: center;
   margin-left: auto;
-  padding: 0 6px;
-  border-radius: 999px;
+  padding: 0 7px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-tertiary);
-  background: var(--settings-fill);
-  box-shadow: inset 0 0 0 1px var(--settings-line);
-  font-size: 10.5px;
-  font-weight: 500;
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
   line-height: 1;
   white-space: nowrap;
 }
@@ -244,23 +319,24 @@
 
 .settings-screen__count {
   display: inline-grid;
-  min-width: 17px;
-  height: 17px;
+  min-width: 18px;
+  height: 18px;
   margin-left: auto;
   padding: 0 5px;
   place-items: center;
-  border-radius: 9px;
-  color: var(--mac-secondary);
-  background: var(--settings-fill);
-  font-size: 10.5px;
-  font-weight: 700;
+  border-radius: var(--uk-r-full);
+  color: var(--mac-tertiary);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+  font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 
 .settings-screen__empty {
-  margin: 16px 10px;
+  margin: 16px 9px;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .settings-icon {
@@ -277,14 +353,13 @@
 
 .settings-screen__crumb {
   display: flex;
-  height: 42px;
+  height: var(--elo-topbar-height, 46px);
   flex: none;
   align-items: center;
-  gap: 8px;
-  padding: 0 28px;
-  border-bottom: 1px solid var(--settings-line);
+  gap: 6px;
+  padding: 0 16px 0 8px;
   color: var(--mac-tertiary);
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
   -webkit-app-region: drag;
 }
 
@@ -304,35 +379,43 @@
 
 .settings-screen__crumb b {
   color: var(--mac-text);
-  font-weight: 500;
+  font-weight: var(--uk-w-medium);
 }
 
+/* The same inset sheet as the main window's .workspace__content. */
 .settings-screen__scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  margin: 0 8px 8px 0;
+  border-radius: var(--uk-r-menu);
+  background: linear-gradient(var(--settings-bg), var(--settings-bg)), var(--mac-window);
+  box-shadow: 0 0 0 1px var(--settings-line);
 }
 
 .settings-screen__inner {
-  max-width: 940px;
+  max-width: calc(var(--uk-w-settings) + 2 * var(--uk-gap-5));
   margin: 0 auto;
-  padding: 30px 40px 60px;
+  padding: 32px var(--uk-gap-5) 64px;
+}
+
+/* Lists, tables and side-by-side cards. */
+.settings-screen__inner[data-width="list"] {
+  max-width: calc(var(--uk-w-list) + 2 * var(--uk-gap-5));
 }
 
 .settings-screen__page {
   display: grid;
   grid-auto-rows: max-content;
-  gap: 14px;
+  gap: var(--uk-gap-4);
   min-width: 0;
 }
 
 .settings-page-title {
   display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  margin-bottom: 22px;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--settings-line);
+  align-items: center;
+  gap: 12px;
+  margin-bottom: var(--uk-gap-5);
 }
 
 .settings-screen__page .settings-page-title {
@@ -346,17 +429,16 @@
 
 .settings-page-title h1 {
   margin: 0;
-  font-size: 24px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: var(--uk-t-title);
+  font-weight: var(--uk-w-strong);
+  line-height: 28px;
 }
 
 .settings-page-title p {
-  max-width: 620px;
-  margin: 5px 0 0;
-  color: var(--mac-secondary);
-  font-size: 13.5px;
-  line-height: 1.5;
+  margin: 4px 0 0;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-ui);
+  line-height: var(--uk-lh-ui);
 }
 
 .settings-page-title__actions {
@@ -413,28 +495,101 @@
   font-family: var(--mac-mono);
 }
 
+/* Advanced options kept in a <details>: the same quiet line as .orca-disclosure__trigger. */
+.settings-screen :is(.session-search-settings__advanced, .plugin-model-settings__panel details) > summary {
+  display: flex;
+  width: max-content;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+  list-style: none;
+  cursor: pointer;
+}
+
+.settings-screen :is(.session-search-settings__advanced, .plugin-model-settings__panel details) > summary:hover {
+  color: var(--mac-text);
+}
+
+.settings-screen :is(.session-search-settings__advanced, .plugin-model-settings__panel details) > summary::after {
+  width: 12px;
+  height: 12px;
+  background: currentColor;
+  content: "";
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform var(--uk-fast) var(--uk-ease);
+}
+
+.settings-screen :is(.session-search-settings__advanced, .plugin-model-settings__panel details)[open] > summary::after {
+  transform: rotate(90deg);
+}
+
 /* ── controls ───────────────────────────────────────────── */
 /* Low specificity: the panels' own field styles (number boxes, the search) win. */
 .settings-screen :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea) {
-  min-height: 30px;
-  padding: 4px 10px;
-  border: 1px solid var(--mac-field-border);
-  border-radius: 7px;
+  height: var(--uk-h-lg);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--uk-r-full);
   outline: none;
   color: var(--mac-text);
-  background: var(--settings-card);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--mac-field-border);
   font: inherit;
-  font-size: 13px;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  font-size: var(--uk-t-menu);
+  transition: box-shadow var(--uk-fast), background-color var(--uk-fast);
 }
 
-.settings-screen :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea):focus {
-  border-color: var(--mac-focus-color);
+.settings-screen :where(textarea) {
+  height: auto;
+  min-height: 66px;
+  padding: 7px 12px;
+  border-radius: var(--uk-r-menu);
+}
+
+.settings-screen :where(select) {
+  height: var(--uk-h);
+  min-width: 120px;
+  max-width: 240px;
+  padding: 0 24px 0 10px;
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%237c7d84' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E") right 8px center no-repeat;
+  box-shadow: none;
+  font-size: var(--uk-t-ui);
+  appearance: none;
+}
+
+/* At the end of a row they share one width, so a card's controls line up on both sides. */
+.settings-screen :where(.orca-settings-row__control, .settings-row, .settings-row__actions) :where(select) {
+  min-width: 160px;
+}
+
+.settings-screen :where(select option) {
+  color: var(--mac-text);
+  background: var(--uk-raised);
+}
+
+.settings-screen :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):hover {
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
+}
+
+.settings-screen :where(select):hover {
+  color: var(--mac-text);
+  background-color: var(--uk-fill-3);
+}
+
+.settings-screen :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):focus {
+  box-shadow: var(--uk-focus-field);
+}
+
+.settings-screen :where(select):focus-visible {
   box-shadow: var(--mac-focus-ring);
 }
 
-.settings-screen :where(input[type="checkbox"], input[type="range"]) {
-  accent-color: var(--mac-accent-strong);
+.settings-screen :is(input[type="checkbox"], input[type="radio"], input[type="range"]),
+.settings-screen .uplink-checkbox input[type="checkbox"] {
+  accent-color: var(--uk-primary);
 }
 
 .settings-screen .display-settings__message-controls > label {
@@ -442,19 +597,20 @@
   align-content: start;
   gap: 5px;
   color: var(--mac-secondary);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
 }
 
 .settings-screen .settings-core__spec {
   width: 100%;
   min-height: 300px;
   padding: 10px 12px;
-  border: 0.5px solid var(--mac-field-border);
-  border-radius: var(--settings-radius);
+  border: 0;
+  border-radius: var(--uk-r-menu);
   color: var(--mac-text);
-  background: var(--mac-elevated);
-  font: 12px/1.6 var(--mac-mono, ui-monospace, Menlo, monospace);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--mac-field-border);
+  font: var(--uk-t-code) / 20px var(--mac-mono, ui-monospace, Menlo, monospace);
   resize: vertical;
 }
 
@@ -464,77 +620,85 @@
 
 .settings-screen .display-settings__skin-status button {
   display: inline-flex;
+  height: var(--uk-h);
   flex: 0 0 auto;
   align-items: center;
   gap: 2px;
-  padding: 3px 4px 3px 8px;
+  padding: 0 6px 0 12px;
   border: 0;
-  border-radius: var(--settings-radius-sm);
-  color: var(--mac-accent-strong);
-  background: transparent;
-  font-size: 12px;
-  font-weight: 500;
+  border-radius: var(--uk-r-full);
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
   white-space: nowrap;
 }
 
 .settings-screen .display-settings__skin-status button:hover {
-  background: var(--mac-accent-soft);
+  color: var(--mac-text);
+  background: var(--uk-fill-3);
 }
 
-/* Unified NSSwitch-style toggle for .settings-row--switch and legacy .display-settings__skin-switch. */
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"] {
+/* The one switch of 设置, for a checkbox or a button. Pages add no switch styles of their own. */
+.settings-screen :is(input[type="checkbox"], button)[role="switch"] {
   position: relative;
-  width: 38px;
-  min-width: 38px;
-  height: 22px;
-  min-height: 22px;
+  width: 44px;
+  min-width: 44px;
+  height: 24px;
+  min-height: 24px;
   flex: 0 0 auto;
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   color: inherit;
-  background: var(--mac-control-hover);
-  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  background: var(--uk-fill-3);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  cursor: default;
   appearance: none;
-  transition: background-color 160ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"]::before {
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]::before {
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  top: 4px;
+  left: 4px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-on-primary);
+  box-shadow: var(--uk-shadow-1);
   content: "";
-  transition: transform 160ms ease;
+  transition: transform var(--uk-open) var(--uk-ease);
 }
 
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"]:checked {
-  border-color: transparent;
-  background: var(--mac-accent-strong);
+/* Dialogs draw their thumb with ::after. */
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]::after {
+  content: none;
 }
 
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"]:checked::before {
-  transform: translateX(16px);
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]:is(:checked, [aria-checked="true"]) {
+  background: var(--uk-primary);
+  box-shadow: none;
 }
 
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"]:disabled {
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]:is(:checked, [aria-checked="true"])::before {
+  transform: translateX(20px);
+}
+
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]:disabled {
   opacity: 0.5;
 }
 
-.settings-screen :is(.settings-row--switch, .display-settings__skin-switch) input[role="switch"]:focus-visible {
+.settings-screen :is(input[type="checkbox"], button)[role="switch"]:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 /* Harmonize legacy classes rendered by Bot Core / Plugin / Connector settings pages inside .settings-screen. */
 .settings-screen .display-settings__section {
   gap: 12px;
-  padding: 16px;
+  padding: 13px;
   border-radius: var(--settings-radius-lg);
   background: var(--settings-card);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
@@ -542,11 +706,11 @@
 
 .settings-screen .display-settings__skin-switch {
   display: flex;
-  min-height: 52px;
+  min-height: var(--uk-h-row);
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 16px;
+  padding: 8px 13px;
   border: 0;
   border-radius: var(--settings-radius-lg);
   background: var(--settings-card);
@@ -564,49 +728,55 @@
 }
 
 .settings-screen .display-settings__skin-switch strong {
-  font-size: 13px;
-  font-weight: 550;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
 }
 
 .settings-screen .display-settings__skin-switch small {
   margin-top: 2px;
   color: var(--mac-tertiary);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .settings-screen .settings-core__button,
 .settings-screen .button-primary,
 .settings-screen .button-secondary {
-  height: 30px;
-  border-radius: var(--settings-radius);
-  font-size: 13px;
-  font-weight: 550;
+  height: var(--uk-h);
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
 }
 
 .settings-screen .settings-core__button {
   padding: 0 12px;
-  color: var(--mac-text);
-  background: var(--settings-card);
-  box-shadow: inset 0 0 0 1px var(--settings-ring);
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  box-shadow: none;
 }
 
 .settings-screen .settings-core__button:hover:not(:disabled) {
-  background: var(--settings-hover);
+  color: var(--mac-text);
+  background: var(--uk-fill-3);
 }
 
 .settings-screen .settings-core__button--danger {
   color: var(--mac-danger);
   background: transparent;
-  box-shadow: inset 0 0 0 1px var(--settings-danger-soft);
 }
 
 .settings-screen .settings-core__button--danger:hover:not(:disabled) {
+  color: var(--mac-danger);
   background: var(--settings-danger-soft);
 }
 
 .settings-screen .chat-settings {
-  gap: 14px;
+  gap: var(--uk-gap-6);
+}
+
+/* Groups sit 32px apart on every page, whatever wraps them. */
+.settings-screen__page > :is(section, .phase2-section):not(:first-child) {
+  margin-top: var(--uk-gap-4);
 }
 
 .settings-segmented {
@@ -749,22 +919,23 @@
 
 .settings-icon-button {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   flex: none;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: transparent;
   cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .settings-icon-button:hover,
 .settings-icon-button.active {
   color: var(--mac-text);
-  background: var(--settings-hover);
+  background: var(--mac-control);
 }
 
 .settings-chip {
@@ -990,27 +1161,22 @@
   white-space: normal;
 }
 
-.settings-row select.settings-select--compact {
-  width: auto;
-  min-width: 0;
-  field-sizing: content;
-}
-
 .settings-filter {
   display: flex;
   width: min(340px, 100%);
-  height: 36px;
+  height: var(--uk-h-lg);
   align-items: center;
   gap: 8px;
-  padding: 0 12px;
-  border-radius: 9px;
+  padding: 0 11px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-tertiary);
-  background: var(--settings-card);
+  background: var(--settings-fill);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
+  transition: box-shadow var(--uk-fast);
 }
 
 .settings-filter:focus-within {
-  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .settings-screen .settings-filter input {
@@ -1036,14 +1202,17 @@
 
 .settings-list__header {
   display: flex;
-  height: 42px;
+  min-height: var(--uk-h-row);
   align-items: center;
   gap: 6px;
-  padding: 0 16px;
+  padding: 0 13px;
   border-bottom: 1px solid var(--settings-line);
-  border-radius: var(--settings-radius-lg) var(--settings-radius-lg) 0 0;
-  background: var(--settings-fill);
-  font-size: 12.5px;
+  font-size: var(--uk-t-ui);
+}
+
+/* Nothing under it: the card's own edge is enough. */
+.settings-list__header:last-child {
+  border-bottom: 0;
 }
 
 .settings-list__header strong {
@@ -1062,10 +1231,10 @@
 .settings-list__row {
   position: relative;
   display: flex;
-  min-height: 56px;
+  min-height: 54px;
   align-items: center;
-  gap: 14px;
-  padding: 9px 12px 9px 16px;
+  gap: 12px;
+  padding: 8px 9px 8px 13px;
   border-bottom: 1px solid var(--settings-line);
 }
 
@@ -1082,7 +1251,7 @@
   display: grid;
   min-width: 0;
   flex: 1;
-  gap: 4px;
+  gap: 2px;
 }
 
 .settings-list__title {
@@ -1099,8 +1268,7 @@
   color: var(--mac-text);
   background: transparent;
   font: inherit;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--uk-t-ui);
   text-align: left;
   cursor: default;
 }
@@ -1108,8 +1276,8 @@
 .settings-list__meta {
   min-width: 0;
   overflow: hidden;
-  color: var(--mac-secondary);
-  font: 12px/1.5 var(--mac-mono);
+  color: var(--mac-tertiary);
+  font: var(--uk-t-note) / var(--uk-lh-note) var(--mac-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1154,8 +1322,8 @@
 .settings-list__aside {
   max-width: 260px;
   color: var(--mac-tertiary);
-  font-size: 11.5px;
-  line-height: 1.4;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   text-align: right;
 }
 
@@ -1169,10 +1337,10 @@
 .settings-list__note,
 .settings-list__error {
   margin: 0;
-  padding: 12px 16px;
+  padding: 12px 13px;
   color: var(--mac-tertiary);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .settings-list__main .settings-list__note,
@@ -1194,10 +1362,10 @@
   display: grid;
   gap: 4px;
   margin: 0;
-  padding: 10px 16px 12px 32px;
+  padding: 10px 13px 12px 29px;
   border-top: 1px solid var(--settings-line);
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 /* ── row menu ───────────────────────────────────────────── */
@@ -1213,14 +1381,14 @@
   right: 0;
   z-index: 5;
   display: grid;
-  min-width: 190px;
+  min-width: 160px;
+  max-width: 320px;
   padding: 5px;
-  border-radius: 11px;
+  border-radius: var(--uk-r-menu);
   color: var(--mac-text);
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-popover);
-  backdrop-filter: saturate(180%) blur(20px);
-  animation: mac-pop-in var(--dur-pop, 150ms) var(--ease-out, ease-out);
+  animation: mac-pop-in var(--dur-pop) var(--ease-out);
 }
 
 .settings-menu--portal {
@@ -1231,7 +1399,7 @@
 
 .settings-menu hr {
   height: 1px;
-  margin: 5px 4px;
+  margin: 5px -5px;
   border: 0;
   background: var(--settings-line);
 }
@@ -1239,15 +1407,15 @@
 .settings-menu button {
   display: flex;
   width: 100%;
-  min-height: 30px;
+  min-height: var(--uk-h-menu);
   align-items: center;
-  gap: 9px;
-  padding: 5px 9px;
+  gap: 8px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 7px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--mac-secondary);
   background: transparent;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   text-align: left;
   cursor: default;
 }
@@ -1255,17 +1423,27 @@
 .settings-menu button:hover,
 .settings-menu button:focus-visible {
   outline: none;
-  background: var(--settings-hover);
+  color: var(--mac-text);
+  background: var(--mac-control);
 }
 
 .settings-menu button.danger {
   color: var(--mac-danger);
 }
 
+.settings-menu button.danger:is(:hover, :focus-visible) {
+  background: var(--mac-danger-soft);
+}
+
+.settings-menu .settings-icon {
+  width: var(--uk-icon);
+  height: var(--uk-icon);
+}
+
 /* ── host editor ────────────────────────────────────────── */
 .ssh-hosts {
   display: grid;
-  gap: 14px;
+  gap: var(--uk-gap-4);
 }
 
 .host-editor {
@@ -1292,8 +1470,8 @@
 
 .host-editor__field > span {
   color: var(--mac-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
 }
 
 .host-editor__field small,
@@ -1322,7 +1500,7 @@
   gap: 10px;
   padding: 12px;
   border: 0;
-  border-radius: 11px;
+  border-radius: var(--uk-r-menu);
   color: var(--mac-text);
   background: var(--settings-card);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
@@ -1331,8 +1509,8 @@
 }
 
 .host-editor__keeper.active {
-  background: var(--settings-ok-soft);
-  box-shadow: inset 0 0 0 1.5px var(--mac-accent);
+  background: var(--uk-fill-2);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .host-editor__keeper:focus-visible {
@@ -1350,7 +1528,7 @@
 }
 
 .host-editor__keeper.active > i {
-  box-shadow: inset 0 0 0 5px var(--mac-accent);
+  box-shadow: inset 0 0 0 5px var(--uk-primary);
 }
 
 .host-editor__keeper span {
@@ -1359,7 +1537,8 @@
 }
 
 .host-editor__keeper strong {
-  font-size: 13px;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
 }
 
 .host-editor__keeper small {
@@ -1381,7 +1560,7 @@
 
 .settings-screen .host-hooks {
   gap: 8px;
-  padding: 14px 16px;
+  padding: 13px;
   border-radius: var(--settings-radius-lg);
   background: var(--settings-card);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
@@ -1395,7 +1574,7 @@
 
 .settings-screen .qwen-runtime-settings {
   gap: 10px;
-  padding: 16px;
+  padding: 13px;
   border-radius: var(--settings-radius-lg);
   background: var(--settings-card);
   box-shadow: inset 0 0 0 1px var(--settings-ring);
@@ -1481,7 +1660,7 @@
 
 .settings-shortcuts {
   display: grid;
-  gap: 8px;
+  gap: 16px;
 }
 
 /* ── network proxy settings ─────────────────────────────── */
@@ -1520,8 +1699,7 @@
   gap: 14px;
   padding: 14px;
   border-radius: var(--settings-radius-md);
-  background: var(--settings-fill);
-  box-shadow: inset 0 0 0 0.5px var(--settings-line);
+  background: transparent;
 }
 
 .settings-screen .settings-network__field {
@@ -1558,9 +1736,230 @@
   resize: vertical;
 }
 
-.settings-kbd {
-  padding: 4px 8px;
-  font-size: 12px;
+/* ── shared controls in 设置 ─────────────────────────────── */
+/*
+ * The Voice sidebar, the Bot panels and the host dialog borrow the classes above and keep them as they
+ * are until those views move to ui-kit. Inside 设置 the kit's shapes apply. :where() leaves the weight at
+ * one class, so a page's own rules still win as before.
+ */
+:where(.settings-screen) .settings-button {
+  height: var(--uk-h);
+  border-radius: var(--uk-r-full);
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  box-shadow: none;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
+}
+
+:where(.settings-screen) .settings-button:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--uk-fill-3);
+}
+
+:where(.settings-screen) :is(.settings-button, .settings-icon-button, .settings-segmented button):focus-visible {
+  box-shadow: var(--uk-focus);
+}
+
+/* A button that stays on, such as one choice of a set. */
+:where(.settings-screen) .settings-button[role="radio"] {
+  background: transparent;
+}
+
+:where(.settings-screen) .settings-button:is([aria-checked="true"], [aria-pressed="true"]) {
+  color: var(--mac-text);
+  background: var(--uk-fill-3);
+}
+
+:where(.settings-screen) .settings-button--primary,
+:where(.settings-screen) .settings-button--primary:hover:not(:disabled) {
+  color: var(--settings-on-primary);
+  background: var(--settings-primary);
+  box-shadow: var(--uk-shadow-1);
+}
+
+:where(.settings-screen) .settings-button--primary:hover:not(:disabled) {
+  background: var(--settings-primary-hover);
+}
+
+:where(.settings-screen) .settings-button--ghost {
+  background: transparent;
+  font-weight: var(--uk-w-normal);
+}
+
+:where(.settings-screen) .settings-button--ghost:hover:not(:disabled) {
+  background: var(--uk-fill-2);
+}
+
+:where(.settings-screen) .settings-button--danger,
+:where(.settings-screen) .settings-button--danger:hover:not(:disabled) {
+  color: var(--mac-danger);
+  background: transparent;
+}
+
+:where(.settings-screen) .settings-button--danger:hover:not(:disabled) {
+  background: var(--settings-danger-soft);
+}
+
+:where(.settings-screen) .settings-button--small {
+  height: var(--uk-h-sm);
+  padding: 0 10px;
+  font-size: var(--uk-t-note);
+}
+
+:where(.settings-screen) .settings-button .settings-icon {
+  width: var(--uk-icon);
+  height: var(--uk-icon);
+}
+
+:where(.settings-screen) .settings-segmented {
+  padding: 3px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+}
+
+:where(.settings-screen) .orca-segments__indicator {
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc((100% - 6px) / var(--seg-count, 1));
+  border-radius: var(--uk-r-full);
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  box-shadow: 0 0 0 0.5px var(--uk-line), var(--uk-shadow-1);
+}
+
+:where(.settings-screen) .settings-segmented button {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
+}
+
+:where(.settings-screen) .settings-segmented button:hover {
+  color: var(--mac-text);
+}
+
+:where(.settings-screen) .settings-segmented button.active {
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  box-shadow: 0 0 0 0.5px var(--uk-line), var(--uk-shadow-1);
+}
+
+:where(.settings-screen) .settings-segmented:where([data-sliding="true"]) > button.active {
+  background: transparent;
+  box-shadow: none;
+}
+
+:where(.settings-screen) .settings-chip {
+  height: 18px;
+  gap: 5px;
+  padding: 0 7px;
+  border-radius: var(--uk-r-full);
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+}
+
+/* The state is the dot; the words beside it stay neutral. */
+:where(.settings-screen) :is(.settings-chip--ok, .settings-chip--warn, .settings-chip--error):not(:has(.settings-dot))::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-done);
+  content: "";
+}
+
+:where(.settings-screen) .settings-chip--warn:not(:has(.settings-dot))::before {
+  background: var(--uk-waiting);
+}
+
+:where(.settings-screen) .settings-chip--error:not(:has(.settings-dot))::before {
+  background: var(--uk-danger);
+}
+
+:where(.settings-screen) .settings-dot {
+  width: 7px;
+  height: 7px;
+}
+
+:where(.settings-screen) .settings-chip .settings-dot {
+  width: 6px;
+  height: 6px;
+}
+
+:where(.settings-screen) .settings-dot--ok {
+  background: var(--uk-done);
+}
+
+:where(.settings-screen) .settings-dot--busy {
+  background: var(--uk-running);
+}
+
+:where(.settings-screen) .settings-dot--error {
+  background: var(--uk-danger);
+}
+
+:where(.settings-screen) .settings-dot--off {
+  background: var(--uk-idle);
+  box-shadow: none;
+}
+
+:where(.settings-screen) .settings-section-title {
+  margin: 16px 0 -8px;
+  padding: 0;
+  color: var(--mac-text);
+  font-size: var(--uk-t-body);
+  font-weight: var(--uk-w-strong);
+  letter-spacing: 0;
+  line-height: var(--uk-lh-ui);
+}
+
+:where(.settings-screen) .settings-section-title:first-child {
+  margin-top: 0;
+}
+
+:where(.settings-screen) .settings-section-title small {
+  font-size: var(--uk-t-note);
+}
+
+:where(.settings-screen) .settings-section-heading {
+  margin-top: 16px;
+}
+
+:where(.settings-screen) .settings-section-heading .settings-section-title {
+  margin: 0;
+}
+
+:where(.settings-screen) .settings-hint {
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+}
+
+:where(.settings-screen) .settings-row {
+  min-height: var(--uk-h-row);
+  gap: 16px;
+  padding: 8px 13px;
+}
+
+:where(.settings-screen) .settings-row--stack {
+  min-height: 0;
+  gap: 8px;
+  padding: 12px 13px 13px;
+}
+
+:where(.settings-screen) .settings-row strong {
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
+  line-height: var(--uk-lh-ui);
+}
+
+:where(.settings-screen) .settings-row small {
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 @media (max-width: 860px) {
@@ -1647,7 +2046,7 @@
 /* ── Phase-2 settings sections (Sandbox, Custom Agents, Diagnostics, Plugin Consent) ── */
 .phase2-section {
   display: grid;
-  gap: 12px;
+  gap: var(--uk-gap-6);
   min-width: 0;
 }
 
@@ -1896,10 +2295,6 @@
 }
 
 /* ── Outside Agents (OAuth 2.1 MCP) section ── */
-.oauth-mcp-section {
-  margin-top: 24px;
-}
-
 .oauth-mcp-section .orca-settings-group__head {
   align-items: flex-start;
 }
@@ -2132,7 +2527,6 @@
   color: var(--mac-tertiary, var(--mac-secondary));
   font-size: 11px;
 }
-
 
 .phase2-plugin-dialog__success p {
   margin: 0;

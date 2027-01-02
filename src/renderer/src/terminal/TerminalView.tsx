@@ -5,7 +5,11 @@ import { classifyTerminalOscLinkTarget } from "../../../shared/orca/terminal/lin
 import { getBuiltinOscLinkProvider, Osc8LinkProvider, registerOsc8LinkProvider } from "./Osc8LinkProvider";
 import { snapCellBoundary, terminalCellSize } from "./terminal-cells";
 import { terminalSettingsChannels } from "../../../shared/settings/terminal-channels";
-import { parseOsc52ClipboardWrite, resolveTerminalMinimumContrastRatio, TERMINAL_DEFAULT_WORD_SEPARATOR } from "./terminal-contrast";
+import {
+  parseOsc52ClipboardWrite,
+  resolveTerminalMinimumContrastRatio,
+  TERMINAL_DEFAULT_WORD_SEPARATOR,
+} from "./terminal-contrast";
 import { normalizeTerminalPreferences, type TerminalPreferences } from "./terminal-preferences";
 import { createPortal } from "react-dom";
 import { FitAddon } from "@xterm/addon-fit";
@@ -13,7 +17,14 @@ import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { Terminal, type ILink, type ILinkProvider, type IMarker } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
-import { ipcChannels, type Language, type TerminalChunk, type TerminalExitListener, type TerminalHistoryPageRequest, type TerminalHistoryPageResponse } from "../../../shared/contracts";
+import {
+  ipcChannels,
+  type Language,
+  type TerminalChunk,
+  type TerminalExitListener,
+  type TerminalHistoryPageRequest,
+  type TerminalHistoryPageResponse,
+} from "../../../shared/contracts";
 import {
   AttachmentDropOverlay,
   cleanAttachmentError,
@@ -32,11 +43,14 @@ import { AlternateScreenCapture } from "./AlternateScreenCapture";
 import { captureScrollIntent, restoreScrollIntent, type ScrollIntent } from "./scroll-intent";
 import { LiveRedrawGuard } from "./live-redraw-guard";
 import { ReleasedTerminalSelection } from "./released-terminal-selection";
+import { isImeComposing } from "../feel/feel-primitives";
+import { TERMINAL_RESIZE_DELAY } from "./terminal-keep-alive";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
 import { hasTerminalGap, TerminalRecovery, type TerminalDeliveryStatus } from "./terminal-recovery";
 import { TerminalResizeController } from "./TerminalResizeController";
 import {
   attachSynchronizedOutput,
+  holdSnapshotViewport,
   paintTerminalNow,
   resumeTerminalRenderer,
   syncTerminalViewport,
@@ -56,7 +70,16 @@ import { resolveCopiedWebLink, WrappedWebLinkProvider } from "./WrappedWebLinkPr
 import { applyTerminalSkin, type TerminalSkinAppearance } from "./terminal-skin";
 import { modernUnicodeWidths } from "../../../shared/unicode-widths";
 import { followTerminalSkinCells } from "./terminal-skin-cells";
-import { dropGpuRenderer, gpuCanvasDevicePixels, gpuRendererState, hideGpuRenderer, markGpuRendererShown, refreshGpuFontMetrics, repaint, showGpuRenderer } from "./terminal-gpu";
+import {
+  dropGpuRenderer,
+  gpuCanvasDevicePixels,
+  gpuRendererState,
+  hideGpuRenderer,
+  markGpuRendererShown,
+  refreshGpuFontMetrics,
+  repaint,
+  showGpuRenderer,
+} from "./terminal-gpu";
 import { attachInlineImages, attachLigatures, ligaturesEnabled } from "./terminal-addons";
 import { TerminalSearch } from "./TerminalSearch";
 import {
@@ -96,6 +119,8 @@ export interface TerminalViewProps {
   onSplitDown?: () => void;
   /** On mount, draw an existing connection. A lost live view must be parked before requesting its mirror. */
   restoreFromMirror?: boolean | "park-first";
+  /** Workspace delivery was parked but its xterm grid may have stayed mounted. */
+  deliveryParked?: boolean;
   parkedScroll?: React.RefObject<{ connectionId: string; intent: ScrollIntent } | undefined>;
   /** Foreground according to the owner of the subscription, including overlays hiding the tab. */
   recoveryActive?: boolean;
@@ -149,8 +174,7 @@ export interface TerminalViewProps {
   language?: Language;
 }
 
-const mouseTrackingReset =
-  "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l";
+const mouseTrackingReset = "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l";
 const reconnectInitialDelayMs = 1_200;
 const reconnectRetryDelayMs = 5_000;
 /** How long a failed image paste stays in the corner. */
@@ -174,7 +198,8 @@ const reconnectCopy = {
     retry: "Retry",
     "private-key": "The SSH private-key configuration is invalid. Edit the host authentication and retry.",
     "tmux-session": "The remote tmux session no longer exists. Choose another tmux session.",
-    "private-key-and-tmux": "The SSH private-key configuration is invalid and the remote tmux session no longer exists. Edit the host and choose another tmux session.",
+    "private-key-and-tmux":
+      "The SSH private-key configuration is invalid and the remote tmux session no longer exists. Edit the host and choose another tmux session.",
   },
 } as const;
 
@@ -182,11 +207,17 @@ const reconnectCopy = {
 let gpuPixelRatio = typeof window === "undefined" ? 1 : window.devicePixelRatio;
 
 function renderService(terminal: Terminal) {
-  return (terminal as Terminal & { _core?: { _renderService?: {
-    dimensions?: { device?: { canvas?: { width: number; height: number } } };
-    handleDevicePixelRatioChange?(): void;
-    handleResize?(cols: number, rows: number): void;
-  } } })._core?._renderService;
+  return (
+    terminal as Terminal & {
+      _core?: {
+        _renderService?: {
+          dimensions?: { device?: { canvas?: { width: number; height: number } } };
+          handleDevicePixelRatioChange?(): void;
+          handleResize?(cols: number, rows: number): void;
+        };
+      };
+    }
+  )._core?._renderService;
 }
 
 // Chromium can deliver device-pixel-content-box at the previous display scale after xterm
@@ -201,7 +232,8 @@ function watchCanvasScale(terminal: Terminal): () => void {
     const expected = service?.dimensions?.device?.canvas;
     if (!expected?.width || !expected.height) return;
     const tolerance = Math.ceil(window.devicePixelRatio);
-    if (Math.abs(canvas.width - expected.width) <= tolerance && Math.abs(canvas.height - expected.height) <= tolerance) return;
+    if (Math.abs(canvas.width - expected.width) <= tolerance && Math.abs(canvas.height - expected.height) <= tolerance)
+      return;
     service?.handleResize?.(terminal.cols, terminal.rows);
     // Ignore synchronous writes from our own correction.
     observer.takeRecords();
@@ -220,9 +252,11 @@ function watchCanvasScale(terminal: Terminal): () => void {
  * and sending a spurious SIGWINCH on unpark. Refresh it from live layout before fit.
  */
 function syncViewportScrollBarWidth(terminal: Terminal): number | undefined {
-  const viewport = (terminal as Terminal & {
-    _core?: { viewport?: { scrollBarWidth?: number; _viewportElement?: HTMLElement; _scrollArea?: HTMLElement } };
-  })._core?.viewport;
+  const viewport = (
+    terminal as Terminal & {
+      _core?: { viewport?: { scrollBarWidth?: number; _viewportElement?: HTMLElement; _scrollArea?: HTMLElement } };
+    }
+  )._core?.viewport;
   if (!viewport) return undefined;
   const outer = viewport._viewportElement;
   const inner = viewport._scrollArea;
@@ -262,7 +296,9 @@ export function findHistoryLineOffset(content: string, screenLine: string, colum
 }
 
 function screenPagesHeading(language: Language): string {
-  return language === "zh-CN" ? "── 本次连接显示过的全屏页面 ──" : "── Full-screen pages seen during this connection ──";
+  return language === "zh-CN"
+    ? "── 本次连接显示过的全屏页面 ──"
+    : "── Full-screen pages seen during this connection ──";
 }
 
 interface HistoryQuery {
@@ -282,7 +318,9 @@ function historyMatches(text: string, { term, options }: HistoryQuery): { start:
   let offset = 0;
   return text.split("\n").flatMap((line, row) => {
     const matches = Array.from(line.matchAll(regex), (match) => ({
-      start: offset + match.index, end: offset + match.index + match[0].length, row,
+      start: offset + match.index,
+      end: offset + match.index + match[0].length,
+      row,
     }));
     offset += line.length + 1;
     return matches;
@@ -300,7 +338,10 @@ interface HistoryDrag {
   active: boolean;
 }
 
-interface ScreenPoint { line: number; column: number }
+interface ScreenPoint {
+  line: number;
+  column: number;
+}
 interface FullScreenSelection {
   anchor: ScreenPoint;
   cursor: ScreenPoint;
@@ -344,6 +385,7 @@ export function TerminalView({
   hostName,
   onBeforePasteImage,
   restoreFromMirror,
+  deliveryParked,
   parkedScroll,
   onReattach,
   subscriptionGeneration,
@@ -400,27 +442,57 @@ export function TerminalView({
     if (preferences.terminalMacOptionAsAlt !== "auto") return;
     let cancelled = false;
     const probe = (): void => {
-      void window.moshi?.invoke(terminalSettingsChannels.optionAuto).then((allowed) => {
-        if (!cancelled) setAutoOptionIsMeta(allowed === true);
-      }).catch(() => { if (!cancelled) setAutoOptionIsMeta(false); });
+      void window.moshi
+        ?.invoke(terminalSettingsChannels.optionAuto)
+        .then((allowed) => {
+          if (!cancelled) setAutoOptionIsMeta(allowed === true);
+        })
+        .catch(() => {
+          if (!cancelled) setAutoOptionIsMeta(false);
+        });
     };
-    probe(); window.addEventListener("focus", probe);
-    return () => { cancelled = true; window.removeEventListener("focus", probe); };
+    probe();
+    window.addEventListener("focus", probe);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", probe);
+    };
   }, [preferences.terminalMacOptionAsAlt]);
   const scrollback = scrollbackOverride ?? preferences.terminalScrollback;
   const resolvedTheme = useMemo(() => {
-    const theme = applyTerminalSkin(resolveTerminalTheme(terminalTheme, colorScheme, {
-      darkTheme: terminalThemeDark,
-      lightTheme: terminalThemeLight,
-      useSeparateLightTheme: terminalUseSeparateLightTheme,
-      customThemes: terminalCustomThemes,
-      colorOverridesDark: terminalColorOverrides,
-      colorOverridesLight: terminalColorOverridesLight,
-    }), skinAppearance);
+    const theme = applyTerminalSkin(
+      resolveTerminalTheme(terminalTheme, colorScheme, {
+        darkTheme: terminalThemeDark,
+        lightTheme: terminalThemeLight,
+        useSeparateLightTheme: terminalUseSeparateLightTheme,
+        customThemes: terminalCustomThemes,
+        colorOverridesDark: terminalColorOverrides,
+        colorOverridesLight: terminalColorOverridesLight,
+      }),
+      skinAppearance,
+    );
     const cursor = theme.cursor;
-    return { ...theme, cursor: cursor && preferences.terminalCursorOpacity !== 1 && /^#[0-9a-f]{6}$/i.test(cursor)
-      ? `${cursor}${Math.round(preferences.terminalCursorOpacity * 255).toString(16).padStart(2, "0")}` : cursor };
-  }, [terminalTheme, terminalThemeDark, terminalThemeLight, terminalUseSeparateLightTheme, terminalCustomThemes, terminalColorOverrides, terminalColorOverridesLight, colorScheme, skinAppearance, preferences.terminalCursorOpacity]);
+    return {
+      ...theme,
+      cursor:
+        cursor && preferences.terminalCursorOpacity !== 1 && /^#[0-9a-f]{6}$/i.test(cursor)
+          ? `${cursor}${Math.round(preferences.terminalCursorOpacity * 255)
+              .toString(16)
+              .padStart(2, "0")}`
+          : cursor,
+    };
+  }, [
+    terminalTheme,
+    terminalThemeDark,
+    terminalThemeLight,
+    terminalUseSeparateLightTheme,
+    terminalCustomThemes,
+    terminalColorOverrides,
+    terminalColorOverridesLight,
+    colorScheme,
+    skinAppearance,
+    preferences.terminalCursorOpacity,
+  ]);
   const resolvedFontFamily = resolveTerminalFontFamily(terminalFont, terminalFontFamily);
   const [showLatest, setShowLatest] = useState(false);
   const [scrollbarActive, setScrollbarActive] = useState(false);
@@ -444,19 +516,24 @@ export function TerminalView({
   const [liveSearchQuery, setLiveSearchQuery] = useState<HistoryQuery | null>(null);
   const [historyQuery, setHistoryQuery] = useState<HistoryQuery | null>(null);
   const [historyMatchIndex, setHistoryMatchIndex] = useState(-1);
-  const matches = useMemo(() => historyQuery ? historyMatches(historyText, historyQuery) : [], [historyText, historyQuery]);
+  const matches = useMemo(
+    () => (historyQuery ? historyMatches(historyText, historyQuery) : []),
+    [historyText, historyQuery],
+  );
   const [pasteError, setPasteError] = useState("");
   const [recentImages, setRecentImages] = useState<string[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
-  const [terminalUploads, setTerminalUploads] = useState<Array<{
-    jobId: string;
-    localPath: string;
-    name: string;
-    progress: number;
-    status: "uploading" | "error";
-    error?: string;
-  }>>([]);
+  const [terminalUploads, setTerminalUploads] = useState<
+    Array<{
+      jobId: string;
+      localPath: string;
+      name: string;
+      progress: number;
+      status: "uploading" | "error";
+      error?: string;
+    }>
+  >([]);
   const cancelledUploadJobsRef = useRef(new Set<string>());
   const uploadJobCounterRef = useRef(0);
   const pasteTextRef = useRef<(text: string) => void>(() => undefined);
@@ -525,7 +602,10 @@ export function TerminalView({
   const historyPanelRef = useRef<HTMLElement>(null);
   const historyOpenRef = useRef(false);
   const earlierSelectionRef = useRef<{
-    start: number; end: number; direction: HTMLTextAreaElement["selectionDirection"]; fromBottom: number;
+    start: number;
+    end: number;
+    direction: HTMLTextAreaElement["selectionDirection"];
+    fromBottom: number;
   } | null>(null);
   const historyDragRef = useRef<HistoryDrag | null>(null);
   const historyRequestRef = useRef(0);
@@ -535,6 +615,9 @@ export function TerminalView({
   const writerRef = useRef<TerminalFrameWriter | null>(null);
   const recoveryRef = useRef<TerminalRecovery | null>(null);
   const [deliveryStatus, setDeliveryStatus] = useState<TerminalDeliveryStatus>("live");
+  const parkedDelivery = useRef<string | null>(null);
+  const processExited = useRef(false);
+  const composing = useRef(false);
   // Only an existing connection on the first mount needs to hide xterm's empty grid.
   const [restoring, setRestoring] = useState(() => !!restoreFromMirror && !!connectionId);
   const synchronizedOutputRef = useRef<SynchronizedOutputGate | null>(null);
@@ -553,7 +636,20 @@ export function TerminalView({
   const previousConnectionIdRef = useRef<string | null>(null);
   const recentOutputRef = useRef("");
   const scrollbarHideTimerRef = useRef<number | undefined>(undefined);
-  const callbacksRef = useRef({ onInput, onResize, onClose, onReady, onExit, onContextReader, onPasteCapability, onBeforePasteImage, onOpenFile, onOpenWebLink, onSplitRight, onSplitDown });
+  const callbacksRef = useRef({
+    onInput,
+    onResize,
+    onClose,
+    onReady,
+    onExit,
+    onContextReader,
+    onPasteCapability,
+    onBeforePasteImage,
+    onOpenFile,
+    onOpenWebLink,
+    onSplitRight,
+    onSplitDown,
+  });
   const pageWheelProbeRef = useRef(onPageWheelProbe);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -565,7 +661,8 @@ export function TerminalView({
   /** Asks the page-wheel probe again for the view in front (set while it is shown). */
   const askPageWheelRef = useRef<() => void>(() => undefined);
   /** The wheel over this connection's full-screen program pages it (see PageWheelRoute). */
-  const pagesOnWheel = (): boolean => Boolean(connectionIdRef.current && pageWheelProbeRef.current && pageWheelRoute.pages);
+  const pagesOnWheel = (): boolean =>
+    Boolean(connectionIdRef.current && pageWheelProbeRef.current && pageWheelRoute.pages);
   const pasteImageHostIdRef = useRef(pasteImageHostId);
   const fileLinkHostIdRef = useRef(fileLinkHostId);
   fileLinkHostIdRef.current = fileLinkHostId;
@@ -579,7 +676,20 @@ export function TerminalView({
   const scrollbarBoundsRef = useRef<{ at: number; right: number } | undefined>(undefined);
 
   connectionIdRef.current = connectionId;
-  callbacksRef.current = { onInput, onResize, onClose, onReady, onExit, onContextReader, onPasteCapability, onBeforePasteImage, onOpenFile, onOpenWebLink, onSplitRight, onSplitDown };
+  callbacksRef.current = {
+    onInput,
+    onResize,
+    onClose,
+    onReady,
+    onExit,
+    onContextReader,
+    onPasteCapability,
+    onBeforePasteImage,
+    onOpenFile,
+    onOpenWebLink,
+    onSplitRight,
+    onSplitDown,
+  };
   pageWheelProbeRef.current = onPageWheelProbe;
   pasteImageHostIdRef.current = pasteImageHostId;
   historySourceEnabledRef.current = !!historySource;
@@ -621,8 +731,10 @@ export function TerminalView({
         // Read the normal buffer at open time, before a page request or a redraw can
         // change the tail. The alternate screen has no history in this coordinate space.
         const buffer = terminalRef.current?.buffer.normal;
-        const liveLines = Array.from({ length: buffer?.length ?? 0 }, (_, line) =>
-          buffer?.getLine(line)?.translateToString(true) ?? "");
+        const liveLines = Array.from(
+          { length: buffer?.length ?? 0 },
+          (_, line) => buffer?.getLine(line)?.translateToString(true) ?? "",
+        );
         setHistoryHasGap(!cut || cut.isDisposed || cut.line < 0 || cut.line >= liveLines.length);
         const pages: string[] = [];
         let cursor: string | undefined;
@@ -631,7 +743,7 @@ export function TerminalView({
           page = await readHistoryPage({ connectionId, snapshotId }, cursor);
           if (historyRequestRef.current !== request) return;
           if (page.staleSnapshot) {
-            setLayeredSnapshot((current) => current?.snapshotId === snapshotId ? null : current);
+            setLayeredSnapshot((current) => (current?.snapshotId === snapshotId ? null : current));
             setHistoryError(expiredHistory);
             return;
           }
@@ -649,7 +761,9 @@ export function TerminalView({
       }
       // Dragging past the screen edge continues in screen lines, so only the button reads the record.
       if (!dragMode) {
-        const page = agentHistoryPage(await window.moshi.invoke(ipcChannels.agentHistory, historySource).catch(() => undefined));
+        const page = agentHistoryPage(
+          await window.moshi.invoke(ipcChannels.agentHistory, historySource).catch(() => undefined),
+        );
         if (historyRequestRef.current !== request) return;
         const record = page.available && agentHistoryText(page.events, language);
         if (page.available && record) {
@@ -664,9 +778,11 @@ export function TerminalView({
         const tmuxText = typeof text === "string" ? text.trimEnd() : "";
         // Only a drag needs a single coordinate space spanning both sources. In the
         // reader, copying the backend's history must not append the same screen twice.
-        setHistoryText(dragMode && captured
-          ? [tmuxText, screenPagesHeading(language), captured].filter(Boolean).join("\n\n")
-          : tmuxText || captured);
+        setHistoryText(
+          dragMode && captured
+            ? [tmuxText, screenPagesHeading(language), captured].filter(Boolean).join("\n\n")
+            : tmuxText || captured,
+        );
       }
     } catch (error) {
       if (historyRequestRef.current === request) {
@@ -688,8 +804,13 @@ export function TerminalView({
     const target = historyTextareaRef.current;
     setHistoryEarlierLoading(true);
     try {
-      const page = agentHistoryPage(await window.moshi.invoke(ipcChannels.agentHistory,
-        { ...historySource, end: current.start, identity: current.identity }));
+      const page = agentHistoryPage(
+        await window.moshi.invoke(ipcChannels.agentHistory, {
+          ...historySource,
+          end: current.start,
+          identity: current.identity,
+        }),
+      );
       if (historyRequestRef.current !== request) return;
       // Another record answered (the Agent restarted): what is shown stays as it was.
       if (!page.available || page.identity !== current.identity) {
@@ -702,12 +823,15 @@ export function TerminalView({
       if (textarea) {
         // Earlier tool calls may absorb results from the current page. Keep the reader's
         // existing text intact in that case so a selection still identifies the same bytes.
-        const text = nextText.endsWith(textarea.value) ? nextText
+        const text = nextText.endsWith(textarea.value)
+          ? nextText
           : [agentHistoryText(page.events, language), textarea.value].filter(Boolean).join("\n\n");
         const offset = text.length - textarea.value.length;
         earlierSelectionRef.current = {
-          start: offset + textarea.selectionStart, end: offset + textarea.selectionEnd,
-          direction: textarea.selectionDirection, fromBottom: textarea.scrollHeight - textarea.scrollTop,
+          start: offset + textarea.selectionStart,
+          end: offset + textarea.selectionEnd,
+          direction: textarea.selectionDirection,
+          fromBottom: textarea.scrollHeight - textarea.scrollTop,
         };
         setHistoryText(text);
       } else {
@@ -730,16 +854,19 @@ export function TerminalView({
       if (historyRequestRef.current !== request) return;
       setHistoryPage({ ...page, connectionId });
       if (page.staleSnapshot) {
-        setLayeredSnapshot((current) => current?.snapshotId === page.snapshotId ? null : current);
+        setLayeredSnapshot((current) => (current?.snapshotId === page.snapshotId ? null : current));
         setHistoryFeedback(expiredHistory);
         return;
       }
       const prefix = page.lines.join("\n") + "\n";
       const textarea = historyTextareaRef.current;
-      if (textarea) earlierSelectionRef.current = {
-        start: prefix.length + textarea.selectionStart, end: prefix.length + textarea.selectionEnd,
-        direction: textarea.selectionDirection, fromBottom: textarea.scrollHeight - textarea.scrollTop,
-      };
+      if (textarea)
+        earlierSelectionRef.current = {
+          start: prefix.length + textarea.selectionStart,
+          end: prefix.length + textarea.selectionEnd,
+          direction: textarea.selectionDirection,
+          fromBottom: textarea.scrollHeight - textarea.scrollTop,
+        };
       setHistoryText((text) => prefix + text);
     } catch (error) {
       if (historyRequestRef.current === request) setHistoryFeedback(String(error));
@@ -755,15 +882,19 @@ export function TerminalView({
     historyDragRef.current = null;
     setHistoryOpen(false);
     requestAnimationFrame(() => {
-      if (!historyOpenRef.current && activeRef.current && takeFocusRef.current && canFocusTerminal()) terminalRef.current?.focus();
+      if (!historyOpenRef.current && activeRef.current && takeFocusRef.current && canFocusTerminal())
+        terminalRef.current?.focus();
     });
   };
   const copyHistory = async (): Promise<void> => {
     const textarea = historyTextareaRef.current;
     const selection = window.getSelection();
     const pre = historyPreRef.current;
-    const text = textarea ? textarea.value.slice(textarea.selectionStart, textarea.selectionEnd) || textarea.value
-      : selection && pre?.contains(selection.anchorNode) && pre.contains(selection.focusNode) ? selection.toString() : "";
+    const text = textarea
+      ? textarea.value.slice(textarea.selectionStart, textarea.selectionEnd) || textarea.value
+      : selection && pre?.contains(selection.anchorNode) && pre.contains(selection.focusNode)
+        ? selection.toString()
+        : "";
     const zh = language === "zh-CN";
     if (!text) {
       setHistoryFeedback(zh ? "请先选中要复制的文字" : "Select some text to copy");
@@ -774,7 +905,8 @@ export function TerminalView({
       await window.moshi.invoke(ipcChannels.clipboardWriteText, { text });
       if (historyRequestRef.current === request) setHistoryFeedback(zh ? "已复制到剪贴板" : "Copied to clipboard");
     } catch {
-      if (historyRequestRef.current === request) setHistoryFeedback(zh ? "复制失败，请重试" : "Copy failed. Try again.");
+      if (historyRequestRef.current === request)
+        setHistoryFeedback(zh ? "复制失败，请重试" : "Copy failed. Try again.");
     }
   };
   const openHistoryRef = useRef(openHistory);
@@ -785,7 +917,9 @@ export function TerminalView({
     setLiveSearchQuery(null);
     setHistoryLoading(false);
     setHistoryEarlierLoading(false);
-    return () => { historyRequestRef.current += 1; };
+    return () => {
+      historyRequestRef.current += 1;
+    };
   }, [connectionId, historySource?.hostId, historySource?.sessionId]);
 
   useEffect(() => {
@@ -818,7 +952,7 @@ export function TerminalView({
     const match = matches[historyMatchIndex < 0 ? matches.length - 1 : historyMatchIndex];
     if (!match) return;
     textarea.setSelectionRange(match.start, match.end);
-    textarea.scrollTop = textarea.scrollHeight * match.row / historyText.split("\n").length;
+    textarea.scrollTop = (textarea.scrollHeight * match.row) / historyText.split("\n").length;
   }, [historyLoading, showScreenPages, historyQuery, matches, historyMatchIndex, historyText]);
 
   const acknowledge = (connectionId: string, chars: number, epoch: number): void => {
@@ -828,7 +962,11 @@ export function TerminalView({
   // for keyboard navigation. Our own corrections must leave the guard armed.
   const adjustViewport = (move: () => void): void => {
     adjustingViewportRef.current = true;
-    try { move(); } finally { adjustingViewportRef.current = false; }
+    try {
+      move();
+    } finally {
+      adjustingViewportRef.current = false;
+    }
   };
   const noteUserScroll = (): void => {
     if (adjustingViewportRef.current) return;
@@ -843,8 +981,8 @@ export function TerminalView({
     // RIS and ED 3 both discard old markers. An activation still pending needs a new one.
     leftAtRef.current?.dispose();
     const pending = !activeRef.current || !!restoreActivationRef.current;
-    leftAtRef.current = pending && reading
-      ? terminal.registerMarker(current.viewportY - current.baseY - current.cursorY) : undefined;
+    leftAtRef.current =
+      pending && reading ? terminal.registerMarker(current.viewportY - current.baseY - current.cursorY) : undefined;
     hiddenIntentRef.current = pending ? captureScrollIntent(terminal) : undefined;
   };
   const focusView = (): void => {
@@ -888,7 +1026,13 @@ export function TerminalView({
   // The record opens at its newest end, where the Agent is now.
   useEffect(() => {
     const textarea = historyTextareaRef.current;
-    if (historyOpen && !historyLoading && (historyAgent || historyPage && !historyQuery) && !showScreenPages && textarea) {
+    if (
+      historyOpen &&
+      !historyLoading &&
+      (historyAgent || (historyPage && !historyQuery)) &&
+      !showScreenPages &&
+      textarea
+    ) {
       textarea.scrollTop = textarea.scrollHeight;
     }
     // Only when it is first shown: loading earlier pages keeps the reader's place.
@@ -930,9 +1074,10 @@ export function TerminalView({
     // Its line-height is `normal`, so measure a line from the content rather than the style.
     const lineHeight = pre.scrollHeight / historyText.split("\n").length || 20;
     const reached = historyText.slice(0, edge ?? anchor).split("\n").length - 1;
-    pre.scrollTop = drag.clientY < pre.getBoundingClientRect().top + pre.clientHeight / 2
-      ? reached * lineHeight
-      : (reached + 1) * lineHeight - pre.clientHeight;
+    pre.scrollTop =
+      drag.clientY < pre.getBoundingClientRect().top + pre.clientHeight / 2
+        ? reached * lineHeight
+        : (reached + 1) * lineHeight - pre.clientHeight;
 
     const caretAt = (x: number, y: number): number | undefined => {
       const bounds = pre.getBoundingClientRect();
@@ -1005,7 +1150,9 @@ export function TerminalView({
       const hostId = fileLinkHostIdRef.current;
       if (!hostId || !callbacksRef.current.onOpenFile) return Promise.resolve({});
       return window.moshi.invoke<Record<string, string>>(
-        hostId === FLOATING_LOCAL_HOST_ID ? surfaceWorkbenchChannels.localFileResolveLinks : ipcChannels.remoteFileResolveLinks,
+        hostId === FLOATING_LOCAL_HOST_ID
+          ? surfaceWorkbenchChannels.localFileResolveLinks
+          : ipcChannels.remoteFileResolveLinks,
         { hostId, sessionId: fileLinkSessionIdRef.current, cwd, paths },
       );
     };
@@ -1078,7 +1225,11 @@ export function TerminalView({
       rescaleOverlappingGlyphs: true,
       minimumContrastRatio: skinAppearance
         ? 4.5
-        : resolveTerminalMinimumContrastRatio(resolvedTheme.background, colorScheme, preferences.terminalMinimumContrastRatio),
+        : resolveTerminalMinimumContrastRatio(
+            resolvedTheme.background,
+            colorScheme,
+            preferences.terminalMinimumContrastRatio,
+          ),
       wordSeparator: preferences.terminalWordSeparator || TERMINAL_DEFAULT_WORD_SEPARATOR,
       convertEol: false,
       fontWeight: preferences.terminalFontWeight,
@@ -1088,7 +1239,9 @@ export function TerminalView({
       cursorBlink: preferences.terminalCursorBlink,
       scrollSensitivity: preferences.terminalScrollSensitivity,
       fastScrollSensitivity: preferences.terminalFastScrollSensitivity,
-      macOptionIsMeta: (preferences.terminalMacOptionAsAlt === "both" || (preferences.terminalMacOptionAsAlt === "auto" && autoOptionIsMeta)),
+      macOptionIsMeta:
+        preferences.terminalMacOptionAsAlt === "both" ||
+        (preferences.terminalMacOptionAsAlt === "auto" && autoOptionIsMeta),
       macOptionClickForcesSelection: true,
       scrollOnUserInput: preferences.terminalScrollOnInput,
       fontFamily: resolvedFontFamily,
@@ -1116,7 +1269,9 @@ export function TerminalView({
     let commandMarkHandler: ((data: string) => boolean | Promise<boolean>) | undefined;
     let markerOffset = 0;
     const commandTerminal = {
-      get buffer() { return terminal.buffer; },
+      get buffer() {
+        return terminal.buffer;
+      },
       scrollToBottom: () => terminal.scrollToBottom(),
       scrollToLine: (line: number) => terminal.scrollToLine(line),
       registerMarker: (offset: number) => terminal.registerMarker(markerOffset + offset),
@@ -1156,7 +1311,10 @@ export function TerminalView({
       findNext: (term: string, options?: ISearchOptions) => find("findNext", term, options),
       findPrevious: (term: string, options?: ISearchOptions) => find("findPrevious", term, options),
       onDidChangeResults: search.onDidChangeResults.bind(search),
-      clearDecorations: () => { search.clearDecorations(); setLiveSearchQuery(null); },
+      clearDecorations: () => {
+        search.clearDecorations();
+        setLiveSearchQuery(null);
+      },
     } as SearchAddon;
     const wrapProviderHover = (
       provider: ILinkProvider,
@@ -1164,17 +1322,19 @@ export function TerminalView({
     ): ILinkProvider => ({
       provideLinks(bufferLineNumber, callback) {
         provider.provideLinks(bufferLineNumber, (links) => {
-          callback(links?.map((link) => ({
-            ...link,
-            hover: (event, text) => {
-              link.hover?.(event, text);
-              linkGesture.hover(toTarget(link));
-            },
-            leave: (event, text) => {
-              link.leave?.(event, text);
-              linkGesture.leave();
-            },
-          })));
+          callback(
+            links?.map((link) => ({
+              ...link,
+              hover: (event, text) => {
+                link.hover?.(event, text);
+                linkGesture.hover(toTarget(link));
+              },
+              leave: (event, text) => {
+                link.leave?.(event, text);
+                linkGesture.leave();
+              },
+            })),
+          );
         });
       },
     });
@@ -1222,6 +1382,9 @@ export function TerminalView({
       builtinOscProvider,
     );
     terminal.open(container);
+    const viewportElement = terminal.element?.querySelector<HTMLElement>(".xterm-viewport");
+    if (viewportElement) viewportElement.style.scrollbarGutter = "stable";
+    const workspace = deliveryParked !== undefined;
     type XtermCoreInternals = {
       coreMouseService?: { triggerMouseEvent?: (event: unknown) => boolean };
       _selectionService?: { _enabled?: boolean; disable?: () => void };
@@ -1276,7 +1439,11 @@ export function TerminalView({
     }
     let handleParsedOutput = (): void => undefined;
     const screenCapture = new AlternateScreenCapture(terminal);
-    const synchronizedOutput = attachSynchronizedOutput(terminal, () => handleParsedOutput(), () => screenCapture.invalidate());
+    const synchronizedOutput = attachSynchronizedOutput(
+      terminal,
+      () => handleParsedOutput(),
+      () => screenCapture.invalidate(),
+    );
     synchronizedOutputRef.current = synchronizedOutput ?? null;
     const fullScreenSelectionLayer = document.createElement("div");
     fullScreenSelectionLayer.className = "terminal-view__selection-layer";
@@ -1285,11 +1452,14 @@ export function TerminalView({
     const releasedSelection = new ReleasedTerminalSelection(terminal);
     const selectionChange = terminal.onSelectionChange?.(() => releasedSelection.syncNativeSelection());
     const captureVisibleScreen = (force = true): number | undefined => {
-      if (synchronizedOutput?.active || !historySourceEnabledRef.current || terminal.buffer.active.type !== "alternate") return;
+      if (synchronizedOutput?.active || !historySourceEnabledRef.current || terminal.buffer.active.type !== "alternate")
+        return;
       const history = screenHistoryRef.current;
       const cursorRow = fullScreenSelection && fullScreenSelection.cursor.line - history.currentPageStart;
-      const anchorRow = fullScreenSelection && cursorRow !== undefined && cursorRow >= 0 && cursorRow < history.currentPageLength
-        ? fullScreenSelection.anchor.line - history.currentPageStart : undefined;
+      const anchorRow =
+        fullScreenSelection && cursorRow !== undefined && cursorRow >= 0 && cursorRow < history.currentPageLength
+          ? fullScreenSelection.anchor.line - history.currentPageStart
+          : undefined;
       return screenCapture.capture(history, anchorRow, force || Boolean(fullScreenSelection));
     };
     let refreshFullScreenSelection = (_shift: number): void => undefined;
@@ -1301,17 +1471,23 @@ export function TerminalView({
       if (shift !== undefined) refreshFullScreenSelection(shift);
     };
     const parsedOutput = terminal.onWriteParsed(handleParsedOutput);
-    const imeTrace = import.meta.env.DEV && terminal.textarea
-      ? attachImeTrace(container, terminal.textarea, () => ({
-        connectionId: connectionIdRef.current ?? undefined,
-        cursorX: terminal.buffer.active.cursorX,
-        cursorY: terminal.buffer.active.cursorY,
-        viewportY: terminal.buffer.active.viewportY,
-        baseY: terminal.buffer.active.baseY,
-      }))
-      : undefined;
+    const imeTrace =
+      import.meta.env.DEV && terminal.textarea
+        ? attachImeTrace(container, terminal.textarea, () => ({
+            connectionId: connectionIdRef.current ?? undefined,
+            cursorX: terminal.buffer.active.cursorX,
+            cursorY: terminal.buffer.active.cursorY,
+            viewportY: terminal.buffer.active.viewportY,
+            baseY: terminal.buffer.active.baseY,
+          }))
+        : undefined;
     const imeInputGuard = terminal.textarea
-      ? new ImeInputGuard(container, terminal.textarea, Date.now, imeTrace ? () => imeTrace.record("guard-cleared") : undefined)
+      ? new ImeInputGuard(
+          container,
+          terminal.textarea,
+          Date.now,
+          imeTrace ? () => imeTrace.record("guard-cleared") : undefined,
+        )
       : undefined;
     imeInputGuardRef.current = imeInputGuard ?? null;
     const imeCompositionLayout = attachImeCompositionLayout(terminal, container);
@@ -1326,7 +1502,9 @@ export function TerminalView({
           if (terminalRef.current !== terminal || generation !== scrollGeneration.current) return;
           syncRedrawnViewport(terminal, intent);
         },
-        release() { release?.(); },
+        release() {
+          release?.();
+        },
       };
     });
     liveRedrawGuardRef.current = liveRedrawGuard;
@@ -1355,8 +1533,10 @@ export function TerminalView({
         });
       },
       acknowledge,
-      () => !activeRef.current ? "background" : takeFocusRef.current ? "focused" : "visible",
-      () => liveRedrawGuard.active,
+      // Workspace output always goes through the frame scheduler. Only a
+      // standalone terminal may use the immediate focused-echo fast path.
+      () => (!activeRef.current ? "background" : !workspace && takeFocusRef.current ? "focused" : "visible"),
+      () => !workspace && liveRedrawGuard.active,
     );
     writerRef.current = writer;
     const untrace = import.meta.env.DEV
@@ -1377,8 +1557,16 @@ export function TerminalView({
     });
 
     let fontRevision = 0;
+    let reportedGrid: { id: string; cols: number; rows: number } | undefined;
     const resize = new TerminalResizeController({
-      container,
+      container: {
+        get clientWidth() {
+          return activeRef.current ? container.clientWidth : 0;
+        },
+        get clientHeight() {
+          return activeRef.current ? container.clientHeight : 0;
+        },
+      },
       terminal,
       fit: () => {
         syncViewportScrollBarWidth(terminal);
@@ -1390,16 +1578,33 @@ export function TerminalView({
         const cell = terminalCellSize(terminal, { width: 0, height: 0 });
         const { fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback } = terminal.options;
         const { terminalPaddingX, terminalPaddingY } = preferencesRef.current;
-        return [fontRevision, fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback === 0,
-          scrollBarWidth ?? "", cell.width, cell.height, terminalPaddingX, terminalPaddingY, gpuRendererState(terminal) !== "none",
-          window.devicePixelRatio].join("\0");
+        return [
+          fontRevision,
+          fontFamily,
+          fontSize,
+          fontWeight,
+          fontWeightBold,
+          lineHeight,
+          scrollback === 0,
+          scrollBarWidth ?? "",
+          cell.width,
+          cell.height,
+          terminalPaddingX,
+          terminalPaddingY,
+          gpuRendererState(terminal) !== "none",
+          window.devicePixelRatio,
+        ].join("\0");
       },
       connectionId: () => connectionIdRef.current,
-      onResize: (...args) => {
+      onResize: (id, cols, rows) => {
+        if (workspace && reportedGrid?.id === id && reportedGrid.cols === cols && reportedGrid.rows === rows) return;
+        reportedGrid = { id, cols, rows };
         liveRedrawGuard.arm();
-        callbacksRef.current.onResize(...args);
+        callbacksRef.current.onResize(id, cols, rows);
       },
-      onReady: (...args) => callbacksRef.current.onReady?.(...args),
+      onReady: (...args) => {
+        if (!processExited.current) callbacksRef.current.onReady?.(...args);
+      },
     });
     resizeRef.current = resize;
     fitRef.current = { closeOnUnmount };
@@ -1422,6 +1627,14 @@ export function TerminalView({
       leftAtRef.current = undefined;
       if (terminal.buffer.active.viewportY < terminal.buffer.active.baseY) terminal.scrollToBottom();
     };
+    const startComposition = (): void => {
+      composing.current = true;
+    };
+    const endComposition = (): void => {
+      composing.current = false;
+    };
+    container.addEventListener("compositionstart", startComposition, true);
+    container.addEventListener("compositionend", endComposition, true);
     const keyInput = terminal.onKey(noteUserInput);
     const textInput = (event: Event): void => {
       const { data, isComposing } = event as InputEvent;
@@ -1430,7 +1643,7 @@ export function TerminalView({
     container.addEventListener("input", textInput, true);
     container.addEventListener("compositionend", textInput, true);
     const input = terminal.onData((data) => {
-      if (preservingHoverSelection) return;
+      if (preservingHoverSelection || composing.current || processExited.current) return;
       if (preferencesRef.current.terminalMouseHideWhileTyping) setHidePointer(true);
       const activeConnectionId = connectionIdRef.current;
       const forward = Boolean(activeConnectionId) && (imeInputGuard === undefined || imeInputGuard.shouldForward(data));
@@ -1456,9 +1669,11 @@ export function TerminalView({
     const pacedWheelReports = new WeakSet<WheelEvent>();
     terminal.attachCustomWheelEventHandler((event) => {
       const mouseMode = terminal.modes.mouseTrackingMode;
-      if (!pacedWheelReports.has(event)) terminal.options.scrollSensitivity =
-        terminal.buffer.active.type === "alternate" || !["none", "x10"].includes(mouseMode)
-          ? preferencesRef.current.terminalTuiScrollSensitivity : preferencesRef.current.terminalScrollSensitivity;
+      if (!pacedWheelReports.has(event))
+        terminal.options.scrollSensitivity =
+          terminal.buffer.active.type === "alternate" || !["none", "x10"].includes(mouseMode)
+            ? preferencesRef.current.terminalTuiScrollSensitivity
+            : preferencesRef.current.terminalScrollSensitivity;
       // When neither scrollback nor a mouse protocol handles wheel motion, xterm
       // falls back to cursor keys. In tmux those keys can reach a shell and recall history.
       // Do not infer this from output: tmux redraws/status updates obscure prompts.
@@ -1470,23 +1685,44 @@ export function TerminalView({
         return false;
       }
       // Only tmux scrolls five lines per report; vim, htop or less over a plain shell keep xterm's own pace.
-      if (pacedWheelReports.has(event) || !historySourceEnabledRef.current || mouseMode === "none" || mouseMode === "x10" ||
-        event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL || event.shiftKey || !terminal.element) return true;
+      if (
+        pacedWheelReports.has(event) ||
+        !historySourceEnabledRef.current ||
+        mouseMode === "none" ||
+        mouseMode === "x10" ||
+        event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL ||
+        event.shiftKey ||
+        !terminal.element
+      )
+        return true;
       // The program reads wheel reports (tmux with mouse on). Send our own, paced to the travel;
       // xterm takes a one-line event as exactly one report.
-      const rowHeight = (terminal.element.querySelector(".xterm-screen")?.getBoundingClientRect().height ?? 0) / terminal.rows;
-      const count = wheelPacer.reports(event.deltaY / (rowHeight || 16) * preferencesRef.current.terminalTuiScrollSensitivity * (event.altKey ? preferencesRef.current.terminalFastScrollSensitivity : 1), event.timeStamp);
+      const rowHeight =
+        (terminal.element.querySelector(".xterm-screen")?.getBoundingClientRect().height ?? 0) / terminal.rows;
+      const count = wheelPacer.reports(
+        (event.deltaY / (rowHeight || 16)) *
+          preferencesRef.current.terminalTuiScrollSensitivity *
+          (event.altKey ? preferencesRef.current.terminalFastScrollSensitivity : 1),
+        event.timeStamp,
+      );
       for (let sent = 0; sent < Math.abs(count); sent += 1) {
         const report = new WheelEvent("wheel", {
-          deltaY: Math.sign(count), deltaMode: WheelEvent.DOM_DELTA_LINE,
-          clientX: event.clientX, clientY: event.clientY, bubbles: true, cancelable: true,
+          deltaY: Math.sign(count),
+          deltaMode: WheelEvent.DOM_DELTA_LINE,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          bubbles: true,
+          cancelable: true,
         });
         pacedWheelReports.add(report);
         // The pacer already applied speed. xterm otherwise scales the synthetic report a second time.
         const sensitivity = terminal.options.scrollSensitivity;
         terminal.options.scrollSensitivity = 1;
-        try { terminal.element.dispatchEvent(report); }
-        finally { terminal.options.scrollSensitivity = sensitivity; }
+        try {
+          terminal.element.dispatchEvent(report);
+        } finally {
+          terminal.options.scrollSensitivity = sensitivity;
+        }
       }
       return false;
     });
@@ -1505,10 +1741,15 @@ export function TerminalView({
       const history = screenHistoryRef.current;
       if (!bounds?.height || !bounds.width || !history.currentPageLength) return;
       const cell = terminalCellSize(terminal, bounds);
-      const row = Math.max(0, Math.min(history.currentPageLength - 1,
-        Math.floor((clientY - bounds.top) / cell.height)));
-      const column = snapCellBoundary(terminal.buffer.active.getLine(terminal.buffer.active.viewportY + row),
-        (clientX - bounds.left) / cell.width, terminal.cols);
+      const row = Math.max(
+        0,
+        Math.min(history.currentPageLength - 1, Math.floor((clientY - bounds.top) / cell.height)),
+      );
+      const column = snapCellBoundary(
+        terminal.buffer.active.getLine(terminal.buffer.active.viewportY + row),
+        (clientX - bounds.left) / cell.width,
+        terminal.cols,
+      );
       return { line: history.currentPageStart + row, column };
     };
     const drawFullScreenSelection = (): void => {
@@ -1519,14 +1760,21 @@ export function TerminalView({
       const bounds = screen?.getBoundingClientRect();
       if (!bounds?.height || !bounds.width) return;
       const containerBounds = container.getBoundingClientRect();
-      const [first, last] = selection.anchor.line < selection.cursor.line ||
+      const [first, last] =
+        selection.anchor.line < selection.cursor.line ||
         (selection.anchor.line === selection.cursor.line && selection.anchor.column <= selection.cursor.column)
-        ? [selection.anchor, selection.cursor] : [selection.cursor, selection.anchor];
+          ? [selection.anchor, selection.cursor]
+          : [selection.cursor, selection.anchor];
       const { width: cellWidth, height: cellHeight } = terminalCellSize(terminal, bounds);
       const history = screenHistoryRef.current;
       const pageStart = history.currentPageStart;
-      if (selection.releasedText !== undefined && (last.line < pageStart || first.line >= pageStart + history.currentPageLength ||
-        history.selectedText(first.line, first.column, last.line, last.column) !== selection.releasedText)) return;
+      if (
+        selection.releasedText !== undefined &&
+        (last.line < pageStart ||
+          first.line >= pageStart + history.currentPageLength ||
+          history.selectedText(first.line, first.column, last.line, last.column) !== selection.releasedText)
+      )
+        return;
       for (let row = 0; row < screenHistoryRef.current.currentPageLength; row += 1) {
         const line = pageStart + row;
         if (line < first.line || line > last.line) continue;
@@ -1585,7 +1833,14 @@ export function TerminalView({
     const turnFullScreenPage = (): void => {
       const selection = fullScreenSelection;
       const activeConnectionId = connectionIdRef.current;
-      if (!selection?.dragging || !selection.holding || !selection.pageDirection || !activeConnectionId || !pagesOnWheel()) return;
+      if (
+        !selection?.dragging ||
+        !selection.holding ||
+        !selection.pageDirection ||
+        !activeConnectionId ||
+        !pagesOnWheel()
+      )
+        return;
       if (selection.connectionId !== activeConnectionId) {
         cancelFullScreenSelection();
         return;
@@ -1610,25 +1865,41 @@ export function TerminalView({
       if (point) selection.cursor = point;
       drawFullScreenSelection();
       const bounds = container.querySelector<HTMLElement>(".xterm-screen")?.getBoundingClientRect();
-      const direction = bounds && event.clientY < bounds.top + selectionEdgeSizePx ? -1
-        : bounds && event.clientY > bounds.bottom - selectionEdgeSizePx ? 1 : 0;
+      const direction =
+        bounds && event.clientY < bounds.top + selectionEdgeSizePx
+          ? -1
+          : bounds && event.clientY > bounds.bottom - selectionEdgeSizePx
+            ? 1
+            : 0;
       if (selection.pageDirection === direction) return;
       stopFullScreenPageTurn();
       selection.pageDirection = direction;
       if (direction) selection.pageTimer = window.setInterval(turnFullScreenPage, 300);
     };
     const startFullScreenSelection = (event: MouseEvent): boolean => {
-      if (event.altKey || event.detail >= 2 || !pagesOnWheel() || terminal.buffer.active.type !== "alternate" ||
-        !["none", "x10"].includes(terminal.modes.mouseTrackingMode)) return false;
+      if (
+        event.altKey ||
+        event.detail >= 2 ||
+        !pagesOnWheel() ||
+        terminal.buffer.active.type !== "alternate" ||
+        !["none", "x10"].includes(terminal.modes.mouseTrackingMode)
+      )
+        return false;
       captureVisibleScreen();
       const point = pointAt(event.clientX, event.clientY);
       if (!point) return false;
       cancelFullScreenSelection();
       fullScreenSelection = {
-        anchor: point, cursor: point,
-        originX: event.clientX, originY: event.clientY,
-        pointerX: event.clientX, pointerY: event.clientY,
-        dragging: false, holding: true, pageDirection: 0, connectionId: connectionIdRef.current,
+        anchor: point,
+        cursor: point,
+        originX: event.clientX,
+        originY: event.clientY,
+        pointerX: event.clientX,
+        pointerY: event.clientY,
+        dragging: false,
+        holding: true,
+        pageDirection: 0,
+        connectionId: connectionIdRef.current,
       };
       document.addEventListener("mousemove", moveFullScreenDrag, true);
       document.addEventListener("mouseup", finishFullScreenDrag, true);
@@ -1639,10 +1910,14 @@ export function TerminalView({
       const selection = fullScreenSelection;
       if (!selection?.dragging) return;
       if (selection.releasedText !== undefined) return selection.releasedText;
-      return screenHistoryRef.current.selectedText(
-        selection.anchor.line, selection.anchor.column,
-        selection.cursor.line, selection.cursor.column,
-      ) || undefined;
+      return (
+        screenHistoryRef.current.selectedText(
+          selection.anchor.line,
+          selection.anchor.column,
+          selection.cursor.line,
+          selection.cursor.column,
+        ) || undefined
+      );
     };
     const routePageWheel = (event: WheelEvent): void => {
       const activeConnectionId = connectionIdRef.current;
@@ -1658,7 +1933,9 @@ export function TerminalView({
       const direction = Math.sign(event.deltaY);
       if (!direction) return;
       const now = Date.now();
-      const speed = preferencesRef.current.terminalTuiScrollSensitivity * (event.altKey ? preferencesRef.current.terminalFastScrollSensitivity : 1);
+      const speed =
+        preferencesRef.current.terminalTuiScrollSensitivity *
+        (event.altKey ? preferencesRef.current.terminalFastScrollSensitivity : 1);
       if (direction === lastPageWheelDirection && now - lastPageWheelAt < Math.max(12, 120 / speed)) return;
       lastPageWheelAt = now;
       lastPageWheelDirection = direction;
@@ -1728,7 +2005,10 @@ export function TerminalView({
     const selectedCopyText = (): string | undefined => {
       const fullScreenText = fullScreenCopyText();
       const selection = terminal.getSelection();
-      const text = fullScreenText || releasedSelection.copyText || (selection ? resolveCopiedWebLink(terminal, selection) ?? selection : undefined);
+      const text =
+        fullScreenText ||
+        releasedSelection.copyText ||
+        (selection ? (resolveCopiedWebLink(terminal, selection) ?? selection) : undefined);
       return text && preferencesRef.current.terminalTrimGutter ? text.replace(/^[ \t]+/gm, "") : text;
     };
     const writeClipboard = (text: string): void => {
@@ -1766,9 +2046,12 @@ export function TerminalView({
     const pasteClipboardText = (): void => {
       const connection = connectionIdRef.current;
       if (!connection) return;
-      void navigator.clipboard?.readText().then((text) => {
-        if (connectionIdRef.current === connection && typeof text === "string") pasteText(text);
-      }).catch(() => undefined);
+      void navigator.clipboard
+        ?.readText()
+        .then((text) => {
+          if (connectionIdRef.current === connection && typeof text === "string") pasteText(text);
+        })
+        .catch(() => undefined);
     };
     const rightClickPaste = (event: MouseEvent): void => {
       if (!preferencesRef.current.terminalRightClickPaste) return;
@@ -1786,50 +2069,71 @@ export function TerminalView({
       const menuHoveredLink: TerminalContextMenuLink | undefined = hoveredLink
         ? {
             kind: hoveredLink.kind,
-            copyText: hoveredLink.kind === "url"
-              ? (hoveredLink.copyText ?? hoveredLink.url)
-              : (hoveredLink.copyText ?? hoveredLink.displayText),
+            copyText:
+              hoveredLink.kind === "url"
+                ? (hoveredLink.copyText ?? hoveredLink.url)
+                : (hoveredLink.copyText ?? hoveredLink.displayText),
           }
         : undefined;
-      setContextMenu({ x: event.clientX, y: event.clientY, selectionText, hoveredLink: menuHoveredLink, onAction: (action) => {
-        switch (action) {
-          case "copy": {
-            const text = selectedCopyText() || selectionText;
-            if (text) writeClipboard(text);
-            break;
-          }
-          case "paste": pasteClipboardText(); break;
-          case "selectAll": dismissTypedSelection(); terminal.selectAll(); break;
-          case "find":
-            dismissTypedSelection();
-            setSearchOpen(true);
-            break;
-          case "clear": dismissTypedSelection(); terminal.clear(); break;
-          case "splitRight": callbacksRef.current.onSplitRight?.(); break;
-          case "splitDown": callbacksRef.current.onSplitDown?.(); break;
-          case "openLink":
-            if (hoveredLink) {
-              if (hoveredLink.kind === "url") {
-                if (hoveredLink.open) hoveredLink.open();
-                else openWebLink(hoveredLink.url);
-              } else {
-                hoveredLink.open();
-              }
-            } else if (selectedWebUrl) {
-              openWebLink(selectedWebUrl);
+      setContextMenu({
+        x: event.clientX,
+        y: event.clientY,
+        selectionText,
+        hoveredLink: menuHoveredLink,
+        onAction: (action) => {
+          switch (action) {
+            case "copy": {
+              const text = selectedCopyText() || selectionText;
+              if (text) writeClipboard(text);
+              break;
             }
-            break;
-          case "copyLink":
-            if (menuHoveredLink) writeClipboard(menuHoveredLink.copyText);
-            else if (selectedWebUrl) writeClipboard(selectedWebUrl);
-            break;
-          case "searchWeb":
-            void window.moshi.invoke(ipcChannels.externalOpen, {
-              url: `https://www.google.com/search?q=${encodeURIComponent(selectionText.trim().slice(0, 500))}`,
-            }).catch(() => undefined);
-            break;
-        }
-      } });
+            case "paste":
+              pasteClipboardText();
+              break;
+            case "selectAll":
+              dismissTypedSelection();
+              terminal.selectAll();
+              break;
+            case "find":
+              dismissTypedSelection();
+              setSearchOpen(true);
+              break;
+            case "clear":
+              dismissTypedSelection();
+              terminal.clear();
+              break;
+            case "splitRight":
+              callbacksRef.current.onSplitRight?.();
+              break;
+            case "splitDown":
+              callbacksRef.current.onSplitDown?.();
+              break;
+            case "openLink":
+              if (hoveredLink) {
+                if (hoveredLink.kind === "url") {
+                  if (hoveredLink.open) hoveredLink.open();
+                  else openWebLink(hoveredLink.url);
+                } else {
+                  hoveredLink.open();
+                }
+              } else if (selectedWebUrl) {
+                openWebLink(selectedWebUrl);
+              }
+              break;
+            case "copyLink":
+              if (menuHoveredLink) writeClipboard(menuHoveredLink.copyText);
+              else if (selectedWebUrl) writeClipboard(selectedWebUrl);
+              break;
+            case "searchWeb":
+              void window.moshi
+                .invoke(ipcChannels.externalOpen, {
+                  url: `https://www.google.com/search?q=${encodeURIComponent(selectionText.trim().slice(0, 500))}`,
+                })
+                .catch(() => undefined);
+              break;
+          }
+        },
+      });
     };
     const preserveContextSelection = (event: MouseEvent): void => {
       if (!isContextMouseDown(event) || preferencesRef.current.terminalRightClickPaste) return;
@@ -1843,7 +2147,29 @@ export function TerminalView({
     // xterm supports one Option policy at a time; update it before its keyboard translator runs.
     const optionSides = new Set<string>();
     const optionKey = (event: KeyboardEvent): void => {
-      if (event.type === "keydown" && preferencesRef.current.terminalJisYenToBackslash && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "¥" || event.code === "IntlYen")) {
+      // Leave the browser's candidate selection alone. A compositionend
+      // commit still reaches xterm and the existing IME deduplication guard.
+      if (isImeComposing(event) || composing.current) {
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (processExited.current && event.key === "Enter" && event.type === "keydown" && !event.repeat) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        if (!connectionIdRef.current && callbacksRef.current.onReady) {
+          processExited.current = false;
+          callbacksRef.current.onReady(terminal.cols, terminal.rows);
+        }
+        return;
+      }
+      if (
+        event.type === "keydown" &&
+        preferencesRef.current.terminalJisYenToBackslash &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        (event.key === "¥" || event.code === "IntlYen")
+      ) {
         const activeConnectionId = connectionIdRef.current;
         if (activeConnectionId) {
           event.preventDefault();
@@ -1858,10 +2184,18 @@ export function TerminalView({
         else optionSides.add(event.code);
       }
       const mode = preferencesRef.current.terminalMacOptionAsAlt;
-      terminal.options.macOptionIsMeta = mode === "both" || (mode === "auto" && autoOptionRef.current) ||
-        (mode === "left" && optionSides.has("AltLeft")) || (mode === "right" && optionSides.has("AltRight"));
+      terminal.options.macOptionIsMeta =
+        mode === "both" ||
+        (mode === "auto" && autoOptionRef.current) ||
+        (mode === "left" && optionSides.has("AltLeft")) ||
+        (mode === "right" && optionSides.has("AltRight"));
     };
-    const resetOption = (): void => { optionSides.clear(); terminal.options.macOptionIsMeta = (preferencesRef.current.terminalMacOptionAsAlt === "both" || (preferencesRef.current.terminalMacOptionAsAlt === "auto" && autoOptionRef.current)); };
+    const resetOption = (): void => {
+      optionSides.clear();
+      terminal.options.macOptionIsMeta =
+        preferencesRef.current.terminalMacOptionAsAlt === "both" ||
+        (preferencesRef.current.terminalMacOptionAsAlt === "auto" && autoOptionRef.current);
+    };
     container.addEventListener("keydown", optionKey, true);
     container.addEventListener("keyup", optionKey, true);
     window.addEventListener("blur", resetOption);
@@ -1892,7 +2226,9 @@ export function TerminalView({
         event.stopPropagation();
         writeClipboard(output);
         const lines = output ? output.split("\n").length : 0;
-        setNotice(language === "zh-CN" ? `已复制命令输出（${lines} 行）` : `Copied the command's output (${lines} lines)`);
+        setNotice(
+          language === "zh-CN" ? `已复制命令输出（${lines} 行）` : `Copied the command's output (${lines} lines)`,
+        );
       }
     };
     const handleCopyKeyDown = (event: KeyboardEvent): void => {
@@ -1910,7 +2246,10 @@ export function TerminalView({
       if (!activeConnectionId || !hostId) return;
       if (callbacksRef.current.onBeforePasteImage?.() === false) return;
       try {
-        const path = await window.moshi.invoke(ipcChannels.terminalPasteImage, { hostId, connectionId: activeConnectionId });
+        const path = await window.moshi.invoke(ipcChannels.terminalPasteImage, {
+          hostId,
+          connectionId: activeConnectionId,
+        });
         if (connectionIdRef.current !== activeConnectionId) return;
         if (typeof path === "string" && path.startsWith("/")) {
           setPasteError("");
@@ -1936,7 +2275,9 @@ export function TerminalView({
     const pasteText = (text: string): void => {
       if (!connectionIdRef.current || !text) return;
       if (pasteTooLarge(text)) {
-        setPasteError(language === "zh-CN" ? "粘贴内容超过 16 MB，没有发送" : "The paste is over 16 MB and was not sent");
+        setPasteError(
+          language === "zh-CN" ? "粘贴内容超过 16 MB，没有发送" : "The paste is over 16 MB and was not sent",
+        );
         return;
       }
       noteUserInput();
@@ -1948,8 +2289,8 @@ export function TerminalView({
       if (!connectionIdRef.current) return;
       const types = Array.from(event.clipboardData?.types ?? []);
       const files = Array.from(event.clipboardData?.files ?? []);
-      const hasImage = types.some((type) => type.startsWith("image/")) ||
-        files.some((file) => file.type.startsWith("image/"));
+      const hasImage =
+        types.some((type) => type.startsWith("image/")) || files.some((file) => file.type.startsWith("image/"));
       const text = event.clipboardData?.getData?.("text/plain") ?? "";
       if (!hasImage || !pasteImageHostIdRef.current) {
         if (text) {
@@ -1970,7 +2311,16 @@ export function TerminalView({
       void pasteImage(false);
     };
     const handleImageShortcut = (event: KeyboardEvent): void => {
-      if (!pasteImageHostIdRef.current || !connectionIdRef.current || !event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "v") return;
+      if (
+        !pasteImageHostIdRef.current ||
+        !connectionIdRef.current ||
+        !event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "v"
+      )
+        return;
       event.preventDefault();
       event.stopImmediatePropagation();
       void pasteImage(true);
@@ -2009,26 +2359,41 @@ export function TerminalView({
     const trackSelectionPointer = (event: MouseEvent): void => {
       if (!selectionGestureActive || replayedSelectionMoves.has(event)) return;
       selectionPointer = {
-        clientX: event.clientX, clientY: event.clientY,
-        altKey: event.altKey, ctrlKey: event.ctrlKey,
-        metaKey: event.metaKey, shiftKey: event.shiftKey,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
       };
       const bounds = container.querySelector<HTMLElement>(".xterm-screen")?.getBoundingClientRect();
-      if (bounds && bounds.height > 0 && bounds.width > 0 && terminal.buffer.active.type === "alternate" &&
-        historySourceEnabledRef.current && !historyDragRef.current &&
-        Math.abs(event.clientY - selectionStartY) >= 4 && headsPastEdge(event.clientY, bounds)) {
+      if (
+        bounds &&
+        bounds.height > 0 &&
+        bounds.width > 0 &&
+        terminal.buffer.active.type === "alternate" &&
+        historySourceEnabledRef.current &&
+        !historyDragRef.current &&
+        Math.abs(event.clientY - selectionStartY) >= 4 &&
+        headsPastEdge(event.clientY, bounds)
+      ) {
         // The vertical edge alone decides, so a drag leaving the window diagonally still continues.
         beginHistoryDrag(event, bounds);
         return;
       }
       // xterm already scrolls while the pointer is outside the screen. Only
       // help within the edge band, or both timers would accelerate the drag.
-      selectionScrollDirection = bounds && bounds.height > 0 &&
+      selectionScrollDirection =
+        bounds &&
+        bounds.height > 0 &&
         Math.hypot(event.clientX - selectionStartX, event.clientY - selectionStartY) >= 4 &&
         terminal.buffer.active.type === "normal"
-        ? event.clientY >= bounds.top && event.clientY < bounds.top + selectionEdgeSizePx ? -1
-          : event.clientY <= bounds.bottom && event.clientY > bounds.bottom - selectionEdgeSizePx ? 1 : 0
-        : 0;
+          ? event.clientY >= bounds.top && event.clientY < bounds.top + selectionEdgeSizePx
+            ? -1
+            : event.clientY <= bounds.bottom && event.clientY > bounds.bottom - selectionEdgeSizePx
+              ? 1
+              : 0
+          : 0;
       if (selectionScrollDirection && selectionScrollTimer === undefined) {
         selectionScrollTimer = window.setInterval(scrollSelectionAtEdge, selectionEdgeScrollIntervalMs);
       } else if (!selectionScrollDirection && selectionScrollTimer !== undefined) {
@@ -2059,10 +2424,10 @@ export function TerminalView({
       // into a read-only copy of that history instead of sending the program keys.
       const buffer = terminal.buffer.active;
       const rowAt = (y: number): number =>
-        Math.max(0, Math.min(terminal.rows - 1, Math.floor((y - bounds.top) / bounds.height * terminal.rows)));
+        Math.max(0, Math.min(terminal.rows - 1, Math.floor(((y - bounds.top) / bounds.height) * terminal.rows)));
       const lineAt = (row: number): string => buffer.getLine(row)?.translateToString(true, 0, terminal.cols) ?? "";
       const cellAt = (x: number): number =>
-        Math.max(0, Math.min(terminal.cols, Math.round((x - bounds.left) / bounds.width * terminal.cols)));
+        Math.max(0, Math.min(terminal.cols, Math.round(((x - bounds.left) / bounds.width) * terminal.cols)));
       // Wide characters take two cells but one string position.
       const columnAt = (row: number, x: number): number =>
         buffer.getLine(row)?.translateToString(false, 0, cellAt(x)).length ?? cellAt(x);
@@ -2242,7 +2607,13 @@ export function TerminalView({
     };
     const routePrimaryMouseDown = (event: MouseEvent): void => {
       if (!replayingMouseDown && event.button === 0) linkGesture.begin(event);
-      if (!replayingMouseDown && event.button === 0 && !event.altKey && !event.ctrlKey && (linkGesture.hovered || event.metaKey)) {
+      if (
+        !replayingMouseDown &&
+        event.button === 0 &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        (linkGesture.hovered || event.metaKey)
+      ) {
         cancelFullScreenSelection();
         terminal.clearSelection();
         muteLinkRelease = linkGesture.hovered;
@@ -2252,8 +2623,13 @@ export function TerminalView({
         document.addEventListener("mouseup", endLinkPress, true);
         return;
       }
-      if (event.button === 0 && event.target instanceof Element && event.target.closest(".xterm-screen") &&
-        startFullScreenSelection(event)) return;
+      if (
+        event.button === 0 &&
+        event.target instanceof Element &&
+        event.target.closest(".xterm-screen") &&
+        startFullScreenSelection(event)
+      )
+        return;
       if (fullScreenSelection) cancelFullScreenSelection();
       if (event.button === 0 && event.altKey && terminal.modes.mouseTrackingMode !== "none") {
         startSelectionDrag(event.clientX, event.clientY);
@@ -2266,8 +2642,12 @@ export function TerminalView({
         !(event.target instanceof Element) ||
         !event.target.closest(".xterm-screen")
       ) {
-        if (event.button === 0 && terminal.modes.mouseTrackingMode === "none" &&
-          event.target instanceof Element && event.target.closest(".xterm-screen")) {
+        if (
+          event.button === 0 &&
+          terminal.modes.mouseTrackingMode === "none" &&
+          event.target instanceof Element &&
+          event.target.closest(".xterm-screen")
+        ) {
           startSelectionGesture(event.clientX, event.clientY);
         }
         return;
@@ -2278,9 +2658,13 @@ export function TerminalView({
       // second press local so tmux cannot interpret it as DoubleClick1Pane
       // and enter copy mode instead of selecting a word in xterm.
       const previousClick = lastClick;
-      const isDoubleClick = event.detail >= 2 || Boolean(previousClick &&
-        Date.now() - previousClick.time <= doubleClickIntervalMs &&
-        Math.hypot(event.clientX - previousClick.x, event.clientY - previousClick.y) <= doubleClickDistancePx);
+      const isDoubleClick =
+        event.detail >= 2 ||
+        Boolean(
+          previousClick &&
+            Date.now() - previousClick.time <= doubleClickIntervalMs &&
+            Math.hypot(event.clientX - previousClick.x, event.clientY - previousClick.y) <= doubleClickDistancePx,
+        );
       if (isDoubleClick) {
         lastClick = { x: event.clientX, y: event.clientY, time: Date.now() };
         replayMouseDown(event, true, event.detail >= 2 ? event.detail : 2);
@@ -2308,8 +2692,12 @@ export function TerminalView({
     const preserveSelectionOnMouseMove = (event: MouseEvent): void => {
       // Keep Linkifier2's hover detection running, but discard any-motion reports that
       // would count as remote input and clear a retained local selection.
-      const shouldPreserve = !selectionDragActive && !pendingMouseDown && event.buttons === 0 &&
-        terminal.modes.mouseTrackingMode === "any" && terminal.hasSelection();
+      const shouldPreserve =
+        !selectionDragActive &&
+        !pendingMouseDown &&
+        event.buttons === 0 &&
+        terminal.modes.mouseTrackingMode === "any" &&
+        terminal.hasSelection();
       if (!shouldPreserve) return;
       if (!preservingHoverSelection) {
         preservingHoverSelection = true;
@@ -2336,8 +2724,21 @@ export function TerminalView({
     });
     window.addEventListener("blur", resetLinkGesture);
     window.addEventListener("resize", resetLinkGesture);
+    let dragTimer: number | undefined;
     const resizeObserver = new ResizeObserver(([entry]) => {
-      if (entry) resize.observe(entry.contentRect.width, entry.contentRect.height);
+      if (!entry || !activeRef.current) return;
+      const { width, height } = entry.contentRect;
+      resize.observe(width, height);
+      if (!workspace) return;
+      // Keep activation, snapshot resizing and font fitting on the existing
+      // controller. Settle a workspace drag at 100ms, cancelling its longer
+      // standalone timer. SessionTerminalView deduplicates the final PTY grid.
+      window.clearTimeout(dragTimer);
+      if (width > 0 && height > 0) {
+        dragTimer = window.setTimeout(() => {
+          if (activeRef.current && connectionIdRef.current) resize.sync(false, true);
+        }, TERMINAL_RESIZE_DELAY);
+      }
     });
     resizeObserver.observe(container);
 
@@ -2402,6 +2803,7 @@ export function TerminalView({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       scaleCheck?.dispose();
       resolutionQuery?.removeEventListener?.("change", scheduleViewportRefit);
+      window.clearTimeout(dragTimer);
       resizeObserver.disconnect();
       clearPendingMouseDown();
       stopSelectionGesture();
@@ -2448,6 +2850,8 @@ export function TerminalView({
       input.dispose();
       keyInput.dispose();
       container.removeEventListener("input", textInput, true);
+      container.removeEventListener("compositionstart", startComposition, true);
+      container.removeEventListener("compositionend", endComposition, true);
       container.removeEventListener("compositionend", textInput, true);
       osc52.dispose();
       binaryInput.dispose();
@@ -2533,7 +2937,11 @@ export function TerminalView({
     terminal.options.theme = resolvedTheme;
     terminal.options.minimumContrastRatio = skinAppearance
       ? 4.5
-      : resolveTerminalMinimumContrastRatio(resolvedTheme.background, colorScheme, preferences.terminalMinimumContrastRatio);
+      : resolveTerminalMinimumContrastRatio(
+          resolvedTheme.background,
+          colorScheme,
+          preferences.terminalMinimumContrastRatio,
+        );
     terminal.options.wordSeparator = preferences.terminalWordSeparator || TERMINAL_DEFAULT_WORD_SEPARATOR;
     terminal.options.fontFamily = resolvedFontFamily;
     terminal.options.fontSize = terminalFontSize;
@@ -2546,12 +2954,37 @@ export function TerminalView({
     terminal.options.scrollback = scrollback;
     terminal.options.scrollSensitivity = preferences.terminalScrollSensitivity;
     terminal.options.fastScrollSensitivity = preferences.terminalFastScrollSensitivity;
-    terminal.options.macOptionIsMeta = (preferences.terminalMacOptionAsAlt === "both" || (preferences.terminalMacOptionAsAlt === "auto" && autoOptionIsMeta));
+    terminal.options.macOptionIsMeta =
+      preferences.terminalMacOptionAsAlt === "both" ||
+      (preferences.terminalMacOptionAsAlt === "auto" && autoOptionIsMeta);
     const animationFrame = requestAnimationFrame(() => {
       resizeRef.current?.sync(true);
     });
     return () => cancelAnimationFrame(animationFrame);
-  }, [closeOnUnmount, resolvedFontFamily, resolvedTheme, terminalFontSize, skinAppearance, colorScheme, scrollback, preferences.terminalFontWeight, preferences.terminalFontWeightBold, preferences.terminalLineHeight, preferences.terminalCursorStyle, preferences.terminalCursorBlink, preferences.terminalScrollOnInput, preferences.terminalScrollSensitivity, preferences.terminalFastScrollSensitivity, preferences.terminalMacOptionAsAlt, autoOptionIsMeta, preferences.terminalPadding, preferences.terminalPaddingX, preferences.terminalPaddingY, preferences.terminalMinimumContrastRatio, preferences.terminalWordSeparator]);
+  }, [
+    closeOnUnmount,
+    resolvedFontFamily,
+    resolvedTheme,
+    terminalFontSize,
+    skinAppearance,
+    colorScheme,
+    scrollback,
+    preferences.terminalFontWeight,
+    preferences.terminalFontWeightBold,
+    preferences.terminalLineHeight,
+    preferences.terminalCursorStyle,
+    preferences.terminalCursorBlink,
+    preferences.terminalScrollOnInput,
+    preferences.terminalScrollSensitivity,
+    preferences.terminalFastScrollSensitivity,
+    preferences.terminalMacOptionAsAlt,
+    autoOptionIsMeta,
+    preferences.terminalPadding,
+    preferences.terminalPaddingX,
+    preferences.terminalPaddingY,
+    preferences.terminalMinimumContrastRatio,
+    preferences.terminalWordSeparator,
+  ]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -2559,7 +2992,8 @@ export function TerminalView({
   }, [resolvedFontFamily, terminalFontSize, preferences.terminalFontWeight, preferences.terminalFontWeightBold]);
 
   useEffect(() => {
-    const terminal = terminalRef.current, container = containerRef.current;
+    const terminal = terminalRef.current,
+      container = containerRef.current;
     if (!terminal || !container || !skinAppearance) return;
     return followTerminalSkinCells(terminal, container, skinAppearance.base);
   }, [skinAppearance, closeOnUnmount, scrollback]);
@@ -2582,12 +3016,16 @@ export function TerminalView({
     markGpuRendererShown(terminal);
     gpuHiddenByCleanupRef.current = false;
     let stopWatching: (() => void) | undefined;
-    showGpuRenderer(terminal, () => {
-      stopWatching?.();
-      if (!activeRef.current) return;
-      resizeRef.current?.rendererChanged();
-      stopWatching = watchCanvasScale(terminal);
-    }, terminalGpu === "on");
+    showGpuRenderer(
+      terminal,
+      () => {
+        stopWatching?.();
+        if (!activeRef.current) return;
+        resizeRef.current?.rendererChanged();
+        stopWatching = watchCanvasScale(terminal);
+      },
+      terminalGpu === "on",
+    );
     // A retained renderer can resume without an attach callback.
     stopWatching ??= watchCanvasScale(terminal);
     gpuShownInLayoutRef.current = true;
@@ -2598,7 +3036,10 @@ export function TerminalView({
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
-    if (gpuMode === "drop") { dropGpuRenderer(terminal); return; }
+    if (gpuMode === "drop") {
+      dropGpuRenderer(terminal);
+      return;
+    }
     if (gpuMode === "keep") return;
     let stopWatching: (() => void) | undefined;
     if (gpuShownInLayoutRef.current) {
@@ -2608,12 +3049,16 @@ export function TerminalView({
         markGpuRendererShown(terminal);
       }
     } else {
-      showGpuRenderer(terminal, () => {
-        stopWatching?.();
-        if (!activeRef.current) return;
-        resizeRef.current?.rendererChanged();
-        stopWatching = watchCanvasScale(terminal);
-      }, terminalGpu === "on");
+      showGpuRenderer(
+        terminal,
+        () => {
+          stopWatching?.();
+          if (!activeRef.current) return;
+          resizeRef.current?.rendererChanged();
+          stopWatching = watchCanvasScale(terminal);
+        },
+        terminalGpu === "on",
+      );
       // A retained renderer can resume without an attach callback.
       stopWatching ??= watchCanvasScale(terminal);
     }
@@ -2646,7 +3091,7 @@ export function TerminalView({
       if (next === "degraded") setRestoring(false);
       // Do not flash a warning on a normal remount. Once degraded, keep the
       // warning visible through a manual retry until xterm applies the reset.
-      setDeliveryStatus((current) => next === "restoring" && current === "live" ? current : next);
+      setDeliveryStatus((current) => (next === "restoring" && current === "live" ? current : next));
     });
     recovery.setActive(recoveryActive);
     recoveryRef.current = recovery;
@@ -2656,112 +3101,157 @@ export function TerminalView({
     };
   }, [recoverySource, subscriptionGeneration]);
 
-  useEffect(() => { recoveryRef.current?.setActive(recoveryActive); }, [recoveryActive]);
+  useEffect(() => {
+    recoveryRef.current?.setActive(recoveryActive);
+  }, [recoveryActive]);
 
-  useEffect(() => subscribeData((chunk) => {
-    const terminal = terminalRef.current;
-    const writer = writerRef.current;
-    const discarded = !terminal || !writer || chunk.connectionId !== connectionIdRef.current;
-    const hidden = document.visibilityState === "hidden";
-    if ((discarded || hidden) && chunk.ack) acknowledge(chunk.connectionId, chunk.ack.chars, chunk.ack.epoch);
-    if (discarded) return;
-    // Preserve the received tail for exit diagnostics, even if the last write is waiting for a frame.
-    if (chunk.data.length >= 4_096) recentOutputRef.current = chunk.data.slice(-4_096);
-    else {
-      const recent = recentOutputRef.current;
-      recentOutputRef.current = (recent.length >= 8_192 ? recent.slice(-4_096) : recent) + chunk.data;
+  // App delegates the redraw of a parked delivery to the view. A retained
+  // grid does not remount, so resume that delivery explicitly, once.
+  useEffect(() => {
+    if (deliveryParked && !recoveryActive) parkedDelivery.current = connectionId;
+    if (parkedDelivery.current !== connectionId) parkedDelivery.current = null;
+    if (!deliveryParked && recoveryActive && parkedDelivery.current) {
+      parkedDelivery.current = null;
+      recoveryRef.current?.restore(false);
     }
-    const onResult = recoveryRef.current?.receive(chunk);
-    const packet = hidden && chunk.ack ? { ...chunk, ack: undefined } : chunk;
-    if (!chunk.reset) {
-      liveRedrawGuardRef.current?.inspectChunk(chunk.data);
-      writer.enqueue(packet, undefined, (parsed) => {
-        onResult?.(parsed);
-        liveRedrawGuardRef.current?.onChunkParsed(writer.hasMoreQueued);
-      });
-      return;
-    }
+  }, [connectionId, deliveryParked, recoveryActive]);
 
-    liveRedrawGuardRef.current?.onReset();
-    if (activeRef.current) liveRedrawGuardRef.current?.arm();
-    const generation = ++resetGenerationRef.current;
-    let finishSnapshot: (() => void) | undefined;
-    let releaseReplay: (() => void) | undefined;
-    let intent: ScrollIntent | undefined;
-    let replayScrollGeneration: number;
-    let finished = false;
-    writer.enqueue({ ...packet, data: "\x18\x1bc" + chunk.data }, {
-      progress() { recoveryRef.current?.parsedSlice(chunk); },
-      before() {
-        if (terminalRef.current !== terminal) return;
-        // A warm snapshot may start long after activation consumed its marker. Read the
-        // current viewport here so intervening user navigation wins, even on a late reset.
-        const parked = parkedScroll?.current;
-        intent = parked?.connectionId === chunk.connectionId && !scrollGeneration.current
-          ? parked.intent : hiddenIntentRef.current ?? captureScrollIntent(terminal);
-        replayScrollGeneration = scrollGeneration.current;
-        snapshotTerminalRef.current = terminal;
-        releaseReplay = synchronizedOutputRef.current?.holdReplay();
-        const size = chunk.snapshotSize;
-        const resize = resizeRef.current;
-        if (!size || !resize) return;
-        // xterm may still own a write from before the page was hidden.
-        terminal.write("", () => {
-          if (finished || terminalRef.current !== terminal) return;
-          if (replayScrollGeneration !== scrollGeneration.current) {
-            intent = captureScrollIntent(terminal);
-            replayScrollGeneration = scrollGeneration.current;
-          }
-          finishSnapshot = resize.beginSnapshot(size.columns, size.rows);
-        });
-      },
-      after(parsed) {
-        finished = true;
-        try {
-          if (parsed && !hasTerminalGap(chunk) && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
-            if (chunk.snapshotCommandMarks) restoreMarksRef.current?.(chunk.snapshotCommandMarks);
-            if (resetGenerationRef.current === generation) {
-              if (chunk.restoreLayer === "viewport" && chunk.snapshotId && chunk.hasOlderHistory !== false) {
-                const normal = terminal.buffer.normal;
-                // The marker follows reflow and is disposed when the first replayed row is trimmed.
-                const cut = terminal.buffer.active.type === "normal" && normal.length >= (chunk.snapshotTailLines ?? 1)
-                  ? terminal.registerMarker(-normal.baseY - normal.cursorY) : undefined;
-                historyCutRef.current = cut;
-                setLayeredSnapshot({ connectionId: chunk.connectionId, snapshotId: chunk.snapshotId, cut });
-              } else {
-                setLayeredSnapshot(null);
-              }
-            }
-            if (import.meta.env.DEV) {
-              console.debug("[terminal] redrawn from the main process's mirror", {
-                connectionId: chunk.connectionId, mouseTracking: terminal.modes.mouseTrackingMode, mouseEncoding: mouseEncodingOf(terminal),
-              });
-            }
-          } else if (resetGenerationRef.current === generation && connectionIdRef.current === chunk.connectionId) {
-            setLayeredSnapshot(null);
-          }
-          finishSnapshot?.();
-          if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
-          if (parsed && intent && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
-            if (parkedScroll) parkedScroll.current = undefined;
-            syncRedrawnViewport(terminal, replayScrollGeneration === scrollGeneration.current ? intent : undefined);
-          }
-          if (intent && writerRef.current === writer) restoreActivationRef.current?.();
-        } finally {
-          releaseReplay?.();
-          releaseReplay = undefined;
-          if (writerRef.current === writer && connectionIdRef.current === chunk.connectionId) {
-            if (activeRef.current && terminalRef.current === terminal) liveRedrawGuardRef.current?.arm();
-            setRestoring(false);
-          }
+  useEffect(
+    () =>
+      subscribeData((chunk) => {
+        const terminal = terminalRef.current;
+        const writer = writerRef.current;
+        const discarded = !terminal || !writer || chunk.connectionId !== connectionIdRef.current;
+        const hidden = document.visibilityState === "hidden";
+        if ((discarded || hidden) && chunk.ack) acknowledge(chunk.connectionId, chunk.ack.chars, chunk.ack.epoch);
+        if (discarded) return;
+        // Preserve the received tail for exit diagnostics, even if the last write is waiting for a frame.
+        if (chunk.data.length >= 4_096) recentOutputRef.current = chunk.data.slice(-4_096);
+        else {
+          const recent = recentOutputRef.current;
+          recentOutputRef.current = (recent.length >= 8_192 ? recent.slice(-4_096) : recent) + chunk.data;
         }
-      },
-    }, onResult);
-  }, connectionId), [connectionId, subscribeData]);
+        const onResult = recoveryRef.current?.receive(chunk);
+        const packet = hidden && chunk.ack ? { ...chunk, ack: undefined } : chunk;
+        if (!chunk.reset) {
+          liveRedrawGuardRef.current?.inspectChunk(chunk.data);
+          writer.enqueue(packet, undefined, (parsed) => {
+            onResult?.(parsed);
+            liveRedrawGuardRef.current?.onChunkParsed(writer.hasMoreQueued);
+          });
+          return;
+        }
+
+        liveRedrawGuardRef.current?.onReset();
+        if (activeRef.current) liveRedrawGuardRef.current?.arm();
+        const generation = ++resetGenerationRef.current;
+        let finishSnapshot: (() => void) | undefined;
+        let releaseReplay: (() => void) | undefined;
+        let intent: ScrollIntent | undefined;
+        let replayScrollGeneration: number;
+        let finished = false;
+        writer.enqueue(
+          { ...packet, data: "\x18\x1bc" + chunk.data },
+          {
+            progress() {
+              recoveryRef.current?.parsedSlice(chunk);
+            },
+            before() {
+              if (terminalRef.current !== terminal) return;
+              // A warm snapshot may start long after activation consumed its marker. Read the
+              // current viewport here so intervening user navigation wins, even on a late reset.
+              const parked = parkedScroll?.current;
+              intent =
+                parked?.connectionId === chunk.connectionId && !scrollGeneration.current
+                  ? parked.intent
+                  : (hiddenIntentRef.current ?? captureScrollIntent(terminal));
+              replayScrollGeneration = scrollGeneration.current;
+              snapshotTerminalRef.current = terminal;
+              releaseReplay = holdSnapshotViewport(terminal, synchronizedOutputRef.current ?? undefined);
+              const size = chunk.snapshotSize;
+              const resize = resizeRef.current;
+              if (!size || !resize) return;
+              // xterm may still own a write from before the page was hidden.
+              terminal.write("", () => {
+                if (finished || terminalRef.current !== terminal) return;
+                if (replayScrollGeneration !== scrollGeneration.current) {
+                  intent = captureScrollIntent(terminal);
+                  replayScrollGeneration = scrollGeneration.current;
+                }
+                finishSnapshot = resize.beginSnapshot(size.columns, size.rows);
+              });
+            },
+            after(parsed) {
+              finished = true;
+              try {
+                if (
+                  parsed &&
+                  !hasTerminalGap(chunk) &&
+                  terminalRef.current === terminal &&
+                  connectionIdRef.current === chunk.connectionId
+                ) {
+                  if (chunk.snapshotCommandMarks) restoreMarksRef.current?.(chunk.snapshotCommandMarks);
+                  if (resetGenerationRef.current === generation) {
+                    if (chunk.restoreLayer === "viewport" && chunk.snapshotId && chunk.hasOlderHistory !== false) {
+                      const normal = terminal.buffer.normal;
+                      // The marker follows reflow and is disposed when the first replayed row is trimmed.
+                      const cut =
+                        terminal.buffer.active.type === "normal" && normal.length >= (chunk.snapshotTailLines ?? 1)
+                          ? terminal.registerMarker(-normal.baseY - normal.cursorY)
+                          : undefined;
+                      historyCutRef.current = cut;
+                      setLayeredSnapshot({ connectionId: chunk.connectionId, snapshotId: chunk.snapshotId, cut });
+                    } else {
+                      setLayeredSnapshot(null);
+                    }
+                  }
+                  if (import.meta.env.DEV) {
+                    console.debug("[terminal] redrawn from the main process's mirror", {
+                      connectionId: chunk.connectionId,
+                      mouseTracking: terminal.modes.mouseTrackingMode,
+                      mouseEncoding: mouseEncodingOf(terminal),
+                    });
+                  }
+                } else if (
+                  resetGenerationRef.current === generation &&
+                  connectionIdRef.current === chunk.connectionId
+                ) {
+                  setLayeredSnapshot(null);
+                }
+                finishSnapshot?.();
+                if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
+                if (
+                  parsed &&
+                  intent &&
+                  terminalRef.current === terminal &&
+                  connectionIdRef.current === chunk.connectionId
+                ) {
+                  if (parkedScroll) parkedScroll.current = undefined;
+                  syncRedrawnViewport(
+                    terminal,
+                    replayScrollGeneration === scrollGeneration.current ? intent : undefined,
+                  );
+                }
+                if (intent && writerRef.current === writer) restoreActivationRef.current?.();
+              } finally {
+                releaseReplay?.();
+                releaseReplay = undefined;
+                if (writerRef.current === writer && connectionIdRef.current === chunk.connectionId) {
+                  if (activeRef.current && terminalRef.current === terminal) liveRedrawGuardRef.current?.arm();
+                  setRestoring(false);
+                }
+              }
+            },
+          },
+          onResult,
+        );
+      }, connectionId),
+    [connectionId, subscribeData],
+  );
 
   useEffect(() => {
     if (!subscribeExit) return;
-    return subscribeExit((exitedConnectionId, reason) => {
+    return subscribeExit((exitedConnectionId, reason, exitCode?: number) => {
       if (exitedConnectionId !== connectionIdRef.current) return;
       liveRedrawGuardRef.current?.onReset();
       setRestoring(false);
@@ -2774,17 +3264,28 @@ export function TerminalView({
       setLayeredSnapshot(null);
       const interrupted = reason !== undefined && reason !== "process-exit";
       interruptedConnectionRef.current = interrupted ? exitedConnectionId : null;
-      const message = reason === "route-changed" ? "[Switching connection route…]"
-        : interrupted ? "[Connection interrupted. Reconnecting…]" : "[Terminal session ended]";
+      processExited.current = reason === "process-exit";
+      const code = Number.isInteger(exitCode)
+        ? language === "zh-CN"
+          ? `（代码 ${exitCode}）`
+          : ` (code ${exitCode})`
+        : "";
+      const prompt = language === "zh-CN" ? `已退出${code}，按回车重新打开` : `Exited${code}. Press Enter to reopen`;
+      const message =
+        reason === "route-changed"
+          ? "[Switching connection route…]"
+          : interrupted
+            ? "[Connection interrupted. Reconnecting…]"
+            : processExited.current && callbacksRef.current.onReady
+              ? prompt
+              : "[Terminal session ended]";
       // Only legacy SSH/tmux exits need to infer a permanent error from terminal text.
       const issue = reason ? undefined : detectPermanentReconnectIssue(recentOutputRef.current.slice(-4_096));
       if (issue) setReconnectIssue(issue);
       writerRef.current?.enqueue({
         connectionId: exitedConnectionId,
         data: `${mouseTrackingReset}\r\n\x1b[38;5;244m${message}\x1b[0m\r\n${
-          issue
-            ? `\x1b[38;5;214m[${reconnectCopy[language].paused}] ${reconnectCopy[language][issue]}\x1b[0m\r\n`
-            : ""
+          issue ? `\x1b[38;5;214m[${reconnectCopy[language].paused}] ${reconnectCopy[language][issue]}\x1b[0m\r\n` : ""
         }`,
       });
       callbacksRef.current.onExit?.(exitedConnectionId);
@@ -2810,21 +3311,21 @@ export function TerminalView({
     const terminal = terminalRef.current;
     if (!terminal) return;
     if (!connectionId) {
-      if (reconnectIssue || reconnectPaused) return;
+      if (reconnectIssue || reconnectPaused || processExited.current) return;
       let reconnectTimer: number | undefined;
       let announced = interruptedConnectionRef.current === previousConnectionId;
       const retry = (): void => {
         if (!announced && previousConnectionId) {
-          writerRef.current?.enqueue({ connectionId: previousConnectionId, data: "\r\n\x1b[38;5;244m[Reconnecting…]\x1b[0m\r\n" });
+          writerRef.current?.enqueue({
+            connectionId: previousConnectionId,
+            data: "\r\n\x1b[38;5;244m[Reconnecting…]\x1b[0m\r\n",
+          });
           announced = true;
         }
         resizeRef.current?.retry();
         reconnectTimer = window.setTimeout(retry, reconnectRetryDelayMs);
       };
-      reconnectTimer = window.setTimeout(
-        retry,
-        previousConnectionId ? reconnectInitialDelayMs : reconnectRetryDelayMs,
-      );
+      reconnectTimer = window.setTimeout(retry, previousConnectionId ? reconnectInitialDelayMs : reconnectRetryDelayMs);
       return () => {
         if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       };
@@ -2838,6 +3339,8 @@ export function TerminalView({
   // Clear the old hold before activation or subscription can arm the new connection.
   useLayoutEffect(() => {
     if (previousConnectionIdRef.current === connectionId) return;
+    composing.current = false;
+    if (connectionId) processExited.current = false;
     liveRedrawGuardRef.current?.onReset();
     // openDaemonPty may resize a stale-grid daemon PTY right before attaching, so
     // an incoming SIGWINCH clear-scrollback redraw can arrive right after initial open.
@@ -2847,8 +3350,20 @@ export function TerminalView({
 
   useEffect(() => {
     if (!restoring) return;
-    const timer = window.setTimeout(() => setRestoring(false), 5_000);
+    // Timeout only while waiting for a missing snapshot. Never expose a
+    // partially parsed replay, even on a slow machine.
+    const timer = window.setTimeout(() => {
+      if (!snapshotTerminalRef.current) setRestoring(false);
+    }, 5_000);
     return () => window.clearTimeout(timer);
+  }, [restoring]);
+
+  const wasMasked = useRef(restoring);
+  useLayoutEffect(() => {
+    // A visibility-hidden textarea cannot receive focus during activation.
+    // Respect any other control the user focused while waiting for the mirror.
+    if (wasMasked.current && !restoring && document.activeElement === document.body) focusShownView();
+    wasMasked.current = restoring;
   }, [restoring]);
 
   // A remounted view fits the pane and subscribes to output before requesting the snapshot.
@@ -2878,8 +3393,10 @@ export function TerminalView({
       const terminal = terminalRef.current;
       const buffer = terminal?.buffer.active;
       if (terminal) hiddenIntentRef.current = captureScrollIntent(terminal);
-      leftAtRef.current = terminal && buffer && buffer.viewportY < buffer.baseY
-        ? terminal.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY) : undefined;
+      leftAtRef.current =
+        terminal && buffer && buffer.viewportY < buffer.baseY
+          ? terminal.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY)
+          : undefined;
       return;
     }
     liveRedrawGuardRef.current?.arm();
@@ -2956,29 +3473,54 @@ export function TerminalView({
 
   const historyLabel = currentSnapshot
     ? searchOpen && liveSearchQuery
-      ? (language === "zh-CN" ? "在完整历史中搜索" : "Search full history")
-      : (language === "zh-CN" ? "查看完整历史" : "View full history")
-    : (language === "zh-CN" ? "历史复制" : "Copy history");
-  const historyButton = currentSnapshot || historySource ? (
-    <button className="terminal-view__history-open" type="button" aria-label={historyLabel} title={historyLabel}
-      aria-expanded={historyOpen} onClick={() => {
-        const query = currentSnapshot && searchOpen ? liveSearchQuery ?? undefined : undefined;
-        if (query) setSearchOpen(false);
-        void openHistory(false, currentSnapshot ?? undefined, query);
-      }}>
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M3 4v5h5M3 9a9 9 0 1 1 .6 7M12 7v5l3 2" />
-      </svg>
-      <span>{historyLabel}</span>
-    </button>
-  ) : null;
+      ? language === "zh-CN"
+        ? "在完整历史中搜索"
+        : "Search full history"
+      : language === "zh-CN"
+        ? "查看完整历史"
+        : "View full history"
+    : language === "zh-CN"
+      ? "历史复制"
+      : "Copy history";
+  const historyButton =
+    currentSnapshot || historySource ? (
+      <button
+        className="terminal-view__history-open"
+        type="button"
+        aria-label={historyLabel}
+        title={historyLabel}
+        aria-expanded={historyOpen}
+        onClick={() => {
+          const query = currentSnapshot && searchOpen ? (liveSearchQuery ?? undefined) : undefined;
+          if (query) setSearchOpen(false);
+          void openHistory(false, currentSnapshot ?? undefined, query);
+        }}
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3 4v5h5M3 9a9 9 0 1 1 .6 7M12 7v5l3 2" />
+        </svg>
+        <span>{historyLabel}</span>
+      </button>
+    ) : null;
   const classes = [
     "terminal-view-shell",
     skinAppearance ? "terminal-view-shell--skin" : "",
     scrollbarActive ? "terminal-view-shell--scrollbar-active" : "",
     hidePointer && preferences.terminalMouseHideWhileTyping ? "terminal-view-shell--hide-cursor" : "",
     className,
-  ].filter(Boolean).join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
   const terminalStyle = {
     ...style,
     "--mh-terminal-background": resolvedTheme.background ?? "#111113",
@@ -2987,9 +3529,10 @@ export function TerminalView({
     "--mh-terminal-skin-surface": skinAppearance?.surface,
     "--mh-terminal-font-family": resolvedFontFamily,
     "--mh-terminal-font-size": `${terminalFontSize}px`,
-    "--mh-terminal-padding": preferences.terminalPaddingY === preferences.terminalPaddingX
-      ? `${preferences.terminalPaddingX}px`
-      : `${preferences.terminalPaddingY}px ${preferences.terminalPaddingX}px`,
+    "--mh-terminal-padding":
+      preferences.terminalPaddingY === preferences.terminalPaddingX
+        ? `${preferences.terminalPaddingX}px`
+        : `${preferences.terminalPaddingY}px ${preferences.terminalPaddingX}px`,
     "--mh-terminal-bg-opacity": String(preferences.terminalBackgroundOpacity),
     "--mh-terminal-cursor-opacity": String(preferences.terminalCursorOpacity),
   } as CSSProperties;
@@ -2997,7 +3540,9 @@ export function TerminalView({
     const activeConnectionId = connectionIdRef.current;
     const targetHostId = pasteImageHostIdRef.current ?? fileLinkHostIdRef.current;
     if (!activeConnectionId || !targetHostId) {
-      setPasteError(language === "zh-CN" ? "终端尚未连接，无法上传文件" : "Terminal is not connected; cannot upload files");
+      setPasteError(
+        language === "zh-CN" ? "终端尚未连接，无法上传文件" : "Terminal is not connected; cannot upload files",
+      );
       return;
     }
     const jobs = paths.map((localPath) => {
@@ -3014,35 +3559,37 @@ export function TerminalView({
       ...jobs.map((job) => ({ ...job, progress: 0, status: "uploading" as const })),
     ]);
 
-    const results = await Promise.all(jobs.map(async (job) => {
-      try {
-        const res = await defaultAttachmentClient.stage({
-          jobId: job.jobId,
-          hostId: targetHostId,
-          localPath: job.localPath,
-          includeInlineImage: false,
-        });
-        if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
-          cancelledUploadJobsRef.current.delete(job.jobId);
+    const results = await Promise.all(
+      jobs.map(async (job) => {
+        try {
+          const res = await defaultAttachmentClient.stage({
+            jobId: job.jobId,
+            hostId: targetHostId,
+            localPath: job.localPath,
+            includeInlineImage: false,
+          });
+          if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
+            cancelledUploadJobsRef.current.delete(job.jobId);
+            return null;
+          }
+          if (!res?.stagedPath) {
+            throw new Error(language === "zh-CN" ? "未能上传文件到远端主机" : "Failed to upload file to remote host");
+          }
+          setTerminalUploads((current) => current.filter((item) => item.jobId !== job.jobId));
+          return res.stagedPath;
+        } catch (reason) {
+          if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
+            cancelledUploadJobsRef.current.delete(job.jobId);
+            return null;
+          }
+          const err = cleanAttachmentError(reason);
+          setTerminalUploads((current) =>
+            current.map((item) => (item.jobId === job.jobId ? { ...item, status: "error", error: err } : item)),
+          );
           return null;
         }
-        if (!res?.stagedPath) {
-          throw new Error(language === "zh-CN" ? "未能上传文件到远端主机" : "Failed to upload file to remote host");
-        }
-        setTerminalUploads((current) => current.filter((item) => item.jobId !== job.jobId));
-        return res.stagedPath;
-      } catch (reason) {
-        if (!terminalMountedRef.current || cancelledUploadJobsRef.current.has(job.jobId)) {
-          cancelledUploadJobsRef.current.delete(job.jobId);
-          return null;
-        }
-        const err = cleanAttachmentError(reason);
-        setTerminalUploads((current) =>
-          current.map((item) => (item.jobId === job.jobId ? { ...item, status: "error", error: err } : item)),
-        );
-        return null;
-      }
-    }));
+      }),
+    );
 
     if (!terminalMountedRef.current || connectionIdRef.current !== activeConnectionId) return;
     const stagedPaths = results.filter((p): p is string => Boolean(p));
@@ -3126,14 +3673,21 @@ export function TerminalView({
         language={language}
         isRemoteHost={isRemoteHost}
         hostName={hostName}
-        hint={isRemoteHost
-          ? (language === "zh-CN"
-            ? `松开后上传至 ${hostName || "远端主机"} 并插入路径`
-            : `Drop to upload to ${hostName || "remote host"} and insert paths`)
-          : (language === "zh-CN" ? "松开以插入文件或文件夹路径" : "Drop to insert file or folder paths")}
+        hint={
+          isRemoteHost
+            ? language === "zh-CN"
+              ? `松开后上传至 ${hostName || "远端主机"} 并插入路径`
+              : `Drop to upload to ${hostName || "remote host"} and insert paths`
+            : language === "zh-CN"
+              ? "松开以插入文件或文件夹路径"
+              : "Drop to insert file or folder paths"
+        }
       />
       {preferences.terminalDroppedImagesPreview && recentImages.length > 0 ? (
-        <div className="terminal-view__recent-images" aria-label={language === "zh-CN" ? "最近的图片" : "Recent images"}>
+        <div
+          className="terminal-view__recent-images"
+          aria-label={language === "zh-CN" ? "最近的图片" : "Recent images"}
+        >
           {recentImages.map((imagePath) => {
             const name = imagePath.split("/").pop() ?? imagePath;
             return (
@@ -3141,7 +3695,8 @@ export function TerminalView({
                 <span>{name}</span>
                 <button
                   type="button"
-                  aria-label={language === "zh-CN" ? `移除 ${name}` : `Dismiss ${name}`} title={language === "zh-CN" ? `移除 ${name}` : `Dismiss ${name}`}
+                  aria-label={language === "zh-CN" ? `移除 ${name}` : `Dismiss ${name}`}
+                  title={language === "zh-CN" ? `移除 ${name}` : `Dismiss ${name}`}
                   data-tooltip={language === "zh-CN" ? "移除图片" : "Dismiss image"}
                   onClick={() => setRecentImages((current) => current.filter((item) => item !== imagePath))}
                 >
@@ -3152,45 +3707,80 @@ export function TerminalView({
           })}
         </div>
       ) : null}
-      <div ref={containerRef} className={restoring ? "terminal-view terminal-view--restoring" : "terminal-view"}
-        aria-label="Terminal" inert={historyOpen} />
+      <div
+        ref={containerRef}
+        className={restoring ? "terminal-view terminal-view--restoring" : "terminal-view"}
+        style={{ visibility: restoring ? "hidden" : undefined }}
+        aria-label="Terminal"
+        inert={historyOpen}
+      />
       {deliveryStatus !== "live" ? (
         <div className="terminal-view__recovery" role="alert">
           <span>{language === "zh-CN" ? "终端画面可能不完整" : "Terminal output may be incomplete"}</span>
-          <button type="button" disabled={deliveryStatus === "restoring"} onClick={() => recoveryRef.current?.restore(true)}>
+          <button
+            type="button"
+            disabled={deliveryStatus === "restoring"}
+            onClick={() => recoveryRef.current?.restore(true)}
+          >
             {deliveryStatus === "restoring"
-              ? (language === "zh-CN" ? "正在同步…" : "Resyncing…")
-              : (language === "zh-CN" ? "重新同步" : "Resync")}
+              ? language === "zh-CN"
+                ? "正在同步…"
+                : "Resyncing…"
+              : language === "zh-CN"
+                ? "重新同步"
+                : "Resync"}
           </button>
         </div>
       ) : null}
-      {contextMenu ? <TerminalContextMenu x={contextMenu.x} y={contextMenu.y} language={language}
-        selectionText={contextMenu.selectionText} hoveredLink={contextMenu.hoveredLink}
-        canSplitRight={!!onSplitRight} canSplitDown={!!onSplitDown}
-        onDismiss={(restoreFocus) => {
-          menuFocus.current = restoreFocus ? "terminal" : null;
-          setContextMenu(null);
-        }}
-        onAction={(action) => {
-          menuFocus.current = action === "find" ? "find"
-            : action === "splitRight" || action === "splitDown" ? null : "terminal";
-          setContextMenu(null);
-          contextMenu.onAction(action);
-        }} /> : null}
-      {searchOpen && searchAddonRef.current ? (
-        <TerminalSearch search={searchAddonRef.current} language={language} onClose={() => {
-          setSearchOpen(false);
-          focusView();
-        }} />
+      {contextMenu ? (
+        <TerminalContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          language={language}
+          selectionText={contextMenu.selectionText}
+          hoveredLink={contextMenu.hoveredLink}
+          canSplitRight={!!onSplitRight}
+          canSplitDown={!!onSplitDown}
+          onDismiss={(restoreFocus) => {
+            menuFocus.current = restoreFocus ? "terminal" : null;
+            setContextMenu(null);
+          }}
+          onAction={(action) => {
+            menuFocus.current =
+              action === "find" ? "find" : action === "splitRight" || action === "splitDown" ? null : "terminal";
+            setContextMenu(null);
+            contextMenu.onAction(action);
+          }}
+        />
       ) : null}
-      {pasteError ? <div className="terminal-view__paste-error" role="alert" onClick={() => setPasteError("")}>{pasteError}</div> : null}
-      {notice ? <div className="terminal-view__notice" role="status">{notice}</div> : null}
+      {searchOpen && searchAddonRef.current ? (
+        <TerminalSearch
+          search={searchAddonRef.current}
+          language={language}
+          onClose={() => {
+            setSearchOpen(false);
+            focusView();
+          }}
+        />
+      ) : null}
+      {pasteError ? (
+        <div className="terminal-view__paste-error" role="alert" onClick={() => setPasteError("")}>
+          {pasteError}
+        </div>
+      ) : null}
+      {notice ? (
+        <div className="terminal-view__notice" role="status">
+          {notice}
+        </div>
+      ) : null}
       {terminalUploads.length > 0 ? (
         <div className="terminal-view__upload-tray" data-testid="terminal-upload-tray" role="status">
           {terminalUploads.map((item) => (
             <div key={item.jobId} className={`terminal-view__upload-item${item.status === "error" ? " is-error" : ""}`}>
               <div className="terminal-view__upload-row">
-                <span className="terminal-view__upload-name" title={item.localPath}>{item.name}</span>
+                <span className="terminal-view__upload-name" title={item.localPath}>
+                  {item.name}
+                </span>
                 {item.status === "uploading" ? (
                   <>
                     <span className="terminal-view__upload-pct">{item.progress}%</span>
@@ -3205,7 +3795,9 @@ export function TerminalView({
                   </>
                 ) : (
                   <>
-                    <span className="terminal-view__upload-err" title={item.error}>{item.error}</span>
+                    <span className="terminal-view__upload-err" title={item.error}>
+                      {item.error}
+                    </span>
                     <button
                       type="button"
                       className="terminal-view__upload-btn terminal-view__upload-btn--retry"
@@ -3217,7 +3809,9 @@ export function TerminalView({
                       type="button"
                       className="terminal-view__upload-btn"
                       aria-label={language === "zh-CN" ? "关闭" : "Dismiss"}
-                      onClick={() => setTerminalUploads((current) => current.filter((candidate) => candidate.jobId !== item.jobId))}
+                      onClick={() =>
+                        setTerminalUploads((current) => current.filter((candidate) => candidate.jobId !== item.jobId))
+                      }
                     >
                       ×
                     </button>
@@ -3235,109 +3829,260 @@ export function TerminalView({
       ) : null}
       {historyButton && (historySlot ? createPortal(historyButton, historySlot) : historyButton)}
       {historyOpen && historyDragMode ? (
-        <section ref={historyPanelRef} tabIndex={-1} className={`terminal-view__history terminal-view__history--selection${historyLoading ? " terminal-view__history--pending" : ""}`} role="region" aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"} onKeyDown={(event) => {
-          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeHistory(); }
-          if (event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "c") {
-            event.preventDefault();
-            void copyHistory();
-          }
-        }}>
+        <section
+          ref={historyPanelRef}
+          tabIndex={-1}
+          className={`terminal-view__history terminal-view__history--selection${historyLoading ? " terminal-view__history--pending" : ""}`}
+          role="region"
+          aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeHistory();
+            }
+            if (event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "c") {
+              event.preventDefault();
+              void copyHistory();
+            }
+          }}
+        >
           <div className="terminal-view__history-actions">
-            <small role="status">{historyFeedback || (language === "zh-CN" ? "继续拖动可以选到更早或更晚的输出" : "Keep dragging to reach earlier or later output")}</small>
-            <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={copyHistory} disabled={historyLoading || !!historyError || !historyText}>
+            <small role="status">
+              {historyFeedback ||
+                (language === "zh-CN"
+                  ? "继续拖动可以选到更早或更晚的输出"
+                  : "Keep dragging to reach earlier or later output")}
+            </small>
+            <button
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={copyHistory}
+              disabled={historyLoading || !!historyError || !historyText}
+            >
               {language === "zh-CN" ? "复制选中" : "Copy selection"}
             </button>
-            <button type="button" onClick={closeHistory} aria-label={language === "zh-CN" ? "返回实时终端" : "Back to live terminal"}>
+            <button
+              type="button"
+              onClick={closeHistory}
+              aria-label={language === "zh-CN" ? "返回实时终端" : "Back to live terminal"}
+            >
               {language === "zh-CN" ? "返回实时" : "Back to live"}
             </button>
           </div>
-          {historyLoading ? <p role="status">{language === "zh-CN" ? "正在读取历史…" : "Loading history…"}</p>
-            : historyError ? <p role="alert">{historyError}</p>
-              : <pre ref={historyPreRef} tabIndex={0} role="textbox" aria-readonly="true" aria-label={language === "zh-CN" ? "tmux 历史内容" : "Tmux history content"}>{historyText}</pre>}
+          {historyLoading ? (
+            <p role="status">{language === "zh-CN" ? "正在读取历史…" : "Loading history…"}</p>
+          ) : historyError ? (
+            <p role="alert">{historyError}</p>
+          ) : (
+            <pre
+              ref={historyPreRef}
+              tabIndex={0}
+              role="textbox"
+              aria-readonly="true"
+              aria-label={language === "zh-CN" ? "tmux 历史内容" : "Tmux history content"}
+            >
+              {historyText}
+            </pre>
+          )}
         </section>
       ) : historyOpen ? (
-        <section ref={historyPanelRef} tabIndex={-1} className="terminal-view__history" role="dialog" aria-modal="true" aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"} onKeyDown={(event) => {
-          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeHistory(); }
-          if (event.key !== "Tab") return;
-          const controls = event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), textarea");
-          const first = controls[0];
-          const last = controls[controls.length - 1];
-          const focused = document.activeElement;
-          if (event.shiftKey && (focused === first || focused === event.currentTarget)) {
-            event.preventDefault();
-            last?.focus();
-          } else if (!event.shiftKey && focused === last) {
-            event.preventDefault();
-            first?.focus();
-          }
-        }}>
+        <section
+          ref={historyPanelRef}
+          tabIndex={-1}
+          className="terminal-view__history"
+          role="dialog"
+          aria-modal="true"
+          aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeHistory();
+            }
+            if (event.key !== "Tab") return;
+            const controls = event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), textarea");
+            const first = controls[0];
+            const last = controls[controls.length - 1];
+            const focused = document.activeElement;
+            if (event.shiftKey && (focused === first || focused === event.currentTarget)) {
+              event.preventDefault();
+              last?.focus();
+            } else if (!event.shiftKey && focused === last) {
+              event.preventDefault();
+              first?.focus();
+            }
+          }}
+        >
           <header>
             <div>
-              <strong>{showScreenPages ? (language === "zh-CN" ? "本次连接的全屏画面" : "Full-screen output") : historyAgent
-                ? (language === "zh-CN" ? "Agent 对话记录" : "Agent conversation")
-                : (language === "zh-CN" ? "终端历史" : "Terminal history")}</strong>
-              <span>{language === "zh-CN" ? "选中要复制的范围；未选中时复制全部" : "Select a range to copy, or copy all"}</span>
+              <strong>
+                {showScreenPages
+                  ? language === "zh-CN"
+                    ? "本次连接的全屏画面"
+                    : "Full-screen output"
+                  : historyAgent
+                    ? language === "zh-CN"
+                      ? "Agent 对话记录"
+                      : "Agent conversation"
+                    : language === "zh-CN"
+                      ? "终端历史"
+                      : "Terminal history"}
+              </strong>
+              <span>
+                {language === "zh-CN" ? "选中要复制的范围；未选中时复制全部" : "Select a range to copy, or copy all"}
+              </span>
             </div>
-            <button type="button" onClick={closeHistory} aria-label={language === "zh-CN" ? "关闭历史" : "Close history"} title={language === "zh-CN" ? "关闭历史" : "Close history"}>×</button>
+            <button
+              type="button"
+              onClick={closeHistory}
+              aria-label={language === "zh-CN" ? "关闭历史" : "Close history"}
+              title={language === "zh-CN" ? "关闭历史" : "Close history"}
+            >
+              ×
+            </button>
           </header>
-          {historyHasGap && !showScreenPages ? <p role="alert">{language === "zh-CN"
-            ? "终端滚动缓冲区已裁掉部分输出，保存的历史与当前输出之间有缺失。"
-            : "The terminal scrollback limit removed some output. There is a gap between saved history and current output."}</p> : null}
-          {historyLoading ? <p role="status">{language === "zh-CN" ? "正在读取历史…" : "Loading history…"}</p>
-            : historyError ? <p role="alert">{historyError}</p>
-              : <>
-                {screenPages && screenPages !== historyText ? (
-                  <button type="button" className="terminal-view__history-earlier" onClick={() => {
+          {historyHasGap && !showScreenPages ? (
+            <p role="alert">
+              {language === "zh-CN"
+                ? "终端滚动缓冲区已裁掉部分输出，保存的历史与当前输出之间有缺失。"
+                : "The terminal scrollback limit removed some output. There is a gap between saved history and current output."}
+            </p>
+          ) : null}
+          {historyLoading ? (
+            <p role="status">{language === "zh-CN" ? "正在读取历史…" : "Loading history…"}</p>
+          ) : historyError ? (
+            <p role="alert">{historyError}</p>
+          ) : (
+            <>
+              {screenPages && screenPages !== historyText ? (
+                <button
+                  type="button"
+                  className="terminal-view__history-earlier"
+                  onClick={() => {
                     setShowScreenPages(!showScreenPages);
                     setHistoryFeedback("");
-                  }}>{showScreenPages
-                    ? (language === "zh-CN" ? "返回历史记录" : "Back to history")
-                    : (language === "zh-CN" ? "查看本次全屏画面" : "View full-screen output")}</button>
-                ) : null}
-                {!showScreenPages && historyAgent && historyAgent.start > 0 ? (
-                  <button className="terminal-view__history-earlier" type="button" onClick={() => void loadEarlierHistory()} disabled={historyEarlierLoading}>
-                    {historyEarlierLoading
-                      ? (language === "zh-CN" ? "正在读取更早的记录…" : "Loading earlier…")
-                      : (language === "zh-CN" ? "加载更早的记录" : "Load earlier")}
+                  }}
+                >
+                  {showScreenPages
+                    ? language === "zh-CN"
+                      ? "返回历史记录"
+                      : "Back to history"
+                    : language === "zh-CN"
+                      ? "查看本次全屏画面"
+                      : "View full-screen output"}
+                </button>
+              ) : null}
+              {!showScreenPages && historyAgent && historyAgent.start > 0 ? (
+                <button
+                  className="terminal-view__history-earlier"
+                  type="button"
+                  onClick={() => void loadEarlierHistory()}
+                  disabled={historyEarlierLoading}
+                >
+                  {historyEarlierLoading
+                    ? language === "zh-CN"
+                      ? "正在读取更早的记录…"
+                      : "Loading earlier…"
+                    : language === "zh-CN"
+                      ? "加载更早的记录"
+                      : "Load earlier"}
+                </button>
+              ) : null}
+              {!showScreenPages && historyPage?.nextCursor && historyPage.connectionId === connectionId ? (
+                <button
+                  className="terminal-view__history-earlier"
+                  type="button"
+                  onClick={() => void loadEarlierMirrorHistory()}
+                  disabled={historyEarlierLoading}
+                >
+                  {historyEarlierLoading
+                    ? language === "zh-CN"
+                      ? "正在读取更早的记录…"
+                      : "Loading earlier…"
+                    : language === "zh-CN"
+                      ? "加载更早的记录"
+                      : "Load earlier"}
+                </button>
+              ) : null}
+              {!showScreenPages && historyQuery ? (
+                <div className="terminal-view__history-actions">
+                  <small role="status">
+                    {matches.length
+                      ? `${historyQuery.term} · ${historyMatchIndex < 0 ? matches.length : historyMatchIndex + 1}/${matches.length}`
+                      : language === "zh-CN"
+                        ? "无结果"
+                        : "No results"}
+                  </small>
+                  <button
+                    type="button"
+                    disabled={matches.length < 2}
+                    onClick={() =>
+                      setHistoryMatchIndex(
+                        (index) => ((index < 0 ? matches.length - 1 : index) + matches.length - 1) % matches.length,
+                      )
+                    }
+                  >
+                    {language === "zh-CN" ? "上一个" : "Previous match"}
                   </button>
-                ) : null}
-                {!showScreenPages && historyPage?.nextCursor && historyPage.connectionId === connectionId ? (
-                  <button className="terminal-view__history-earlier" type="button" onClick={() => void loadEarlierMirrorHistory()} disabled={historyEarlierLoading}>
-                    {historyEarlierLoading
-                      ? (language === "zh-CN" ? "正在读取更早的记录…" : "Loading earlier…")
-                      : (language === "zh-CN" ? "加载更早的记录" : "Load earlier")}
+                  <button
+                    type="button"
+                    disabled={matches.length < 2}
+                    onClick={() => setHistoryMatchIndex((index) => (index + 1) % matches.length)}
+                  >
+                    {language === "zh-CN" ? "下一个" : "Next match"}
                   </button>
-                ) : null}
-                {!showScreenPages && historyQuery ? (
-                  <div className="terminal-view__history-actions">
-                    <small role="status">{matches.length ? `${historyQuery.term} · ${historyMatchIndex < 0 ? matches.length : historyMatchIndex + 1}/${matches.length}`
-                      : (language === "zh-CN" ? "无结果" : "No results")}</small>
-                    <button type="button" disabled={matches.length < 2}
-                      onClick={() => setHistoryMatchIndex((index) => ((index < 0 ? matches.length - 1 : index) + matches.length - 1) % matches.length)}>
-                      {language === "zh-CN" ? "上一个" : "Previous match"}
-                    </button>
-                    <button type="button" disabled={matches.length < 2}
-                      onClick={() => setHistoryMatchIndex((index) => (index + 1) % matches.length)}>
-                      {language === "zh-CN" ? "下一个" : "Next match"}
-                    </button>
-                  </div>
-                ) : null}
-                <textarea key={showScreenPages ? "pages" : "record"} ref={historyTextareaRef} className={!showScreenPages && historyAgent ? "terminal-view__history-record" : undefined} readOnly wrap={!showScreenPages && historyAgent ? "soft" : "off"} value={showScreenPages ? screenPages : historyText}
-                  placeholder={language === "zh-CN" ? "暂无可复制的历史" : "No history to copy yet"}
-                  aria-label={showScreenPages ? (language === "zh-CN" ? "全屏画面内容" : "Full-screen output content") : historyAgent
-                    ? (language === "zh-CN" ? "Agent 对话记录内容" : "Agent conversation content")
-                    : historyLayered ? (language === "zh-CN" ? "终端历史内容" : "Terminal history content")
-                      : (language === "zh-CN" ? "tmux 历史内容" : "Tmux history content")} />
-              </>}
+                </div>
+              ) : null}
+              <textarea
+                key={showScreenPages ? "pages" : "record"}
+                ref={historyTextareaRef}
+                className={!showScreenPages && historyAgent ? "terminal-view__history-record" : undefined}
+                readOnly
+                wrap={!showScreenPages && historyAgent ? "soft" : "off"}
+                value={showScreenPages ? screenPages : historyText}
+                placeholder={language === "zh-CN" ? "暂无可复制的历史" : "No history to copy yet"}
+                aria-label={
+                  showScreenPages
+                    ? language === "zh-CN"
+                      ? "全屏画面内容"
+                      : "Full-screen output content"
+                    : historyAgent
+                      ? language === "zh-CN"
+                        ? "Agent 对话记录内容"
+                        : "Agent conversation content"
+                      : historyLayered
+                        ? language === "zh-CN"
+                          ? "终端历史内容"
+                          : "Terminal history content"
+                        : language === "zh-CN"
+                          ? "tmux 历史内容"
+                          : "Tmux history content"
+                }
+              />
+            </>
+          )}
           <footer>
-            <small role="status">{historyFeedback || (showScreenPages ? (language === "zh-CN" ? "本次连接中显示过的全屏输出" : "Full-screen output seen during this connection") : historyAgent
-              ? (language === "zh-CN"
-                ? `来自 ${historyAgent.agent === "codex" ? "Codex" : "Claude Code"} 自己的会话记录，比终端历史完整。`
-                : `From ${historyAgent.agent === "codex" ? "Codex" : "Claude Code"}'s own session record, more complete than the terminal's.`)
-              : language === "zh-CN"
-                ? "终端保留的历史输出"
-                : "Output retained by the terminal.")}</small>
-            <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={copyHistory} disabled={historyLoading || !!historyError || !historyText}>
+            <small role="status">
+              {historyFeedback ||
+                (showScreenPages
+                  ? language === "zh-CN"
+                    ? "本次连接中显示过的全屏输出"
+                    : "Full-screen output seen during this connection"
+                  : historyAgent
+                    ? language === "zh-CN"
+                      ? `来自 ${historyAgent.agent === "codex" ? "Codex" : "Claude Code"} 自己的会话记录，比终端历史完整。`
+                      : `From ${historyAgent.agent === "codex" ? "Codex" : "Claude Code"}'s own session record, more complete than the terminal's.`
+                    : language === "zh-CN"
+                      ? "终端保留的历史输出"
+                      : "Output retained by the terminal.")}
+            </small>
+            <button
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={copyHistory}
+              disabled={historyLoading || !!historyError || !historyText}
+            >
               {language === "zh-CN" ? "复制选中 / 全部" : "Copy selection / all"}
             </button>
             {historyLayered && historySource ? (

@@ -48,33 +48,34 @@
   position: relative;
   box-sizing: border-box;
   display: grid;
-  width: 34px;
-  height: 34px;
+  width: var(--uk-h-lg);
+  height: var(--uk-h-lg);
   flex: 0 0 auto;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--mac-radius, 8px);
+  border-radius: var(--uk-r-full);
   color: var(--skin-muted, var(--mac-secondary));
   background: transparent;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
   -webkit-app-region: no-drag;
 }
 
 .activity-rail__button:hover {
   color: var(--skin-text, var(--mac-text));
-  background: var(--activity-rail-hover, var(--mac-hover, var(--mac-control)));
+  background: var(--activity-rail-hover, var(--uk-fill-2));
 }
 
 .activity-rail__button:is([aria-current="page"], [aria-pressed="true"], [aria-expanded="true"]) {
   color: var(--skin-text, var(--mac-text));
-  background: var(--activity-rail-selection, var(--mac-selection));
+  background: var(--activity-rail-selection, var(--uk-fill-3));
 }
 
 .activity-rail__button:focus-visible,
 .activity-rail__popover:focus-visible,
 .activity-rail__popover > button:focus-visible {
-  outline: 2px solid var(--skin-accent, var(--mac-accent-strong));
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 .activity-rail__line-icon {
@@ -100,15 +101,15 @@
   right: -2px;
   box-sizing: border-box;
   display: grid;
-  min-width: 13px;
-  height: 13px;
+  min-width: 16px;
+  height: 16px;
   place-items: center;
-  padding: 0 3px;
-  border-radius: 7px;
-  color: #fff;
-  background: color-mix(in srgb, var(--mac-blue) 85%, #000);
-  font-size: 9px;
-  font-weight: 700;
+  padding: 0 4px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-primary);
+  background: var(--uk-primary);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
@@ -122,44 +123,44 @@
   gap: 1px;
   overflow-y: auto;
   padding: 5px;
-  border: 1px solid var(--skin-border, transparent);
-  border-radius: var(--mac-radius-lg, 12px);
+  border: 0;
+  border-radius: var(--uk-r-menu);
   color: var(--skin-text, var(--mac-text));
-  background: var(--skin-card, var(--mac-menu));
+  background: var(--skin-card, var(--uk-raised));
   box-shadow: var(--mac-shadow-popover);
-  backdrop-filter: saturate(180%) blur(20px);
   font-family: var(--mac-font);
-  font-size: 12.5px;
-  animation: mac-pop-in var(--dur-pop) var(--ease-out);
+  font-size: var(--uk-t-menu);
+  animation: mac-pop-in var(--uk-fast) var(--uk-ease);
   transform-origin: bottom left;
   -webkit-app-region: no-drag;
 }
 
 [data-presence="closing"] .activity-rail__popover {
   pointer-events: none;
-  animation: mac-pop-out var(--dur-pop-out) ease-out both;
+  animation: mac-pop-out var(--uk-close) var(--uk-ease) both;
 }
 
 .activity-rail__popover > button {
   display: flex;
-  min-height: 30px;
+  min-height: var(--uk-h-menu);
   align-items: center;
-  gap: 9px;
-  padding: 5px 9px;
+  gap: 8px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--mac-radius, 8px);
+  border-radius: var(--uk-r-row);
   color: inherit;
   background: transparent;
   font: inherit;
   text-align: left;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .activity-rail__popover > button:is(:hover, :focus-visible) {
-  background: color-mix(in srgb, var(--skin-text, var(--mac-text)) 8%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-rail__popover > button:focus-visible {
-  outline-offset: -2px;
+  box-shadow: inset var(--mac-focus-ring);
 }
 
 .activity-rail__popover > button kbd {
@@ -169,22 +170,22 @@
 .activity-rail__popover kbd {
   color: var(--skin-muted, var(--mac-secondary));
   font-family: var(--mac-mono);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   white-space: pre-wrap;
 }
 
 .activity-rail__popover-heading {
-  padding: 6px 9px 3px;
+  padding: 6px 8px 3px;
   color: var(--skin-muted, var(--mac-tertiary));
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
 }
 
 .activity-rail__shortcuts {
   display: grid;
   gap: 2px;
   margin: 0;
-  padding: 0 9px 4px;
+  padding: 0 8px 4px;
 }
 
 .activity-rail__shortcuts > div {
@@ -205,4 +206,9 @@
   [data-presence="closing"] .activity-rail__popover {
     animation: none;
   }
+}
+
+:root[data-reduce-effects="true"] .activity-rail__popover,
+:root[data-reduce-effects="true"] [data-presence="closing"] .activity-rail__popover {
+  animation: none;
 }

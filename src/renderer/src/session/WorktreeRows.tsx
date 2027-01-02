@@ -6,8 +6,9 @@
 // hidden-worktrees card with 显示 (src/renderer/src/components/sidebar). Session rows themselves
 // are the sidebar's own: SessionHub renders them.
 import { useDeletingWorktrees, deletionLabel } from "../cleanup/worktree-jobs";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { ipcChannels, type Language, type SessionRecord } from "../../../shared/contracts";
+import "../menu/uk-menu.css";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import {
   resolveWorkspaceStatusId,
@@ -127,6 +128,8 @@ export interface WorktreeRowsProps {
   renderItems(sessions: readonly SessionRecord[], chats: readonly StructuredChatSummary[], directoryPath: string): ReactNode;
   onNewSession(worktree: SidebarWorktreeView): void;
   onMenu(worktree: SidebarWorktreeView, x: number, y: number): void;
+  /** Worktree key whose context menu is currently open, keeping its row highlighted (M13). */
+  openMenuKey?: string;
   hideMainCheckout?: boolean;
   swipe?: SidebarSwipe;
   onDelete?(worktree: SidebarWorktreeView): void;
@@ -151,6 +154,7 @@ export function WorktreeRows({
   renderItems,
   onNewSession,
   onMenu,
+  openMenuKey,
   onWake,
   hideMainCheckout,
   swipe,
@@ -163,6 +167,7 @@ export function WorktreeRows({
   const [collapsedChildren, setCollapsedChildren] = useState<ReadonlySet<string>>(() => new Set());
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ key: string; edge: "before" | "after" } | null>(null);
+  const suppressMenuClickKey = useRef<string | null>(null);
   const toggleChildren = (key: string): void => {
     setCollapsedChildren((current) => {
       const next = new Set(current);
@@ -236,6 +241,8 @@ export function WorktreeRows({
       >
         <div
           className={job ? "sidebar-folder__row worktree-deleting" : "sidebar-folder__row"}
+          data-chat="session"
+          data-menu-open={openMenuKey === worktree.key || undefined}
           data-dragging={isDragging ? "true" : undefined}
           data-sidebar-swipe={!job && !entry.main && onDelete ? "" : undefined}
           data-swipe-open={!job && !entry.main && onDelete && swipe?.openKey === worktree.key ? "true" : undefined}
@@ -374,7 +381,21 @@ export function WorktreeRows({
               className="sidebar-icon-button"
               aria-label={`${t.menu}: ${label}`}
               title={t.menu}
+              aria-haspopup="menu"
+              aria-expanded={openMenuKey === worktree.key}
+              onMouseDown={(event) => {
+                if (event.button !== 0 || event.ctrlKey) return;
+                event.preventDefault();
+                event.stopPropagation();
+                suppressMenuClickKey.current = worktree.key;
+                const bounds = event.currentTarget.getBoundingClientRect();
+                menuAt(bounds.left, bounds.bottom + 4);
+              }}
               onClick={(event) => {
+                if (suppressMenuClickKey.current === worktree.key) {
+                  suppressMenuClickKey.current = null;
+                  return;
+                }
                 const bounds = event.currentTarget.getBoundingClientRect();
                 menuAt(bounds.left, bounds.bottom + 4);
               }}

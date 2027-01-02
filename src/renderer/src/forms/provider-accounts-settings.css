@@ -309,57 +309,6 @@
   min-width: 180px;
 }
 
-/* Crisp pill toggle switch for divider rows */
-.provider-accounts__switch {
-  position: relative;
-  width: 38px;
-  min-width: 38px;
-  height: 22px;
-  min-height: 22px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  color: inherit;
-  background: var(--mac-control-hover);
-  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
-  appearance: none;
-  cursor: default;
-  transition: background-color 160ms ease;
-}
-
-.provider-accounts__switch::before {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  content: "";
-  transition: transform 160ms ease;
-}
-
-.provider-accounts__switch:checked {
-  border-color: transparent;
-  background: var(--mac-accent-strong);
-}
-
-.provider-accounts__switch:checked::before {
-  transform: translateX(16px);
-}
-
-.provider-accounts__switch:disabled {
-  opacity: 0.5;
-}
-
-.provider-accounts__switch:focus-visible {
-  outline: none;
-  box-shadow: var(--mac-focus-ring);
-}
-
 /* OpenCode & Devin command block + flat divided rows */
 .provider-accounts__cmd-code {
   display: block;

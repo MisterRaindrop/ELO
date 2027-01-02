@@ -68,12 +68,12 @@ export interface SettingsPageInfo {
 
 const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
   agents: {
-    id: "agents", icon: "spark",
+    id: "agents", icon: "nodes",
     "zh-CN": { label: "Agent 环境与分发", hint: "自动接入本机 Claude Code / Codex MCP 与内置 Skills，管理读写权限与高级接入。", terms: ["其他 Agent", "外部 Agent", "本机 MCP", "OpenCode", "MCP", "OAuth", "OAuth 2.1", "Claude Code", "Codex", "ChatGPT", "配对码", "只读", "受控写入", "完全访问", "允许写", "重新生成", "复制配置", "Skills", "自动安装", "分发", "环境", "知识库"] },
     en: { label: "Agent environment & sync", hint: "Auto-connect local Claude Code / Codex MCP and Skills, manage write permissions, and access advanced setup.", terms: ["Other Agents", "Outside Agents", "Local MCP", "OpenCode", "MCP", "OAuth", "OAuth 2.1", "Claude Code", "Codex", "ChatGPT", "Pairing code", "Read-only", "Supervised", "Full access", "Allow writes", "Regenerate", "Copy setup", "Skills", "Auto install", "Distribution", "Environment", "Knowledge base"] },
   },
   agentLaunch: {
-    id: "agentLaunch", icon: "terminal",
+    id: "agentLaunch", icon: "spark",
     "zh-CN": { label: "Agent Client", hint: "管理 Agent Client、打开方式、默认项与启动命令", terms: ["代理", "Agents", "Agent", "智能体", "智能体打开方式", "聊天", "终端", "CLI", "新智能体", "全局权限", "默认 Agent", "已安装", "可安装", "默认模型", "思考深度", "权限", "启动命令", "命令覆盖", "额外参数", "环境变量", "本机", "主机", "启用", "Claude", "Codex", "Gemini", "Qwen Code", "Kimi", "OpenCode", "Cursor", "Copilot", "Goose", "Aider", "Antigravity", "Kiro"] },
     en: { label: "Agent Client", hint: "Manage Agent Clients, open mode, defaults and launch commands.", terms: ["Agents", "Agent", "Open agents as", "Chat", "Terminal", "CLI", "New agent", "Global permissions", "Default Agent", "Installed", "Available", "Default model", "Thinking", "Permissions", "Launch command", "Command override", "Extra arguments", "Environment", "This Mac", "Host", "Enabled", "Claude", "Codex", "Gemini", "Qwen Code", "Kimi", "OpenCode", "Cursor", "Copilot", "Goose", "Aider", "Antigravity", "Kiro"] },
   },
@@ -111,7 +111,7 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
     en: { label: "Terminal", hint: "Shell, renderer, sessions, and terminal behavior.", terms: ["Terminal shell", "Custom shell", "GPU acceleration", "Color contrast", "Inline images", "Image previews", "Scroll speed", "Fast scroll", "TUI", "Scroll on input", "Right-click paste", "Focus follows mouse", "Copy on select", "Trim gutter", "OSC 52", "Clipboard", "Scrollback", "Word separators", "Option", "Alt", "JIS", "Session management", "Close view", "End tmux session", "Restart daemon", "Engine rollout", "Rollback", "Rust", "Legacy Node"] },
   },
   codeEditor: {
-    id: "codeEditor", icon: "spark",
+    id: "codeEditor", icon: "code",
     "zh-CN": {
       label: "代码编辑器",
       hint: "右侧 Monaco 代码内核的字体、自动保存、Git Diff/Blame、快捷键与行级 AI 模型（DeepSeek / OpenAI / Gemini / Claude）。",
@@ -144,7 +144,7 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
     en: { label: "Plugins", hint: "Plugins bundled with ELO: on or off, Custom appearance (Skin studio), workers, schedules, and MCP tools.", terms: ["Enable", "Custom appearance", "Skin studio", "Skin", "Worker", "Commands", "Schedules", "MCP tools", "Permissions", "Voice", "Voice Assistant", "Local voice", "Gemini Live", "Qwen", "LiveKit"] },
   },
   profile: {
-    id: "profile", icon: "accounts",
+    id: "profile", icon: "user",
     "zh-CN": {
       label: "个人资料",
       hint: "自定义用户名与头像，保存在本机；后续接入账户登录时可跨设备同步。",
@@ -207,7 +207,7 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
     en: { label: "Network", hint: "Separate routing for App proxy and AI proxy.", terms: ["HTTP proxy", "App proxy", "AI proxy", "Proxy bypass rules", "Apply AI proxy to local terminals", "Apply proxy to local terminals", "Local Agent proxy", "Proxy", "http_proxy", "https_proxy", "no_proxy", "socks5"] },
   },
   worktrees: {
-    id: "worktrees", icon: "merge",
+    id: "worktrees", icon: "folderMinus",
     "zh-CN": { label: "Worktree 清理", hint: "设置是否默认通过 Worktree 启动新会话和删除方式，并检查各主机上项目仓库的 git worktree，看清删除会丢失什么，再删除不用的。", terms: ["worktree", "Worktree 驱动模式", "默认通过 Worktree 启动", "通过 Worktree 启动", "清理", "删除", "删除方式", "后台删除", "快速删除", "未提交的更改", "未推送的提交", "Git 忽略的本地文件", "已忽略的建议", "扫描 worktree 大小"] },
     en: { label: "Worktree cleanup", hint: "Choose whether new sessions start in a worktree by default and how worktrees are deleted, and check or delete git worktrees of your projects' repositories on every host.", terms: ["Worktrees", "Worktree-driven mode", "Start new sessions in a worktree by default", "Cleanup", "Delete", "How worktrees are deleted", "Delete in background", "Fast delete", "Uncommitted changes", "Unpushed commits", "Ignored local files", "Ignored suggestions", "Scan workspace sizes"] },
   },

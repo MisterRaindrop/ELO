@@ -1,9 +1,22 @@
-import { Component, lazy, Suspense, type ComponentType, type ComponentProps, type ReactNode } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useEffect,
+  useState,
+  type ComponentType,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import type { Language } from "../../../shared/contracts";
+import { useBusyDelay } from "../feel/feel-primitives";
 import "./page-boundary.css";
 
 class PageImportError extends Error {
-  constructor(reason: unknown, readonly reset: () => void) {
+  constructor(
+    reason: unknown,
+    readonly reset: () => void,
+  ) {
     super(reason instanceof Error ? reason.message : String(reason), { cause: reason });
   }
 }
@@ -12,23 +25,37 @@ class PageImportError extends Error {
 export function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
   type P = ComponentProps<T>;
   let pending: ReturnType<typeof load> | undefined;
-  const request = () => pending ??= load().catch((reason: unknown) => {
-    pending = undefined;
-    throw reason;
-  });
-  const create = () => lazy(async () => {
-    try {
-      return await request();
-    } catch (reason) {
-      throw new PageImportError(reason, () => { View = create(); });
-    }
-  });
+  let ready: ComponentType<P> | undefined;
+  const request = () =>
+    (pending ??= load().catch((reason: unknown) => {
+      pending = undefined;
+      throw reason;
+    }));
+  const create = () =>
+    lazy(async () => {
+      try {
+        return await request();
+      } catch (reason) {
+        throw new PageImportError(reason, () => {
+          View = create();
+        });
+      }
+    });
   let View = create();
   function Page(props: P) {
-    const Current = View as ComponentType<P>;
+    // React remounts a lazy child if its type is replaced by the resolved
+    // component. Only newly mounted panes may take the synchronous path.
+    const [prepared] = useState(() => ready);
+    const Current = prepared ?? (View as ComponentType<P>);
     return <Current {...props} />;
   }
-  Page.preload = () => { void request().catch(() => undefined); };
+  // A handoff can keep the source pane visible until the destination renders synchronously.
+  Page.prepare = async () => {
+    ready = (await request()).default as ComponentType<P>;
+  };
+  Page.preload = () => {
+    void request().catch(() => undefined);
+  };
   return Page;
 }
 
@@ -37,13 +64,44 @@ interface PageProps {
   label: string;
 }
 
-export function PageSkeleton({ language, label }: PageProps) {
+function StalledHint({ language, started }: { language: Language; started: number }) {
+  const [seconds, setSeconds] = useState(() => Math.floor((performance.now() - started) / 1000));
+  useEffect(() => {
+    const timer = setInterval(() => setSeconds(Math.floor((performance.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [started]);
   return (
-    <div className="page-load" role="status" aria-busy="true"
-      aria-label={language === "zh-CN" ? `正在加载${label}` : `Loading ${label}`}>
-      <div className="page-load__lines" aria-hidden="true">
-        <span /><span /><span /><span /><span />
-      </div>
+    <small aria-live="off">
+      {language === "zh-CN"
+        ? `已用 ${seconds} 秒。关闭后重新打开即可重试。`
+        : `${seconds}s elapsed. Close and reopen to retry.`}
+    </small>
+  );
+}
+
+export function PageSkeleton({ language, label }: PageProps) {
+  const [started] = useState(() => performance.now());
+  const { phase, visible } = useBusyDelay(true);
+  const loading = language === "zh-CN" ? `正在加载${label}` : `Loading ${label}`;
+  return (
+    <div
+      className="page-load"
+      role="status"
+      aria-busy="true"
+      aria-label={loading}
+      style={visible ? undefined : { opacity: 0 }}
+    >
+      {visible && (
+        <div className="page-load__lines" aria-hidden="true" style={{ animationDelay: "0ms" }}>
+          <span />
+          <span />
+          <span />
+          <span />
+          <span />
+        </div>
+      )}
+      {(phase === "slow" || phase === "stalled") && <p>{loading}</p>}
+      {phase === "stalled" && <StalledHint language={language} started={started} />}
     </div>
   );
 }
@@ -54,7 +112,9 @@ export function PageFailure({ language, label, error, retry }: PageProps & { err
     <div className="page-load page-load--error" role="alert">
       <strong>{zh ? `${label}加载失败` : `Could not load ${label}`}</strong>
       <small>{error}</small>
-      <button type="button" className="secondary-btn" onClick={retry}>{zh ? "重试" : "Retry"}</button>
+      <button type="button" className="secondary-btn" onClick={retry}>
+        {zh ? "重试" : "Retry"}
+      </button>
     </div>
   );
 }
@@ -82,8 +142,12 @@ export class PageBoundary extends Component<BoundaryProps, { error: Error | null
   }
 
   componentDidUpdate(previous: BoundaryProps, previousState: { error: Error | null }) {
-    if (previousState.error && this.state.error && this.props.resetKey !== undefined
-      && previous.resetKey !== this.props.resetKey) {
+    if (
+      previousState.error &&
+      this.state.error &&
+      this.props.resetKey !== undefined &&
+      previous.resetKey !== this.props.resetKey
+    ) {
       this.setState({ error: null });
     }
   }
@@ -96,8 +160,14 @@ export class PageBoundary extends Component<BoundaryProps, { error: Error | null
   render() {
     const { language, label, children } = this.props;
     if (this.state.error) {
-      return this.feedback(<PageFailure language={language} label={label} error={this.state.error.message}
-        retry={() => this.setState({ error: null })} />);
+      return this.feedback(
+        <PageFailure
+          language={language}
+          label={label}
+          error={this.state.error.message}
+          retry={() => this.setState({ error: null })}
+        />,
+      );
     }
     return <Suspense fallback={this.feedback(<PageSkeleton language={language} label={label} />)}>{children}</Suspense>;
   }

@@ -1,12 +1,12 @@
-/* Orca-style grouped settings controls shared by Terminal, Appearance, and Chat pages. */
+/* Grouped settings controls shared by the pages of 设置, drawn with ui-kit (ui-kit/tokens.css). */
 .orca-settings-stack {
   display: grid;
-  gap: 24px;
+  gap: var(--uk-gap-6);
 }
 
 .orca-settings-group {
   display: grid;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
 }
 
@@ -20,32 +20,33 @@
 .orca-settings-group__title {
   margin: 0;
   color: var(--mac-text);
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--uk-t-body);
+  font-weight: var(--uk-w-strong);
+  line-height: var(--uk-lh-ui);
 }
 
 .orca-settings-group__desc {
-  margin: 3px 0 0;
+  margin: 2px 0 0;
   color: var(--mac-tertiary);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-settings-group__body {
   display: grid;
   overflow: hidden;
-  border-radius: var(--settings-radius-lg, 12px);
+  border-radius: var(--uk-r-card);
   background: var(--settings-card, var(--mac-card));
   box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-field-border));
 }
 
 .orca-settings-row {
   display: flex;
-  min-height: 54px;
+  min-height: var(--uk-h-row);
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 16px;
+  padding: 8px 13px;
   border-bottom: 1px solid var(--settings-line, var(--mac-separator));
 }
 
@@ -61,23 +62,25 @@
   display: grid;
   min-width: 0;
   flex: 1;
-  gap: 3px;
+  gap: 2px;
 }
 
 .orca-settings-row__copy strong {
   color: var(--mac-text);
-  font-size: 13px;
-  font-weight: 550;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
+  line-height: var(--uk-lh-ui);
 }
 
 .orca-settings-row__copy small {
   color: var(--mac-tertiary);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-settings-row__control {
   display: flex;
+  max-width: 60%;
   flex: none;
   flex-wrap: wrap;
   align-items: center;
@@ -88,62 +91,12 @@
 .orca-settings-block {
   display: grid;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 12px 13px 13px;
   border-bottom: 1px solid var(--settings-line, var(--mac-separator));
 }
 
 .orca-settings-block:last-child {
   border-bottom: 0;
-}
-
-/* Pill switch inside Orca rows */
-.orca-switch {
-  position: relative;
-  width: 38px;
-  min-width: 38px;
-  height: 22px;
-  min-height: 22px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: var(--mac-control-hover);
-  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
-  appearance: none;
-  cursor: pointer;
-  transition: background-color 150ms ease;
-}
-
-.orca-switch::before {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  content: "";
-  transition: transform 150ms ease;
-}
-
-.orca-switch:checked {
-  background: var(--mac-accent-strong);
-}
-
-.orca-switch:checked::before {
-  transform: translateX(16px);
-}
-
-.orca-switch:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.orca-switch:focus-visible {
-  outline: none;
-  box-shadow: var(--mac-focus-ring);
 }
 
 /* Number stepper (- [ input ] + suffix) */
@@ -155,22 +108,23 @@
 
 .orca-stepper__btn {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--settings-radius-sm, 6px);
-  color: var(--mac-text);
-  background: var(--settings-fill, var(--mac-control));
-  box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-field-border));
-  font-size: 14px;
+  border-radius: var(--uk-r-full);
+  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-ui);
   line-height: 1;
   cursor: pointer;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .orca-stepper__btn:hover:not(:disabled) {
-  background: var(--settings-hover, var(--mac-control-hover));
+  color: var(--mac-text);
+  background: var(--uk-fill-3);
 }
 
 .orca-stepper__btn:disabled {
@@ -179,16 +133,16 @@
 }
 
 .orca-stepper input[type="number"] {
-  width: 68px;
-  min-height: 28px;
-  padding: 2px 8px;
+  width: 60px;
+  height: var(--uk-h);
+  padding: 0 8px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
 .orca-stepper__suffix {
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   white-space: nowrap;
 }
 
@@ -207,11 +161,10 @@
 
 .orca-slider-card {
   display: grid;
-  gap: 10px;
-  padding: 12px;
-  border-radius: var(--settings-radius-md, 10px);
-  background: var(--settings-fill, var(--mac-control));
-  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--uk-r-menu);
+  background: var(--uk-fill-1);
 }
 
 .orca-slider-card__top {
@@ -223,26 +176,22 @@
 
 .orca-slider-card__top strong {
   display: block;
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
 }
 
 .orca-slider-card__top small {
   display: block;
   margin-top: 2px;
   color: var(--mac-tertiary);
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-slider-card__badge {
   flex: none;
-  padding: 2px 6px;
-  border-radius: 5px;
-  color: var(--mac-text);
-  background: var(--settings-card, var(--mac-card));
-  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
-  font: 500 11px/1.3 var(--mac-mono, monospace);
+  color: var(--mac-tertiary);
+  font: var(--uk-w-normal) var(--uk-t-note) / var(--uk-lh-note) var(--mac-mono, monospace);
   font-variant-numeric: tabular-nums;
 }
 
@@ -255,7 +204,7 @@
   display: flex;
   justify-content: space-between;
   color: var(--mac-tertiary);
-  font: 10.5px/1 var(--mac-mono, monospace);
+  font: var(--uk-t-tiny) / 1 var(--mac-mono, monospace);
 }
 
 /* Collapsible Advanced disclosure */
@@ -263,19 +212,23 @@
   border-top: 1px solid var(--settings-line, var(--mac-separator));
 }
 
+/* The row or block above already draws the line between them. */
+:is(.orca-settings-row, .orca-settings-block) + .orca-disclosure {
+  border-top: 0;
+}
+
 .orca-disclosure__trigger {
   display: flex;
   width: 100%;
-  min-height: 44px;
+  min-height: var(--uk-h-lg);
   align-items: center;
-  gap: 8px;
-  padding: 0 16px;
+  gap: 6px;
+  padding: 0 13px;
   border: 0;
-  color: var(--mac-secondary);
+  color: var(--mac-tertiary);
   background: transparent;
   font: inherit;
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: var(--uk-t-note);
   text-align: left;
   cursor: pointer;
 }
@@ -286,9 +239,12 @@
 }
 
 .orca-disclosure__chevron {
-  display: inline-block;
-  font-size: 10px;
-  transition: transform 140ms ease;
+  display: inline-grid;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  place-items: center;
+  transition: transform var(--uk-fast) var(--uk-ease);
 }
 
 .orca-disclosure__chevron--open {
@@ -304,28 +260,29 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 16px 8px;
-  background: color-mix(in srgb, var(--settings-fill, var(--mac-control)) 45%, transparent);
-  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+  padding: 12px 13px 4px;
 }
 
 .orca-settings-subhead h4 {
   margin: 0;
-  color: var(--mac-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--mac-tertiary);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-settings-error {
   margin: 4px 0 0;
   color: var(--mac-danger);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-settings-warn {
   margin: 4px 0 0;
   color: var(--settings-warn-text, var(--mac-orange));
-  font-size: 12px;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .orca-inline-controls {
@@ -338,9 +295,8 @@
 .orca-contrast-panel {
   display: grid;
   gap: 10px;
-  padding: 12px 16px 14px;
+  padding: 12px 13px 13px;
   border-bottom: 1px solid var(--settings-line, var(--mac-separator));
-  background: color-mix(in srgb, var(--settings-fill, var(--mac-control)) 35%, transparent);
 }
 
 .orca-contrast-panel:last-child {
@@ -361,7 +317,7 @@
   display: flex;
   justify-content: space-between;
   color: var(--mac-tertiary);
-  font-size: 11px;
+  font-size: var(--uk-t-note);
 }
 
 .orca-font-autocomplete {
@@ -384,7 +340,7 @@
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   color: var(--mac-tertiary);
   background: transparent;
   font-size: 13px;

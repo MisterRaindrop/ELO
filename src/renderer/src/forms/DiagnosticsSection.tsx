@@ -165,7 +165,7 @@ export function DiagnosticsSection({
           control={
             <button
               type="button"
-              className="settings-button settings-button--primary"
+              className="settings-button"
               disabled={exporting || !caller}
               onClick={() => void handleExport()}
             >

@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { compareDailyChatSummaries, DAILY_CHAT_MAX_TITLE_CHARS, type DailyChatSummary } from "../../../shared/daily-chat";
 import { confirmAction } from "../components/ConfirmSheet";
 import { InlineTextEdit } from "../InlineTextEdit";
+import { type MenuRect } from "../menu/menu-engine";
+import { UkMenu, UkMenuIcon, useUkMenuTrigger, type UkMenuOpenMethod, type UkMenuSection } from "../menu/UkMenu";
 import { formatCompactRelativeTime, useMinuteClock } from "../session/compact-time";
 import { PinIcon } from "../session/WorktreeContextMenu";
 import { ChevronIcon, MoreIcon } from "../shell/icons";
@@ -15,15 +16,39 @@ const collapsedKey = "moshi-hub.daily-chat.recents-collapsed.v1";
 
 const copy = {
   "zh-CN": {
-    section: "日常聊天", newChat: "新聊天", pinned: "置顶", recent: "最近", more: (count: number) => `展开更多（共 ${count} 条）`, less: "收起",
-    write: "运行中", wait: "等待审批", unread: "未读", actions: "更多操作", rename: "重命名", pin: "置顶", unpin: "取消置顶",
-    promote: "转入项目工作区…", remove: "删除",
+    section: "日常聊天",
+    newChat: "新聊天",
+    pinned: "固定",
+    recent: "最近",
+    more: (count: number) => `展开更多（共 ${count} 条）`,
+    less: "收起",
+    write: "运行中",
+    wait: "等待审批",
+    unread: "未读",
+    actions: "更多操作",
+    rename: "重命名",
+    pin: "固定",
+    unpin: "取消固定",
+    promote: "转入项目工作区…",
+    remove: "删除",
     confirm: (title: string) => `删除「${title}」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。`,
   },
   en: {
-    section: "Daily chat", newChat: "New chat", pinned: "Pinned", recent: "Recent", more: (count: number) => `Show more (${count} total)`, less: "Show less",
-    write: "Working", wait: "Awaiting approval", unread: "Unread", actions: "More actions", rename: "Rename", pin: "Pin", unpin: "Unpin",
-    promote: "Move to project workspace…", remove: "Delete",
+    section: "Daily chat",
+    newChat: "New chat",
+    pinned: "Pinned",
+    recent: "Recent",
+    more: (count: number) => `Show more (${count} total)`,
+    less: "Show less",
+    write: "Working",
+    wait: "Awaiting approval",
+    unread: "Unread",
+    actions: "More actions",
+    rename: "Rename",
+    pin: "Pin",
+    unpin: "Unpin",
+    promote: "Move to project workspace…",
+    remove: "Delete",
     confirm: (title: string) => `Delete “${title}”? This removes the chat history and scratch directory in ELO. The Agent may retain its own logs.`,
   },
 };
@@ -43,11 +68,12 @@ export interface DailyChatSidebarSectionProps {
   onDelete(chatId: string): void | Promise<unknown>;
 }
 
-interface MenuPosition {
+interface MenuAnchorState {
   chatId: string;
   opener: HTMLElement;
-  x: number;
-  y: number;
+  openedBy: UkMenuOpenMethod;
+  anchorRect?: MenuRect;
+  point?: { x: number; y: number };
 }
 
 export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
@@ -62,9 +88,9 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
   });
   const [expanded, setExpanded] = useState(false);
   const [renaming, setRenaming] = useState<string>();
-  const [menu, setMenu] = useState<MenuPosition>();
+  const [menu, setMenu] = useState<MenuAnchorState>();
   const [error, setError] = useState("");
-  const menuRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const nowMs = useMinuteClock(sidebarVisible);
 
   const sorted = useMemo(() => {
@@ -86,6 +112,7 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
   const pinnedCount = hideNewAction ? sorted.length - recentCount : 0;
   const visibleRows = useMemo(() => collapsed ? rows.slice(0, pinnedCount) : rows, [collapsed, pinnedCount, rows]);
   const menuChat = menu && sidebarVisible ? visibleRows.find((chat) => chat.id === menu.chatId) : undefined;
+  openerRef.current = menu?.opener ?? null;
 
   useLayoutEffect(() => {
     if (renaming && (!sidebarVisible || !visibleRows.some((chat) => chat.id === renaming))) setRenaming(undefined);
@@ -94,37 +121,10 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
     if (menu && !menuChat) setMenu(undefined);
   }, [menu, menuChat?.id]);
 
-  useLayoutEffect(() => {
-    const element = menuRef.current;
-    if (!menu || !menuChat || !element) return;
-    const { width, height } = element.getBoundingClientRect();
-    element.style.left = `${Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))}px`;
-    element.style.top = `${Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))}px`;
-    element.querySelector("button")?.focus();
-  }, [menu, menuChat?.id]);
-
-  useEffect(() => {
-    if (!menu || !menuChat) return;
-    const dismiss = (event: Event): void => {
-      if (event.target instanceof Node && (menuRef.current?.contains(event.target) || menu.opener.contains(event.target))) return;
-      setMenu(undefined);
-    };
-    const onResize = (): void => setMenu(undefined);
-    document.addEventListener("pointerdown", dismiss);
-    document.addEventListener("scroll", dismiss, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      document.removeEventListener("pointerdown", dismiss);
-      document.removeEventListener("scroll", dismiss, true);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [menu, menuChat?.id]);
-
   const run = useCallback(async (action: () => void | Promise<unknown>): Promise<void> => {
     setError("");
     try { await action(); } catch (reason) { setError(dailyChatError(reason)); }
   }, []);
-  const togglePin = useCallback((chat: DailyChatSummary) => void run(() => onPin(chat.id, !chat.pinned)), [onPin, run]);
   const finishRename = useCallback((chatId?: string, title?: string) => {
     setRenaming(undefined);
     if (chatId !== undefined && title !== undefined) {
@@ -132,11 +132,79 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
     }
   }, [onRename, run]);
 
+  // M6/M7/M12/M13: identical 3-zone object menu (edit -> open -> end) with uniform icons for both right-click and trailing ⋯.
+  const menuSections = useMemo<UkMenuSection[]>(() => {
+    if (!menu || !menuChat) return [];
+    const target = menuChat;
+    const opener = menu.opener;
+    return [
+      {
+        id: "edit",
+        items: [
+          {
+            id: "chat.rename",
+            label: t.rename,
+            find: "cmm rename",
+            icon: <UkMenuIcon name="edit" />,
+            onSelect: () => {
+              opener.focus();
+              setRenaming(target.id);
+            },
+          },
+          {
+            id: "chat.pin",
+            label: target.pinned ? t.unpin : t.pin,
+            find: target.pinned ? "qxgd unpin" : "gd pin",
+            icon: <UkMenuIcon name="pin" />,
+            onSelect: () => {
+              opener.focus();
+              void run(() => onPin(target.id, !target.pinned));
+            },
+          },
+        ],
+      },
+      {
+        id: "open",
+        items: [
+          {
+            id: "chat.promote",
+            label: t.promote,
+            find: "zrxm promote",
+            icon: <UkMenuIcon name="external" />,
+            onSelect: () => {
+              opener.focus();
+              onPromote(target.id);
+            },
+          },
+        ],
+      },
+      {
+        id: "end",
+        items: [
+          {
+            id: "chat.delete",
+            label: t.remove,
+            find: "sc delete",
+            icon: <UkMenuIcon name="trash" />,
+            danger: true,
+            onSelect: () => {
+              opener.focus();
+              void confirmAction({ message: t.confirm(target.title), confirmLabel: t.remove, danger: true })
+                .then((confirmed) => {
+                  if (confirmed) void run(() => onDelete(target.id));
+                });
+            },
+          },
+        ],
+      },
+    ];
+  }, [menu, menuChat, t, run, onPin, onPromote, onDelete]);
+
   const renderRow = (chat: DailyChatSummary) => (
     <DailyChatRow key={chat.id} chat={chat} t={t} nowMs={nowMs} active={chat.id === activeChatId}
       renaming={renaming === chat.id} menuOpen={menuChat?.id === chat.id} menuId={menuId}
       sidebarVisible={sidebarVisible} onMenu={setMenu} onOpenChat={onOpenChat}
-      onPin={togglePin} onFinishRename={finishRename} />
+      onFinishRename={finishRename} />
   );
 
   return (
@@ -173,52 +241,27 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
         ) : null}
       </div>
       {error ? <p className="daily-chat__error" role="alert">{error}</p> : null}
-      {menu && menuChat ? createPortal(
-        <div id={menuId} className="daily-chat-menu" role="menu" aria-label={t.actions} ref={menuRef}
-          style={dailyChatOverlaySkin(menu.opener)} onKeyDown={(event) => {
-          if (event.key === "Escape" || event.key === "Tab") {
-            const escape = event.key === "Escape";
-            if (escape) { event.preventDefault(); event.stopPropagation(); }
-            setMenu(undefined);
-            menu.opener.focus();
-          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            const items = [...event.currentTarget.querySelectorAll("button")];
-            const index = items.findIndex((item) => item === document.activeElement);
-            items[(index + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
-          }
-        }}>
-          <button type="button" role="menuitem" onClick={() => {
-            menu.opener.focus();
-            setMenu(undefined);
-            setRenaming(menuChat.id);
-          }}>{t.rename}</button>
-          <button type="button" role="menuitem" onClick={() => {
-            menu.opener.focus();
-            setMenu(undefined);
-            void run(() => onPin(menuChat.id, !menuChat.pinned));
-          }}>{menuChat.pinned ? t.unpin : t.pin}</button>
-          <button type="button" role="menuitem" onClick={() => {
-            menu.opener.focus();
-            setMenu(undefined);
-            onPromote(menuChat.id);
-          }}>{t.promote}</button>
-          <button type="button" role="menuitem" className="daily-chat-menu__danger" onClick={() => {
-            menu.opener.focus();
-            setMenu(undefined);
-            void confirmAction({ message: t.confirm(menuChat.title), confirmLabel: t.remove, danger: true })
-              .then((confirmed) => {
-                if (confirmed) void run(() => onDelete(menuChat.id));
-              });
-          }}>{t.remove}</button>
-        </div>, document.body,
-      ) : null}
+      <UkMenu
+        id={menuId}
+        open={Boolean(menu && menuChat)}
+        label={t.actions}
+        className="daily-chat-menu"
+        style={menu ? dailyChatOverlaySkin(menu.opener) : undefined}
+        anchor={menu?.anchorRect}
+        point={menu?.point}
+        openedBy={menu?.openedBy}
+        returnFocus={menu?.opener}
+        ignoreOutsideRefs={[openerRef]}
+        closeOnScroll
+        sections={menuSections}
+        onClose={() => setMenu(undefined)}
+      />
     </section>
   );
 });
 
 const DailyChatRow = memo(function DailyChatRow({
-  chat, t, nowMs, active, renaming, menuOpen, menuId, sidebarVisible, onMenu, onOpenChat, onPin, onFinishRename,
+  chat, t, nowMs, active, renaming, menuOpen, menuId, sidebarVisible, onMenu, onOpenChat, onFinishRename,
 }: {
   chat: DailyChatSummary;
   t: (typeof copy)[Language];
@@ -228,24 +271,51 @@ const DailyChatRow = memo(function DailyChatRow({
   menuOpen: boolean;
   menuId: string;
   sidebarVisible: boolean;
-  onMenu(menu?: MenuPosition): void;
+  onMenu(menu?: MenuAnchorState): void;
   onOpenChat(chatId: string): void;
-  onPin(chat: DailyChatSummary): void;
   onFinishRename(chatId?: string, title?: string): void;
 }): React.JSX.Element {
+  const moreRef = useRef<HTMLButtonElement>(null);
   const waiting = chat.status === "waiting" || chat.hasPendingPrompt;
   const tone = waiting ? "waiting" : chat.status === "working" ? "working" : chat.unread ? "unread" : undefined;
   const status = waiting ? t.wait : tone === "working" ? t.write : t.unread;
-  const pin = chat.pinned ? t.unpin : t.pin;
   const activityMs = Math.max(Date.parse(chat.updatedAt ?? "") || 0, Date.parse(chat.createdAt ?? "") || 0);
   const timeLabel = tone === "working" ? "now" : formatCompactRelativeTime(activityMs, nowMs);
+
+  const openFromButton = useCallback(
+    (method: UkMenuOpenMethod) => {
+      if (!sidebarVisible) return;
+      const opener = moreRef.current;
+      if (!opener) return;
+      onMenu({ chatId: chat.id, opener, openedBy: method, anchorRect: opener.getBoundingClientRect() });
+    },
+    [sidebarVisible, chat.id, onMenu],
+  );
+  const closeMenu = useCallback(() => onMenu(undefined), [onMenu]);
+  const moreTriggerProps = useUkMenuTrigger({
+    open: menuOpen,
+    disabled: !sidebarVisible,
+    onOpen: openFromButton,
+    onClose: closeMenu,
+  });
+
   return (
-    <li className="daily-chat-sidebar__row" data-active={active || undefined} data-menu-open={menuOpen || undefined}
+    <li
+      className="daily-chat-sidebar__row"
+      data-chat="session"
+      data-active={active || undefined}
+      data-menu-open={menuOpen || undefined}
       onContextMenu={(event) => {
         if (!sidebarVisible) return;
         event.preventDefault();
-        onMenu({ chatId: chat.id, x: event.clientX, y: event.clientY,
-          opener: event.currentTarget.querySelector("button") ?? event.currentTarget });
+        const keyboard = event.button !== 2 && !event.ctrlKey;
+        const opener = event.currentTarget.querySelector<HTMLElement>("button") ?? event.currentTarget;
+        onMenu({
+          chatId: chat.id,
+          opener,
+          openedBy: keyboard ? "keyboard" : "pointer",
+          ...(keyboard ? { anchorRect: opener.getBoundingClientRect() } : { point: { x: event.clientX, y: event.clientY } }),
+        });
       }}
     >
       {renaming ? (
@@ -261,20 +331,19 @@ const DailyChatRow = memo(function DailyChatRow({
               data-unread={chat.unread || undefined} role="img" aria-label={status} title={status} /> : null}
             {timeLabel ? <span className="daily-chat-sidebar__time" aria-hidden="true">{timeLabel}</span> : null}
           </button>
+          {/* M2/M13/A15: single trailing ⋯ button (hidden when idle, revealed on hover/focus) matching right-click menu. */}
           <div className="daily-chat-sidebar__actions">
-            <button className="daily-chat-sidebar__icon" type="button" aria-label={pin} title={pin}
-              onClick={() => onPin(chat)}><PinIcon size={13} /></button>
-            <button className="daily-chat-sidebar__icon" type="button" aria-label={t.actions} title={t.actions}
-              aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-              onClick={(event) => {
-                if (!sidebarVisible || menuOpen) {
-                  onMenu(undefined);
-                  return;
-                }
-                const opener = event.currentTarget;
-                const anchor = opener.getBoundingClientRect();
-                onMenu({ chatId: chat.id, opener, x: anchor.left, y: anchor.bottom + 4 });
-              }}><MoreIcon size={14} /></button>
+            <button
+              ref={moreRef}
+              className="daily-chat-sidebar__icon"
+              type="button"
+              aria-label={t.actions}
+              title={t.actions}
+              aria-controls={menuOpen ? menuId : undefined}
+              {...moreTriggerProps}
+            >
+              <MoreIcon size={14} />
+            </button>
           </div>
         </>
       )}

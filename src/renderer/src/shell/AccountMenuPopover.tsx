@@ -1,10 +1,15 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
+import { isImeComposing } from "../feel/feel-primitives";
+import { useFocusScope } from "../focus-scope";
 import type { SettingsPage } from "../forms/settings-catalog";
+import { createTypeaheadMatcher } from "../menu/menu-engine";
+import { swallowOutsidePointerDown } from "../menu/UkMenu";
 import {
   CalendarClockIcon, CommandIcon, FloatingChatIcon, FloatingOrbIcon, GearIcon, KeyboardIcon, LogOutIcon, PaperPlaneIcon, SmileCircleIcon, UserCircleIcon,
 } from "./icons";
+import "../menu/uk-menu.css";
 
 export interface AccountMenuPopoverProps {
   id?: string;
@@ -43,10 +48,19 @@ export function AccountMenuPopover({
 }: AccountMenuPopoverProps): React.JSX.Element {
   const zh = language === "zh-CN";
   const menuRef = useRef<HTMLDivElement>(null);
+  const typeahead = useMemo(createTypeaheadMatcher, []);
   const [position, setPosition] = useState<CSSProperties>({});
   const summary = onlineHostsCount
     ? (zh ? `${onlineHostsCount} 主机在线` : `${onlineHostsCount} ${onlineHostsCount === 1 ? "host" : "hosts"} online`)
     : (zh ? "本地就绪" : "Local ready");
+
+  useFocusScope(menuRef, {
+    kind: "menu",
+    enabled: true,
+    initialFocus: false,
+    returnFocus: triggerRef,
+    onEscape: onClose,
+  });
 
   useLayoutEffect(() => {
     const reposition = (): void => {
@@ -61,7 +75,11 @@ export function AccountMenuPopover({
       });
     };
     reposition();
-    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+    if (first) {
+      first.dataset.active = "";
+      first.focus({ preventScroll: true });
+    }
     window.addEventListener("resize", reposition);
     return () => window.removeEventListener("resize", reposition);
   }, [triggerRef]);
@@ -70,10 +88,11 @@ export function AccountMenuPopover({
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target;
       if (!(target instanceof Node) || menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+      swallowOutsidePointerDown(event);
       onClose();
     };
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || isImeComposing(event)) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -89,20 +108,41 @@ export function AccountMenuPopover({
     };
   }, [onClose, triggerRef]);
 
-  const item = (icon: ReactNode, label: string, action: (() => void) | undefined, trailing?: ReactNode): React.JSX.Element => (
+  const setActiveItem = (target: HTMLElement | null): void => {
+    const items = menuRef.current?.querySelectorAll<HTMLElement>(".account-popover__header, [role='menuitem']");
+    if (!items) return;
+    for (const el of items) {
+      if (el === target) el.dataset.active = "";
+      else el.removeAttribute("data-active");
+    }
+  };
+
+  const item = (
+    icon: ReactNode,
+    label: string,
+    action: (() => void) | undefined,
+    options: { trailing?: ReactNode; find?: string; danger?: boolean } = {},
+  ): React.JSX.Element => (
     <button
       type="button"
       role="menuitem"
-      className="account-popover__item"
+      className={`account-popover__item uk-menu__item${options.danger && action ? " uk-menu__item--danger" : ""}`}
       aria-label={label}
+      data-find={options.find}
       disabled={!action}
-      onClick={() => { onClose(); action?.(); }}
+      onPointerMove={(event) => {
+        if (action && event.pointerType !== "touch") setActiveItem(event.currentTarget);
+      }}
+      onClick={() => {
+        onClose();
+        action?.();
+      }}
     >
       <span className="account-popover__item-left">
         {icon}
         <span className="account-popover__item-label">{label}</span>
       </span>
-      {trailing}
+      {options.trailing}
     </button>
   );
 
@@ -110,28 +150,51 @@ export function AccountMenuPopover({
     <div
       id={id}
       ref={menuRef}
-      className="account-popover"
+      className="account-popover uk-menu"
       role="menu"
       aria-label={zh ? "账户与设置" : "Account and settings"}
       style={{ ...menuBounds, ...position }}
+      onContextMenu={(event) => event.preventDefault()}
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
         if (event.key === "Tab") {
+          event.preventDefault();
+          event.stopPropagation();
           triggerRef.current?.focus({ preventScroll: true });
           onClose();
           return;
         }
-        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (event.metaKey || event.ctrlKey || event.altKey) return;
         const navItems = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(
           '.account-popover__header:not(:disabled), [role="menuitem"]:not(:disabled)',
         )];
         if (!navItems.length) return;
-        event.preventDefault();
         const current = navItems.indexOf(document.activeElement as HTMLButtonElement);
-        const next = event.key === "Home" ? 0
-          : event.key === "End" ? navItems.length - 1
-            : event.key === "ArrowDown" ? (current + 1) % navItems.length
-              : current <= 0 ? navItems.length - 1 : current - 1;
-        navItems[next]?.focus({ preventScroll: true });
+        if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+          event.preventDefault();
+          event.stopPropagation();
+          const next = event.key === "Home" ? 0
+            : event.key === "End" ? navItems.length - 1
+              : event.key === "ArrowDown" ? (current + 1) % navItems.length
+                : current <= 0 ? navItems.length - 1 : current - 1;
+          setActiveItem(navItems[next] ?? null);
+          navItems[next]?.focus({ preventScroll: true });
+        } else if (event.key.length === 1 && !/\s/u.test(event.key)) {
+          const next = typeahead.match(
+            event.key,
+            navItems.map((el) => ({
+              label: el.getAttribute("aria-label") ?? el.textContent ?? "",
+              find: el.dataset.find,
+            })),
+            current,
+          );
+          if (next >= 0) {
+            event.preventDefault();
+            event.stopPropagation();
+            setActiveItem(navItems[next] ?? null);
+            navItems[next]?.focus({ preventScroll: true });
+          }
+        }
       }}
     >
       <button
@@ -148,36 +211,48 @@ export function AccountMenuPopover({
             ? <img className="account-popover__avatar-img" src={avatarDataUrl} alt="" />
             : computeInitials(userName)}
         </span>
-        <span className="account-popover__identity" style={{ display: "grid" }}>
+        <span className="account-popover__identity">
           <span className="account-popover__username">{userName}</span>
           <span className="account-popover__summary">{summary}</span>
         </span>
       </button>
-      <hr className="account-popover__sep" />
+      <hr className="account-popover__sep uk-menu__sep" />
       <div className="account-popover__group">
-        {item(<FloatingChatIcon size={16} />, zh ? "浮动 Chat 窗口" : "Floating Chat window", onOpenFloatingChat,
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <kbd className="account-popover__shortcut">⌘;</kbd>
-            <kbd className="account-popover__shortcut">⌥Space</kbd>
-          </span>)}
+        {item(<FloatingChatIcon size={16} />, zh ? "浮动 Chat 窗口" : "Floating Chat window", onOpenFloatingChat, {
+          find: "fd floating",
+          trailing: (
+            <span className="account-popover__shortcuts">
+              <kbd className="account-popover__shortcut uk-menu__key">⌘;</kbd>
+              <kbd className="account-popover__shortcut uk-menu__key">⌥Space</kbd>
+            </span>
+          ),
+        })}
         {onToggleVoiceCompanionOrb && item(
           <FloatingOrbIcon size={16} />,
           zh ? (voiceOrbActive ? "隐藏桌面悬浮语音球" : "桌面悬浮语音球") : (voiceOrbActive ? "Hide floating voice orb" : "Floating voice orb"),
           onToggleVoiceCompanionOrb,
+          { find: "yy voice orb" },
         )}
-        {item(<CalendarClockIcon size={16} />, zh ? "自动化" : "Automations", () => onOpenSettings("automation"))}
-        {item(<PaperPlaneIcon size={16} />, zh ? "手机端配对与共享" : "Mobile pairing & sharing", () => onOpenSettings("phone"))}
-        {item(<SmileCircleIcon size={16} />, zh ? "个性化" : "Personalization", () => onOpenSettings("appearance"))}
-        {item(<UserCircleIcon size={16} />, zh ? "个人资料与账户" : "Profile & accounts", () => onOpenSettings("profile"))}
-        {item(<GearIcon size={16} />, zh ? "设置" : "Settings", () => onOpenSettings("hosts"),
-          <kbd className="account-popover__shortcut">⌘,</kbd>)}
+        {item(<CalendarClockIcon size={16} />, zh ? "自动化" : "Automations", () => onOpenSettings("automation"), { find: "zdh" })}
+        {item(<PaperPlaneIcon size={16} />, zh ? "手机端配对与共享" : "Mobile pairing & sharing", () => onOpenSettings("phone"), { find: "sj phone" })}
+        {item(<SmileCircleIcon size={16} />, zh ? "个性化" : "Personalization", () => onOpenSettings("appearance"), { find: "gxh wg" })}
+        {item(<UserCircleIcon size={16} />, zh ? "个人资料与账户" : "Profile & accounts", () => onOpenSettings("profile"), { find: "grzl" })}
+        {item(<GearIcon size={16} />, zh ? "设置" : "Settings", () => onOpenSettings("hosts"), {
+          find: "sz settings",
+          trailing: <kbd className="account-popover__shortcut uk-menu__key">⌘,</kbd>,
+        })}
       </div>
-      <hr className="account-popover__sep" />
+      <hr className="account-popover__sep uk-menu__sep" />
       <div className="account-popover__group">
-        {onOpenCommandPalette && item(<CommandIcon size={16} />, zh ? "命令面板" : "Command palette", onOpenCommandPalette,
-          <kbd className="account-popover__shortcut">⌘K</kbd>)}
-        {item(<KeyboardIcon size={16} />, zh ? "键盘快捷键" : "Keyboard shortcuts", () => onOpenSettings("shortcuts"))}
-        {item(<LogOutIcon size={16} />, zh ? "断开全部远端连接" : "Disconnect remote hosts", onDisconnectAllRemoteHosts)}
+        {onOpenCommandPalette && item(<CommandIcon size={16} />, zh ? "命令面板" : "Command palette", onOpenCommandPalette, {
+          find: "mlmb palette",
+          trailing: <kbd className="account-popover__shortcut uk-menu__key">⌘K</kbd>,
+        })}
+        {item(<KeyboardIcon size={16} />, zh ? "键盘快捷键" : "Keyboard shortcuts", () => onOpenSettings("shortcuts"), { find: "kjj shortcuts" })}
+        {item(<LogOutIcon size={16} />, zh ? "断开全部远端连接" : "Disconnect remote hosts", onDisconnectAllRemoteHosts, {
+          find: "dk disconnect",
+          danger: true,
+        })}
       </div>
     </div>,
     document.body,

@@ -1738,8 +1738,6 @@ function ManageMarketsModal({
                         role="switch"
                         aria-checked={market.enabled}
                         aria-label={market.name}
-                        className="agent-access-settings__compact-switch"
-                        data-checked={market.enabled || undefined}
                         disabled={busy}
                         onClick={() => onToggle(market, !market.enabled)}
                       />

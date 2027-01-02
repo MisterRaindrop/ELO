@@ -1,7 +1,7 @@
 import { useDeletingWorktrees, WorktreeJobsContext } from "../cleanup/worktree-jobs";
 import { moveKey, sidebarItems } from "./sidebar-order";
 import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
 import { cloudProjectLabel } from "../app/WorkspaceTitlebar";
@@ -31,6 +31,8 @@ import { subagentAggregateState } from "../../../shared/subagent-roster";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { useFocusScope } from "../focus-scope";
 import { InlineTextEdit } from "../InlineTextEdit";
+import { computeMenuPosition } from "../menu/menu-engine";
+import { swallowOutsidePointerDown, UkMenu, useUkMenuTrigger, type UkMenuOpenMethod, type UkMenuSection } from "../menu/UkMenu";
 import { Presence } from "../Presence";
 import {
   AutopilotIcon,
@@ -376,7 +378,7 @@ const copy = {
     launchDirect: "不通过 Worktree 启动",
     launchFollowGlobal: (globalEnabled: boolean) => `恢复跟随全局（${globalEnabled ? "Worktree" : "当前目录"}）`,
     unknownDirectory: "目录未知",
-    pinDirectory: "固定在列表里",
+    pinDirectory: "固定",
     pinDirectoryHint: "没有会话时也留在这台机器下面；子目录里的会话也归到这里",
     unpinDirectory: "取消固定",
     addToBoard: "加入工作区看板",
@@ -415,7 +417,7 @@ const copy = {
     deleteSessionOnlyHint: "仅结束底层会话并从 Hub 删除，保留工作树目录",
     deleteOwningWorktree: "删除所属工作树…",
     deleteOwningWorktreeHint: "删除这个会话所在的 Git worktree 和分支，删除前会列出会丢失的内容",
-    markRead: "标记完成通知为已读",
+    markRead: "标为已读",
     sync: "同步",
     connectHost: "连接",
     connected: "已连接",
@@ -470,9 +472,9 @@ const copy = {
     launchDirect: "Start in current directory",
     launchFollowGlobal: (globalEnabled: boolean) => `Follow global default (${globalEnabled ? "Worktree" : "Current directory"})`,
     unknownDirectory: "Unknown directory",
-    pinDirectory: "Keep in the list",
+    pinDirectory: "Pin",
     pinDirectoryHint: "Stays under this machine with no sessions; sessions in its subdirectories go here too",
-    unpinDirectory: "Stop keeping in the list",
+    unpinDirectory: "Unpin",
     addToBoard: "Add to Workspace Board",
     removeFromBoard: "Remove from Board",
     removeFromBoardHint: "Removes it from the board only. The sidebar and local files are unaffected.",
@@ -509,7 +511,7 @@ const copy = {
     deleteSessionOnlyHint: "End and remove only this session, keeping the worktree directory",
     deleteOwningWorktree: "Delete Worktree…",
     deleteOwningWorktreeHint: "Delete the Git worktree and branch this session belongs to; what would be lost is listed first",
-    markRead: "Mark completion notification as read",
+    markRead: "Mark as read",
     sync: "Sync",
     connectHost: "Connect",
     connected: "Connected",
@@ -1029,45 +1031,32 @@ export function SessionHub({
   };
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuOpenedBy, setAddMenuOpenedBy] = useState<UkMenuOpenMethod>("pointer");
   const addMenuId = useId();
   const addBtnRef = useRef<HTMLButtonElement>(null);
-  const addMenuRef = useRef<HTMLDivElement>(null);
+  const handleAddMenuOpen = useCallback((method: UkMenuOpenMethod) => {
+    setMenu(undefined);
+    setAddMenuOpenedBy(method);
+    setAddMenuOpen(true);
+  }, []);
+  const handleAddMenuClose = useCallback(() => setAddMenuOpen(false), []);
+  const addTriggerProps = useUkMenuTrigger({
+    open: addMenuOpen,
+    onOpen: handleAddMenuOpen,
+    onClose: handleAddMenuClose,
+  });
   useLayoutEffect(() => {
     if (!sidebarVisible || !showProjects) {
       setMenu(undefined);
       setAddMenuOpen(false);
     }
   }, [sidebarVisible, showProjects]);
-  useLayoutEffect(() => {
-    const button = addBtnRef.current;
-    const panel = addMenuRef.current;
-    if (!addMenuOpen || !button || !panel) return;
-    const position = (): void => {
-      const rect = button.getBoundingClientRect();
-      // Layout dimensions are stable while the popover scales into view.
-      const width = panel.offsetWidth;
-      const height = panel.offsetHeight;
-      panel.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
-      panel.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8))}px`;
-    };
-    const outside = (event: Event): void => {
-      if (event.target instanceof Node && !button.contains(event.target) && !panel.contains(event.target)) setAddMenuOpen(false);
-    };
-    position();
-    const listeners = new window.AbortController();
-    const capture = { capture: true, signal: listeners.signal };
-    window.addEventListener("resize", position, capture);
-    window.addEventListener("scroll", position, capture);
-    window.addEventListener("pointerdown", outside, capture);
-    window.addEventListener("focusin", outside, capture);
-    window.addEventListener("blur", () => setAddMenuOpen(false), { signal: listeners.signal });
-    return () => listeners.abort();
-  }, [addMenuOpen]);
   useEffect(() => {
     if (!sidebarVisible || !menu) return;
     const close = (event: PointerEvent): void => {
       const target = event.target as Element | null;
-      if (target?.closest?.(".sidebar-menu")) return;
+      if (target?.closest?.(".sidebar-menu, [data-uk-submenu]")) return;
+      swallowOutsidePointerDown(event);
       setMenu(undefined);
     };
     const closeOnBlur = (): void => setMenu(undefined);
@@ -1081,11 +1070,7 @@ export function SessionHub({
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const openMenu = (next: ContextMenu): void => {
     setAddMenuOpen(false);
-    setMenu({
-      ...next,
-      x: Math.max(8, Math.min(next.x, window.innerWidth - 220)),
-      y: Math.max(8, Math.min(next.y, window.innerHeight - 260)),
-    });
+    setMenu(next);
   };
 
   const revealFolder = (key: string) => {
@@ -1099,18 +1084,58 @@ export function SessionHub({
     const id = newFolderId();
     commitProjects((current) => createFolder(current, id, freshFolderName(current, t.newFolder)));
     revealFolder(userFolderKey(id));
-    const panel = addMenuRef.current;
-    setMenu({ kind: "folder", id: userFolderKey(id), renaming: true, x: panel?.offsetLeft ?? 8, y: panel?.offsetTop ?? 8 });
+    const rect = addBtnRef.current?.getBoundingClientRect();
+    setMenu({ kind: "folder", id: userFolderKey(id), renaming: true, x: rect ? Math.max(5, rect.left) : 8, y: rect ? Math.max(5, rect.bottom + 4) : 8 });
   };
-  const addMenuItem = (icon: ReactNode, label: string, action: () => void): React.JSX.Element => (
-    <button type="button" role="menuitem" className="workspace-add-menu__item" onClick={() => {
-      setAddMenuOpen(false);
-      addBtnRef.current?.focus({ preventScroll: true });
-      action();
-    }}>
-      {icon}{label}
-    </button>
-  );
+  const addMenuSections: UkMenuSection[] = [
+    {
+      id: "add",
+      items: [
+        {
+          id: "add.local-folder",
+          label: t.addLocalFolder,
+          find: "tj wjj folder",
+          icon: <FolderOpenIcon size={15} />,
+          onSelect: () => {
+            addBtnRef.current?.focus({ preventScroll: true });
+            (onAddLocalFolder ?? onNewSession)();
+          },
+        },
+        {
+          id: "session:new",
+          label: t.newTask,
+          find: "xjrw new task",
+          icon: <PlusIcon size={15} />,
+          onSelect: () => {
+            addBtnRef.current?.focus({ preventScroll: true });
+            onNewSession();
+          },
+        },
+        {
+          id: "add.folder-group",
+          label: t.addFolderGroup,
+          find: "xjfz group",
+          icon: <FolderPlusIcon size={15} />,
+          onSelect: () => addFolder(),
+        },
+      ],
+    },
+    {
+      id: "host",
+      items: [
+        {
+          id: "host:add",
+          label: t.addHost,
+          find: "tjzj host",
+          icon: <ServerIcon size={15} />,
+          onSelect: () => {
+            addBtnRef.current?.focus({ preventScroll: true });
+            (onAddHost ?? (() => onOpenSettings("hosts")))();
+          },
+        },
+      ],
+    },
+  ];
   const renameTo = (folder: SidebarFolderView, name: string): void => {
     setMenu(undefined);
     if (folder.kind === "user") onProjectsChange(renameFolder(projects, folder.id, name));
@@ -1155,12 +1180,18 @@ export function SessionHub({
   const [repoSettingsByKey, setRepoSettingsByKey] = useState<Readonly<Record<string, WorktreeRepoSettings>>>({});
   useLayoutEffect(() => {
     if (!menu || !contextMenuRef.current) return;
-    const rect = contextMenuRef.current.getBoundingClientRect();
+    const element = contextMenuRef.current;
+    const rect = element.getBoundingClientRect();
     if (!rect.width && !rect.height) return;
-    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
-    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
-    const nextX = Math.max(8, Math.min(menu.x, maxLeft));
-    const nextY = Math.max(8, Math.min(menu.y, maxTop));
+    const placed = computeMenuPosition(
+      { x: menu.x, y: menu.y },
+      { width: rect.width, height: rect.height },
+      { width: window.innerWidth || 1024, height: window.innerHeight || 768 },
+      { mode: "pointer" },
+    );
+    element.style.maxHeight = `${Math.round(placed.maxHeight)}px`;
+    const nextX = Math.round(placed.left);
+    const nextY = Math.round(placed.top);
     if (nextX !== menu.x || nextY !== menu.y) {
       setMenu((current) => current ? { ...current, x: nextX, y: nextY } : current);
     }
@@ -1674,15 +1705,28 @@ export function SessionHub({
 
   // Keep related host and checkout menus reachable from project and session rows.
   const relatedMenu = (kind: "folder" | "worktree", id: string, name: string): ReactNode => menu && (
-    <button type="button" role="menuitem" key={id} onClick={() => openMenu({ kind, id, x: menu.x, y: menu.y })}>
+    <button type="button" role="menuitem" className="uk-menu__item" key={id} onClick={() => openMenu({ kind, id, x: menu.x, y: menu.y })}>
       {kind === "folder" ? t.folderMenu : t.worktreeMenu} · {name} →
     </button>
   );
   const checkoutActions = (tree?: SidebarWorktreeView): ReactNode =>
     tree && !deleting.has(tree.key) ? relatedMenu("worktree", tree.key, worktreeLabel(tree.entry, tree.details)) : null;
 
+  // M6: render up to 3 non-empty zones (edit -> open -> end) with thin separators only between adjacent zones.
+  const renderZones = (zones: readonly (readonly ReactNode[])[]): ReactNode => {
+    const visible = zones
+      .map((zone) => zone.filter((node) => node !== null && node !== undefined && node !== false))
+      .filter((zone) => zone.length > 0);
+    return visible.map((zone, index) => (
+      <Fragment key={index}>
+        {index > 0 ? <div className="uk-menu__sep" role="separator" /> : null}
+        {zone}
+      </Fragment>
+    ));
+  };
+
   /** 移到「…」 for each folder the user made that the item is not in, and 移回 its machine's folder. */
-  const moveItems = (item: string, hostId: string): ReactNode => {
+  const moveItemNodes = (item: string, hostId: string): ReactNode[] => {
     const currentKey = keyByItem.get(item);
     const moveTo = (folder?: SidebarFolderView) => (): void => {
       setMenu(undefined);
@@ -1694,49 +1738,49 @@ export function SessionHub({
     const home = folderByKey.get(hostFolderKey(hostId));
     const currentFolder = currentKey ? folderByKey.get(currentKey) : undefined;
     const filed = currentFolder?.kind === "user";
-    if (!targets.length && !filed) return null;
-    return (
-      <>
-        <hr />
-        {targets.map((folder) => (
-          <button key={folder.key} type="button" role="menuitem" onClick={moveTo(folder)}>{t.moveTo(folder.name)}</button>
-        ))}
-        {filed ? relatedMenu("folder", currentFolder.key, currentFolder.name) : null}
-        {filed && home ? <button type="button" role="menuitem" onClick={moveTo()}>{t.moveBack(home.name)}</button> : null}
-      </>
-    );
+    if (!targets.length && !filed) return [];
+    return [
+      ...targets.map((folder) => (
+        <button key={folder.key} type="button" role="menuitem" className="uk-menu__item" onClick={moveTo(folder)}>{t.moveTo(folder.name)}</button>
+      )),
+      ...(filed ? [relatedMenu("folder", currentFolder.key, currentFolder.name)] : []),
+      ...(filed && home ? [<button key="move-back" type="button" role="menuitem" className="uk-menu__item" onClick={moveTo()}>{t.moveBack(home.name)}</button>] : []),
+    ];
   };
 
-  const reorderMenu = (keys: string[], key: string, move: (peer: string, edge: "before" | "after") => void): ReactNode => {
+  // M8: hide unavailable Move Up / Move Down boundaries instead of rendering disabled rows.
+  const reorderItemNodes = (keys: string[], key: string, move: (peer: string, edge: "before" | "after") => void): ReactNode[] => {
     const at = keys.indexOf(key);
     const moveTo = (index: number, edge: "before" | "after"): void => {
       if (index < 0 || index >= keys.length) return;
       setMenu(undefined);
       move(keys[index], edge);
     };
-    return (
-      <>
-        <button type="button" role="menuitem" disabled={at <= 0} onClick={() => moveTo(at - 1, "before")}>{t.moveUp}</button>
-        <button type="button" role="menuitem" disabled={at < 0 || at >= keys.length - 1} onClick={() => moveTo(at + 1, "after")}>{t.moveDown}</button>
-      </>
-    );
+    const items: ReactNode[] = [];
+    if (at > 0) {
+      items.push(<button key="move-up" type="button" role="menuitem" className="uk-menu__item" onClick={() => moveTo(at - 1, "before")}>{t.moveUp}</button>);
+    }
+    if (at >= 0 && at < keys.length - 1) {
+      items.push(<button key="move-down" type="button" role="menuitem" className="uk-menu__item" onClick={() => moveTo(at + 1, "after")}>{t.moveDown}</button>);
+    }
+    return items;
   };
-  const itemReorderMenu = (item: string, hostId: string, session?: SessionRecord): ReactNode => {
+  const itemReorderNodes = (item: string, hostId: string, session?: SessionRecord): ReactNode[] => {
     const filed = projects.folders?.find((folder) => folder.items.includes(item));
     if (filed) {
-      return reorderMenu(filed.items, item, (peer, edge) => {
+      return reorderItemNodes(filed.items, item, (peer, edge) => {
         const order = moveKey(filed.items, item, peer, edge);
         commitProjects((current) => fileItem(current, item, filed.id, order[order.indexOf(item) + 1]));
       });
     }
     const scope = scopeByItem.get(item);
     const container = scope && containers.get(scope);
-    if (!scope || !container) return null;
+    if (!scope || !container) return [];
     const keys = containerOrder(scope).filter((key) => {
       const id = key.startsWith("session:") ? key.slice(8) : key;
       return keyByItem.get(id) === hostFolderKey(hostId);
     });
-    return reorderMenu(keys, typedItem(item), (peer, edge) => {
+    return reorderItemNodes(keys, typedItem(item), (peer, edge) => {
       const order = moveKey(keys, typedItem(item), peer, edge);
       commitProjects((current) => ({
         ...current,
@@ -1759,9 +1803,9 @@ export function SessionHub({
     const order = moveKey(hosts.map(({ host }) => host.id), id, peer, edge);
     onMoveHost(id, order[order.indexOf(id) + 1]);
   };
-  const folderReorderMenu = (folder: SidebarFolderView): ReactNode => {
+  const folderReorderNodes = (folder: SidebarFolderView): ReactNode[] => {
     const ids = baseFolders.filter((peer) => peer.kind === folder.kind).map((peer) => peer.id);
-    return reorderMenu(ids, folder.id, (peer, edge) => {
+    return reorderItemNodes(ids, folder.id, (peer, edge) => {
       if (folder.kind === "host") return moveHost(folder.id, peer, edge);
       const order = moveKey(ids, folder.id, peer, edge);
       onProjectsChange(moveFolder(projects, folder.id, order[order.indexOf(folder.id) + 1]));
@@ -1776,7 +1820,7 @@ export function SessionHub({
     };
     const handToBotItem = (label: string, sessions: readonly SessionRecord[]) => {
       const action = botAction(label, sessions);
-      return action ? <button type="button" role="menuitem" onClick={run(action)}>{t.handToBot}</button> : null;
+      return action ? <button key="hand-to-bot" type="button" role="menuitem" className="uk-menu__item" onClick={run(action)}>{t.handToBot}</button> : null;
     };
     if (menu.kind === "chat") {
       const chat = chatList.find((candidate) => candidate.id === menu.id);
@@ -1811,50 +1855,52 @@ export function SessionHub({
           label: worktreeLabel(owningWorktree.entry, owningWorktree.details),
         });
       };
-      return (
-        <>
-          {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
-          {canRenameSession && hasCustomChatTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(chatTitleKey, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={run(() => commitProjects((current) => (
-              chatInBoard ? removeWorkspaceBoardKeys(current, [chatKey]) : addWorkspaceBoardKeys(current, [chatKey])
-            )))}
-          >
-            {chatInBoard ? t.removeFromBoard : t.addToBoard}
-          </button>
-          {chats.onForkSideChat
-            ? <button type="button" role="menuitem" onClick={run(() => chats.onForkSideChat?.(chat))}>{t.sideChat}</button> : null}
-          {chats.onHandoff
-            ? <button type="button" role="menuitem" onClick={run(() => chats.onHandoff?.(chat))}>{t.handoff}</button> : null}
-          {chats.onContinueInTerminal && (running || chat.agentSessionId || chat.updatedAt || chat.lastTurn)
-            ? <button type="button" role="menuitem" title={t.continueInTerminalHint} onClick={run(() => chats.onContinueInTerminal?.(chat))}>{t.continueInTerminal}</button> : null}
-          {chats.onCopyPromptLink
-            ? <button type="button" role="menuitem" onClick={run(() => chats.onCopyPromptLink?.(chat))}>{t.copyPromptLink}</button> : null}
-          {chats.onShare
-            ? <button type="button" role="menuitem" onClick={run(() => chats.onShare?.(chat))}>{t.shareChat}</button> : null}
-          {running ? <button type="button" role="menuitem" title={t.endChatHint} onClick={run(() => chats.onEnd(chat))}>{t.endChat}</button> : null}
-          {isSoleInWorktree ? (
-            <>
-              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatAndWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>{t.deleteChatAndWorktree}</button>
-              <button type="button" role="menuitem" title={t.deleteChatOnlyHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChatOnly}</button>
-            </>
-          ) : (
-            <>
-              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChat}</button>
-              {canDeleteOwningWorktree ? (
-                <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteOwningWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>
-                  {t.deleteOwningWorktree}
-                </button>
-              ) : null}
-            </>
-          )}
-          {checkoutActions(owningWorktree)}
-          {itemReorderMenu(chatItem(chat.id), chat.hostId)}
-          {moveItems(chatItem(chat.id), chat.hostId)}
-        </>
-      );
+      // M6/M7: edit -> open -> end (danger delete always last).
+      const editZone: ReactNode[] = [
+        canRenameSession ? <button key="rename" type="button" role="menuitem" className="uk-menu__item" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null,
+        canRenameSession && hasCustomChatTitle ? <button key="restore-title" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => { void setSessionCustomTitle(chatTitleKey, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null,
+        <button
+          key="board"
+          type="button"
+          role="menuitem"
+          className="uk-menu__item"
+          onClick={run(() => commitProjects((current) => (
+            chatInBoard ? removeWorkspaceBoardKeys(current, [chatKey]) : addWorkspaceBoardKeys(current, [chatKey])
+          )))}
+        >
+          {chatInBoard ? t.removeFromBoard : t.addToBoard}
+        </button>,
+        ...itemReorderNodes(chatItem(chat.id), chat.hostId),
+        ...moveItemNodes(chatItem(chat.id), chat.hostId),
+      ];
+      const openZone: ReactNode[] = [
+        chats.onContinueInTerminal && (running || chat.agentSessionId || chat.updatedAt || chat.lastTurn)
+          ? <button key="continue-term" type="button" role="menuitem" className="uk-menu__item" title={t.continueInTerminalHint} onClick={run(() => chats.onContinueInTerminal?.(chat))}>{t.continueInTerminal}</button> : null,
+        chats.onForkSideChat
+          ? <button key="side-chat" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => chats.onForkSideChat?.(chat))}>{t.sideChat}</button> : null,
+        chats.onHandoff
+          ? <button key="handoff" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => chats.onHandoff?.(chat))}>{t.handoff}</button> : null,
+        chats.onCopyPromptLink
+          ? <button key="copy-link" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => chats.onCopyPromptLink?.(chat))}>{t.copyPromptLink}</button> : null,
+        chats.onShare
+          ? <button key="share" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => chats.onShare?.(chat))}>{t.shareChat}</button> : null,
+        checkoutActions(owningWorktree),
+      ];
+      const endZone: ReactNode[] = [
+        running ? <button key="end" type="button" role="menuitem" className="uk-menu__item" title={t.endChatHint} onClick={run(() => chats.onEnd(chat))}>{t.endChat}</button> : null,
+        ...(isSoleInWorktree ? [
+          <button key="del-chat-only" type="button" role="menuitem" className="uk-menu__item" title={t.deleteChatOnlyHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChatOnly}</button>,
+          <button key="del-chat-wt" type="button" role="menuitem" className="sidebar-menu__danger uk-menu__item uk-menu__item--danger" title={t.deleteChatAndWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>{t.deleteChatAndWorktree}</button>,
+        ] : [
+          <button key="del-chat" type="button" role="menuitem" className="sidebar-menu__danger uk-menu__item uk-menu__item--danger" title={t.deleteChatHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChat}</button>,
+          canDeleteOwningWorktree ? (
+            <button key="del-wt" type="button" role="menuitem" className="sidebar-menu__danger uk-menu__item uk-menu__item--danger" title={t.deleteOwningWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>
+              {t.deleteOwningWorktree}
+            </button>
+          ) : null,
+        ]),
+      ];
+      return renderZones([editZone, openZone, endZone]);
     }
     if (menu.kind === "session") {
       const session = allSessions.find((candidate) => candidate.id === menu.id);
@@ -1901,72 +1947,76 @@ export function SessionHub({
       );
       const sessionKey = sessionBoardKey(session.hostId, session.id);
       const sessionInBoard = Boolean(projects.workspaceBoardKeys?.includes(sessionKey));
-      return (
-        <>
-          {linkedTask && onOpenTask ? <button type="button" role="menuitem" onClick={run(() => onOpenTask(linkedTask))}>{t.openTask}: {linkedTask.title}</button> : null}
-          {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
-          {canRenameSession && hasCustomTitle && capabilities.canAutoTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
+      // M6/M7: edit -> open -> end (danger delete always last).
+      const editZone: ReactNode[] = [
+        canRenameSession ? <button key="rename" type="button" role="menuitem" className="uk-menu__item" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null,
+        canRenameSession && hasCustomTitle && capabilities.canAutoTitle ? <button key="restore-title" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null,
+        unread ? <button key="mark-read" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null,
+        <button
+          key="board"
+          type="button"
+          role="menuitem"
+          className="uk-menu__item"
+          onClick={run(() => commitProjects((current) => (
+            sessionInBoard ? removeWorkspaceBoardKeys(current, [sessionKey]) : addWorkspaceBoardKeys(current, [sessionKey])
+          )))}
+        >
+          {sessionInBoard ? t.removeFromBoard : t.addToBoard}
+        </button>,
+        ...(paneParents[session.id] ? [] : [...itemReorderNodes(session.id, session.hostId, session), ...moveItemNodes(session.id, session.hostId)]),
+      ];
+      const openZone: ReactNode[] = [
+        linkedTask && onOpenTask ? <button key="open-task" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onOpenTask(linkedTask))}>{t.openTask}: {linkedTask.title}</button> : null,
+        canContinueInChat ? <button key="continue-chat" type="button" role="menuitem" className="uk-menu__item" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null,
+        capabilities.isCloud && onReconnectCloud ? (
+          <button key="reconnect" type="button" role="menuitem" className="uk-menu__item" disabled={capabilities.cloudProvider === "unknown"}
+            onClick={run(() => onReconnectCloud(session))}>{t.reconnectCloud}</button>
+        ) : null,
+        capabilities.webClientUrl ? (
+          <button key="open-web" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => {
+            void window.moshi.invoke(ipcChannels.externalOpen, { url: capabilities.webClientUrl }).catch(() => showToast(t.openCloudWebFailed));
+          })}>{t.openCloudWeb}</button>
+        ) : null,
+        handToBotItem(currentTitle, [session]),
+        checkoutActions(owningWorktree),
+      ];
+      const endZone: ReactNode[] = isSoleInWorktree ? [
+        <button
+          key="del-session-only"
+          type="button"
+          role="menuitem"
+          className="uk-menu__item"
+          title={t.deleteSessionOnlyHint}
+          onClick={run(() => onDeleteSession(session))}
+        >
+          {t.deleteSessionOnly}
+        </button>,
+        <button
+          key="del-session-wt"
+          type="button"
+          role="menuitem"
+          className="sidebar-menu__danger uk-menu__item uk-menu__item--danger"
+          title={t.deleteSessionAndWorktreeHint}
+          onClick={run(deleteOwningWorktreeTarget)}
+        >
+          {t.deleteSessionAndWorktree}
+        </button>,
+      ] : [
+        <button key="del-session" type="button" role="menuitem" className="sidebar-menu__danger uk-menu__item uk-menu__item--danger" title={capabilities.isCloud ? cloudSessionCloseNote(language) : t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>,
+        canDeleteOwningWorktree ? (
           <button
+            key="del-wt"
             type="button"
             role="menuitem"
-            onClick={run(() => commitProjects((current) => (
-              sessionInBoard ? removeWorkspaceBoardKeys(current, [sessionKey]) : addWorkspaceBoardKeys(current, [sessionKey])
-            )))}
+            className="sidebar-menu__danger uk-menu__item uk-menu__item--danger"
+            title={t.deleteOwningWorktreeHint}
+            onClick={run(deleteOwningWorktreeTarget)}
           >
-            {sessionInBoard ? t.removeFromBoard : t.addToBoard}
+            {t.deleteOwningWorktree}
           </button>
-          {canContinueInChat ? <button type="button" role="menuitem" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null}
-          {capabilities.isCloud && onReconnectCloud ? (
-            <button type="button" role="menuitem" disabled={capabilities.cloudProvider === "unknown"}
-              onClick={run(() => onReconnectCloud(session))}>{t.reconnectCloud}</button>
-          ) : null}
-          {capabilities.webClientUrl ? (
-            <button type="button" role="menuitem" onClick={run(() => {
-              void window.moshi.invoke(ipcChannels.externalOpen, { url: capabilities.webClientUrl }).catch(() => showToast(t.openCloudWebFailed));
-            })}>{t.openCloudWeb}</button>
-          ) : null}
-          {unread ? <button type="button" role="menuitem" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null}
-          {handToBotItem(currentTitle, [session])}
-          {isSoleInWorktree ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="sidebar-menu__danger"
-                title={t.deleteSessionAndWorktreeHint}
-                onClick={run(deleteOwningWorktreeTarget)}
-              >
-                {t.deleteSessionAndWorktree}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                title={t.deleteSessionOnlyHint}
-                onClick={run(() => onDeleteSession(session))}
-              >
-                {t.deleteSessionOnly}
-              </button>
-            </>
-          ) : (
-            <>
-              <button type="button" role="menuitem" className="sidebar-menu__danger" title={capabilities.isCloud ? cloudSessionCloseNote(language) : t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
-              {canDeleteOwningWorktree ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="sidebar-menu__danger"
-                  title={t.deleteOwningWorktreeHint}
-                  onClick={run(deleteOwningWorktreeTarget)}
-                >
-                  {t.deleteOwningWorktree}
-                </button>
-              ) : null}
-            </>
-          )}
-          {checkoutActions(owningWorktree)}
-          {paneParents[session.id] ? null : <>{itemReorderMenu(session.id, session.hostId, session)}{moveItems(session.id, session.hostId)}</>}
-        </>
-      );
+        ) : null,
+      ];
+      return renderZones([editZone, openZone, endZone]);
     }
     if (menu.kind === "worktree") {
       const found = worktreeByKey.get(menu.id);
@@ -1988,60 +2038,56 @@ export function SessionHub({
       const repoLaunchMode = repoSettings?.needsConfirmation ? undefined : repoSettings?.launchMode;
       const effectiveWorktree = resolveWorktreeLaunchMode(worktreeDrivenMode, repoLaunchMode);
       const followingGlobal = !repoLaunchMode || repoLaunchMode === "inherit";
-      return (
-        <>
-          {reorderMenu(found.folder.directories.map((peer) => peer.path), directory.path, (peer, edge) => dropDirectory(found.folder, directory.path, peer, edge))}
-          <button type="button" role="menuitem" onClick={run(() => onNewSession({ hostId, ...(directory.path ? { directory: directory.path } : {}) }))}>{t.newSessionHere}</button>
-          {directory.path ? (
-            <>
-              <button type="button" role="menuitem" title={directory.pinned ? undefined : t.pinDirectoryHint} onClick={run(() => onProjectsChange(togglePinned(projects, hostId, directory.path)))}>
-                {directory.pinned ? t.unpinDirectory : t.pinDirectory}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                title={inBoard ? t.removeFromBoardHint : undefined}
-                onClick={run(() => commitProjects((current) => inBoard
-                  ? removeWorkspaceBoardKeys(current, membershipKeys)
-                  : addWorkspaceBoardKeys(current, [boardKey])))}
-              >
-                {inBoard ? t.removeFromBoard : t.addToBoard}
-              </button>
-            </>
-          ) : null}
-          {repo ? (
-            <>
-              <hr />
-              <div className="sidebar-menu__heading">{followingGlobal ? t.launchModeGlobalHeading : t.launchModeProjectHeading}</div>
-              <button type="button" role="menuitemradio" aria-checked={effectiveWorktree} onClick={run(() => saveRepoLaunchMode(hostId, repo, "worktree"))}>
-                <span className="sidebar-menu__check" aria-hidden="true">{effectiveWorktree ? "✓" : ""}</span>
-                <span>{t.launchViaWorktree}</span>
-              </button>
-              <button type="button" role="menuitemradio" aria-checked={!effectiveWorktree} onClick={run(() => saveRepoLaunchMode(hostId, repo, "direct"))}>
-                <span className="sidebar-menu__check" aria-hidden="true">{!effectiveWorktree ? "✓" : ""}</span>
-                <span>{t.launchDirect}</span>
-              </button>
-              {!followingGlobal ? (
-                <button type="button" role="menuitem" onClick={run(() => saveRepoLaunchMode(hostId, repo, "inherit"))}>
-                  <span className="sidebar-menu__check" aria-hidden="true" />
-                  <span>{t.launchFollowGlobal(worktreeDrivenMode)}</span>
-                </button>
-              ) : null}
-              <hr />
-              <button type="button" role="menuitem" title={worktreeSettingsLabel(language).hint} onClick={run(() => openWorktreeSettings(hostId, repo))}>{worktreeSettingsLabel(language).label}</button>
-            </>
-          ) : null}
-          {directory.path && onCleanupWorktrees ? <button type="button" role="menuitem" onClick={run(() => onCleanupWorktrees({ hostId, directory: directory.path }))}>{t.cleanupWorktrees}</button> : null}
-          {handToBotItem(projectName({ host: found.folder.host!.host, directory: directory.path }, t.unknownDirectory), directory.sessions)}
-          {directory.worktrees?.worktrees.filter((tree) => tree.entry.main || tree.sleeping).map(checkoutActions)}
-          {!viewSettings.hideHiddenWorktreesSection && directory.worktrees?.hidden.length ? (
-            <HiddenWorktrees language={language} hidden={directory.worktrees.hidden}
-              onShow={(entry) => commitProjects((current) => setWorktreeShown(current, hostId, entry.path, true))} />
-          ) : null}
-          <hr />
-          {relatedMenu("folder", found.folder.key, found.folder.name)}
-        </>
-      );
+      const editZone: ReactNode[] = [
+        ...reorderItemNodes(found.folder.directories.map((peer) => peer.path), directory.path, (peer, edge) => dropDirectory(found.folder, directory.path, peer, edge)),
+        ...(directory.path ? [
+          <button key="pin-dir" type="button" role="menuitem" className="uk-menu__item" title={directory.pinned ? undefined : t.pinDirectoryHint} onClick={run(() => onProjectsChange(togglePinned(projects, hostId, directory.path)))}>
+            {directory.pinned ? t.unpinDirectory : t.pinDirectory}
+          </button>,
+          <button
+            key="board-dir"
+            type="button"
+            role="menuitem"
+            className="uk-menu__item"
+            title={inBoard ? t.removeFromBoardHint : undefined}
+            onClick={run(() => commitProjects((current) => inBoard
+              ? removeWorkspaceBoardKeys(current, membershipKeys)
+              : addWorkspaceBoardKeys(current, [boardKey])))}
+          >
+            {inBoard ? t.removeFromBoard : t.addToBoard}
+          </button>,
+        ] : []),
+      ];
+      const launchZone: ReactNode[] = repo ? [
+        <div key="launch-head" className="sidebar-menu__heading uk-menu__label">{followingGlobal ? t.launchModeGlobalHeading : t.launchModeProjectHeading}</div>,
+        <button key="launch-wt" type="button" role="menuitemradio" className="uk-menu__item" aria-checked={effectiveWorktree} onClick={run(() => saveRepoLaunchMode(hostId, repo, "worktree"))}>
+          <span className="sidebar-menu__check" aria-hidden="true">{effectiveWorktree ? "✓" : ""}</span>
+          <span>{t.launchViaWorktree}</span>
+        </button>,
+        <button key="launch-direct" type="button" role="menuitemradio" className="uk-menu__item" aria-checked={!effectiveWorktree} onClick={run(() => saveRepoLaunchMode(hostId, repo, "direct"))}>
+          <span className="sidebar-menu__check" aria-hidden="true">{!effectiveWorktree ? "✓" : ""}</span>
+          <span>{t.launchDirect}</span>
+        </button>,
+        !followingGlobal ? (
+          <button key="launch-inherit" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => saveRepoLaunchMode(hostId, repo, "inherit"))}>
+            <span className="sidebar-menu__check" aria-hidden="true" />
+            <span>{t.launchFollowGlobal(worktreeDrivenMode)}</span>
+          </button>
+        ) : null,
+      ] : [];
+      const openZone: ReactNode[] = [
+        <button key="new-session" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onNewSession({ hostId, ...(directory.path ? { directory: directory.path } : {}) }))}>{t.newSessionHere}</button>,
+        repo ? <button key="wt-settings" type="button" role="menuitem" className="uk-menu__item" title={worktreeSettingsLabel(language).hint} onClick={run(() => openWorktreeSettings(hostId, repo))}>{worktreeSettingsLabel(language).label}</button> : null,
+        directory.path && onCleanupWorktrees ? <button key="cleanup-wt" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onCleanupWorktrees({ hostId, directory: directory.path }))}>{t.cleanupWorktrees}</button> : null,
+        handToBotItem(projectName({ host: found.folder.host!.host, directory: directory.path }, t.unknownDirectory), directory.sessions),
+        ...(directory.worktrees?.worktrees.filter((tree) => tree.entry.main || tree.sleeping).map(checkoutActions) ?? []),
+        !viewSettings.hideHiddenWorktreesSection && directory.worktrees?.hidden.length ? (
+          <HiddenWorktrees key="hidden-wt" language={language} hidden={directory.worktrees.hidden}
+            onShow={(entry) => commitProjects((current) => setWorktreeShown(current, hostId, entry.path, true))} />
+        ) : null,
+        relatedMenu("folder", found.folder.key, found.folder.name),
+      ];
+      return renderZones([editZone, launchZone, openZone]);
     }
     const folder = folderByKey.get(menu.id);
     if (!folder) return null;
@@ -2050,40 +2096,42 @@ export function SessionHub({
         onSave={(name) => renameTo(folder, name)} onCancel={() => setMenu(undefined)} />;
     }
     if (folder.kind === "user") {
-      return (
-        <>
-          {folderReorderMenu(folder)}
-          <button type="button" role="menuitem" onClick={run(() => onNewSession({ folderId: folder.id }))}>{t.newSessionHere}</button>
-          <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>
-          {handToBotItem(folder.name, folder.sessions)}
-          <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteFolderHint} onClick={run(() => onProjectsChange(deleteFolder(projects, folder.id)))}>{t.deleteFolder}</button>
-        </>
-      );
+      return renderZones([
+        [
+          <button key="rename" type="button" role="menuitem" className="uk-menu__item" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>,
+          ...folderReorderNodes(folder),
+        ],
+        [
+          <button key="new-session" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onNewSession({ folderId: folder.id }))}>{t.newSessionHere}</button>,
+          handToBotItem(folder.name, folder.sessions),
+        ],
+        [
+          <button key="del-folder" type="button" role="menuitem" className="sidebar-menu__danger uk-menu__item uk-menu__item--danger" title={t.deleteFolderHint} onClick={run(() => onProjectsChange(deleteFolder(projects, folder.id)))}>{t.deleteFolder}</button>,
+        ],
+      ]);
     }
     const snapshot = folder.host!;
     const host = snapshot.host;
     const answer = listed[host.id];
     const unattached = answer?.connectionKey === hostConnectionKey(host)
       ? answer.sessions.filter((info) => !listedInHub(snapshot.sessions, host.id, info)) : [];
-    return (
-      <>
-        {folderReorderMenu(folder)}
-        <button type="button" role="menuitem" onClick={run(() => onNewSession({ hostId: host.id }))}>{t.newSessionHere}</button>
-        <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>
-        {host.autoConnect === false
-          ? <button type="button" role="menuitem" onClick={run(() => onConnectHost(host))}>{t.connectHost}</button>
-          : <button type="button" role="menuitem" onClick={run(() => onSyncHost(host.id))}>{t.sync}</button>}
-        {onCleanupWorktrees ? <button type="button" role="menuitem" onClick={run(() => onCleanupWorktrees({ hostId: host.id }))}>{t.cleanupWorktrees}</button> : null}
-        {handToBotItem(folder.name, folder.sessions)}
-        {renderUnattached(snapshot, unattached, folder.key)}
-      </>
-    );
+    return renderZones([
+      [
+        <button key="rename" type="button" role="menuitem" className="uk-menu__item" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>,
+        ...folderReorderNodes(folder),
+      ],
+      [
+        <button key="new-session" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onNewSession({ hostId: host.id }))}>{t.newSessionHere}</button>,
+        host.autoConnect === false
+          ? <button key="connect" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onConnectHost(host))}>{t.connectHost}</button>
+          : <button key="sync" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onSyncHost(host.id))}>{t.sync}</button>,
+        onCleanupWorktrees ? <button key="cleanup" type="button" role="menuitem" className="uk-menu__item" onClick={run(() => onCleanupWorktrees({ hostId: host.id }))}>{t.cleanupWorktrees}</button> : null,
+        handToBotItem(folder.name, folder.sessions),
+        renderUnattached(snapshot, unattached, folder.key),
+      ],
+    ]);
   })();
 
-  useFocusScope(addMenuRef, {
-    kind: "menu", enabled: sessionsVisible && addMenuOpen, initialFocus: "first",
-    returnFocus: addBtnRef, onEscape: () => setAddMenuOpen(false),
-  });
   useFocusScope(contextMenuRef, {
     kind: "menu", enabled: Boolean(sessionsVisible && menu && menuContent),
     initialFocus: "first", focusKey: menu && `${menu.kind}:${menu.id}`,
@@ -2389,13 +2437,8 @@ export function SessionHub({
                     className={`sidebar-icon-button${addMenuOpen ? " sidebar-icon-button--on" : ""}`}
                     aria-label={t.addProjectOrTask}
                     title={t.addProjectOrTask}
-                    aria-haspopup="menu"
                     aria-controls={addMenuOpen ? addMenuId : undefined}
-                    aria-expanded={addMenuOpen}
-                    onClick={() => {
-                      setMenu(undefined);
-                      setAddMenuOpen((open) => !open);
-                    }}
+                    {...addTriggerProps}
                   >
                     <PlusIcon size={15} />
                   </button>
@@ -2430,30 +2473,27 @@ export function SessionHub({
         </div>
       )}
 
-      {addMenuOpen && sidebarVisible && showProjects && createPortal(
-        <div
-          id={addMenuId}
-          ref={addMenuRef}
-          className="workspace-add-menu"
-          role="menu"
-          aria-label={t.addProjectOrTask}
-          style={{ maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
-        >
-          {addMenuItem(<FolderOpenIcon size={15} />, t.addLocalFolder, onAddLocalFolder ?? onNewSession)}
-          {addMenuItem(<PlusIcon size={15} />, t.newTask, onNewSession)}
-          {addMenuItem(<FolderPlusIcon size={15} />, t.addFolderGroup, addFolder)}
-          <hr className="workspace-add-menu__sep" />
-          {addMenuItem(<ServerIcon size={15} />, t.addHost, onAddHost ?? (() => onOpenSettings("hosts")))}
-        </div>,
-        document.body,
-      )}
+      <UkMenu
+        id={addMenuId}
+        open={addMenuOpen && sidebarVisible && showProjects}
+        label={t.addProjectOrTask}
+        className="workspace-add-menu"
+        anchor={addBtnRef}
+        align="end"
+        openedBy={addMenuOpenedBy}
+        returnFocus={addBtnRef}
+        ignoreOutsideRefs={[addBtnRef]}
+        closeOnScroll
+        sections={addMenuSections}
+        onClose={handleAddMenuClose}
+      />
       {sidebarVisible && showProjects && createPortal(<Presence open={Boolean(menu && menuContent)}>
         {menu && menuContent ? (
           <div
             ref={contextMenuRef}
             data-session-hub-menu=""
             tabIndex={-1}
-            className="sidebar-menu sidebar-menu--context"
+            className="sidebar-menu sidebar-menu--context uk-menu"
             role="menu"
             aria-label={menu.kind === "session" ? t.sessionMenu : menu.kind === "chat" ? t.chatMenu : menu.kind === "directory" ? t.directoryMenu : menu.kind === "worktree" ? t.worktreeMenu : t.folderMenu}
             style={{ left: menu.x, top: menu.y }}

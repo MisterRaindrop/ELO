@@ -106,15 +106,30 @@ describe("DailyChatSidebarSection", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("pins quickly, renames in place, promotes and confirms deletion through the menu", async () => {
+  it("pins, renames in place, promotes and confirms deletion through the identical right-click and ⋯ menu", async () => {
     const sidebar = props({ chats: [chat("One", 1)] });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<DailyChatSidebarSection {...sidebar} />);
+    const row = screen.getByRole("listitem");
+    expect(row).toHaveAttribute("data-chat", "session");
+
     fireEvent.click(screen.getByRole("button", { name: "One" }));
     expect(sidebar.onOpenChat).toHaveBeenCalledWith("One");
-    fireEvent.click(screen.getByRole("button", { name: "置顶" }));
-    expect(sidebar.onPin).toHaveBeenCalledWith("One", true);
+
+    // Right-click and ⋯ render the exact same 3-zone menu with danger Delete last (M6/M7/M13).
+    fireEvent.contextMenu(row);
+    const contextLabels = screen.getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"));
+    expect(contextLabels).toEqual(["重命名", "固定", "转入项目工作区…", "删除"]);
+    expect(screen.getAllByRole("separator")).toHaveLength(2);
+    expect(screen.getByRole("menuitem", { name: "删除" })).toHaveClass("uk-menu__item--danger");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+
     const showMenu = () => fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    showMenu();
+    expect(screen.getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual(contextLabels);
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
+    expect(sidebar.onPin).toHaveBeenCalledWith("One", true);
+
     const editor = openRename();
     expect(editor).toHaveFocus();
     fireEvent.change(editor, { target: { value: "Updated" } });

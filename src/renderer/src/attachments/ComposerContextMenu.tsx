@@ -1,8 +1,11 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Language, TmuxSessionInfo } from "../../../shared/contracts";
 import { listedSessionLabel, listedSessionTarget } from "../../../shared/session-keeper";
+import { isImeComposing } from "../feel/feel-primitives";
+import { createSubmenuIntentTracker } from "../menu/menu-engine";
 import { ChevronIcon, FolderIcon, TerminalIcon } from "../shell/icons";
 import { ComposerSubmenu } from "./ComposerSubmenu";
+import "../menu/uk-menu.css";
 import "./attachments.css";
 
 export interface AttachableSessionsConfig {
@@ -36,10 +39,8 @@ const menuCopy = {
   "zh-CN": {
     heading: "添加上下文",
     files: "文件",
-    filesHint: "图片、视频、音频、文档等任意文件",
     imagesOnly: "图片文件",
     folders: "文件夹",
-    foldersHint: "选择整个目录作为上下文",
     mention: "提及",
     slash: "操作",
     browser: "浏览器",
@@ -59,10 +60,8 @@ const menuCopy = {
   en: {
     heading: "Add context",
     files: "Files",
-    filesHint: "Images, videos, audio, documents, or any file",
     imagesOnly: "Image files",
     folders: "Folders",
-    foldersHint: "Attach an entire directory",
     mention: "Mentions",
     slash: "Actions",
     browser: "Browser",
@@ -115,6 +114,23 @@ export function ComposerContextMenu({
   const t = menuCopy[language === "en" ? "en" : "zh-CN"];
   const [attachSubmenuOpen, setAttachSubmenuOpen] = useState(false);
   const [sessionFilter, setSessionFilter] = useState("");
+  const attachWrapRef = useRef<HTMLDivElement>(null);
+  const attachTriggerRef = useRef<HTMLButtonElement>(null);
+  const tracker = useMemo(createSubmenuIntentTracker, []);
+
+  useEffect(() => () => tracker.cancel(), [tracker]);
+
+  const submenuRect = (): DOMRect | undefined =>
+    attachWrapRef.current?.querySelector<HTMLElement>('[role="menu"]')?.getBoundingClientRect();
+
+  // M16: protect diagonal travel toward the open submenu with a 300ms safe-triangle grace period.
+  const hoverSibling = (id: string, event: React.MouseEvent): void => {
+    if (!attachSubmenuOpen) {
+      tracker.cancel();
+      return;
+    }
+    tracker.hover(id, { x: event.clientX, y: event.clientY }, () => setAttachSubmenuOpen(false), submenuRect());
+  };
 
   const filteredSessions = useMemo(() => {
     const list = attachableSessions?.sessions;
@@ -132,40 +148,48 @@ export function ComposerContextMenu({
   const contextDisabled = disabled || attachmentsDisabled;
 
   return (
-    <div className="composer-context-menu" data-testid="composer-context-menu">
-      <div className="composer-context-menu__heading">{t.heading}</div>
+    <div
+      className="composer-context-menu"
+      data-testid="composer-context-menu"
+      onPointerMove={(event) => {
+        if (event.pointerType !== "touch") tracker.move({ x: event.clientX, y: event.clientY });
+      }}
+    >
+      <div className="composer-context-menu__heading uk-menu__label">{t.heading}</div>
 
       <button
         type="button"
         role="menuitem"
-        className="composer-context-menu__item"
+        className="composer-context-menu__item uk-menu__item"
+        data-command-id="input.file"
+        data-find="wjhtp files"
         disabled={contextDisabled}
-        title={cloudTarget ? t.imagesOnly : t.filesHint}
-        onMouseEnter={() => setAttachSubmenuOpen(false)}
+        onMouseEnter={(event) => hoverSibling("files", event)}
         onClick={() => {
           onClose();
           onPickFiles();
         }}
       >
-        <span className="composer-context-menu__icon"><PaperclipGlyph /></span>
-        <span className="composer-context-menu__label">{cloudTarget ? t.imagesOnly : t.files}</span>
+        <span className="composer-context-menu__icon uk-menu__icon"><PaperclipGlyph /></span>
+        <span className="composer-context-menu__label uk-menu__item-label">{cloudTarget ? t.imagesOnly : t.files}</span>
       </button>
 
       {onPickFolders && !cloudTarget ? (
         <button
           type="button"
           role="menuitem"
-          className="composer-context-menu__item"
+          className="composer-context-menu__item uk-menu__item"
+          data-command-id="input.folder"
+          data-find="wjj folders"
           disabled={contextDisabled}
-          title={t.foldersHint}
-          onMouseEnter={() => setAttachSubmenuOpen(false)}
+          onMouseEnter={(event) => hoverSibling("folders", event)}
           onClick={() => {
             onClose();
             onPickFolders();
           }}
         >
-          <span className="composer-context-menu__icon"><FolderIcon size={15} /></span>
-          <span className="composer-context-menu__label">{t.folders}</span>
+          <span className="composer-context-menu__icon uk-menu__icon"><FolderIcon size={15} /></span>
+          <span className="composer-context-menu__label uk-menu__item-label">{t.folders}</span>
         </button>
       ) : null}
 
@@ -173,16 +197,17 @@ export function ComposerContextMenu({
         <button
           type="button"
           role="menuitem"
-          className="composer-context-menu__item"
+          className="composer-context-menu__item uk-menu__item"
+          data-find="tj mention"
           disabled={contextDisabled}
-          onMouseEnter={() => setAttachSubmenuOpen(false)}
+          onMouseEnter={(event) => hoverSibling("mention", event)}
           onClick={() => {
             onClose();
             onMention();
           }}
         >
-          <span className="composer-context-menu__icon composer-context-menu__glyph">@</span>
-          <span className="composer-context-menu__label">{t.mention}</span>
+          <span className="composer-context-menu__icon composer-context-menu__glyph uk-menu__icon">@</span>
+          <span className="composer-context-menu__label uk-menu__item-label">{t.mention}</span>
         </button>
       ) : null}
 
@@ -190,16 +215,17 @@ export function ComposerContextMenu({
         <button
           type="button"
           role="menuitem"
-          className="composer-context-menu__item"
+          className="composer-context-menu__item uk-menu__item"
+          data-find="cz slash actions"
           disabled={contextDisabled}
-          onMouseEnter={() => setAttachSubmenuOpen(false)}
+          onMouseEnter={(event) => hoverSibling("slash", event)}
           onClick={() => {
             onClose();
             onSlashCommand();
           }}
         >
-          <span className="composer-context-menu__icon composer-context-menu__glyph">/</span>
-          <span className="composer-context-menu__label">{t.slash}</span>
+          <span className="composer-context-menu__icon composer-context-menu__glyph uk-menu__icon">/</span>
+          <span className="composer-context-menu__label uk-menu__item-label">{t.slash}</span>
         </button>
       ) : null}
 
@@ -207,52 +233,89 @@ export function ComposerContextMenu({
         <button
           type="button"
           role="menuitem"
-          className="composer-context-menu__item"
+          className="composer-context-menu__item uk-menu__item"
+          data-find="llq browser"
           disabled={contextDisabled}
-          onMouseEnter={() => setAttachSubmenuOpen(false)}
+          onMouseEnter={(event) => hoverSibling("browser", event)}
           onClick={() => {
             onClose();
             void onAttachBrowserContext();
           }}
         >
-          <span className="composer-context-menu__icon"><GlobeGlyph /></span>
-          <span className="composer-context-menu__label">{t.browser}</span>
+          <span className="composer-context-menu__icon uk-menu__icon"><GlobeGlyph /></span>
+          <span className="composer-context-menu__label uk-menu__item-label">{t.browser}</span>
         </button>
       ) : null}
 
       {attachableSessions && !cloudTarget ? (
         <>
-          <hr className="composer-context-menu__sep" />
+          <hr className="composer-context-menu__sep uk-menu__sep" />
           <div
+            ref={attachWrapRef}
             className="env-menu__submenu-wrap composer-context-menu__submenu-wrap"
-            onMouseEnter={() => setAttachSubmenuOpen(true)}
+            onMouseEnter={(event) => {
+              if (disabled) return;
+              tracker.hover("attach", { x: event.clientX, y: event.clientY }, () => setAttachSubmenuOpen(true));
+            }}
           >
             <button
+              ref={attachTriggerRef}
               type="button"
               role="menuitem"
               aria-haspopup="menu"
               aria-expanded={attachSubmenuOpen}
-              className="composer-context-menu__item"
+              className="composer-context-menu__item uk-menu__item"
+              data-find="jr attach"
               disabled={disabled}
               onClick={(event) => {
+                tracker.cancel();
                 setAttachSubmenuOpen((cur) => (event.detail > 0 ? true : !cur));
               }}
+              onKeyDown={(event) => {
+                if (disabled || isImeComposing(event)) return;
+                if (event.key === "ArrowRight") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  tracker.cancel();
+                  setAttachSubmenuOpen(true);
+                } else if (event.key === "ArrowLeft" && attachSubmenuOpen) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  tracker.cancel();
+                  setAttachSubmenuOpen(false);
+                }
+              }}
             >
-              <span className="composer-context-menu__icon"><TerminalIcon size={15} /></span>
-              <span className="composer-context-menu__label">{t.attachExisting}</span>
+              <span className="composer-context-menu__icon uk-menu__icon"><TerminalIcon size={15} /></span>
+              <span className="composer-context-menu__label uk-menu__item-label">{t.attachExisting}</span>
               {attachCount !== undefined && attachCount > 0 ? (
                 <span className="composer-context-menu__count">{attachCount}</span>
               ) : null}
-              <span className="composer-context-menu__arrow"><ChevronIcon size={13} /></span>
+              <span className="composer-context-menu__arrow uk-menu__chevron"><ChevronIcon size={13} /></span>
             </button>
 
             {attachSubmenuOpen ? (
               <ComposerSubmenu
                 label={t.attachExisting}
                 className="composer-context-menu__attach-submenu"
-                onClose={() => setAttachSubmenuOpen(false)}
+                onClose={() => {
+                  setAttachSubmenuOpen(false);
+                  attachTriggerRef.current?.focus({ preventScroll: true });
+                }}
               >
-                <div className="composer-attach-submenu">
+                <div
+                  className="composer-attach-submenu"
+                  onMouseEnter={() => tracker.cancel()}
+                  onKeyDown={(event) => {
+                    if (isImeComposing(event)) return;
+                    if (event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement)) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setAttachSubmenuOpen(false);
+                      attachTriggerRef.current?.focus({ preventScroll: true });
+                    }
+                  }}
+                >
                   <div className="composer-attach-submenu__head">
                     <div className="composer-attach-submenu__title">
                       {t.attachTitle(attachableSessions.hostDisplayName)}
@@ -272,6 +335,11 @@ export function ComposerContextMenu({
                       placeholder={t.searchSessions}
                       aria-label={t.searchSessions}
                       value={sessionFilter}
+                      onKeyDown={(event) => {
+                        if (isImeComposing(event) && (event.key === "Escape" || event.key === "Enter")) {
+                          event.stopPropagation();
+                        }
+                      }}
                       onChange={(event) => setSessionFilter(event.target.value)}
                     />
                   ) : null}
@@ -321,7 +389,7 @@ export function ComposerContextMenu({
 
       {extraFooter ? (
         <>
-          <hr className="composer-context-menu__sep" />
+          <hr className="composer-context-menu__sep uk-menu__sep" />
           <div className="composer-context-menu__extra">{extraFooter}</div>
         </>
       ) : null}

@@ -9,7 +9,9 @@ import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import { normalizeSharedDirectory, worktreeChannels, type WorktreeLaunchMode, type WorktreeRepoSettings, type WorktreeSettingsSaveResult } from "../../../shared/worktrees";
 import type { WorktreeInvoke } from "./useWorktreeOverviews";
+import "../ui-kit/tokens.css";
 import "./worktrees.css";
+import "../forms/dialogs.css";
 
 const copy = {
   "zh-CN": {
@@ -93,6 +95,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
   const machine = useRef<string | undefined>(undefined);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -152,12 +155,12 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
     );
   };
   const close = (): void => { if (state !== "saving") onClose(); };
-  useFocusScope(dialog, { kind: "modal", onEscape: close });
+  useFocusScope(dialog, { kind: "modal", initialFocus: cancelRef, onEscape: close });
 
   return (
-    <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
       <section
-        className="wtd-dialog wtd-dialog--settings"
+        className="wtd-dialog wtd-dialog--settings dialog-uk"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wts-title"
@@ -182,16 +185,8 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
             <label className="wtd-field">
               <span>{t.launchMode}</span>
               <select
+                className="wtd-select"
                 value={launchMode}
-                style={{
-                  height: 30,
-                  padding: "0 8px",
-                  border: "1px solid var(--mac-field-border)",
-                  borderRadius: "var(--mac-radius-sm)",
-                  color: "var(--mac-text)",
-                  background: "var(--mac-window)",
-                  font: "inherit",
-                }}
                 onChange={(event) => setLaunchMode(event.target.value as WorktreeLaunchMode)}
               >
                 <option value="inherit">{t.launchInherit(globalWorktreeMode)}</option>
@@ -224,7 +219,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
         )}
         {error ? <p className="wtd-error" role="alert">{error}</p> : null}
         <footer className="wtd-footer">
-          <button type="button" onClick={close} disabled={state === "saving"}>{t.cancel}</button>
+          <button type="button" ref={cancelRef} onClick={close} disabled={state === "saving"}>{t.cancel}</button>
           <button type="button" className="wtd-primary" disabled={state !== "ready"} onClick={save}>{state === "saving" ? t.saving : unconfirmed || changed ? t.confirm : t.save}</button>
         </footer>
       </section>

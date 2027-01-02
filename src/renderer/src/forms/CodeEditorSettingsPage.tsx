@@ -523,14 +523,13 @@ export function CodeEditorSettingsPage({
                   type="button"
                   role="radio"
                   aria-checked={selected}
-                  className={`settings-button settings-button--small${selected ? " settings-button--primary" : ""}`}
+                  className="settings-button settings-button--small"
                   onClick={() => handleSelectProvider(id)}
                 >
                   {configured ? (
                     <span
                       className="settings-dot settings-dot--ok"
                       aria-hidden="true"
-                      style={selected ? { background: "currentColor" } : undefined}
                     />
                   ) : null}
                   {providerLabel(id)}
@@ -966,7 +965,7 @@ export function CodeEditorSettingsPage({
                   <kbd className="settings-kbd">{formatShortcutCombo(combo)}</kbd>
                   <button
                     type="button"
-                    className={`settings-button settings-button--small${recording ? " settings-button--primary" : ""}`}
+                    className="settings-button settings-button--small"
                     aria-pressed={recording}
                     data-block-command-palette={recording || undefined}
                     onClick={() => setRecordingAction(recording ? null : action)}

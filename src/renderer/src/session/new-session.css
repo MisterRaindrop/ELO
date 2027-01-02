@@ -1,5 +1,5 @@
 /* The new-session page, shown over the workspace's content (App: workspace__content--new-session).
-   Colours come from the --mac-* tokens; tokens the theme work adds later fall back to existing ones. */
+   Styled with ui-kit tokens (src/renderer/src/ui-kit/tokens.css). */
 
 .workspace__content--new-session {
   position: relative;
@@ -14,8 +14,8 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  color: var(--mac-text);
-  background: var(--mac-window);
+  color: var(--uk-fg);
+  background: var(--uk-bg);
 }
 
 .new-session__bar {
@@ -24,9 +24,9 @@
   align-items: center;
   height: 42px;
   padding: 0 10px 0 16px;
-  border-bottom: 1px solid var(--mac-separator);
-  font-size: 13px;
-  color: var(--mac-secondary);
+  border-bottom: 1px solid var(--uk-line);
+  font-size: var(--uk-t-menu);
+  color: var(--uk-fg-2);
 }
 
 .new-session__bar > span {
@@ -36,20 +36,21 @@
 .new-session__close,
 .new-session__icon-button {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__close:hover,
 .new-session__icon-button:hover:not(:disabled) {
-  color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__icon-button:disabled {
@@ -73,8 +74,8 @@
   justify-content: center;
   gap: 10px;
   margin: 0;
-  font-size: 31px;
-  font-weight: 600;
+  font-size: var(--uk-t-hero);
+  font-weight: var(--uk-w-normal);
   letter-spacing: -0.02em;
   text-align: center;
 }
@@ -82,65 +83,64 @@
 .new-session__project {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   margin: 0 -6px;
-  padding: 0 6px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--uk-r-full);
   color: inherit;
   background: transparent;
   font: inherit;
-  font-weight: 700;
+  font-weight: var(--uk-w-strong);
+  transition: background-color var(--uk-fast);
 }
 
 .new-session__project:hover,
 .new-session__project[aria-expanded="true"] {
-  background: var(--mac-hover, var(--mac-control-hover));
+  background: var(--uk-fill-2);
 }
 
 .new-session__project .new-session__icon {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
 .new-session__sub {
   margin-top: 10px;
-  padding: 2px 6px;
+  padding: 2px 8px;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 14px;
+  font-size: var(--uk-t-ui);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__sub:hover {
-  color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__clear {
   margin-top: 0;
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .new-session__sub--empty {
-  height: 24px;
+  height: var(--uk-h-sm);
 }
 
 .new-session__empty {
   margin: 16px 0 0;
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
 }
 
 .new-session__composer {
-  width: min(780px, 100%);
+  width: min(var(--uk-w-chat), 100%);
   margin-top: 30px;
   padding: 16px 12px 10px 18px;
-  border-radius: 18px;
-  background: var(--mac-card);
-  box-shadow:
-    0 0 0 1px var(--mac-separator-strong, var(--mac-field-border)),
-    0 1px 2px rgba(0, 0, 0, 0.04),
-    0 10px 30px rgba(0, 0, 0, 0.06);
+  border-radius: var(--uk-r-bubble);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);
 }
 
 .new-session__composer textarea {
@@ -151,14 +151,14 @@
   border: 0;
   outline: 0;
   resize: none;
-  color: var(--mac-text);
+  color: var(--uk-fg);
   background: transparent;
-  font-size: 15px;
-  line-height: 1.5;
+  font-size: var(--uk-t-body);
+  line-height: var(--uk-lh-body);
 }
 
 .new-session__composer textarea::placeholder {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
 .new-session__images-wrap {
@@ -174,17 +174,17 @@
 }
 
 .new-session__images-count {
-  color: var(--mac-tertiary);
-  font-size: 11.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+  line-height: var(--uk-lh-note);
 }
 
 .new-session__images {
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
-  gap: 8px;
+  gap: var(--uk-gap-2);
   max-height: 152px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -197,8 +197,9 @@
   width: 56px;
   height: 56px;
   overflow: hidden;
-  border: 1px solid var(--mac-separator-strong, var(--mac-field-border));
-  border-radius: 8px;
+  border: 0;
+  border-radius: var(--uk-r-menu);
+  box-shadow: var(--uk-ring);
 }
 
 .new-session__image-preview {
@@ -216,11 +217,6 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition: transform 140ms ease;
-}
-
-.new-session__image-preview:hover img {
-  transform: scale(1.05);
 }
 
 .new-session__image-remove {
@@ -233,12 +229,12 @@
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 50%;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.6);
-  font-size: 13px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-solid);
+  background: var(--uk-solid);
+  font-size: var(--uk-t-menu);
   line-height: 1;
-  cursor: pointer;
+  cursor: default;
 }
 
 .new-session__image-remove:disabled {
@@ -255,7 +251,7 @@
 }
 
 .new-session__composer-bar {
-  gap: 4px;
+  gap: var(--uk-gap-1);
 }
 
 .new-session__grow {
@@ -271,27 +267,29 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 9px;
+  height: var(--uk-h-lg);
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--mac-radius, 8px);
-  color: var(--mac-text);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 13.5px;
+  font-size: var(--uk-t-menu);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__agent:hover,
 .new-session__agent[aria-expanded="true"] {
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__agent .new-session__icon {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
 .new-session__muted {
-  color: var(--mac-tertiary);
-  font-size: 12.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
 }
 
 .new-session__mark {
@@ -301,32 +299,43 @@
   flex: 0 0 18px;
   align-items: center;
   justify-content: center;
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
   vertical-align: middle;
 }
 
-.new-session__mark .agent-glyph { flex: none; background: transparent; }
-.new-session__mark svg, .new-session__mark img { display: block; object-fit: contain; }
+.new-session__mark .agent-glyph {
+  flex: none;
+  background: transparent;
+}
+
+.new-session__mark svg,
+.new-session__mark img {
+  display: block;
+  object-fit: contain;
+}
 
 .new-session__send {
   display: grid;
-  width: 36px;
-  height: 36px;
-  margin-left: 4px;
+  width: var(--uk-h-lg);
+  height: var(--uk-h-lg);
+  margin-left: var(--uk-gap-1);
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 50%;
-  color: var(--mac-on-primary, var(--mac-window));
-  background: var(--mac-primary, var(--mac-text));
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-solid);
+  background: var(--uk-solid);
+  transition: background-color var(--uk-fast), opacity var(--uk-fast);
 }
 
 .new-session__send:hover:not(:disabled) {
-  background: var(--mac-primary-hover, var(--mac-primary, var(--mac-text)));
+  background: color-mix(in srgb, var(--uk-solid) 84%, var(--uk-bg));
 }
 
 .new-session__send:disabled {
-  opacity: 0.5;
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-3);
+  opacity: 1;
 }
 
 .new-session__send .new-session__icon {
@@ -334,11 +343,12 @@
 }
 
 .new-session__spinner {
-  width: 15px;
-  height: 15px;
-  border: 2px solid currentColor;
+  width: 14px;
+  height: 14px;
+  /* ui-kit-ignore: spinner draws its arc with border */
+  border: 1.5px solid currentColor;
   border-right-color: transparent;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   animation: new-session-spin 0.8s linear infinite;
 }
 
@@ -353,7 +363,7 @@
   anchor-scope: --permission-button;
   flex-wrap: wrap;
   gap: 2px;
-  width: min(780px, 100%);
+  width: min(var(--uk-w-chat), 100%);
   padding: 8px 4px;
 }
 
@@ -362,20 +372,21 @@
   align-items: center;
   gap: 6px;
   max-width: 320px;
-  height: 28px;
-  padding: 0 8px;
+  height: var(--uk-h);
+  padding: 0 9px;
   border: 0;
-  border-radius: 7px;
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   white-space: nowrap;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__option:hover:not(:disabled):not(.new-session__option--static),
 .new-session__option.is-open {
-  color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__option--flush {
@@ -388,7 +399,7 @@
 }
 
 .new-session__option.is-invalid {
-  color: var(--mac-danger);
+  color: var(--uk-danger-text);
 }
 
 .new-session__option:disabled {
@@ -402,57 +413,61 @@
 }
 
 .new-session__mono {
-  font-family: var(--mac-mono);
-  font-size: 12px;
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-note);
 }
 
 .new-session__tag,
 .new-session__chip {
-  padding: 1px 6px;
-  border-radius: var(--mac-radius-xs, 5px);
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
 .new-session__tag {
-  color: var(--mac-secondary);
-  background: var(--mac-fill, var(--mac-control));
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
 }
 
 .new-session__chip {
-  color: var(--mac-orange-text, var(--mac-orange));
-  background: var(--mac-orange-soft, color-mix(in srgb, var(--mac-orange) 16%, transparent));
+  color: var(--uk-waiting);
+  background: var(--uk-fill-2);
 }
 
 .new-session__dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
-  background: var(--mac-tertiary);
+  border-radius: var(--uk-r-full);
+  background: var(--uk-idle);
 }
 
 .new-session__dot--syncing,
 .new-session__dot--connecting {
-  background: var(--mac-orange);
+  background: var(--uk-waiting);
 }
 
 .new-session__dot--offline {
-  background: var(--mac-danger);
+  background: var(--uk-danger);
 }
 
 .new-session__status {
   margin-left: auto;
   padding-left: 12px;
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
   white-space: nowrap;
 }
 
 .new-session__status--online {
-  color: var(--mac-accent-text, var(--mac-accent-strong));
+  color: var(--uk-done);
 }
 
 .new-session__status--offline {
-  color: var(--mac-danger);
+  color: var(--uk-danger-text);
 }
 
 /* Menus open under their button; the agent menu opens under the composer's right end. */
@@ -466,16 +481,23 @@
   max-height: min(440px, 60vh);
   overflow: auto;
   padding: 5px;
-  border-radius: var(--mac-radius-lg, 12px);
-  color: var(--mac-text);
-  background: var(--mac-menu);
-  box-shadow: var(--mac-shadow-popover);
-  -webkit-backdrop-filter: blur(24px);
-  backdrop-filter: blur(24px);
-  font-size: 12.5px;
-  font-weight: 400;
+  border: 0;
+  border-radius: var(--uk-r-menu);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
   letter-spacing: 0;
   text-align: left;
+  animation: new-session-pop-in var(--uk-fast) var(--uk-ease);
+}
+
+@keyframes new-session-pop-in {
+  from {
+    opacity: 0;
+    scale: 0.97;
+  }
 }
 
 .new-session__menu--right,
@@ -511,7 +533,7 @@
 
 .new-session__menu--project {
   min-width: 360px;
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
 }
 
 .new-session__menu--agent {
@@ -525,64 +547,68 @@
 
 .new-session__menu hr {
   height: 1px;
-  margin: 5px 4px;
+  margin: 5px -5px;
   border: 0;
-  background: var(--mac-separator);
+  background: var(--uk-line);
 }
 
 .new-session__menu-heading {
   display: block;
-  margin: 4px 0 3px;
-  padding: 6px 9px 5px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--elo-fg, var(--mac-text)) 5%, transparent);
-  color: var(--elo-fg, var(--mac-text));
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  margin: 4px 0 2px;
+  padding: 4px 8px 5px;
+  border-radius: var(--uk-r-row);
+  background: transparent;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+  font-weight: var(--uk-w-medium);
+  letter-spacing: 0;
 }
 
 .new-session__menu-note {
-  padding: 6px 9px;
-  color: var(--mac-secondary);
-  font-size: 11.5px;
-  line-height: 1.5;
+  padding: 6px 8px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .new-session__menu-note--error {
-  color: var(--mac-danger);
+  color: var(--uk-danger-text);
 }
 
 .new-session__item {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--uk-gap-2);
   width: 100%;
-  min-height: 30px;
-  padding: 5px 9px;
+  min-height: var(--uk-h-menu);
+  padding: 4px 8px;
   border: 0;
-  border-radius: 7px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   text-align: left;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__item:hover:not(.is-disabled),
 .new-session__item:focus-visible {
   outline: none;
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__item.is-disabled {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-3);
 }
 
 .new-session__check {
   flex: none;
-  width: 14px;
-  color: var(--mac-accent-strong);
-  font-weight: 700;
+  width: var(--uk-icon);
+  color: var(--uk-fg);
+  font-weight: var(--uk-w-strong);
 }
 
 .new-session__item-text {
@@ -607,11 +633,11 @@
 }
 
 button > svg.new-session__permission-icon[data-permission="full"] {
-  color: var(--mac-danger-text);
+  color: var(--uk-danger-text);
 }
 
 .new-session__item:has(.new-session__permission-icon) {
-  gap: 8px;
+  gap: var(--uk-gap-2);
   padding-block: 8px;
 }
 
@@ -622,32 +648,39 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 .new-session__item small {
   overflow: hidden;
-  color: var(--mac-tertiary);
-  font-size: 11px;
-  line-height: 1.35;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   text-overflow: ellipsis;
 }
 
 .new-session__efforts {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: var(--uk-gap-1);
   padding: 2px 6px 6px;
 }
 
 .new-session__efforts button {
-  height: 24px;
-  padding: 0 8px;
+  height: var(--uk-h-sm);
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-secondary);
-  background: var(--mac-fill, var(--mac-control));
-  font-size: 11.5px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
+}
+
+.new-session__efforts button:hover {
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .new-session__efforts button.is-on {
-  color: var(--mac-accent-text, var(--mac-accent-strong));
-  background: var(--mac-accent-soft);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
+  font-weight: var(--uk-w-medium);
 }
 
 .new-session__browse {
@@ -657,7 +690,7 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .new-session__browse-path {
-  gap: 4px;
+  gap: var(--uk-gap-1);
   padding: 2px;
 }
 
@@ -666,31 +699,39 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .new-session__menu--name input {
   flex: 1;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--mac-field-border);
-  border-radius: var(--mac-radius-sm, 6px);
+  height: var(--uk-h);
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--uk-r-full);
   outline: none;
-  color: var(--mac-text);
-  background: var(--mac-control);
-  font-family: var(--mac-mono);
-  font-size: 12px;
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-code);
+  transition: box-shadow var(--uk-fast);
 }
 
 .new-session__menu--name input {
   width: 100%;
-  margin-top: 4px;
+  margin-top: var(--uk-gap-1);
+}
+
+.new-session__browse-path input:hover,
+.new-session__model-input input:hover,
+.new-session__menu--name input:hover {
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .new-session__browse-path input:focus,
 .new-session__model-input input:focus,
 .new-session__menu--name input:focus {
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .new-session__model-input input[aria-invalid="true"],
 .new-session__menu--name input[aria-invalid="true"] {
-  border-color: var(--mac-danger);
+  box-shadow: inset 0 0 0 1px var(--uk-danger);
 }
 
 .new-session__browse-list {
@@ -705,19 +746,22 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .new-session__small-button {
-  height: 26px;
-  padding: 0 10px;
+  height: var(--uk-h);
+  padding: 0 12px;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-text);
-  background: var(--mac-card);
-  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-field-border));
-  font-size: 12px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   white-space: nowrap;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__small-button:hover:not(:disabled) {
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .new-session__small-button:disabled {
@@ -725,38 +769,39 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .new-session__small-button--primary {
-  color: var(--mac-on-primary, var(--mac-window));
-  background: var(--mac-primary, var(--mac-text));
-  box-shadow: none;
+  color: var(--uk-on-primary);
+  background: var(--uk-primary);
+  box-shadow: var(--uk-shadow-1);
 }
 
 .new-session__small-button--primary:hover:not(:disabled) {
-  background: var(--mac-primary-hover, var(--mac-primary, var(--mac-text)));
+  color: var(--uk-on-primary);
+  background: var(--uk-primary-hover);
 }
 
 .new-session__error {
-  width: min(780px, 100%);
-  margin: 4px 0 0;
-  padding: 8px 12px;
-  border-radius: var(--mac-radius, 8px);
-  color: var(--mac-text);
-  background: var(--mac-danger-soft, color-mix(in srgb, var(--mac-danger) 14%, transparent));
-  font-size: 12.5px;
-  line-height: 1.5;
+  width: min(var(--uk-w-chat), 100%);
+  margin: var(--uk-gap-1) 0 0;
+  padding: 8px 14px;
+  border-radius: var(--uk-r-card);
+  color: var(--uk-danger-text);
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   white-space: pre-wrap;
 }
 
 .new-session__attach {
-  width: min(780px, 100%);
-  margin-top: 26px;
-  padding-top: 16px;
-  border-top: 1px solid var(--mac-separator);
+  width: min(var(--uk-w-chat), 100%);
+  margin-top: var(--uk-gap-5);
+  padding-top: var(--uk-gap-4);
+  border-top: 1px solid var(--uk-line);
 }
 
 .new-session__attach-head {
   flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12.5px;
+  gap: var(--uk-gap-2);
+  font-size: var(--uk-t-menu);
 }
 
 .new-session__attach-list {
@@ -774,28 +819,30 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .new-session__attach-row {
   gap: 10px;
   padding: 9px 12px;
-  border-radius: var(--mac-radius-md, 10px);
-  background: var(--mac-card);
-  box-shadow: inset 0 0 0 1px var(--mac-separator);
-  font-size: 12.5px;
+  border-radius: var(--uk-r-card);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring);
+  font-size: var(--uk-t-menu);
 }
 
 .new-session__attach-row strong {
-  font: 600 12.5px var(--mac-mono);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-code);
+  font-weight: var(--uk-w-strong);
 }
 
 .new-session__attach-row > .new-session__icon {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
 @media (max-width: 640px) {
   .new-session__heading {
-    font-size: 24px;
+    font-size: var(--uk-t-title);
   }
 
   .new-session__page {
-    padding-right: 16px;
-    padding-left: 16px;
+    padding-right: var(--uk-gap-4);
+    padding-left: var(--uk-gap-4);
   }
 }
 
@@ -809,10 +856,10 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .new-session__link-button {
   padding: 0 2px;
   border: 0;
-  color: var(--mac-accent, var(--mac-blue));
+  color: var(--uk-link);
   background: transparent;
-  font-size: 11px;
-  font-weight: 500;
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
 .new-session__link-button:disabled {
@@ -842,18 +889,18 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .new-session__install p {
   margin: 0;
   padding: 0 5px;
-  line-height: 1.5;
+  line-height: var(--uk-lh-note);
 }
 
 .new-session__install-command {
   display: block;
   margin: 0 5px;
   padding: 7px 9px;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-text);
-  background: var(--mac-control);
-  font-family: var(--mac-mono);
-  font-size: 11.5px;
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-code);
   overflow-wrap: anywhere;
   user-select: text;
 }
@@ -865,107 +912,11 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   padding: 0 5px;
 }
 
-/* ==================== ELO v6 Rev 4 Pure Claude Desktop Code Composer ==================== */
-
-/*
- * Rev 6 soft geometry. The card, the dialog and every control share one rounded grammar: a
- * continuous-curve card, circles for the icon and send buttons, capsules for triggers, and nested
- * radii that stay concentric (18px popover, 6px inset, 12px rows).
- *
- * Elevation is a hairline ring over layered ambient shadows instead of a drawn border. The ring
- * is mixed from the foreground colour, so it follows the theme and any skin; the shadow recipes
- * differ between the dark default and [data-theme="light"]. The create-project dialog is
- * portalled to <body>, outside .new-session--composer, so its backdrop declares the same tokens.
- * A resting recipe and its focused or hovered twin keep the same layers in the same order, so the
- * change animates layer by layer instead of snapping.
- */
-.new-session--composer,
-.create-project-backdrop {
-  --fc-ink: var(--elo-fg, var(--mac-text));
-  --fc-warm: var(--elo-terracotta, #d97757);
-  --fc-ring: color-mix(in srgb, var(--fc-ink) 9.5%, transparent);
-  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 13%, transparent);
-  --fc-halo: color-mix(in srgb, var(--fc-warm) 15%, transparent);
-  --fc-card-shadow:
-    0 0 0 1px var(--fc-ring),
-    0 0 0 0 transparent,
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 1px 2px rgba(0, 0, 0, 0.26),
-    0 10px 28px -10px rgba(0, 0, 0, 0.5),
-    0 28px 56px -24px rgba(0, 0, 0, 0.46);
-  --fc-card-shadow-focus:
-    0 0 0 1px var(--fc-ring-focus),
-    0 0 20px 1px var(--fc-halo),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 2px 4px rgba(0, 0, 0, 0.3),
-    0 14px 34px -10px rgba(0, 0, 0, 0.58),
-    0 34px 68px -26px rgba(0, 0, 0, 0.54);
-  --fc-send-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.36),
-    0 4px 12px -3px rgba(0, 0, 0, 0.5);
-  --fc-send-shadow-hover:
-    0 2px 4px rgba(0, 0, 0, 0.38),
-    0 8px 18px -4px rgba(0, 0, 0, 0.58);
-  --fc-send-glow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 1px 2px color-mix(in srgb, var(--fc-warm) 34%, transparent),
-    0 4px 14px -3px color-mix(in srgb, var(--fc-warm) 52%, transparent);
-  --fc-send-glow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 2px 4px color-mix(in srgb, var(--fc-warm) 38%, transparent),
-    0 8px 20px -4px color-mix(in srgb, var(--fc-warm) 60%, transparent);
-  --fc-dialog-shadow:
-    0 0 0 1px color-mix(in srgb, var(--fc-ink) 11%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 2px 6px rgba(0, 0, 0, 0.3),
-    0 20px 48px -12px rgba(0, 0, 0, 0.6),
-    0 48px 96px -28px rgba(0, 0, 0, 0.66);
-  /* A recessed track: on dark surfaces the raised pill must sit on something darker than itself. */
-  --fc-well: rgba(0, 0, 0, 0.26);
-}
-
-[data-theme="light"] .new-session--composer,
-[data-theme="light"] .create-project-backdrop {
-  --fc-ring: color-mix(in srgb, var(--fc-ink) 7.5%, transparent);
-  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 10.5%, transparent);
-  --fc-halo: color-mix(in srgb, var(--fc-warm) 14%, transparent);
-  --fc-card-shadow:
-    0 0 0 1px var(--fc-ring),
-    0 0 0 0 transparent,
-    0 1px 2px rgba(20, 20, 19, 0.025),
-    0 8px 24px -8px rgba(20, 20, 19, 0.07),
-    0 24px 48px -20px rgba(20, 20, 19, 0.06);
-  --fc-card-shadow-focus:
-    0 0 0 1px var(--fc-ring-focus),
-    0 0 16px 1px var(--fc-halo),
-    0 2px 4px rgba(20, 20, 19, 0.03),
-    0 12px 30px -10px rgba(20, 20, 19, 0.1),
-    0 30px 60px -22px rgba(20, 20, 19, 0.09);
-  --fc-send-shadow:
-    0 1px 2px rgba(20, 20, 19, 0.16),
-    0 4px 10px -3px rgba(20, 20, 19, 0.26);
-  --fc-send-shadow-hover:
-    0 2px 4px rgba(20, 20, 19, 0.18),
-    0 8px 16px -4px rgba(20, 20, 19, 0.32);
-  --fc-send-glow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 1px 2px color-mix(in srgb, var(--fc-warm) 30%, transparent),
-    0 4px 12px -3px color-mix(in srgb, var(--fc-warm) 46%, transparent);
-  --fc-send-glow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.26),
-    0 2px 4px color-mix(in srgb, var(--fc-warm) 34%, transparent),
-    0 8px 18px -4px color-mix(in srgb, var(--fc-warm) 54%, transparent);
-  --fc-dialog-shadow:
-    0 0 0 1px color-mix(in srgb, var(--fc-ink) 8%, transparent),
-    0 2px 6px rgba(20, 20, 19, 0.04),
-    0 18px 44px -12px rgba(20, 20, 19, 0.16),
-    0 44px 88px -28px rgba(20, 20, 19, 0.2);
-  --fc-well: var(--elo-elevated, var(--mac-control));
-}
+/* ==================== Composer Home View (ui-kit tokens) ==================== */
 
 .new-session--composer {
-  background: var(--elo-bg, var(--mac-window));
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-bg);
+  color: var(--uk-fg);
 }
 
 .new-session--composer .new-session__bar {
@@ -975,17 +926,15 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   padding: 0 14px;
 }
 
-/* The bar's own controls join the rounded grammar: a circle to close, a capsule to clear. */
 .new-session--composer .new-session__close {
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
 }
 
 .new-session--composer .new-session__clear {
   padding: 3px 10px;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
 }
 
-/* The larger bottom inset lifts the block above the pane's centre, where it reads as centred. */
 .fast-composer {
   flex: 1 1 auto;
   min-height: 0;
@@ -998,7 +947,7 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .fast-composer__inner {
-  width: min(660px, 100%);
+  width: min(var(--uk-w-chat), 100%);
   display: flex;
   flex-direction: column;
 }
@@ -1007,18 +956,17 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  margin-bottom: 26px;
+  gap: var(--uk-gap-3);
+  margin-bottom: var(--uk-gap-5);
 }
 
-/* The mark is a touch shorter than the heading's glyphs; one pixel down centres it on their ink. */
 .fast-composer__agent-mark {
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
   transform: translateY(1px);
 }
 
@@ -1043,54 +991,39 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   text-align: center;
   text-wrap: balance;
   font-family: var(--elo-font-serif, "New York", "Iowan Old Style", "Songti SC", Georgia, serif);
-  font-size: 29px;
-  font-weight: 400;
+  font-size: var(--uk-t-hero);
+  font-weight: var(--uk-w-normal);
   letter-spacing: -0.02em;
-  color: var(--elo-fg, var(--mac-text));
-  line-height: 1.28;
+  color: var(--uk-fg);
+  line-height: 32px;
 }
 
-/* Seamless Claude Desktop single elevated card — zero sliced top gray bar.
-   The edge is a shadow ring, which forced-colours modes drop; the transparent outline is
-   invisible here and becomes the card's edge there. */
 .fast-composer-shell {
   position: relative;
   border: 0;
-  border-radius: 26px;
+  border-radius: var(--uk-r-bubble);
   outline: 1px solid transparent;
   outline-offset: -1px;
-  background: var(--elo-card, var(--mac-card));
-  box-shadow: var(--fc-card-shadow);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);
   display: flex;
   flex-direction: column;
-  transition: box-shadow 220ms var(--ease-out);
+  transition: box-shadow var(--uk-fast) var(--uk-ease);
 }
 
 .fast-composer-shell:focus-within {
-  box-shadow: var(--fc-card-shadow-focus);
+  box-shadow: 0 0 0 1px var(--uk-line-strong), var(--uk-highlight), var(--uk-shadow-1);
 }
 
-/* Where the engine draws superellipse corners, trade the circular arc for a continuous curve.
-   A superellipse hugs its corner more tightly than an arc of the same radius, so the radius
-   grows by about 1.5x to keep the arc's depth: the curve starts earlier and eases in, with no
-   visible joint where it meets the straight edge. 40px here reads as the 26px arc above. */
-@supports (corner-shape: superellipse(1.7)) {
-  .fast-composer-shell {
-    border-radius: 40px;
-    corner-shape: superellipse(1.7);
-  }
-}
-
-/* Clean generous prompt area directly at the top of the card */
 .fast-composer-body {
-  padding: 20px 22px 10px;
+  padding: 18px 20px 10px;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 .fast-composer-body .new-session__image {
-  border-radius: 12px;
+  border-radius: var(--uk-r-menu);
 }
 
 .fast-composer-card__input {
@@ -1105,22 +1038,14 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   border: 0;
   resize: none;
   background: transparent;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
   font: inherit;
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: var(--uk-t-body);
+  line-height: var(--uk-lh-body);
 }
 
 .fast-composer-card__input::placeholder {
-  color: var(--elo-muted, var(--mac-tertiary));
-  opacity: 0.85;
-}
-
-:root:not([data-theme="light"]) :is(.new-session--composer, .create-project-modal) :is(textarea, input)::placeholder,
-:root:not([data-theme="light"]) .new-session--composer :is(.new-session__item small, .env-menu__sub),
-:root:not([data-theme="light"]) .new-session--composer .new-session__menu-note:not(.new-session__menu-note--error),
-:root:not([data-theme="light"]) .fast-composer-trigger--footer:not(:hover, :disabled, [aria-expanded="true"]) {
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-3);
   opacity: 1;
 }
 
@@ -1128,32 +1053,27 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   outline: none;
 }
 
-/* Inside-card bottom toolbar: left [ + | Permission ⌄ ], right [ Model·Effort ⌄ | Terracotta ↑ ].
-   The 14px right and bottom insets seat the 34px send circle inside the card's corner. */
 .fast-composer-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px 8px;
-  padding: 8px 14px 14px 16px;
+  padding: 8px 14px 12px 14px;
 }
 
 .fast-composer-toolbar__left,
 .fast-composer-toolbar__right {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   min-width: 0;
 }
 
-/* The send circle stays in the card's corner at every width: when the two groups no longer fit
-   side by side, the right one moves onto its own row, still pinned to the right edge. */
 .fast-composer-toolbar__right {
   margin-left: auto;
 }
 
-/* Quiet lower workspace strip tucked cleanly directly below the card (Claude Desktop Code style) */
 .fast-composer-footer {
   display: flex;
   align-items: center;
@@ -1172,41 +1092,39 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   min-width: 0;
 }
 
-/* Each trigger sits in an anchor. Letting the anchor shrink lets a long project name end in an
-   ellipsis inside its capsule instead of pushing the strip wider than the pane. */
 .fast-composer-footer .new-session__anchor {
   min-width: 0;
 }
 
 .fast-composer-icon-btn {
   position: relative;
-  width: 32px;
-  height: 32px;
+  width: var(--uk-h-lg);
+  height: var(--uk-h-lg);
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-2);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .fast-composer-icon-btn:hover:not(:disabled),
 .fast-composer-icon-btn[aria-expanded="true"] {
-  background: var(--elo-hover, var(--mac-hover));
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .fast-composer-icon-btn:active:not(:disabled) {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
 .fast-composer-icon-btn:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 .fast-composer-icon-btn:disabled {
@@ -1214,111 +1132,83 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   cursor: default;
 }
 
-/* Adaptive circular send button: Claude terracotta for Claude, crisp neutral ink for other agents.
-   It lifts a touch on hover and settles on press, so it reads as a button rather than a stamp.
-   Elevation and the keyboard focus ring are separate shadow layers: a state swaps one without
-   dropping the other. */
+/* Solid foreground send circle (ui-kit C2); no press scale bounce (F21). */
 .fast-composer-card__send {
-  --send-elevation: var(--fc-send-shadow);
-  --send-ring: 0 0 0 0 transparent;
-  width: 34px;
-  height: 34px;
+  width: var(--uk-h-lg);
+  height: var(--uk-h-lg);
   margin-left: 2px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
-  background: var(--elo-fg, var(--mac-primary));
-  color: var(--elo-bg, var(--mac-on-primary));
-  box-shadow: var(--send-ring), var(--send-elevation);
+  border-radius: var(--uk-r-full);
+  background: var(--uk-solid);
+  color: var(--uk-on-solid);
+  box-shadow: var(--uk-shadow-1);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  cursor: pointer;
-  transition:
-    transform var(--dur-press, 160ms) var(--ease-out),
-    box-shadow var(--dur-press, 160ms) var(--ease-out),
-    background-color 130ms var(--ease-out),
-    opacity 130ms var(--ease-out);
+  cursor: default;
+  transition: background-color var(--uk-fast), opacity var(--uk-fast);
 }
 
-/* A bolder arrow than the 16px line icon the markup asks for: it has to carry a filled circle. */
 .fast-composer-card__send svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   stroke-width: 2;
 }
 
-.fast-composer-card__send[data-agent="claude"] {
-  --send-elevation: var(--fc-send-glow);
-  background: var(--elo-terracotta, #d97757);
-  color: #ffffff;
-}
-
 .fast-composer-card__send:hover:not(:disabled) {
-  --send-elevation: var(--fc-send-shadow-hover);
-  background: var(--mac-primary-hover, var(--elo-fg, var(--mac-primary)));
-  transform: scale(1.04);
-}
-
-.fast-composer-card__send[data-agent="claude"]:hover:not(:disabled) {
-  --send-elevation: var(--fc-send-glow-hover);
-  background: var(--elo-terracotta-hover, #c66747);
+  background: color-mix(in srgb, var(--uk-solid) 84%, var(--uk-bg));
 }
 
 .fast-composer-card__send:active:not(:disabled) {
-  --send-elevation: var(--fc-send-shadow);
-  transform: scale(0.96);
-  transition-duration: 90ms;
-}
-
-.fast-composer-card__send[data-agent="claude"]:active:not(:disabled) {
-  --send-elevation: var(--fc-send-glow);
+  opacity: 0.85;
 }
 
 .fast-composer-card__send:focus-visible {
-  --send-ring: var(--mac-focus-ring);
   outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .fast-composer-card__send:disabled {
-  opacity: 0.34;
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-3);
   box-shadow: none;
+  opacity: 1;
   cursor: default;
 }
 
-/* Crisp borderless capsule trigger buttons inside card toolbar */
 .fast-composer-trigger {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 11px;
+  height: var(--uk-h);
+  padding: 0 10px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 13px;
-  font-weight: 450;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
   white-space: nowrap;
   min-width: 0;
-  cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .fast-composer-trigger:hover:not(:disabled),
 .fast-composer-trigger[aria-expanded="true"] {
-  background: var(--elo-hover, var(--mac-hover));
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .fast-composer-trigger:active:not(:disabled) {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
 .fast-composer-trigger:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 .fast-composer-trigger:disabled {
@@ -1328,45 +1218,44 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 .fast-composer-trigger svg {
   flex: 0 0 auto;
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
 }
 
 .fast-composer-trigger:hover svg,
 .fast-composer-trigger[aria-expanded="true"] svg {
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
 }
 
-/* Even quieter secondary capsules for the lower outside-card workspace strip */
 .fast-composer-trigger--footer {
-  height: 30px;
+  height: var(--uk-h);
   padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 450;
-  color: var(--elo-muted, var(--mac-secondary));
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
+  color: var(--uk-fg-3);
 }
 
 .fast-composer-trigger--footer:hover:not(:disabled),
 .fast-composer-trigger--footer[aria-expanded="true"] {
-  background: var(--elo-hover, var(--mac-hover));
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .fast-composer-trigger--footer:active:not(:disabled) {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
 .fast-composer-trigger.new-session__project {
   margin: 0;
   padding: 0 10px;
-  font-size: 12.5px;
-  font-weight: 450;
-  color: var(--elo-muted, var(--mac-secondary));
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
+  color: var(--uk-fg-3);
 }
 
 .fast-composer-trigger.new-session__project:hover:not(:disabled),
 .fast-composer-trigger.new-session__project[aria-expanded="true"] {
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
 }
 
 .fast-composer-trigger__chevron {
@@ -1383,13 +1272,12 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   max-width: min(380px, calc(100vw - 32px));
   max-height: min(400px, 60vh);
   overflow-y: auto;
-  padding: 8px;
-  border-radius: 18px;
-  background: var(--elo-menu, var(--mac-menu));
-  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
-  animation: elo-pop-in 130ms var(--ease-out);
+  padding: 5px;
+  border: 0;
+  border-radius: var(--uk-r-menu);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  animation: new-session-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 .fast-composer-popover--right {
@@ -1416,27 +1304,34 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 .new-session__agent-list .new-session__item:has(.new-session__item-label > strong),
 .new-session__agent-list .new-session__item-label > strong {
-  font-weight: 700;
-  color: var(--elo-fg, var(--mac-text));
+  font-weight: var(--uk-w-strong);
+  color: var(--uk-fg);
 }
 
-.new-session__agent-list .new-session__item small { font-weight: 400; }
-.new-session__agent-list .new-session__item > .new-session__mark { margin-right: 0; }
+.new-session__agent-list .new-session__item small {
+  font-weight: var(--uk-w-normal);
+}
 
-.new-session__thinking-head > span { color: var(--mac-secondary-text); }
+.new-session__agent-list .new-session__item > .new-session__mark {
+  margin-right: 0;
+}
+
+.new-session__thinking-head > span {
+  color: var(--uk-fg-2);
+}
 
 .new-session__thinking {
   flex: none;
   margin-top: 5px;
-  border-top: 1px solid var(--elo-border, var(--mac-separator));
+  border-top: 1px solid var(--uk-line);
 }
 
 .new-session__thinking-head {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 9px 6px;
-  font-size: 12px;
+  gap: var(--uk-gap-3);
+  padding: 8px 8px 6px;
+  font-size: var(--uk-t-note);
   white-space: nowrap;
 }
 
@@ -1452,12 +1347,14 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   min-width: 0;
   gap: 3px;
   align-items: center;
-  color: var(--mac-accent-text);
-  cursor: pointer;
+  color: var(--uk-link);
+  cursor: default;
   font-size: inherit;
 }
 
-.new-session__model-jump svg { flex: none; }
+.new-session__model-jump svg {
+  flex: none;
+}
 
 .new-session__model-jump span {
   min-width: 0;
@@ -1476,7 +1373,9 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   max-width: 100%;
 }
 
-.fast-composer-popover[data-ns-menu="checkout"] .new-session__option > svg { flex-shrink: 0; }
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__option > svg {
+  flex-shrink: 0;
+}
 
 .fast-composer-popover[data-ns-menu="checkout"] .new-session__mono {
   min-width: 0;
@@ -1485,39 +1384,40 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   white-space: nowrap;
 }
 
-.fast-composer-popover[data-ns-menu="checkout"] .new-session__menu-note { overflow-wrap: anywhere; }
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__menu-note {
+  overflow-wrap: anywhere;
+}
 
 .fast-composer-popover__section {
-  padding: 6px 8px 4px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--elo-muted, var(--mac-tertiary));
+  padding: 4px 8px 5px;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+  font-weight: var(--uk-w-medium);
+  color: var(--uk-fg-3);
 }
 
 .fast-composer-popover__sep {
   height: 1px;
-  margin: 6px 4px;
+  margin: 5px -5px;
   border: 0;
-  background: var(--elo-border, var(--mac-separator));
+  background: var(--uk-line);
 }
 
 .fast-composer-popover__badge {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--elo-elevated, var(--mac-control));
-  color: var(--elo-muted, var(--mac-tertiary));
-  font-size: 10.5px;
-  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
-/* The shared menu parts keep their own rules above; inside these popovers only their corners
-   soften, so a row, a chip or a field never reads as a hard rectangle beside the capsules. */
 .fast-composer-popover .new-session__item {
-  border-radius: 10px;
+  border-radius: var(--uk-r-row);
 }
 
 .fast-composer-popover .new-session__attach-row {
-  border-radius: 12px;
+  border-radius: var(--uk-r-card);
 }
 
 .fast-composer-popover .new-session__option,
@@ -1526,30 +1426,34 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .fast-composer-popover .new-session__tag,
 .fast-composer-popover .new-session__chip,
 .fast-composer-trigger .new-session__tag {
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
 }
 
 .fast-composer-popover .new-session__menu-input,
-.fast-composer-popover .new-session__model-input input,
+.fast-composer-popover .new-session__model-input input {
+  border-radius: var(--uk-r-full);
+}
+
 .fast-composer-popover .new-session__install-command {
-  border-radius: 9px;
+  border-radius: var(--uk-r-row);
 }
 
 .fast-composer-error {
   margin: 0;
-  padding: 8px 12px;
-  border-radius: 12px;
-  background: var(--mac-danger-soft);
-  color: var(--mac-danger-text);
-  font-size: 12px;
+  padding: 8px 14px;
+  border-radius: var(--uk-r-card);
+  background: var(--uk-fill-1);
+  color: var(--uk-danger-text);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
-/* ==================== Rev 5 Image-2 Environment Popover & Flyout Submenus ==================== */
+/* ==================== Environment Popover & Flyout Submenus ==================== */
 
 .fast-composer-popover--env,
 .fast-composer-popover--context {
   min-width: 248px;
-  padding: 6px;
+  padding: 5px;
   overflow: visible;
 }
 
@@ -1571,35 +1475,36 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 9px 11px;
+  gap: 10px;
+  padding: 7px 8px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--uk-r-row);
   background: transparent;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg-2);
   font: inherit;
   text-align: left;
-  cursor: pointer;
-  transition: background-color 110ms var(--ease-out);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .env-menu__row:hover,
 .env-menu__row[aria-expanded="true"] {
-  background: var(--elo-hover, var(--mac-hover));
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .env-menu__row:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 .env-menu__icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg-2);
 }
 
 .env-menu__text {
@@ -1611,26 +1516,26 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .env-menu__title {
-  font-size: 13.5px;
-  font-weight: 450;
-  line-height: 1.25;
-  color: var(--elo-fg, var(--mac-text));
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
+  line-height: var(--uk-lh-ui);
+  color: var(--uk-fg);
 }
 
 .env-menu__sub {
-  font-size: 12px;
-  line-height: 1.25;
-  color: var(--elo-muted, var(--mac-tertiary));
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+  color: var(--uk-fg-3);
 }
 
 .env-menu__check {
-  font-size: 14px;
-  color: var(--elo-fg, var(--mac-text));
+  font-size: var(--uk-t-ui);
+  color: var(--uk-fg);
   flex: 0 0 auto;
 }
 
 .env-menu__arrow {
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
@@ -1638,20 +1543,19 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 .env-menu__submenu {
   position: absolute;
-  top: -6px;
+  top: -5px;
   left: calc(100% + 6px);
   z-index: 95;
   min-width: 232px;
   max-width: min(320px, calc(100vw - 32px));
   max-height: min(320px, 55vh);
   overflow-y: auto;
-  padding: 6px;
-  border-radius: 18px;
-  background: var(--elo-menu, var(--mac-menu));
-  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
-  animation: elo-pop-in 110ms var(--ease-out);
+  padding: 5px;
+  border: 0;
+  border-radius: var(--uk-r-menu);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  animation: new-session-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 .env-menu__submenu--left {
@@ -1662,7 +1566,7 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 .env-menu__submenu-inline {
   margin: 2px 0 4px 12px;
   padding-left: 8px;
-  border-left: 1px solid var(--elo-border, var(--mac-separator));
+  border-left: 1px solid var(--uk-line);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1696,17 +1600,16 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   -webkit-line-clamp: 2;
 }
 
-/* The host row's gear matches the project menu's: one small circle for both. */
 .env-menu__host-row .fast-composer-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
 }
 
-/* ==================== Rev 5 Image-3 Project Picker Menu ==================== */
+/* ==================== Project Picker Menu ==================== */
 
 .fast-composer-popover--project {
   min-width: 244px;
-  padding: 6px;
+  padding: 5px;
 }
 
 .project-menu__list {
@@ -1721,49 +1624,51 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   position: relative;
   display: flex;
   align-items: center;
-  border-radius: 12px;
-  transition: background-color 110ms var(--ease-out);
+  border-radius: var(--uk-r-row);
+  transition: background-color var(--uk-fast);
 }
 
 .project-menu__entry:hover {
-  background: var(--elo-hover, var(--mac-hover));
+  background: var(--uk-fill-2);
 }
 
 .project-menu__item {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 36px;
-  padding: 6px 10px;
+  gap: var(--uk-gap-2);
+  min-height: var(--uk-h-nav);
+  padding: 4px 8px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--uk-r-row);
   background: transparent;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 13.5px;
-  font-weight: 450;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   min-width: 0;
 }
 
 .project-menu__item:hover {
-  background: var(--elo-hover, var(--mac-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .project-menu__entry .project-menu__item:hover {
+  color: var(--uk-fg);
   background: transparent;
 }
 
 .project-menu__item:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 .project-menu__item svg {
   flex: 0 0 auto;
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-3);
 }
 
 .project-menu__name {
@@ -1775,26 +1680,26 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .project-menu__host-tag {
-  font-size: 11px;
-  color: var(--elo-muted, var(--mac-tertiary));
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-fg-3);
   flex: 0 0 auto;
 }
 
 .project-menu__gear {
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   margin-right: 4px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
   opacity: 0;
-  cursor: pointer;
-  transition: opacity 110ms var(--ease-out), color 110ms var(--ease-out), background-color 110ms var(--ease-out);
+  cursor: default;
+  transition: opacity var(--uk-fast), color var(--uk-fast), background-color var(--uk-fast);
 }
 
 .project-menu__entry:hover .project-menu__gear,
@@ -1803,11 +1708,11 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .project-menu__gear:hover {
-  color: var(--elo-fg, var(--mac-text));
-  background: var(--elo-hover, var(--mac-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
-/* ==================== Rev 5 Image-4 Create Project Modal ==================== */
+/* ==================== Create Project Modal ==================== */
 
 .create-project-backdrop {
   position: fixed;
@@ -1815,132 +1720,150 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   z-index: 130;
   display: grid;
   place-items: center;
-  padding: 20px;
-  background: rgba(0, 0, 0, 0.28);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  animation: elo-pop-in 120ms var(--ease-out);
+  padding: var(--uk-gap-5);
+  background: var(--uk-backdrop);
+  animation: create-project-fade-in var(--uk-open) var(--uk-ease);
+}
+
+@keyframes create-project-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes create-project-dialog-in {
+  from {
+    opacity: 0;
+    scale: 0.95;
+  }
 }
 
 .create-project-modal {
-  width: min(500px, calc(100vw - 32px));
+  width: min(var(--uk-w-dialog), calc(100vw - 32px));
   max-height: min(620px, calc(100vh - 48px));
   overflow-y: auto;
-  padding: 20px 22px 18px;
+  padding: var(--uk-gap-4);
   border: 0;
-  border-radius: 24px;
+  border-radius: var(--uk-r-dialog);
   outline: 1px solid transparent;
   outline-offset: -1px;
-  background: var(--elo-card, var(--mac-card));
-  box-shadow: var(--fc-dialog-shadow);
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-dialog);
+  color: var(--uk-fg);
   display: flex;
   flex-direction: column;
-  gap: 16px;
-}
-
-/* The same continuous curve as the composer card: 37px reads as the 24px arc above. */
-@supports (corner-shape: superellipse(1.7)) {
-  .create-project-modal {
-    border-radius: 37px;
-    corner-shape: superellipse(1.7);
-  }
+  gap: var(--uk-gap-4);
+  animation: create-project-dialog-in var(--uk-open) var(--uk-ease);
 }
 
 .create-project-modal__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--uk-gap-3);
+  min-height: var(--uk-h);
 }
 
 .create-project-modal__title {
   margin: 0;
-  font-size: 16.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-head);
+  line-height: 24px;
+  font-weight: var(--uk-w-strong);
   letter-spacing: -0.01em;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
 }
 
 .create-project-modal__close {
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-2);
   display: grid;
   place-items: center;
-  cursor: pointer;
-  transition: background-color 110ms var(--ease-out), color 110ms var(--ease-out);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .create-project-modal__close:hover {
-  background: var(--elo-hover, var(--mac-hover));
-  color: var(--elo-fg, var(--mac-text));
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
+}
+
+.create-project-modal__close:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .create-project-modal__segment {
   display: grid;
   grid-template-columns: 1fr 1fr;
   padding: 3px;
-  border-radius: 999px;
-  background: var(--fc-well);
-  border: 1px solid var(--elo-border, var(--mac-separator));
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
 }
 
 .create-project-modal__tab {
-  height: 36px;
+  height: var(--uk-h-lg);
   padding: 0 14px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 13.5px;
-  font-weight: 450;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
+  gap: var(--uk-gap-2);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast), box-shadow var(--uk-fast);
+}
+
+.create-project-modal__tab:hover {
+  color: var(--uk-fg);
 }
 
 .create-project-modal__tab--active {
-  background: var(--elo-pill-active-bg, var(--elo-card));
-  color: var(--elo-fg, var(--mac-text));
-  font-weight: 500;
-  box-shadow: var(--elo-pill-active-shadow, 0 1px 3px rgba(0, 0, 0, 0.1));
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  color: var(--uk-fg);
+  font-weight: var(--uk-w-medium);
+  box-shadow: var(--uk-shadow-1);
 }
 
 .create-project-modal__section-label {
-  font-size: 13px;
-  color: var(--elo-secondary, var(--mac-secondary));
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
+  font-weight: var(--uk-w-medium);
+  color: var(--uk-fg-2);
 }
 
 .create-project-modal__add-btn {
   width: 100%;
-  height: 46px;
+  height: var(--uk-h-row);
   padding: 0 16px;
   border: 0;
-  border-radius: 14px;
-  background: var(--elo-hover, var(--mac-control));
-  color: var(--elo-fg, var(--mac-text));
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
   font: inherit;
-  font-size: 14px;
-  font-weight: 500;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: background-color 120ms var(--ease-out);
+  gap: var(--uk-gap-2);
+  cursor: default;
+  transition: background-color var(--uk-fast);
 }
 
 .create-project-modal__add-btn:hover:not(:disabled) {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
 .create-project-modal__add-btn:disabled {
@@ -1956,18 +1879,25 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 
 .create-project-modal__host-chip {
   max-width: 100%;
-  height: 30px;
-  padding: 0 11px;
-  border: 1px solid var(--elo-border, var(--mac-separator));
-  border-radius: 999px;
-  background: transparent;
-  color: var(--elo-secondary, var(--mac-secondary));
+  height: var(--uk-h);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  cursor: pointer;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
+}
+
+.create-project-modal__host-chip:hover {
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .create-project-modal__host-chip > span {
@@ -1980,38 +1910,42 @@ button > svg.new-session__permission-icon[data-permission="full"] {
   display: grid;
   justify-items: start;
   gap: 6px;
-  padding: 10px;
-  border-radius: 12px;
-  background: var(--mac-danger-soft);
-  color: var(--mac-secondary);
-  font-size: 12px;
-  line-height: 1.45;
+  padding: 10px 14px;
+  border-radius: var(--uk-r-card);
+  background: var(--uk-fill-1);
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   overflow-wrap: anywhere;
 }
 
-.create-project-modal__browse-error strong { color: var(--mac-danger-text); }
-.create-project-modal__browse-error summary { cursor: pointer; }
-.create-project-modal__browse-error details { user-select: text; }
-
-.create-project-modal__host-chip--active {
-  background: var(--elo-active, var(--mac-control-hover));
-  border-color: var(--elo-border-strong, var(--mac-separator-strong));
-  color: var(--elo-fg, var(--mac-text));
-  font-weight: 500;
+.create-project-modal__browse-error strong {
+  color: var(--uk-danger-text);
 }
 
-/* The remote folder browser reuses the shared menu parts; in the dialog only their corners soften. */
+.create-project-modal__browse-error summary {
+  cursor: default;
+}
+
+.create-project-modal__browse-error details {
+  user-select: text;
+}
+
+.create-project-modal__host-chip--active {
+  background: var(--uk-fill-3);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
+  color: var(--uk-fg);
+  font-weight: var(--uk-w-medium);
+}
+
 .create-project-modal .new-session__item {
-  border-radius: 10px;
+  border-radius: var(--uk-r-row);
 }
 
 .create-project-modal .new-session__icon-button,
-.create-project-modal .new-session__small-button {
-  border-radius: 999px;
-}
-
+.create-project-modal .new-session__small-button,
 .create-project-modal .new-session__browse-path input {
-  border-radius: 9px;
+  border-radius: var(--uk-r-full);
 }
 
 .create-project-modal__footer {
@@ -2021,27 +1955,31 @@ button > svg.new-session__permission-icon[data-permission="full"] {
 }
 
 .create-project-modal__skip {
-  height: 34px;
-  padding: 0 18px;
+  height: var(--uk-h-lg);
+  padding: 0 16px;
   border: 0;
-  border-radius: 999px;
-  background: var(--elo-hover, var(--mac-control));
-  color: var(--elo-fg, var(--mac-text));
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms var(--ease-out);
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .create-project-modal__skip:hover {
-  background: var(--elo-active, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
-/* Anyone who asks the system for less motion keeps the colour and shadow feedback, not the scale. */
 @media (prefers-reduced-motion: reduce) {
-  .fast-composer-card__send:hover:not(:disabled),
-  .fast-composer-card__send:active:not(:disabled) {
-    transform: none;
+  .new-session__menu,
+  .fast-composer-popover,
+  .env-menu__submenu,
+  .create-project-backdrop,
+  .create-project-modal,
+  .new-session__spinner {
+    animation: none;
   }
 }

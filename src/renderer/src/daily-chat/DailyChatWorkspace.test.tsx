@@ -6,8 +6,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  DailyChatCreateAndSendResponse, DailyChatModelOption, DailyChatModelsResponse, DailyChatPromotedTarget,
-  DailyChatSnapshotPatch, DailyChatSummary, DailyChatSummaryPatch,
+  DailyChatCreateAndSendResponse,
+  DailyChatModelOption,
+  DailyChatModelsResponse,
+  DailyChatPromotedTarget,
+  DailyChatSnapshotPatch,
+  DailyChatSummary,
+  DailyChatSummaryPatch,
 } from "../../../shared/daily-chat";
 import { attachmentChannels, classifyAttachment, type StageAttachmentInput } from "../../../shared/attachments";
 import { ipcChannels } from "../../../shared/contracts";
@@ -34,36 +39,94 @@ afterEach(() => {
 });
 
 const native: DailyChatModelOption = {
-  id: "codex-account", label: "GPT", model: "gpt", providerLabel: "Codex / GPT", providerLabelEn: "Codex / GPT", status: "ready",
-  driver: "codex", provider: "codex", isDefault: true,
+  id: "codex-account",
+  label: "GPT",
+  model: "gpt",
+  providerLabel: "Codex / GPT",
+  providerLabelEn: "Codex / GPT",
+  status: "ready",
+  driver: "codex",
+  provider: "codex",
+  isDefault: true,
   binding: { kind: "cli", provider: "codex", model: "gpt", accountId: "work", accountLabel: "工作账号" },
-  capabilities: { supportsEffort: true, supportedEfforts: ["high"], supportsImages: true, supportsTools: true, resumeMode: "native" },
+  capabilities: {
+    supportsEffort: true,
+    supportedEfforts: ["high"],
+    supportsImages: true,
+    supportsTools: true,
+    resumeMode: "native",
+  },
 };
 const api: DailyChatModelOption = {
-  id: "deepseek", label: "DeepSeek R1", model: "r1", providerLabel: "DeepSeek", providerLabelEn: "DeepSeek", status: "unconfigured",
-  driver: "api", provider: "deepseek", unavailableReason: "缺少 API Key",
-  binding: { kind: "api", provider: "deepseek", model: "r1", endpointFingerprint: "key", endpointHost: "api.example.test" },
-  capabilities: { supportsEffort: false, supportedEfforts: [], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+  id: "deepseek",
+  label: "DeepSeek R1",
+  model: "r1",
+  providerLabel: "DeepSeek",
+  providerLabelEn: "DeepSeek",
+  status: "unconfigured",
+  driver: "api",
+  provider: "deepseek",
+  unavailableReason: "缺少 API Key",
+  binding: {
+    kind: "api",
+    provider: "deepseek",
+    model: "r1",
+    endpointFingerprint: "key",
+    endpointHost: "api.example.test",
+  },
+  capabilities: {
+    supportsEffort: false,
+    supportedEfforts: [],
+    supportsImages: false,
+    supportsTools: false,
+    resumeMode: "local-jsonl",
+  },
 };
 const summary: DailyChatSummary = {
-  id: "chat", binding: native.binding, driver: "codex", title: "已有对话", pinned: false, status: "idle",
-  createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", unread: false, hasPendingPrompt: false,
-  lastReplySeq: 1, readReplySeq: 1, permission: "approve-each",
+  id: "chat",
+  binding: native.binding,
+  driver: "codex",
+  title: "已有对话",
+  pinned: false,
+  status: "idle",
+  createdAt: "2026-12-01T00:00:00Z",
+  updatedAt: "2026-12-01T00:00:00Z",
+  unread: false,
+  hasPendingPrompt: false,
+  lastReplySeq: 1,
+  readReplySeq: 1,
+  permission: "approve-each",
 };
 const created = { chat: summary, turnId: "first", summaryVersion: 1 };
 
 function mockClient(models: DailyChatModelOption[] = [native]) {
-  const unused = async (): Promise<never> => { throw new Error("Unexpected request"); };
+  const unused = async (): Promise<never> => {
+    throw new Error("Unexpected request");
+  };
   return {
     list: vi.fn<DailyChatClient["list"]>().mockResolvedValue({ summaryVersion: 0, chats: [] }),
     models: vi.fn<DailyChatClient["models"]>().mockResolvedValue({ models }),
     createAndSend: vi.fn<DailyChatClient["createAndSend"]>().mockResolvedValue(created),
     snapshot: vi.fn<DailyChatClient["snapshot"]>().mockResolvedValue({
-      chatId: "chat", snapshotVersion: 1,
-      snapshot: { agent: "codex", status: "idle", hasEarlier: false, events: [{ id: "reply", kind: "assistant", text: "这是已有回复" }] },
+      chatId: "chat",
+      snapshotVersion: 1,
+      snapshot: {
+        agent: "codex",
+        status: "idle",
+        hasEarlier: false,
+        events: [{ id: "reply", kind: "assistant", text: "这是已有回复" }],
+      },
     }),
-    rename: unused, pin: unused, markRead: unused, delete: unused, promotePreview: unused, promoteExecute: unused,
-    send: unused, stop: unused, recover: unused, answer: unused,
+    rename: unused,
+    pin: unused,
+    markRead: unused,
+    delete: unused,
+    promotePreview: unused,
+    promoteExecute: unused,
+    send: unused,
+    stop: unused,
+    recover: unused,
+    answer: unused,
   } satisfies DailyChatClient;
 }
 
@@ -81,14 +144,17 @@ async function renderConversationForRename() {
   function View() {
     const dailyChats = useDailyChats(client);
     const conversation = dailyChats.chats.find((chat) => chat.id === summary.id);
-    return conversation ? <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={conversation} onOpenSettings={() => {}} /> : null;
+    return conversation ? (
+      <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={conversation} onOpenSettings={() => {}} />
+    ) : null;
   }
   render(<View />);
   await screen.findByText("这是已有回复");
 
   return {
     rename: client.rename,
-    pushPatch: (summaryVersion: number, title: string) => act(() => pushPatch({ summaryVersion, upsert: { ...summary, title } })),
+    pushPatch: (summaryVersion: number, title: string) =>
+      act(() => pushPatch({ summaryVersion, upsert: { ...summary, title } })),
   };
 }
 
@@ -98,17 +164,30 @@ function openRename(title = summary.title) {
 }
 
 function mockPreviewUrls() {
-  vi.stubGlobal("URL", class extends URL {
-    static createObjectURL(): string { return "blob:daily-chat-test"; }
-    static revokeObjectURL = vi.fn();
-  });
+  vi.stubGlobal(
+    "URL",
+    class extends URL {
+      static createObjectURL(): string {
+        return "blob:daily-chat-test";
+      }
+      static revokeObjectURL = vi.fn();
+    },
+  );
 }
 
 function renderDraftPicker(models: DailyChatModelOption[], onOpenSettings = vi.fn()) {
   const client = mockClient(models);
   function View() {
     const dailyChats = useDailyChats(client);
-    return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" draftId="picker" onDraftSent={() => {}} onOpenSettings={onOpenSettings} />;
+    return (
+      <DailyChatWorkspace
+        dailyChats={dailyChats}
+        language="zh-CN"
+        draftId="picker"
+        onDraftSent={() => {}}
+        onOpenSettings={onOpenSettings}
+      />
+    );
   }
   render(<View />);
   return client;
@@ -118,7 +197,13 @@ function codexModel(id: string, label: string, changes: Partial<DailyChatModelOp
   return { ...native, id, model: id, label, isDefault: false, ...changes };
 }
 
-const systemBinding = { kind: "cli", provider: "codex", model: "gpt", accountId: "system", accountLabel: "系统默认" } as const;
+const systemBinding = {
+  kind: "cli",
+  provider: "codex",
+  model: "gpt",
+  accountId: "system",
+  accountLabel: "系统默认",
+} as const;
 const styles = readFileSync(new FileURL("./daily-chat.css", import.meta.url), "utf8");
 
 function inspected(name: string, folder = false) {
@@ -130,7 +215,11 @@ const thumbnail = "data:image/png;base64," + inline.data;
 
 function stage(input: StageAttachmentInput) {
   return {
-    jobId: input.jobId, hostId: input.hostId, stagedPath: input.localPath ?? "/tmp/clipboard.png", remote: false, sizeBytes: 6,
+    jobId: input.jobId,
+    hostId: input.hostId,
+    stagedPath: input.localPath ?? "/tmp/clipboard.png",
+    remote: false,
+    sizeBytes: 6,
     ...(input.includeInlineImage ? { inlineImage: input.imageData ?? inline } : {}),
   };
 }
@@ -149,14 +238,20 @@ describe("DailyChatWorkspace", () => {
     ];
     const folder = { ...inspected("Project", true), entryCount: 1, sampleEntries: ["a.ts"] };
     const invoke = vi.fn(async (channel: string, input: StageAttachmentInput & { mode?: string }) => {
-      if (channel === attachmentChannels.pick) return { canceled: false, items: input.mode === "folder" ? [folder] : files };
+      if (channel === attachmentChannels.pick)
+        return { canceled: false, items: input.mode === "folder" ? [folder] : files };
       if (channel === attachmentChannels.stage) return stage(input);
     });
     vi.stubGlobal("moshi", { invoke });
-    const client = renderDraftPicker([{
-      ...native, provider: "antigravity", driver: "antigravity", label: "Neon",
-      binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "gemini-4-neon" },
-    }]);
+    const client = renderDraftPicker([
+      {
+        ...native,
+        provider: "antigravity",
+        driver: "antigravity",
+        label: "Neon",
+        binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "gemini-4-neon" },
+      },
+    ]);
     await screen.findByRole("button", { name: "权限 · 只读" });
     picker("文件夹");
     const card = await screen.findByTestId("attachment-card-folder");
@@ -171,13 +266,20 @@ describe("DailyChatWorkspace", () => {
     expect(screen.getByTestId("attachment-card-audio")).toHaveTextContent("track.wav");
     expect(invoke).toHaveBeenCalledWith(attachmentChannels.pick, { mode: "file", multiple: true });
     expect(invoke).toHaveBeenCalledWith(attachmentChannels.pick, { mode: "folder", multiple: true });
-    expect(invoke).toHaveBeenCalledWith(attachmentChannels.stage, expect.objectContaining({
-      hostId: coreHostId, localPath: "/tmp/picked.png", includeInlineImage: true,
-    }));
+    expect(invoke).toHaveBeenCalledWith(
+      attachmentChannels.stage,
+      expect.objectContaining({
+        hostId: coreHostId,
+        localPath: "/tmp/picked.png",
+        includeInlineImage: true,
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
     expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
-      permission: "read-only", text: "", images: [inline],
+      permission: "read-only",
+      text: "",
+      images: [inline],
       attachments: [folder, ...files].map(({ name, kind, localPath }) => ({ name, kind, hostPath: localPath })),
     });
     expect(screen.queryByTestId("attachment-strip")).toBeNull();
@@ -189,7 +291,9 @@ describe("DailyChatWorkspace", () => {
     const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
       if (channel === attachmentChannels.inspect) return [doc];
       if (channel === attachmentChannels.stage) {
-        await new Promise<void>((resolve) => { finish = resolve; });
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
         return stage(input);
       }
     });
@@ -215,9 +319,14 @@ describe("DailyChatWorkspace", () => {
     expect(send).toBeDisabled();
     expect(client.createAndSend).not.toHaveBeenCalled();
     await act(async () => finish());
-    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
-      text: "", attachments: [expect.objectContaining({ category: "pdf", hostPath: doc.localPath })],
-    })));
+    await waitFor(() =>
+      expect(client.createAndSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: "",
+          attachments: [expect.objectContaining({ category: "pdf", hostPath: doc.localPath })],
+        }),
+      ),
+    );
     expect(client.createAndSend.mock.calls[0][0].images).toBeUndefined();
   });
 
@@ -227,7 +336,9 @@ describe("DailyChatWorkspace", () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === attachmentChannels.pick) throw new Error("Picker unavailable");
       if (channel === attachmentChannels.inspect) {
-        await new Promise<void>((resolve) => { fail = resolve; });
+        await new Promise<void>((resolve) => {
+          fail = resolve;
+        });
         throw new Error("File unavailable");
       }
     });
@@ -250,7 +361,8 @@ describe("DailyChatWorkspace", () => {
 
   it("pastes Finder files and blocks only images on models without vision", async () => {
     const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
-      if (channel === attachmentChannels.readClipboard) return { kind: "files", items: [inspected("src", true), inspected("a.mp4")] };
+      if (channel === attachmentChannels.readClipboard)
+        return { kind: "files", items: [inspected("src", true), inspected("a.mp4")] };
       if (channel === attachmentChannels.inspect) return [{ ...inspected("picked.png"), thumbnailDataUrl: thumbnail }];
       if (channel === attachmentChannels.stage) return stage(input);
     });
@@ -288,7 +400,8 @@ describe("DailyChatWorkspace", () => {
     vi.stubGlobal("moshi", { invoke });
     const client = renderDraftPicker([native]);
     await screen.findByRole("button", { name: "权限 · 只读" });
-    const paste = () => fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { types: ["image/tiff"], files: [] } });
+    const paste = () =>
+      fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { types: ["image/tiff"], files: [] } });
     paste();
     const card = await screen.findByTestId("attachment-card-image");
     await waitFor(() => expect(card).toHaveAttribute("data-status", "error"));
@@ -303,33 +416,58 @@ describe("DailyChatWorkspace", () => {
     fireEvent.click(send);
     await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce(), { timeout: 4_000 });
     expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
-      images: [{ data: inline.data }], attachments: [{ kind: "image", hostPath: "/tmp/clipboard.png" }],
+      images: [{ data: inline.data }],
+      attachments: [{ kind: "image", hostPath: "/tmp/clipboard.png" }],
     });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:daily-chat-test");
   });
 
   it("stages both local and memory images in a conversation and forwards file paths as well as image bytes", async () => {
     const invoke = vi.fn(async (channel: string, input: StageAttachmentInput) => {
-      if (channel === attachmentChannels.pick) return { canceled: false, items: [{ ...inspected("picked.png"), thumbnailDataUrl: thumbnail }] };
-      if (channel === attachmentChannels.readClipboard) return {
-        kind: "image", imageData: inline, item: { ...inspected("clipboard.png"), localPath: "", thumbnailDataUrl: thumbnail },
-      };
+      if (channel === attachmentChannels.pick)
+        return { canceled: false, items: [{ ...inspected("picked.png"), thumbnailDataUrl: thumbnail }] };
+      if (channel === attachmentChannels.readClipboard)
+        return {
+          kind: "image",
+          imageData: inline,
+          item: { ...inspected("clipboard.png"), localPath: "", thumbnailDataUrl: thumbnail },
+        };
       if (channel === attachmentChannels.stage) return stage(input);
     });
     vi.stubGlobal("moshi", { invoke });
     const client = { ...mockClient(), send: vi.fn<DailyChatClient["send"]>().mockResolvedValue(created) };
     client.snapshot.mockResolvedValueOnce({
-      chatId: "chat", snapshotVersion: 1,
-      snapshot: { agent: "codex", status: "idle", hasEarlier: false, events: [
-        { id: "user:previous", kind: "user", text: "", attachments: [
-          { id: "doc", name: "previous.pdf", kind: "document", category: "pdf", sizeBytes: 56, hostPath: "/tmp/previous.pdf" },
-        ] },
-        { id: "reply", kind: "assistant", text: "这是已有回复" },
-      ] },
+      chatId: "chat",
+      snapshotVersion: 1,
+      snapshot: {
+        agent: "codex",
+        status: "idle",
+        hasEarlier: false,
+        events: [
+          {
+            id: "user:previous",
+            kind: "user",
+            text: "",
+            attachments: [
+              {
+                id: "doc",
+                name: "previous.pdf",
+                kind: "document",
+                category: "pdf",
+                sizeBytes: 56,
+                hostPath: "/tmp/previous.pdf",
+              },
+            ],
+          },
+          { id: "reply", kind: "assistant", text: "这是已有回复" },
+        ],
+      },
     });
     function View() {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={summary} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={summary} onOpenSettings={() => {}} />
+      );
     }
     render(<View />);
     await screen.findByText("这是已有回复");
@@ -338,32 +476,56 @@ describe("DailyChatWorkspace", () => {
     await screen.findByTestId("attachment-card-image");
     fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [], types: ["image/heic"] } });
     await waitFor(() => expect(screen.getAllByTestId("attachment-card-image")).toHaveLength(2));
-    expect(invoke).toHaveBeenCalledWith(attachmentChannels.stage, expect.objectContaining({
-      hostId: coreHostId, includeInlineImage: true, imageData: inline,
-    }));
+    expect(invoke).toHaveBeenCalledWith(
+      attachmentChannels.stage,
+      expect.objectContaining({
+        hostId: coreHostId,
+        includeInlineImage: true,
+        imageData: inline,
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(client.send).toHaveBeenCalledWith(expect.objectContaining({
-      text: "", images: [inline, inline], attachments: [
-        expect.objectContaining({ hostPath: "/tmp/picked.png" }), expect.objectContaining({ hostPath: "/tmp/clipboard.png" }),
-      ],
-    })));
+    await waitFor(() =>
+      expect(client.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: "",
+          images: [inline, inline],
+          attachments: [
+            expect.objectContaining({ hostPath: "/tmp/picked.png" }),
+            expect.objectContaining({ hostPath: "/tmp/clipboard.png" }),
+          ],
+        }),
+      ),
+    );
   });
 
   it.each(["gemini-4-neon-xhigh", "removed"])("keeps a saved AGY choice %s with the same provider", async (id) => {
     const family: DailyChatModelOption = {
-      ...native, id: JSON.stringify(["antigravity", "system", "gemini-4-neon"]), label: "Neon",
-      driver: "antigravity", provider: "antigravity", model: "gemini-4-neon", variants: { xhigh: "gemini-4-neon-xhigh" },
+      ...native,
+      id: JSON.stringify(["antigravity", "system", "gemini-4-neon"]),
+      label: "Neon",
+      driver: "antigravity",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      variants: { xhigh: "gemini-4-neon-xhigh" },
       binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "gemini-4-neon" },
       capabilities: { ...native.capabilities, supportedEfforts: ["high", "xhigh"] },
     };
-    localStorage.setItem("moshi-hub.daily-chat.defaults.v1", JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }));
+    localStorage.setItem(
+      "moshi-hub.daily-chat.defaults.v1",
+      JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }),
+    );
     const client = renderDraftPicker([native, family]);
     await screen.findByRole("button", { name: /选择模型 · Neon/ });
     fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "hello" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
-      binding: { ...family.binding, effort: id === "removed" ? "auto" : "xhigh" },
-    })));
+    await waitFor(() =>
+      expect(client.createAndSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          binding: { ...family.binding, effort: id === "removed" ? "auto" : "xhigh" },
+        }),
+      ),
+    );
   });
 
   it("creates lazily, keeps the initial message and attachment after failure or navigation, then retries the same delivery", async () => {
@@ -372,12 +534,26 @@ describe("DailyChatWorkspace", () => {
     const onDraftSent = vi.fn();
     const onOpenSettings = vi.fn();
     let fail!: (reason: Error) => void;
-    client.createAndSend.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    client.createAndSend.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
 
     function View({ open }: { open: boolean }) {
       const dailyChats = useDailyChats(client);
-      return open ? <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" draftId="draft" onDraftSent={onDraftSent}
-        onOpenSettings={onOpenSettings} sidebarToggle={<button type="button">侧栏</button>} /> : <p>其他页面</p>;
+      return open ? (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          draftId="draft"
+          onDraftSent={onDraftSent}
+          onOpenSettings={onOpenSettings}
+          sidebarToggle={<button type="button">侧栏</button>}
+        />
+      ) : (
+        <p>其他页面</p>
+      );
     }
 
     const { rerender } = render(<View open />);
@@ -391,7 +567,9 @@ describe("DailyChatWorkspace", () => {
 
     const message = () => screen.getByRole("textbox", { name: "输入消息" });
     fireEvent.change(message(), { target: { value: "首条草稿" } });
-    fireEvent.paste(message(), { clipboardData: { files: [new File(["image-bytes"], "screen.png", { type: "image/png" })] } });
+    fireEvent.paste(message(), {
+      clipboardData: { files: [new File(["image-bytes"], "screen.png", { type: "image/png" })] },
+    });
     const modelTrigger = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
     expect(message()).toHaveAttribute("placeholder", "说说想聊什么，会作为第一条消息发给 Codex GPT");
     fireEvent.click(modelTrigger);
@@ -399,7 +577,10 @@ describe("DailyChatWorkspace", () => {
     expect(effort).toHaveAttribute("aria-valuemax", "1");
     fireEvent.keyDown(effort, { key: "End" });
     expect(effort).toHaveAttribute("aria-valuetext", "高");
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: native.id, effort: "high" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: native.id,
+      effort: "high",
+    });
     fireEvent.keyDown(effort, { key: "Escape" });
     expect(modelTrigger).toHaveFocus();
     expect(modelTrigger).toHaveAccessibleName("选择模型 · GPT · 思考深度 高");
@@ -428,8 +609,11 @@ describe("DailyChatWorkspace", () => {
     expect(screen.getByRole("status")).toHaveTextContent("发送中…");
     await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
     expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
-      draftId: "draft", binding: { ...native.binding, effort: "high" }, permission: "approve-each",
-      text: "首条草稿", images: [{ name: "screen.png", mimeType: "image/png", data: "aW1hZ2UtYnl0ZXM=" }],
+      draftId: "draft",
+      binding: { ...native.binding, effort: "high" },
+      permission: "approve-each",
+      text: "首条草稿",
+      images: [{ name: "screen.png", mimeType: "image/png", data: "aW1hZ2UtYnl0ZXM=" }],
     });
     await act(async () => fail(new Error("网络超时")));
     expect(screen.getByRole("alert")).toHaveTextContent("网络超时");
@@ -454,19 +638,37 @@ describe("DailyChatWorkspace", () => {
     expect(trigger.querySelector("svg")).toHaveAttribute("data-permission", "full");
     fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "写入文件" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
-      draftId: "picker", text: "写入文件", permission: "full",
-    })));
+    await waitFor(() =>
+      expect(client.createAndSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          draftId: "picker",
+          text: "写入文件",
+          permission: "full",
+        }),
+      ),
+    );
   });
 
   it("reports the original draft id when the first send finishes after switching routes", async () => {
     const client = mockClient();
     const onDraftSent = vi.fn();
     let finish!: (result: DailyChatCreateAndSendResponse) => void;
-    client.createAndSend.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    client.createAndSend.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     function View({ id }: { id: string }) {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId={id} onDraftSent={onDraftSent} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="en"
+          draftId={id}
+          onDraftSent={onDraftSent}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     const { rerender } = render(<View id="first" />);
     fireEvent.change(screen.getByRole("textbox", { name: "Write a message" }), { target: { value: "first" } });
@@ -484,11 +686,16 @@ describe("DailyChatWorkspace", () => {
   it("offers the thread tools on the landing card and sends a picked image and dictated text", async () => {
     mockPreviewUrls();
     const stop = vi.fn();
-    vi.stubGlobal("SpeechRecognition", class {
-      onresult?: (event: unknown) => void;
-      start() { this.onresult?.({ results: [{ isFinal: true, 0: { transcript: "听写成功" } }] }); }
-      stop = stop;
-    });
+    vi.stubGlobal(
+      "SpeechRecognition",
+      class {
+        onresult?: (event: unknown) => void;
+        start() {
+          this.onresult?.({ results: [{ isFinal: true, 0: { transcript: "听写成功" } }] });
+        }
+        stop = stop;
+      },
+    );
     const client = renderDraftPicker([native]);
     const plus = await screen.findByRole("button", { name: "附件与工具" });
     fireEvent.click(plus);
@@ -523,11 +730,22 @@ describe("DailyChatWorkspace", () => {
     const client = mockClient();
     function View() {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId="images" onDraftSent={() => {}} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="en"
+          draftId="images"
+          onDraftSent={() => {}}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     render(<View />);
     await screen.findByRole("button", { name: /Choose model · GPT/u });
-    const attachments = Array.from({ length: MAX_ATTACHED_IMAGES + 1 }, (_, index) => new File(["x"], `img-${index}.png`, { type: "image/png" }));
+    const attachments = Array.from(
+      { length: MAX_ATTACHED_IMAGES + 1 },
+      (_, index) => new File(["x"], `img-${index}.png`, { type: "image/png" }),
+    );
     fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: attachments } });
     expect(screen.getAllByRole("img")).toHaveLength(MAX_ATTACHED_IMAGES);
     expect(screen.getByRole("alert")).toHaveTextContent(`Attach up to ${MAX_ATTACHED_IMAGES} images`);
@@ -541,8 +759,14 @@ describe("DailyChatWorkspace", () => {
     renderDraftPicker([
       { ...native, binding: systemBinding },
       codexModel("gpt-6-sol", "GPT-6 Sol", { binding: { ...systemBinding, model: "gpt-6-sol" } }),
-      { ...native, id: "claude", label: "Claude Sonnet", driver: "claude", provider: "claude",
-        binding: { kind: "cli", provider: "claude", accountId: "other", accountLabel: "其他账号" } },
+      {
+        ...native,
+        id: "claude",
+        label: "Claude Sonnet",
+        driver: "claude",
+        provider: "claude",
+        binding: { kind: "cli", provider: "claude", accountId: "other", accountLabel: "其他账号" },
+      },
     ]);
     const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
     expect(picker).not.toHaveTextContent("系统默认");
@@ -571,27 +795,53 @@ describe("DailyChatWorkspace", () => {
   });
 
   it("groups Gemini CLI and API together and uses the Gemini, Antigravity and OpenCode brand marks", async () => {
-    const cliModels = ([
-      ["opencode", "OpenCode", "OpenCode Default", ""],
-      ["antigravity", "Antigravity", "Antigravity Default", ""],
-      ["gemini", "Gemini", "Gemini 2.5 Pro", "gemini-2.5-pro"],
-    ] as const).map(([provider, name, label, model]): DailyChatModelOption => ({
-      id: provider, driver: provider, provider, providerLabel: name, providerLabelEn: name,
-      model, label, status: "ready",
-      binding: { kind: "cli", provider, model, accountId: "system" },
-      capabilities: api.capabilities,
-    }));
+    const cliModels = (
+      [
+        ["opencode", "OpenCode", "OpenCode Default", ""],
+        ["antigravity", "Antigravity", "Antigravity Default", ""],
+        ["gemini", "Gemini", "Gemini 2.5 Pro", "gemini-2.5-pro"],
+      ] as const
+    ).map(
+      ([provider, name, label, model]): DailyChatModelOption => ({
+        id: provider,
+        driver: provider,
+        provider,
+        providerLabel: name,
+        providerLabelEn: name,
+        model,
+        label,
+        status: "ready",
+        binding: { kind: "cli", provider, model, accountId: "system" },
+        capabilities: api.capabilities,
+      }),
+    );
     const geminiApi: DailyChatModelOption = {
-      ...api, id: "gemini-api", provider: "gemini", providerLabel: "Gemini", providerLabelEn: "Gemini",
-      model: "gemini-2.5-pro", label: "Gemini 2.5 Pro", status: "ready", unavailableReason: undefined,
-      binding: { kind: "api", provider: "gemini", model: "gemini-2.5-pro", endpointFingerprint: "key", endpointHost: "api.example.test" },
+      ...api,
+      id: "gemini-api",
+      provider: "gemini",
+      providerLabel: "Gemini",
+      providerLabelEn: "Gemini",
+      model: "gemini-2.5-pro",
+      label: "Gemini 2.5 Pro",
+      status: "ready",
+      unavailableReason: undefined,
+      binding: {
+        kind: "api",
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        endpointFingerprint: "key",
+        endpointHost: "api.example.test",
+      },
     };
     renderDraftPicker([native, ...cliModels, geminiApi]);
     const picker = await screen.findByRole("button", { name: /选择模型 · GPT/u });
     fireEvent.click(picker);
     fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
     expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
-      "Codex", "Antigravity", "Gemini", "OpenCode",
+      "Codex",
+      "Antigravity",
+      "Gemini",
+      "OpenCode",
     ]);
 
     const gemini = within(screen.getByRole("region", { name: "Gemini" }));
@@ -608,19 +858,28 @@ describe("DailyChatWorkspace", () => {
     expect(picker.querySelector(".agent-glyph--gemini.agent-glyph--brand svg")).toBeInTheDocument();
 
     fireEvent.click(picker);
-    fireEvent.click(within(screen.getByRole("region", { name: "Antigravity" })).getByRole("button", { name: "Antigravity Default" }));
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Antigravity" })).getByRole("button", { name: "Antigravity Default" }),
+    );
     expect(picker).toHaveAccessibleName("选择模型 · Antigravity Default");
     expect(picker.querySelector(".agent-glyph--antigravity.agent-glyph--brand img")).toBeInTheDocument();
 
     fireEvent.click(picker);
-    fireEvent.click(within(screen.getByRole("region", { name: "OpenCode" })).getByRole("button", { name: "OpenCode Default" }));
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "OpenCode" })).getByRole("button", { name: "OpenCode Default" }),
+    );
     expect(picker).toHaveAccessibleName("选择模型 · OpenCode Default");
     expect(picker.querySelector('.agent-glyph--brand svg[viewBox="0 0 512 512"]')).toBeInTheDocument();
   });
 
   it("uses custom icon tooltips without triggering global HoverTooltip and shows effort and model in one row", async () => {
     const pickerStyles = readFileSync(new FileURL("./daily-chat-model-picker.css", import.meta.url), "utf8");
-    render(<><style>{`${styles}\n${pickerStyles}`}</style><HoverTooltip /></>);
+    render(
+      <>
+        <style>{`${styles}\n${pickerStyles}`}</style>
+        <HoverTooltip />
+      </>,
+    );
     renderDraftPicker([codexModel("gpt-6.2-sol", "GPT-6.2 Sol", { isDefault: true })]);
     fireEvent.click(await screen.findByRole("button", { name: "选择模型 · GPT-6.2 Sol · 思考深度 自动" }));
 
@@ -629,7 +888,10 @@ describe("DailyChatWorkspace", () => {
     expect(dialog).toHaveAttribute("popover", "manual");
     expect(dialog).toHaveAttribute("data-no-tooltip", "true");
     expect(dialog).toHaveStyle({ overflow: "visible" });
-    for (const [name, align] of [["切换到自动档", "start"], ["刷新目录", "end"]]) {
+    for (const [name, align] of [
+      ["切换到自动档", "start"],
+      ["刷新目录", "end"],
+    ]) {
       const icon = card.getByRole("button", { name });
       expect(icon).toHaveAttribute("aria-label", name);
       expect(icon).toHaveAttribute("data-picker-tooltip", name);
@@ -638,7 +900,9 @@ describe("DailyChatWorkspace", () => {
       expect(icon).not.toHaveAttribute("title");
       fireEvent.pointerOver(icon);
       fireEvent.focusIn(icon);
-      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      });
       expect(document.querySelector('[data-hover-tooltip="true"]')).toBeNull();
     }
 
@@ -656,16 +920,22 @@ describe("DailyChatWorkspace", () => {
   });
 
   it("opens the effort card first and saves keyboard, track click and captured drag changes", async () => {
-    vi.stubGlobal("PointerEvent", class extends MouseEvent {
-      readonly pointerId: number;
-      constructor(type: string, init: PointerEventInit = {}) {
-        super(type, init);
-        this.pointerId = init.pointerId ?? 0;
-      }
-    });
+    vi.stubGlobal(
+      "PointerEvent",
+      class extends MouseEvent {
+        readonly pointerId: number;
+        constructor(type: string, init: PointerEventInit = {}) {
+          super(type, init);
+          this.pointerId = init.pointerId ?? 0;
+        }
+      },
+    );
     const flagship = codexModel("gpt-6.2-sol", "GPT-6.2 Sol", {
       isDefault: true,
-      capabilities: { ...native.capabilities, supportedEfforts: ["auto", "low", "medium", "high", "xhigh", "max", "auto"] },
+      capabilities: {
+        ...native.capabilities,
+        supportedEfforts: ["auto", "low", "medium", "high", "xhigh", "max", "auto"],
+      },
     });
     const nextModel = codexModel("gpt-6.1-sol", "GPT-6.1 Sol");
     const client = renderDraftPicker([flagship, nextModel]);
@@ -701,7 +971,10 @@ describe("DailyChatWorkspace", () => {
     expect(capture).toHaveBeenLastCalledWith(2);
     fireEvent.pointerMove(slider, { pointerId: 2, clientX: 263 });
     expect(slider).toHaveAttribute("aria-valuetext", "极高");
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: flagship.id, effort: "xhigh" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: flagship.id,
+      effort: "xhigh",
+    });
     fireEvent.pointerUp(slider, { pointerId: 2 });
     const fast = screen.getByRole("button", { name: "切换到自动档" });
     expect(fast).toHaveAttribute("aria-disabled", "false");
@@ -724,16 +997,27 @@ describe("DailyChatWorkspace", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(picker).toHaveFocus();
     expect(picker).toHaveAccessibleName("选择模型 · GPT-6.1 Sol · 思考深度 自动");
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: nextModel.id, effort: "auto" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: nextModel.id,
+      effort: "auto",
+    });
     fireEvent.click(picker);
     expect(screen.getByRole("slider")).toBeInTheDocument();
   });
 
   it.each([
-    ["claude", "Claude Opus 5.5"], ["gemini", "Gemini"], ["antigravity", "Antigravity"], ["opencode", "OpenCode"],
+    ["claude", "Claude Opus 5.5"],
+    ["gemini", "Gemini"],
+    ["antigravity", "Antigravity"],
+    ["opencode", "OpenCode"],
   ] as const)("disables fast mode for %s and omits the default suffix in the effort card", async (provider, name) => {
     const model: DailyChatModelOption = {
-      ...native, id: `${provider}-default`, label: `${name}（默认）`, model: "", driver: provider, provider,
+      ...native,
+      id: `${provider}-default`,
+      label: `${name}（默认）`,
+      model: "",
+      driver: provider,
+      provider,
       binding: { kind: "cli", provider, model: "", accountId: "system" },
     };
     renderDraftPicker([native, model]);
@@ -755,7 +1039,10 @@ describe("DailyChatWorkspace", () => {
     expect(fast).toHaveFocus();
     fireEvent.click(fast);
     expect(slider).toHaveAttribute("aria-valuetext", "高");
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: model.id, effort: "high" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: model.id,
+      effort: "high",
+    });
   });
 
   it("clamps both picker widths on each viewport edge and always opens on the taller side", async () => {
@@ -853,7 +1140,14 @@ describe("DailyChatWorkspace", () => {
       api,
       { ...api, id: "api-ready", model: "v3", label: "DeepSeek V3", status: "ready", unavailableReason: undefined },
       { ...native, id: "candidate", label: "Codex candidate", status: "candidate", isDefault: false },
-      { ...native, id: "unavailable", label: "Codex missing", status: "unavailable", unavailableReason: "CLI 未安装", isDefault: false },
+      {
+        ...native,
+        id: "unavailable",
+        label: "Codex missing",
+        status: "unavailable",
+        unavailableReason: "CLI 未安装",
+        isDefault: false,
+      },
     ]);
     const picker = await screen.findByRole("button", { name: /选择模型 · GPT/u });
     fireEvent.click(picker);
@@ -920,22 +1214,42 @@ describe("DailyChatWorkspace", () => {
 
   it("shows the conversation binding before the catalog loads, in the composer, and preserves promoted links", async () => {
     const target: DailyChatPromotedTarget = {
-      kind: "workspace-chat", targetId: "target", hostId: "local", cwd: "/repo", label: "项目 A", createdAt: "2026-12-01T00:00:00Z",
+      kind: "workspace-chat",
+      targetId: "target",
+      hostId: "local",
+      cwd: "/repo",
+      label: "项目 A",
+      createdAt: "2026-12-01T00:00:00Z",
     };
     localStorage.setItem("moshi-hub.daily-chat.defaults.v1", JSON.stringify({ modelId: api.id, effort: "auto" }));
     const client = mockClient();
     const system: DailyChatModelOption = {
-      ...native, id: "system", label: "GPT System", binding: systemBinding, isDefault: false,
+      ...native,
+      id: "system",
+      label: "GPT System",
+      binding: systemBinding,
+      isDefault: false,
       capabilities: { ...native.capabilities, supportedEfforts: ["medium"] },
     };
     let finishCatalog!: (result: DailyChatModelsResponse) => void;
-    client.models.mockReturnValueOnce(new Promise((resolve) => { finishCatalog = resolve; }));
+    client.models.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishCatalog = resolve;
+      }),
+    );
     const onOpenTarget = vi.fn();
     function View() {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN"
-        summary={{ ...summary, binding: { ...systemBinding, effort: "high" }, promotedTargets: [target] }}
-        takeFocus onOpenTarget={onOpenTarget} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          summary={{ ...summary, binding: { ...systemBinding, effort: "high" }, promotedTargets: [target] }}
+          takeFocus
+          onOpenTarget={onOpenTarget}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     render(<View />);
     expect(screen.getByRole("heading", { name: "已有对话" })).toBeInTheDocument();
@@ -962,20 +1276,32 @@ describe("DailyChatWorkspace", () => {
     vi.stubGlobal("confirm", confirm);
     function View({ pinned = false }: { pinned?: boolean }) {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN"
-        summary={{ ...summary, binding: { ...systemBinding, model: "gpt-6.2-sol" }, permission: "read-only", pinned }}
-        sidebarToggle={<button type="button">显示侧栏</button>} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          summary={{ ...summary, binding: { ...systemBinding, model: "gpt-6.2-sol" }, permission: "read-only", pinned }}
+          sidebarToggle={<button type="button">显示侧栏</button>}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     const { rerender } = render(<View />);
     await screen.findByText("这是已有回复");
     const title = screen.getByRole("button", { name: "已有对话" });
     const header = title.closest("header")!;
     const more = within(header).getByRole("button", { name: "更多操作" });
-    expect(within(header).getAllByRole("button")).toEqual([within(header).getByRole("button", { name: "显示侧栏" }), title, more]);
+    expect(within(header).getAllByRole("button")).toEqual([
+      within(header).getByRole("button", { name: "显示侧栏" }),
+      title,
+      more,
+    ]);
     expect(header).not.toHaveTextContent(/gpt-6\.2-sol|系统默认|只读|转入项目工作区/u);
     expect(styles).toMatch(/\.daily-chat \.daily-chat__header\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;/u);
     expect(styles).toMatch(/\.daily-chat \.daily-chat__more\s*\{\s*margin-inline-start:\s*auto;/u);
-    expect(styles).toMatch(/\.hub-layout--sidebar-hidden \.daily-chat \.daily-chat__header\s*\{\s*padding-left:\s*var\(--traffic-light-inset, 84px\);/u);
+    expect(styles).toMatch(
+      /\.hub-layout--sidebar-hidden \.daily-chat \.daily-chat__header\s*\{\s*padding-left:\s*var\(--traffic-light-inset, 84px\);/u,
+    );
 
     fireEvent.click(title);
     const field = within(header).getByRole("textbox", { name: "重命名" });
@@ -986,7 +1312,12 @@ describe("DailyChatWorkspace", () => {
       return within(screen.getByRole("menu", { name: "更多操作" }));
     };
     const menu = openMenu();
-    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["转入项目工作区…", "重命名", "置顶", "删除"]);
+    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "转入项目工作区…",
+      "重命名",
+      "置顶",
+      "删除",
+    ]);
     fireEvent.click(menu.getByRole("menuitem", { name: "转入项目工作区…" }));
     const promote = screen.getByRole("dialog", { name: "转入项目工作区" });
     fireEvent.click(within(promote).getByRole("button", { name: "关闭" }));
@@ -994,7 +1325,9 @@ describe("DailyChatWorkspace", () => {
     fireEvent.click(openMenu().getByRole("menuitem", { name: "重命名" }));
     const rename = within(header).getByRole("textbox", { name: "重命名" });
     fireEvent.change(rename, { target: { value: "新标题" } });
-    await act(async () => { fireEvent.keyDown(rename, { key: "Enter" }); });
+    await act(async () => {
+      fireEvent.keyDown(rename, { key: "Enter" });
+    });
     expect(client.rename).toHaveBeenCalledWith({ chatId: summary.id, title: "新标题" });
 
     fireEvent.click(openMenu().getByRole("menuitem", { name: "置顶" }));
@@ -1004,7 +1337,9 @@ describe("DailyChatWorkspace", () => {
     await waitFor(() => expect(client.pin).toHaveBeenLastCalledWith({ chatId: summary.id, pinned: false }));
 
     fireEvent.click(openMenu().getByRole("menuitem", { name: "删除" }));
-    expect(confirm).toHaveBeenCalledWith("删除「已有对话」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。");
+    expect(confirm).toHaveBeenCalledWith(
+      "删除「已有对话」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。",
+    );
     expect(client.delete).not.toHaveBeenCalled();
     fireEvent.click(openMenu().getByRole("menuitem", { name: "删除" }));
     await waitFor(() => expect(client.delete).toHaveBeenCalledWith({ chatId: summary.id }));
@@ -1015,7 +1350,9 @@ describe("DailyChatWorkspace", () => {
     const { rename } = await renderConversationForRename();
 
     const editor = openRename();
-    await act(async () => { fireEvent.keyDown(editor, { key: "Enter" }); });
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "Enter" });
+    });
 
     expect(rename).toHaveBeenCalledExactlyOnceWith({ chatId: summary.id, title: summary.title });
     expect(screen.getByRole("heading", { name: summary.title })).toBeInTheDocument();
@@ -1092,7 +1429,15 @@ describe("DailyChatWorkspace", () => {
     const client = mockClient();
     function View() {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId="drop-lightbox" onDraftSent={() => {}} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="en"
+          draftId="drop-lightbox"
+          onDraftSent={() => {}}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     const { container } = render(<View />);
     await screen.findByRole("button", { name: /Choose model · GPT/u });
@@ -1132,7 +1477,9 @@ describe("DailyChatWorkspace", () => {
   it("switches an existing conversation to full access without reloading its transcript", async () => {
     const client = {
       ...mockClient(),
-      send: vi.fn<DailyChatClient["send"]>().mockResolvedValue({ ...created, chat: { ...summary, permission: "full" } }),
+      send: vi
+        .fn<DailyChatClient["send"]>()
+        .mockResolvedValue({ ...created, chat: { ...summary, permission: "full" } }),
     };
     function View({ chat = summary }: { chat?: DailyChatSummary }) {
       const dailyChats = useDailyChats(client);
@@ -1148,9 +1495,14 @@ describe("DailyChatWorkspace", () => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "继续" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(trigger).toBeDisabled();
-    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
-      chatId: summary.id, clientMessageId: expect.any(String), text: "继续", permission: "full",
-    }));
+    await waitFor(() =>
+      expect(client.send).toHaveBeenCalledWith({
+        chatId: summary.id,
+        clientMessageId: expect.any(String),
+        text: "继续",
+        permission: "full",
+      }),
+    );
     rerender(<View chat={{ ...summary, permission: "full" }} />);
     expect(trigger).toHaveAccessibleName("权限 · 完全访问");
     rerender(<View chat={{ ...summary, permission: "read-only" }} />);
@@ -1179,22 +1531,43 @@ describe("DailyChatWorkspace", () => {
     expect(screen.queryByRole("button", { name: /Permissions/u })).not.toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Continue" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
-      chatId: summary.id, clientMessageId: expect.any(String), text: "Continue", binding: api.binding,
-    }));
+    await waitFor(() =>
+      expect(client.send).toHaveBeenCalledWith({
+        chatId: summary.id,
+        clientMessageId: expect.any(String),
+        text: "Continue",
+        binding: api.binding,
+      }),
+    );
   });
 
   it("opens a legacy conversation on the family and allows replacing its embedded tier", async () => {
     const family: DailyChatModelOption = {
-      ...native, id: "neon", label: "Neon", model: "neon", provider: "antigravity", driver: "antigravity",
-      variants: { xhigh: "neon-xhigh" }, binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "neon" },
+      ...native,
+      id: "neon",
+      label: "Neon",
+      model: "neon",
+      provider: "antigravity",
+      driver: "antigravity",
+      variants: { xhigh: "neon-xhigh" },
+      binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "neon" },
       capabilities: { ...native.capabilities, supportedEfforts: ["high", "xhigh"] },
     };
     const client = mockClient([native, family]);
     function View() {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" onOpenSettings={() => {}}
-        summary={{ ...summary, driver: "antigravity", binding: { kind: "cli", provider: "antigravity", model: "neon-xhigh", accountId: "system" } }} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          onOpenSettings={() => {}}
+          summary={{
+            ...summary,
+            driver: "antigravity",
+            binding: { kind: "cli", provider: "antigravity", model: "neon-xhigh", accountId: "system" },
+          }}
+        />
+      );
     }
     render(<View />);
     await screen.findByText("这是已有回复");
@@ -1203,7 +1576,10 @@ describe("DailyChatWorkspace", () => {
     const slider = screen.getByRole("slider", { name: "思考深度" });
     fireEvent.keyDown(slider, { key: "ArrowLeft" });
     expect(picker).toHaveAccessibleName(/Neon.*思考深度 高/);
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: "neon", effort: "high" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: "neon",
+      effort: "high",
+    });
   });
 
   it("sends the conversation's selected model and thinking effort and disables the picker while a turn runs", async () => {
@@ -1215,7 +1591,11 @@ describe("DailyChatWorkspace", () => {
     let acceptSend!: (result: DailyChatCreateAndSendResponse) => void;
     const client = {
       ...mockClient([native, alternate]),
-      send: vi.fn<DailyChatClient["send"]>().mockReturnValue(new Promise((resolve) => { acceptSend = resolve; })),
+      send: vi.fn<DailyChatClient["send"]>().mockReturnValue(
+        new Promise((resolve) => {
+          acceptSend = resolve;
+        }),
+      ),
       onDailyChatSnapshotPatch(listener: (patch: DailyChatSnapshotPatch) => void) {
         pushSnapshot = listener;
         return () => {};
@@ -1223,7 +1603,15 @@ describe("DailyChatWorkspace", () => {
     };
     function View({ visible = true }: { visible?: boolean }) {
       const dailyChats = useDailyChats(client);
-      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={summary} visible={visible} onOpenSettings={() => {}} />;
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          summary={summary}
+          visible={visible}
+          onOpenSettings={() => {}}
+        />
+      );
     }
     const { rerender } = render(<View visible={false} />);
     expect(client.models).not.toHaveBeenCalled();
@@ -1240,15 +1628,22 @@ describe("DailyChatWorkspace", () => {
     fireEvent.keyDown(slider, { key: "ArrowRight" });
     expect(slider).toHaveAttribute("aria-valuetext", "中");
     fireEvent.keyDown(slider, { key: "Escape" });
-    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: alternate.id, effort: "medium" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({
+      modelId: alternate.id,
+      effort: "medium",
+    });
 
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条消息" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(picker).toBeDisabled();
-    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
-      chatId: summary.id, clientMessageId: expect.any(String), text: "下一条消息",
-      binding: { ...alternate.binding, effort: "medium" },
-    }));
+    await waitFor(() =>
+      expect(client.send).toHaveBeenCalledWith({
+        chatId: summary.id,
+        clientMessageId: expect.any(String),
+        text: "下一条消息",
+        binding: { ...alternate.binding, effort: "medium" },
+      }),
+    );
     expect(client.snapshot).toHaveBeenCalledOnce();
 
     act(() => pushSnapshot({ chatId: summary.id, snapshotVersion: 2, head: { agent: "codex", status: "working" } }));
@@ -1261,8 +1656,12 @@ describe("DailyChatWorkspace", () => {
   });
 
   it("clears the inner keyboard focus ring in both composers and keeps the outer focus border", () => {
-    expect(styles).toMatch(/\.daily-chat \.chat-composer textarea:focus-visible,\s*\.daily-chat \.daily-chat-draft__composer > textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/u);
-    expect(styles).toMatch(/\.daily-chat \.chat-composer:focus-within,\s*\.daily-chat \.new-session__composer:focus-within\s*\{\s*border-color:[^;}]+;/u);
+    expect(styles).toMatch(
+      /\.daily-chat \.chat-composer textarea:focus-visible,\s*\.daily-chat \.daily-chat-draft__composer > textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/u,
+    );
+    expect(styles).toMatch(
+      /\.daily-chat \.chat-composer:focus-within,\s*\.daily-chat \.new-session__composer:focus-within\s*\{\s*border-color:[^;}]+;/u,
+    );
   });
 
   it("glides the composer from draft to conversation, masks empty flash, and cleans up on timeout, error, and unmount", async () => {
@@ -1306,10 +1705,10 @@ describe("DailyChatWorkspace", () => {
       const section = container.querySelector<HTMLElement>("section.daily-chat")!;
       expect(section).toHaveAttribute("data-handoff-pending", "true");
       expect(animate).toHaveBeenCalledTimes(1);
-      expect(animate).toHaveBeenCalledWith(
-        [{ transform: "translateY(-280px)" }, { transform: "translateY(0)" }],
-        { duration: 190, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
-      );
+      expect(animate).toHaveBeenCalledWith([{ transform: "translateY(-280px)" }, { transform: "translateY(0)" }], {
+        duration: 190,
+        easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+      });
 
       await waitFor(() => expect(section).not.toHaveAttribute("data-handoff-pending"), { timeout: 600 });
       unmount();
@@ -1318,7 +1717,12 @@ describe("DailyChatWorkspace", () => {
       // Immediately cancels data-handoff-pending when snapshot errors out.
       let rejectSnapshot!: (reason: Error) => void;
       const errClient = mockClient();
-      errClient.snapshot.mockImplementationOnce(() => new Promise((_, reject) => { rejectSnapshot = reject; }));
+      errClient.snapshot.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSnapshot = reject;
+          }),
+      );
       function ErrorHarness() {
         const dailyChats = useDailyChats(errClient);
         const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
@@ -1341,65 +1745,112 @@ describe("DailyChatWorkspace", () => {
       await screen.findByRole("heading", { name: "已有对话" });
       const errSection = errView.container.querySelector<HTMLElement>("section.daily-chat")!;
       expect(errSection).toHaveAttribute("data-handoff-pending", "true");
-      await act(async () => { rejectSnapshot(new Error("快照失败")); });
+      await act(async () => {
+        rejectSnapshot(new Error("快照失败"));
+      });
       expect(errSection).not.toHaveAttribute("data-handoff-pending");
       expect(screen.getByText("快照失败")).toBeInTheDocument();
     } finally {
-      Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: originalAnimate });
+      Object.defineProperty(HTMLElement.prototype, "animate", {
+        configurable: true,
+        writable: true,
+        value: originalAnimate,
+      });
     }
   });
 
-  it.each(["matchMedia", "reduceEffects"] as const)("skips the first-send handoff animation when reduced motion is enabled via %s", async (mode) => {
-    const animate = vi.fn().mockReturnValue({ cancel: vi.fn() });
-    const originalAnimate = HTMLElement.prototype.animate;
-    Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: animate });
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      if (this.classList.contains("daily-chat-draft__composer")) return new DOMRect(0, 220, 640, 120);
-      if (this.classList.contains("chat-composer")) return new DOMRect(0, 520, 640, 100);
-      return new DOMRect(0, 0, 0, 0);
-    });
+  it.each(["matchMedia", "reduceEffects"] as const)(
+    "skips the first-send handoff animation when reduced motion is enabled via %s",
+    async (mode) => {
+      const animate = vi.fn().mockReturnValue({ cancel: vi.fn() });
+      const originalAnimate = HTMLElement.prototype.animate;
+      Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: animate });
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("daily-chat-draft__composer")) return new DOMRect(0, 220, 640, 120);
+        if (this.classList.contains("chat-composer")) return new DOMRect(0, 520, 640, 100);
+        return new DOMRect(0, 0, 0, 0);
+      });
 
-    if (mode === "matchMedia") {
-      vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({
-        matches: true,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      }));
-    } else {
-      document.documentElement.dataset.reduceEffects = "true";
-    }
-
-    try {
-      const client = mockClient();
-      client.snapshot.mockImplementation(() => new Promise(() => {}));
-
-      function HandoffHarness() {
-        const dailyChats = useDailyChats(client);
-        const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
-        return activeChat ? (
-          <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={activeChat} onOpenSettings={() => {}} />
-        ) : (
-          <DailyChatWorkspace
-            dailyChats={dailyChats}
-            language="zh-CN"
-            draftId={`reduced-${mode}`}
-            onDraftSent={(_, result) => setActiveChat(result.chat)}
-            onOpenSettings={() => {}}
-          />
+      if (mode === "matchMedia") {
+        vi.stubGlobal(
+          "matchMedia",
+          vi.fn().mockReturnValue({
+            matches: true,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+          }),
         );
+      } else {
+        document.documentElement.dataset.reduceEffects = "true";
       }
 
-      const { container } = render(<HandoffHarness />);
-      await screen.findByRole("button", { name: /选择模型 · GPT/u });
-      fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "无动画发送" } });
-      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      try {
+        const client = mockClient();
+        client.snapshot.mockImplementation(() => new Promise(() => {}));
 
-      await screen.findByRole("heading", { name: "已有对话" });
-      const section = container.querySelector<HTMLElement>("section.daily-chat")!;
-      expect(animate).not.toHaveBeenCalled();
-      expect(section).not.toHaveAttribute("data-handoff-pending");
-    } finally {
-      Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, writable: true, value: originalAnimate });
+        function HandoffHarness() {
+          const dailyChats = useDailyChats(client);
+          const [activeChat, setActiveChat] = useState<DailyChatSummary | null>(null);
+          return activeChat ? (
+            <DailyChatWorkspace
+              dailyChats={dailyChats}
+              language="zh-CN"
+              summary={activeChat}
+              onOpenSettings={() => {}}
+            />
+          ) : (
+            <DailyChatWorkspace
+              dailyChats={dailyChats}
+              language="zh-CN"
+              draftId={`reduced-${mode}`}
+              onDraftSent={(_, result) => setActiveChat(result.chat)}
+              onOpenSettings={() => {}}
+            />
+          );
+        }
+
+        const { container } = render(<HandoffHarness />);
+        await screen.findByRole("button", { name: /选择模型 · GPT/u });
+        fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "无动画发送" } });
+        fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+        await screen.findByRole("heading", { name: "已有对话" });
+        const section = container.querySelector<HTMLElement>("section.daily-chat")!;
+        expect(animate).not.toHaveBeenCalled();
+        expect(section).not.toHaveAttribute("data-handoff-pending");
+      } finally {
+        Object.defineProperty(HTMLElement.prototype, "animate", {
+          configurable: true,
+          writable: true,
+          value: originalAnimate,
+        });
+      }
+    },
+  );
+
+  it("wires data-chat markers and guards Chinese IME keyCode 229 on the draft composer (F22)", async () => {
+    const client = mockClient();
+    function DraftHarness() {
+      const dailyChats = useDailyChats(client);
+      return (
+        <DailyChatWorkspace
+          dailyChats={dailyChats}
+          language="zh-CN"
+          draftId="ime-draft"
+          onDraftSent={() => {}}
+          onOpenSettings={() => {}}
+        />
+      );
     }
+    const { container } = render(<DraftHarness />);
+    await screen.findByRole("button", { name: /选择模型 · GPT/u });
+    const composer = container.querySelector<HTMLTextAreaElement>('[data-chat="composer"]')!;
+    expect(composer).toBe(screen.getByRole("textbox", { name: "输入消息" }));
+    expect(container.querySelector('[data-chat="send"]')).toBe(screen.getByRole("button", { name: "发送" }));
+
+    fireEvent.change(composer, { target: { value: "中文输入" } });
+    fireEvent.keyDown(composer, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+    expect(client.createAndSend).not.toHaveBeenCalled();
   });
 });

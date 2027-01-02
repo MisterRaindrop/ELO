@@ -263,7 +263,6 @@ export function AgentDetailSubpage({
             <input
               type="checkbox"
               role="switch"
-              className="agent-launch-settings__switch"
               aria-label={`${agent.label} · ${t.enabled}`}
               checked={entry?.enabled !== false}
               onChange={(event) => onUpdateAgent({ enabled: event.target.checked ? undefined : false })}

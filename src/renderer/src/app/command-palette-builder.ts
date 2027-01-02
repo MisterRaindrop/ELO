@@ -4,11 +4,14 @@ import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import type { PaletteCommand } from "../CommandPalette";
 import { agentLabel } from "../chat/agent-label";
+import type { StaticSettingsPage } from "../forms/settings-catalog";
+import { type CommandId, commandLabels, createPaletteSearch, SETTINGS_COMMANDS } from "../menu";
 import { normalizeDirectory, sessionDirectory, type TerminalNotes } from "../session/projects";
 import type { AppCopyStrings, ExperienceMode, WorkspaceRoute } from "./workspace-helpers";
 
 export interface BuildPaletteCommandsInput {
   paletteOpen: boolean;
+  paletteSearch?: ReturnType<typeof createPaletteSearch>;
   language: Language;
   copy: AppCopyStrings;
   displayHosts: AppSnapshot["hosts"];
@@ -36,16 +39,46 @@ export interface BuildPaletteCommandsInput {
   activateBots(): void;
   requestRuntimeCenter(): void;
   toggleSidebar(): void;
-  openSettings(): void;
+  openSettings(page?: StaticSettingsPage): void;
   setSettingsOpen(open: boolean): void;
   checkForUpdates(): void;
   openWorktreeCleanup(): void;
   openAddHost(): void;
 }
 
+const recentKey = "elo.palette.recent";
+let rendererSearch: ReturnType<typeof createPaletteSearch> | undefined;
+
+function defaultSearch() {
+  if (rendererSearch) return rendererSearch;
+  let recent: string[] = [];
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(recentKey) ?? "[]");
+    if (Array.isArray(saved)) recent = saved.filter((id) => typeof id === "string");
+  } catch {
+    // Storage may be unavailable in a restricted renderer, or contain an old format.
+  }
+  rendererSearch = createPaletteSearch({
+    recent,
+    onRecentChange(ids) {
+      try {
+        window.localStorage.setItem(recentKey, JSON.stringify(ids));
+      } catch {
+        // Recents still work in memory. A storage failure must never block activation.
+      }
+    },
+  });
+  return rendererSearch;
+}
+
 export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteCommand[] {
   if (!input.paletteOpen) return [];
   const { language, copy: t } = input;
+  const search = input.paletteSearch ?? defaultSearch();
+  const action = (id: CommandId, run: () => void, detail?: string): PaletteCommand => {
+    const { full, key } = commandLabels(id, language);
+    return { id, label: full, detail, shortcut: key, run };
+  };
   const view = (mode: "board" | "terminal"): void => {
     input.setExperienceMode("sessions");
     input.navigateWorkspace({
@@ -71,19 +104,14 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
     return [hostNames.get(hostId) ?? hostId, branch, path].filter(Boolean).join(" · ");
   };
 
-  return [
+  const commands: PaletteCommand[] = [
     ...input.dailyChats.map((chat) => ({
       id: `daily-chat:${chat.id}`,
       label: chat.title,
       detail: language === "zh-CN" ? "日常聊天" : "Daily chat",
       run: () => input.openDailyChat(chat.id),
     })),
-    {
-      id: "daily-chat:new",
-      label: language === "zh-CN" ? "新聊天" : "New chat",
-      shortcut: "⌘N",
-      run: input.openNewDailyChat,
-    },
+    action("daily-chat:new", input.openNewDailyChat),
     ...input.structuredChats.map((chat) => {
       const semanticTitle = input.sessionTitlesById?.get(`chat:${chat.id}`)?.trim();
       const label = semanticTitle || chat.title;
@@ -91,7 +119,9 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
         `${agentLabel(chat.agent)} Chat`,
         semanticTitle && semanticTitle !== chat.title ? chat.title : undefined,
         location(chat.hostId, chat.cwd),
-      ].filter(Boolean).join(" · ");
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return {
         id: `chat:${chat.id}`,
         label,
@@ -101,59 +131,55 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
     }),
     ...(input.botsEnabled
       ? input.botConversations.map((conversation) => ({
-        id: `bot:${conversation.id}`,
-        label: conversation.name,
-        detail: t.paletteBot,
-        run: () => input.openBotConversation(conversation.id),
-      }))
+          id: `bot:${conversation.id}`,
+          label: conversation.name,
+          detail: t.paletteBot,
+          run: () => input.openBotConversation(conversation.id),
+        }))
       : []),
-    ...input.displayHosts.flatMap((snapshot) => snapshot.sessions.map((session) => {
-      const rawName = input.sessionNamesById.get(session.id) ?? session.remoteSessionId;
-      const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
-      const label = semanticTitle || rawName;
-      const detail = [
-        t.terminal,
-        semanticTitle && semanticTitle !== rawName ? rawName : undefined,
-        location(session.hostId, sessionDirectory(session, input.terminalNotes, input.foundDirectories)),
-      ].filter(Boolean).join(" · ");
-      return {
-        id: `session:${session.id}`,
-        label,
-        detail,
-        run: () => input.selectSession(session),
-      };
-    })),
-    { id: "view:board", label: t.workspaceBoard, detail: t.paletteView, shortcut: "⇧⌘B", run: input.openBoard },
-    { id: "view:terminal", label: t.terminal, detail: t.paletteView, run: () => view("terminal") },
-    {
-      id: "view:search",
-      label: language === "zh-CN" ? "对话搜索" : "Session search",
-      detail: t.paletteView,
-      shortcut: "⇧⌘F",
-      run: input.openSearchPage,
+    ...input.displayHosts.flatMap((snapshot) =>
+      snapshot.sessions.map((session) => {
+        const rawName = input.sessionNamesById.get(session.id) ?? session.remoteSessionId;
+        const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
+        const label = semanticTitle || rawName;
+        const detail = [
+          t.terminal,
+          semanticTitle && semanticTitle !== rawName ? rawName : undefined,
+          location(session.hostId, sessionDirectory(session, input.terminalNotes, input.foundDirectories)),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return {
+          id: `session:${session.id}`,
+          label,
+          detail,
+          run: () => input.selectSession(session),
+        };
+      }),
+    ),
+    action("view:board", input.openBoard, t.paletteView),
+    action("view:terminal", () => view("terminal"), t.paletteView),
+    action("view:search", input.openSearchPage, t.paletteView),
+    action("session:new", () => input.openNewSession()),
+    action("view:autopilot", input.activateAutopilot, t.paletteView),
+    ...(input.botsEnabled ? [action("view:bots", input.activateBots, t.paletteView)] : []),
+    action("runtime-center", () => input.requestRuntimeCenter(), t.paletteRuntimeCenterDetail),
+    action("sidebar", input.toggleSidebar),
+    action("settings", () => input.openSettings()),
+    action("check-updates", input.checkForUpdates),
+    action("cleanup:worktrees", input.openWorktreeCleanup),
+    action("host:add", input.openAddHost),
+    ...(Object.keys(SETTINGS_COMMANDS) as (keyof typeof SETTINGS_COMMANDS)[]).map((id) =>
+      action(id, () => input.openSettings(id.slice(4) as StaticSettingsPage)),
+    ),
+  ];
+  return search.order(commands).map((command) => ({
+    ...command,
+    run: () => {
+      search.record(command.id);
+      // Switching settings pages should keep the current settings window mounted.
+      if (command.id !== "settings" && !command.id.startsWith("set.")) input.setSettingsOpen(false);
+      command.run();
     },
-    { id: "session:new", label: t.newSession, run: () => input.openNewSession() },
-    { id: "view:autopilot", label: "Autopilot IDE", detail: t.paletteView, run: input.activateAutopilot },
-    ...(input.botsEnabled ? [{ id: "view:bots", label: t.paletteOpenBots, detail: t.paletteView, run: input.activateBots }] : []),
-    {
-      id: "runtime-center",
-      label: t.paletteRuntimeCenter,
-      detail: t.paletteRuntimeCenterDetail,
-      shortcut: "⌥⌘R",
-      run: () => input.requestRuntimeCenter(),
-    },
-    { id: "sidebar", label: t.paletteToggleSidebar, run: input.toggleSidebar },
-    { id: "settings", label: t.paletteSettings, run: () => input.openSettings() },
-    { id: "check-updates", label: t.paletteCheckUpdates, run: input.checkForUpdates },
-    {
-      id: "cleanup:worktrees",
-      label: language === "zh-CN" ? "清理 worktree…" : "Clean up worktrees…",
-      run: input.openWorktreeCleanup,
-    },
-    { id: "host:add", label: t.paletteAddHost, run: input.openAddHost },
-    // ⌘K also works over 设置; a command that goes somewhere else closes it first, so the
-    // destination is not left underneath the settings page.
-  ].map((command) => command.id === "settings"
-    ? command
-    : { ...command, run: () => { input.setSettingsOpen(false); command.run(); } });
+  }));
 }

@@ -1,5 +1,5 @@
 /*
- * Orca-style usage quota popover anchored above the bottom-left status bar.
+ * Usage quota popover anchored above the sidebar footer or bottom-left status bar.
  * Outer flex container is pointer-events: none so clicking any blank area above/around cards closes it.
  */
 .usage-quota-popover {
@@ -13,8 +13,8 @@
   pointer-events: none;
   color: var(--mac-text);
   font-family: var(--mac-font);
-  font-size: 12px;
-  animation: usage-quota-pop-in 140ms var(--ease-out);
+  font-size: var(--uk-t-note);
+  animation: usage-quota-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 .usage-quota-flyout {
@@ -28,7 +28,7 @@
 @keyframes usage-quota-pop-in {
   from {
     opacity: 0;
-    transform: translateY(5px) scale(0.985);
+    transform: translateY(6px) scale(0.95);
   }
 }
 
@@ -38,17 +38,15 @@
   flex-direction: column;
   overflow: hidden;
   border: 0;
-  border-radius: var(--mac-radius-lg, 12px);
+  border-radius: var(--uk-r-menu);
   color: var(--mac-text);
-  background: var(--mac-menu, var(--mac-elevated));
+  background: var(--uk-raised);
   box-shadow: var(--mac-shadow-popover);
-  -webkit-backdrop-filter: blur(22px) saturate(1.5);
-  backdrop-filter: blur(22px) saturate(1.5);
 }
 
 @media (forced-colors: active) {
   .usage-quota-card {
-    border: 1px solid CanvasText;
+    border: 1px solid CanvasText; /* ui-kit-ignore: forced-colors high contrast fallback */
   }
 }
 
@@ -62,13 +60,13 @@
   width: 380px;
   max-width: min(380px, calc(100vw - 424px));
   max-height: min(520px, calc(100vh - 56px));
-  animation: usage-quota-flyout-in 120ms var(--ease-out);
+  animation: usage-quota-flyout-in var(--uk-fast) var(--uk-ease);
 }
 
 @keyframes usage-quota-flyout-in {
   from {
     opacity: 0;
-    transform: translateX(-4px);
+    transform: translateX(-6px) scale(0.95);
   }
 }
 
@@ -77,7 +75,7 @@
   box-shadow: inset var(--mac-focus-ring);
 }
 
-/* Header (Orca UsageRosterPanel style) */
+/* Header */
 .usage-quota__header {
   display: flex;
   align-items: center;
@@ -99,43 +97,44 @@
   gap: 5px;
   margin: 0;
   color: var(--mac-text);
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-strong);
   white-space: nowrap;
 }
 
 .usage-quota__title-sub {
   color: var(--mac-tertiary);
-  font-size: 12px;
-  font-weight: 400;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-normal);
 }
 
 .usage-quota__icon-btn,
 .usage-quota__mode-btn {
   display: inline-flex;
-  height: 24px;
+  height: var(--uk-h-sm);
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 0 6px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: transparent;
-  font: 500 12px/1 var(--mac-font);
+  font: var(--uk-w-medium) var(--uk-t-note)/1 var(--mac-font);
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .usage-quota__icon-btn {
-  width: 24px;
+  width: var(--uk-h-sm);
   padding: 0;
 }
 
 .usage-quota__icon-btn:hover:not(:disabled),
 .usage-quota__mode-btn:hover:not(:disabled) {
   color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control));
+  background: var(--uk-fill-2);
 }
 
 .usage-quota__icon-btn:disabled {
@@ -147,7 +146,7 @@
   animation: status-bar-spin 0.9s linear infinite;
 }
 
-/* Segmented control (Orca SettingsSegmentedControl pill) */
+/* Segmented control (pill — ui-kit S1) */
 .usage-quota__segmented-wrap {
   padding: 2px 14px 12px;
   border-bottom: 1px solid var(--mac-separator);
@@ -158,21 +157,22 @@
   grid-template-columns: 1fr 1fr;
   gap: 2px;
   padding: 3px;
-  border: 1px solid var(--mac-separator);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--mac-window) 55%, transparent);
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
 }
 
 .usage-quota__segmented button {
   height: 26px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: transparent;
-  font: 500 12.5px/1 var(--mac-font);
+  font: var(--uk-w-medium) var(--uk-t-menu)/1 var(--mac-font);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .usage-quota__segmented button:hover {
@@ -181,24 +181,25 @@
 
 .usage-quota__segmented button[aria-pressed="true"] {
   color: var(--mac-text);
-  background: var(--mac-control-hover, var(--mac-control));
-  font-weight: 600;
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  box-shadow: 0 0 0 0.5px var(--uk-line), var(--uk-shadow-1);
 }
 
-/* Provider list (Orca edge-to-edge rows) */
+/* Provider list (concentric 7px rows inside 5px list padding) */
 .usage-quota__list {
   display: flex;
   min-height: 0;
   flex: 1 1 auto;
   flex-direction: column;
+  gap: 2px;
   overflow-y: auto;
-  padding: 4px 0;
+  padding: 5px;
 }
 
 .usage-quota__roster-empty {
   padding: 18px 16px;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   text-align: center;
 }
 
@@ -207,19 +208,23 @@
   width: 100%;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
+  padding: 9px;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--uk-r-row);
   color: var(--mac-text);
   background: transparent;
   text-align: left;
   cursor: pointer;
-  transition: background-color 100ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
-.usage-quota__row:hover,
-.usage-quota__row--active {
-  background: var(--mac-hover, var(--mac-control));
+.usage-quota__row:hover {
+  background: var(--uk-fill-1);
+}
+
+.usage-quota__row--active,
+.usage-quota__row--active:hover {
+  background: var(--uk-fill-3);
 }
 
 .usage-quota__row-body {
@@ -244,31 +249,31 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--mac-separator);
-  border-radius: 999px;
-  background: var(--mac-control);
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: transparent;
 }
 
 .usage-quota__row-name {
   min-width: 0;
   overflow: hidden;
   color: var(--mac-text);
-  font-size: 13.5px;
-  font-weight: 550;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .usage-quota__plan {
   color: var(--mac-tertiary);
-  font-size: 12.5px;
-  font-weight: 400;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-normal);
 }
 
 .usage-quota__row-reset {
   flex: 0 0 auto;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -288,11 +293,11 @@
 .usage-quota__row-note {
   padding-left: 32px;
   color: var(--mac-tertiary);
-  font-size: 11.5px;
-  line-height: 1.35;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
-/* Inline horizontal mini meters inside each provider row (Orca DetailMetric style) */
+/* Inline horizontal mini meters inside each provider row */
 .usage-quota__inline-metrics {
   display: flex;
   flex-wrap: wrap;
@@ -318,54 +323,54 @@
 
 .usage-quota__mini-label {
   color: var(--mac-tertiary);
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   white-space: nowrap;
 }
 
 .usage-quota__inline-track {
   display: block;
   width: 28px;
-  height: 5px;
+  height: 4px;
   overflow: hidden;
-  border-radius: 999px;
-  background: var(--mac-control-hover, var(--mac-control));
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-3);
 }
 
 .usage-quota__inline-fill {
   display: block;
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: var(--mac-secondary);
-  transition: width 180ms var(--ease-out);
+  transition: width var(--uk-open) var(--uk-ease);
 }
 
 .usage-quota__inline-pct {
   color: var(--mac-text);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   font-variant-numeric: tabular-nums;
 }
 
 /* Progress bars (right detail card) */
 .usage-quota__track {
   position: relative;
-  height: 5px;
+  height: 4px;
   width: 100%;
   overflow: hidden;
-  border-radius: 999px;
-  background: var(--mac-control-hover, var(--mac-control));
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-3);
 }
 
 .usage-quota__track--detail {
-  height: 6px;
+  height: 5px;
 }
 
 .usage-quota__fill {
   display: block;
   height: 100%;
   min-width: 0;
-  border-radius: 999px;
-  transition: width 180ms var(--ease-out);
+  border-radius: var(--uk-r-full);
+  transition: width var(--uk-open) var(--uk-ease);
 }
 
 .usage-quota__fill--ok {
@@ -377,36 +382,38 @@
 }
 
 .usage-quota__fill--danger {
-  background: var(--mac-danger);
+  background: var(--uk-danger);
 }
 
-/* Footer actions (Orca style) */
+/* Footer actions */
 .usage-quota__footer {
   display: flex;
   flex-direction: column;
-  padding: 4px 0;
+  gap: 2px;
+  padding: 5px;
   border-top: 1px solid var(--mac-separator);
 }
 
 .usage-quota__footer-btn {
   display: flex;
   width: 100%;
-  height: 36px;
+  height: var(--uk-h-nav);
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 14px;
+  padding: 0 9px;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--uk-r-row);
   color: var(--mac-text);
   background: transparent;
-  font: 450 13px/1 var(--mac-font);
+  font: var(--uk-w-normal) var(--uk-t-menu)/1 var(--mac-font);
   text-align: left;
   cursor: pointer;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .usage-quota__footer-btn:hover {
-  background: var(--mac-hover, var(--mac-control));
+  background: var(--uk-fill-2);
 }
 
 .usage-quota__footer-btn span {
@@ -420,7 +427,7 @@
   color: var(--mac-tertiary);
 }
 
-/* Right detail flyout card (Orca ProviderPanel style) */
+/* Right detail flyout card */
 .usage-quota__detail-head {
   display: flex;
   align-items: center;
@@ -440,8 +447,8 @@
 .usage-quota__detail-name {
   overflow: hidden;
   color: var(--mac-text);
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-strong);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -449,7 +456,8 @@
 .usage-quota__detail-updated {
   flex: 0 0 auto;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
+  font-variant-numeric: tabular-nums;
 }
 
 .usage-quota__detail-subhead {
@@ -462,8 +470,8 @@
 
 .usage-quota__detail-plan {
   color: var(--mac-text);
-  font-size: 13px;
-  font-weight: 550;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-medium);
 }
 
 .usage-quota__detail-body {
@@ -498,36 +506,36 @@
 .usage-quota__detail-window-label {
   min-width: 0;
   color: var(--mac-text);
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   line-height: 1.3;
 }
 
 .usage-quota__detail-window-label strong {
-  font-weight: 600;
+  font-weight: var(--uk-w-strong);
 }
 
 .usage-quota__detail-window-reset {
   color: var(--mac-tertiary);
-  font-size: 12px;
-  font-weight: 400;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-normal);
   font-variant-numeric: tabular-nums;
 }
 
 .usage-quota__detail-pct {
   flex: 0 0 auto;
   color: var(--mac-text);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-strong);
   font-variant-numeric: tabular-nums;
 }
 
 .usage-quota__detail-note {
-  padding: 7px 10px;
-  border-radius: var(--mac-radius-sm, 6px);
+  padding: 8px 10px;
+  border-radius: var(--uk-r-menu);
   color: var(--mac-secondary);
-  background: var(--mac-fill, var(--mac-control));
-  font-size: 11.5px;
-  line-height: 1.4;
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .usage-quota__empty {
@@ -535,17 +543,17 @@
   flex-direction: column;
   gap: 4px;
   padding: 10px 12px;
-  border-radius: var(--mac-radius, 8px);
+  border-radius: var(--uk-r-menu);
   color: var(--mac-secondary);
-  background: var(--mac-fill, var(--mac-control));
-  font-size: 12px;
-  line-height: 1.45;
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .usage-quota__empty strong {
   color: var(--mac-text);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-strong);
 }
 
 /* Compact host hooks block in detail card (Claude / Codex) */
@@ -566,31 +574,31 @@
 
 .usage-quota__hooks-title {
   color: var(--mac-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-strong);
 }
 
 .usage-quota__hooks-badge {
   padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
 .usage-quota__hooks-badge--ok {
   color: var(--mac-accent-text, var(--mac-accent));
-  background: var(--mac-accent-soft);
+  background: var(--uk-fill-2);
 }
 
 .usage-quota__hooks-badge--partial {
   color: var(--mac-orange-text, var(--mac-orange));
-  background: var(--mac-orange-soft);
+  background: var(--uk-fill-2);
 }
 
 .usage-quota__hooks-badge--none,
 .usage-quota__hooks-badge--unknown {
   color: var(--mac-tertiary);
-  background: var(--mac-control);
+  background: var(--uk-fill-2);
 }
 
 .usage-quota__hooks-lines {
@@ -601,28 +609,30 @@
   padding: 0;
   list-style: none;
   color: var(--mac-secondary);
-  font-size: 11.5px;
-  line-height: 1.4;
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .usage-quota__hooks-action {
   display: inline-flex;
   align-self: flex-start;
-  height: 24px;
+  height: var(--uk-h-sm);
   align-items: center;
   gap: 5px;
   margin-top: 2px;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--mac-radius-sm, 6px);
-  color: var(--mac-orange-text, var(--mac-orange));
-  background: var(--mac-orange-soft);
-  font: 550 11px/1 var(--mac-font);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font: var(--uk-w-medium) var(--uk-t-note)/1 var(--mac-font);
   cursor: pointer;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .usage-quota__hooks-action:hover {
-  background: color-mix(in srgb, var(--mac-orange) 24%, transparent);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -641,4 +651,10 @@
   .usage-quota__icon-btn--spinning svg {
     animation: none;
   }
+}
+
+:root[data-reduce-effects="true"] .usage-quota-popover,
+:root[data-reduce-effects="true"] .usage-quota-card--detail,
+:root[data-reduce-effects="true"] .usage-quota__icon-btn--spinning svg {
+  animation: none;
 }

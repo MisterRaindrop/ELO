@@ -1,9 +1,29 @@
+/* Daily Chat sidebar, draft home state, conversation workspace, menus, and promote dialog (ui-kit). */
+
+.daily-chat-sidebar,
+.daily-chat-menu,
+.daily-chat,
+.daily-chat-promote,
+.new-session__menu.daily-chat-popover__panel {
+  color-scheme: dark;
+}
+
+[data-theme="light"] :is(
+  .daily-chat-sidebar,
+  .daily-chat-menu,
+  .daily-chat,
+  .daily-chat-promote,
+  .new-session__menu.daily-chat-popover__panel
+) {
+  color-scheme: light;
+}
+
 .daily-chat-sidebar {
   min-width: 0;
   flex: none;
   padding: 4px 0 8px;
-  color: var(--elo-fg, var(--mac-text));
-  font: 13.5px var(--mac-font);
+  color: var(--uk-fg, var(--elo-fg, var(--mac-text)));
+  font: var(--uk-w-normal, 400) var(--uk-t-ui, 14px)/var(--uk-lh-ui, 20px) var(--uk-font, var(--mac-font));
 }
 
 .daily-chat-sidebar button,
@@ -13,7 +33,7 @@
 .daily-chat__targets button {
   min-width: 0;
   border: 0;
-  border-radius: var(--mac-radius);
+  border-radius: var(--uk-r-row, 7px);
   color: inherit;
   background: transparent;
   font: inherit;
@@ -30,42 +50,45 @@
 }
 
 .daily-chat-sidebar .daily-chat-sidebar__new {
-  height: 32px;
-  gap: 8px;
-  border-radius: 8px;
-  color: var(--mac-text);
-  font-size: 13px;
-  font-weight: 500;
+  height: var(--uk-h-nav, 32px);
+  gap: var(--uk-gap-2, 8px);
+  padding: 0 10px;
+  border-radius: var(--uk-r-row, 7px);
+  color: var(--uk-fg);
+  font-size: var(--uk-t-ui, 14px);
+  font-weight: var(--uk-w-normal, 400);
 }
 
 .daily-chat-sidebar :is(.daily-chat-sidebar__new, .daily-chat-sidebar__heading) > svg { flex: none; }
 
 .daily-chat-sidebar .daily-chat-sidebar__heading {
-  height: 26px;
-  gap: 4px;
-  margin-top: 10px;
-  padding: 0 10px;
-  color: var(--elo-muted, var(--mac-tertiary));
-  font-size: 12px;
-  font-weight: 500;
+  height: 24px;
+  gap: var(--uk-gap-1, 4px);
+  margin-top: var(--uk-gap-4, 16px);
+  padding: 0 8px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
+  line-height: var(--uk-lh-note, 16px);
 }
 
-.daily-chat-sidebar .daily-chat-sidebar__heading:hover { color: var(--mac-secondary); }
+.daily-chat-sidebar .daily-chat-sidebar__heading:hover { color: var(--uk-fg-2); }
 
 .daily-chat-sidebar .daily-chat-sidebar__more {
   margin-top: 2px;
   padding: 5px 8px;
-  color: var(--mac-secondary);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .daily-chat-sidebar :is(.daily-chat-sidebar__new, .daily-chat-sidebar__more):hover,
 .daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) {
-  background: var(--sidebar-hover, var(--mac-hover));
+  background: var(--uk-fill-1);
 }
 
 .daily-chat-sidebar__row[data-active="true"] {
-  background: var(--sidebar-active, var(--mac-selection));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .daily-chat-sidebar__list {
@@ -81,18 +104,15 @@
   --tail: 52px;
   position: relative;
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 34px;
+  contain-intrinsic-block-size: auto 31px;
   display: flex;
   min-width: 0;
-  min-height: 34px;
+  min-height: 31px;
   align-items: center;
-  padding: 0 10px;
-  border-radius: 8px;
-  transition: background-color 90ms ease-out, color 90ms ease-out;
-}
-
-.daily-chat-sidebar__row:hover:not([data-active="true"]) {
-  transition: background-color 150ms cubic-bezier(.30, .10, .30, 1), color 150ms cubic-bezier(.30, .10, .30, 1);
+  padding: 0 8px;
+  border-radius: var(--uk-r-row, 7px);
+  color: var(--uk-fg-2);
+  transition: background-color var(--uk-fast, 150ms) var(--uk-ease, ease), color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat-sidebar__row:is(:active, :focus-visible, [data-active="true"]) {
@@ -104,16 +124,16 @@
   height: 100%;
   flex: 1;
   align-items: center;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   padding: 0;
   padding-inline-end: var(--tail);
-  font-size: 13.5px;
+  font-size: var(--uk-t-ui, 14px);
   text-align: start;
 }
 
 .daily-chat-sidebar__open > svg {
   flex: none;
-  color: var(--mac-secondary);
+  color: var(--uk-fg-3);
   transform: rotate(25deg);
 }
 
@@ -126,19 +146,19 @@
 
 .daily-chat-sidebar__time {
   position: absolute;
-  inset-inline-end: 10px;
+  inset-inline-end: 8px;
   top: 50%;
   transform: translateY(-50%);
   display: inline-flex;
   width: var(--tail);
   justify-content: flex-end;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note, 12px);
   font-variant-numeric: tabular-nums;
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
   white-space: nowrap;
   pointer-events: none;
   opacity: 1;
-  transition: opacity 90ms ease-out;
+  transition: opacity var(--uk-close, 100ms) var(--uk-ease, ease);
 }
 
 .daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) .daily-chat-sidebar__time {
@@ -151,25 +171,25 @@
   height: 7px;
   flex: none;
   margin-inline-start: auto;
-  border-radius: 50%;
-  background: var(--sidebar-waiting, var(--mac-orange));
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-waiting);
 }
 
-.daily-chat-sidebar__dot[data-tone="working"] { background: var(--sidebar-working, var(--mac-blue)); }
+.daily-chat-sidebar__dot[data-tone="working"] { background: var(--uk-running); }
 
 .daily-chat-sidebar__actions {
   position: absolute;
   inset-block: 0;
-  inset-inline-end: 10px;
+  inset-inline-end: 8px;
   display: grid;
   width: var(--tail);
-  grid-template-columns: repeat(2, 22px);
+  grid-template-columns: repeat(2, 24px);
   place-content: center;
   justify-content: end;
   gap: 2px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 110ms ease-out;
+  transition: opacity var(--uk-close, 100ms) var(--uk-ease, ease);
 }
 
 .daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) > .daily-chat-sidebar__actions {
@@ -191,18 +211,19 @@
 
 .daily-chat-sidebar button.daily-chat-sidebar__icon {
   display: grid;
-  width: 22px;
-  height: 22px;
+  width: var(--uk-h-sm, 24px);
+  height: var(--uk-h-sm, 24px);
   flex: none;
   place-items: center;
   padding: 0;
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
 }
 
 .daily-chat-sidebar button.daily-chat-sidebar__icon:hover,
 .daily-chat-sidebar button.daily-chat-sidebar__icon[aria-expanded="true"] {
-  color: var(--mac-text);
-  background: var(--mac-control-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat-sidebar__edit {
@@ -210,13 +231,10 @@
   min-width: 0;
   flex: 1;
   margin: 2px 4px;
-  padding: 2px 5px;
+  padding: 2px 6px;
 }
 
-/* The conversation menu is portalled to <body>, outside .daily-chat, so it reads global tokens
-   only. It stays on --mac-menu and --mac-text because a skin hands it those two inline. Its shape
-   follows the Work popovers: an 18px surface, a 6px inset and 12px rows, so the radii stay
-   concentric. */
+/* Conversation menu: 12px menu surface, 5px padding, concentric 7px items [S2, S3, S4]. */
 .daily-chat-menu {
   position: fixed;
   z-index: 65;
@@ -224,38 +242,45 @@
   width: min(224px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   gap: 2px;
-  padding: 6px;
+  padding: 5px;
   overflow-y: auto;
   border: 0;
-  border-radius: 18px;
-  color: var(--mac-text);
-  background: var(--mac-menu);
-  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  -webkit-backdrop-filter: blur(22px);
-  backdrop-filter: blur(22px);
-  font: 13px var(--mac-font);
-  animation: daily-chat-pop-in 130ms var(--ease-out);
+  border-radius: var(--uk-r-menu, 12px);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font: var(--uk-w-normal, 400) var(--uk-t-menu, 13px)/var(--uk-lh-ui, 20px) var(--uk-font, var(--mac-font));
+  animation: daily-chat-pop-in var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat-menu button {
-  min-height: 34px;
-  padding: 6px 11px;
-  border-radius: 12px;
+  min-height: var(--uk-h-menu, 28px);
+  padding: 0 8px;
+  border-radius: var(--uk-r-row, 7px);
+  color: var(--uk-fg-2);
   text-align: start;
-  transition: background-color 110ms var(--ease-out);
+  transition: background-color var(--uk-fast, 150ms) var(--uk-ease, ease), color var(--uk-fast, 150ms) var(--uk-ease, ease);
+}
+
+.daily-chat-menu button:hover {
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat-menu .daily-chat-menu__danger,
-.daily-chat__error { color: var(--mac-danger-text, var(--mac-danger)); }
+.daily-chat__error { color: var(--uk-danger-text); }
 
-.daily-chat-menu .daily-chat-menu__danger:hover { background: var(--mac-danger-soft); }
+.daily-chat-menu .daily-chat-menu__danger:hover {
+  color: var(--uk-danger-text);
+  background: color-mix(in srgb, var(--uk-danger) 10%, transparent);
+}
 
 /* The menu and the model panel are both placed from their measured size, which a scale would
    shrink on the first frame. They fade and rise instead. */
 @keyframes daily-chat-pop-in {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    translate: 0 4px;
   }
 }
 
@@ -265,76 +290,32 @@
 }
 
 /*
- * The soft geometry of the Work composer (new-session.css, .new-session--composer), whose scope
- * does not reach this pane, so the recipes are declared again under the same names: one
- * continuous-curve card, a circle to send, capsules for triggers, 18px popovers with 12px rows.
- *
- * The card's edge is a hairline mixed from the foreground colour, so it follows the theme and any
- * skin, over layered ambient shadows that differ between the dark default and
- * [data-theme="light"]. A resting recipe and its focused twin keep the same layers in the same
- * order, so the change animates layer by layer instead of snapping.
+ * Daily Chat surface and composer tokens mapped to ui-kit: neutral ring + soft shadow,
+ * neutral --uk-focus-field on focus (no warm/colored tint), circular solid foreground send [S2, C1, C2].
  */
 .daily-chat {
   container: daily-chat / inline-size;
-  --fc-ink: var(--elo-fg, var(--mac-text));
-  --fc-ink-hover: var(--mac-primary-hover, var(--fc-ink));
-  --fc-on-ink: var(--elo-bg, var(--mac-on-primary));
-  --fc-warm: var(--elo-terracotta, #d97757);
-  --fc-ring: color-mix(in srgb, var(--fc-ink) 9.5%, transparent);
-  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 13%, transparent);
-  --fc-halo: color-mix(in srgb, var(--fc-warm) 15%, transparent);
-  --fc-card-shadow:
-    0 0 0 0 transparent,
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 1px 2px rgba(0, 0, 0, 0.26),
-    0 10px 28px -10px rgba(0, 0, 0, 0.5),
-    0 28px 56px -24px rgba(0, 0, 0, 0.46);
-  --fc-card-shadow-focus:
-    0 0 20px 1px var(--fc-halo),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 2px 4px rgba(0, 0, 0, 0.3),
-    0 14px 34px -10px rgba(0, 0, 0, 0.58),
-    0 34px 68px -26px rgba(0, 0, 0, 0.54);
-  --fc-send-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.36),
-    0 4px 12px -3px rgba(0, 0, 0, 0.5);
-  --fc-send-shadow-hover:
-    0 2px 4px rgba(0, 0, 0, 0.38),
-    0 8px 18px -4px rgba(0, 0, 0, 0.58);
+  --chat-width: var(--uk-w-chat, 768px);
+  --chat-gutter: var(--uk-gap-5, 24px);
+  --fc-ink: var(--uk-solid);
+  --fc-ink-hover: color-mix(in srgb, var(--uk-solid) 84%, var(--uk-bg));
+  --fc-on-ink: var(--uk-on-solid);
+  --fc-ring: transparent;
+  --fc-ring-focus: transparent;
+  --fc-card-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);
+  --fc-card-shadow-focus: var(--uk-focus-field), var(--uk-highlight), var(--uk-shadow-1);
   display: flex;
   min-width: 0;
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  color: var(--mac-text);
-  background: var(--elo-bg, var(--mac-window));
-}
-
-[data-theme="light"] .daily-chat {
-  --fc-ring: color-mix(in srgb, var(--fc-ink) 7.5%, transparent);
-  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 10.5%, transparent);
-  --fc-halo: color-mix(in srgb, var(--fc-warm) 14%, transparent);
-  --fc-card-shadow:
-    0 0 0 0 transparent,
-    0 1px 2px rgba(20, 20, 19, 0.025),
-    0 8px 24px -8px rgba(20, 20, 19, 0.07),
-    0 24px 48px -20px rgba(20, 20, 19, 0.06);
-  --fc-card-shadow-focus:
-    0 0 16px 1px var(--fc-halo),
-    0 2px 4px rgba(20, 20, 19, 0.03),
-    0 12px 30px -10px rgba(20, 20, 19, 0.1),
-    0 30px 60px -22px rgba(20, 20, 19, 0.09);
-  --fc-send-shadow:
-    0 1px 2px rgba(20, 20, 19, 0.16),
-    0 4px 10px -3px rgba(20, 20, 19, 0.26);
-  --fc-send-shadow-hover:
-    0 2px 4px rgba(20, 20, 19, 0.18),
-    0 8px 16px -4px rgba(20, 20, 19, 0.32);
+  color: var(--uk-fg);
+  background: var(--uk-bg);
 }
 
 .daily-chat[hidden] { display: none; }
 
-/* A skin colours the pane through the --mac-* names; the --elo-* ones this file reads follow. */
+/* A skin colours the pane through the --mac-* names; the --elo-* and --uk-* ones this file reads follow. */
 .hub-layout[data-skin] .daily-chat {
   --mac-window: var(--skin-base);
   --mac-elevated: var(--skin-card);
@@ -347,6 +328,12 @@
   --elo-bg: var(--skin-base);
   --elo-menu: var(--skin-card);
   --elo-secondary: var(--skin-muted);
+  --uk-bg: var(--skin-base);
+  --uk-raised: var(--skin-card);
+  --uk-fg: var(--skin-text);
+  --uk-fg-2: var(--skin-muted);
+  --uk-fg-3: var(--skin-muted);
+  --uk-line: var(--skin-border);
 }
 
 .daily-chat > .chat-view { flex: 1; }
@@ -355,32 +342,31 @@
 
 .daily-chat .daily-chat__header {
   display: flex;
-  min-height: var(--elo-topbar-height, 46px);
+  min-height: 40px;
   flex: none;
   align-items: center;
-  gap: 8px;
-  padding-inline: 16px;
+  gap: var(--uk-gap-2, 8px);
+  padding-inline: var(--uk-gap-4, 16px);
   border-bottom: 1px solid transparent;
-  background: var(--elo-bg, var(--mac-window));
+  background: var(--uk-bg);
   -webkit-app-region: drag;
 }
 
-/* The draft page rests where the Work composer does: the larger bottom inset lifts the block above
-   the pane's centre, where it reads as centred. `safe` lets a draft taller than the pane start at
-   the top, so its heading stays within reach. */
+/* Home / draft empty state: title + composer centered slightly above middle [D4]. */
 .daily-chat .new-session__page {
   justify-content: safe center;
-  padding: 20px var(--chat-gutter, 24px) clamp(56px, 11vh, 116px);
+  padding: var(--uk-gap-5, 24px) var(--chat-gutter, var(--uk-gap-5, 24px)) 72px;
 }
 
 .daily-chat .new-session__heading {
   display: block;
-  color: var(--elo-fg, var(--mac-text));
-  font-family: var(--elo-font-serif, "New York", "Iowan Old Style", "Songti SC", Georgia, serif);
-  font-size: 29px;
-  font-weight: 400;
-  letter-spacing: -0.02em;
-  line-height: 1.28;
+  text-align: center;
+  color: var(--uk-fg);
+  font-family: var(--uk-font, var(--mac-font));
+  font-size: var(--uk-t-hero, 24px);
+  font-weight: var(--uk-w-normal, 400);
+  letter-spacing: -0.015em;
+  line-height: 32px;
   text-wrap: balance;
 }
 
@@ -394,7 +380,12 @@
   gap: 6px;
 }
 
-.daily-chat__header h1 { min-width: 0; margin: 0; font-size: 13px; font-weight: 650; }
+.daily-chat__header h1 {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--uk-t-ui, 14px);
+  font-weight: var(--uk-w-strong, 600);
+}
 
 .daily-chat .daily-chat__title,
 .daily-chat__badge {
@@ -408,8 +399,8 @@
 .daily-chat .daily-chat__title { padding: 4px 6px; }
 .daily-chat .daily-chat__more { margin-inline-start: auto; }
 .daily-chat .daily-chat__more[aria-expanded="true"] {
-  color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat__title-edit {
@@ -421,24 +412,24 @@
 
 .daily-chat__badge {
   flex: 0 1 auto;
-  padding: 3px 7px;
-  border-radius: 999px;
-  color: var(--mac-secondary);
-  background: var(--mac-control);
-  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny, 11px);
 }
 
 .daily-chat__targets {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
   padding: 7px 12px 0;
 }
 
-.daily-chat__targets button { padding: 0; color: var(--mac-accent-text); }
+.daily-chat__targets button { padding: 0; color: var(--uk-link); }
 .daily-chat__targets button:hover { text-decoration: underline; }
 .daily-chat__notice { padding-inline: 12px; }
-/* The dismiss button lines up with the dock's card above it and shares its capsule shape. */
+
 @container daily-chat (max-width: 799px) {
   .daily-chat-draft, .daily-chat__recovery { --chat-gutter: 16px; }
 }
@@ -450,82 +441,59 @@
 .daily-chat__recovery {
   box-sizing: border-box;
   width: 100%;
-  max-width: calc(var(--chat-width, 720px) + 2 * var(--chat-gutter, 24px));
+  max-width: calc(var(--chat-width, var(--uk-w-chat, 768px)) + 2 * var(--chat-gutter, var(--uk-gap-5, 24px)));
   margin-inline: auto;
-  padding: 0 var(--chat-gutter, 24px) 10px;
+  padding: 0 var(--chat-gutter, var(--uk-gap-5, 24px)) 10px;
   text-align: end;
 }
-.daily-chat__recovery .daily-chat-button { padding-inline: 12px; border-radius: 999px; }
+.daily-chat__recovery .daily-chat-button { padding-inline: 12px; border-radius: var(--uk-r-full, 999px); }
 
 .daily-chat-draft__content {
   container-type: inline-size;
   anchor-scope: all;
-  width: min(var(--chat-width, 720px), 100%);
+  width: min(var(--chat-width, var(--uk-w-chat, 768px)), 100%);
 }
 
 .daily-chat-draft__composer {
-  --chat-canvas: var(--elo-menu, var(--mac-menu));
-  --chat-text: var(--elo-fg, var(--mac-text));
-  --chat-hover: var(--elo-hover, var(--mac-hover));
-  --chat-border: var(--elo-border, var(--mac-separator));
+  --chat-canvas: var(--uk-bg);
+  --chat-text: var(--uk-fg);
+  --chat-hover: var(--uk-fill-1);
+  --chat-border: var(--uk-line);
   position: relative;
   anchor-name: --daily-chat-composer;
 }
 
-/* One card for the draft page and the conversation dock. Its edge is a hairline border that the
-   page shows through, because the fill stops at the padding box: it reads as the Work card's ring,
-   stays an edge in forced-colours modes, and is the border a focused card warms. */
+/* Composer card for both the draft home page and conversation dock: 20px radius, --uk-ring + --uk-shadow-1 [S2, S4]. */
 .daily-chat :is(.chat-composer, .daily-chat-draft__composer) {
-  border: 1px solid var(--fc-ring);
-  border-radius: 26px;
-  background: var(--elo-card, var(--mac-card));
+  border: 1px solid transparent;
+  border-radius: var(--uk-r-bubble, 20px);
+  background: var(--uk-raised);
   background-clip: padding-box;
   box-shadow: var(--fc-card-shadow);
-  transition: border-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
+  transition: box-shadow var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
-/* Where the engine draws superellipse corners, trade the circular arc for a continuous curve.
-   A superellipse hugs its corner more tightly than an arc of the same radius, so the radius grows
-   by about 1.5x to keep the arc's depth: 40px here reads as the 26px arc above. */
-@supports (corner-shape: superellipse(1.7)) {
-  .daily-chat :is(.chat-composer, .daily-chat-draft__composer) {
-    border-radius: 40px;
-    corner-shape: superellipse(1.7);
-  }
+.hub-layout[data-skin] .daily-chat :is(.chat-composer, .daily-chat-draft__composer) {
+  background: var(--skin-card);
 }
-
-.hub-layout[data-skin] .daily-chat :is(.chat-composer, .daily-chat-draft__composer) { --mac-card: var(--skin-card); }
 
 /* 匹配终端外观 paints the conversation from the terminal's palette, which need not share the app
-   theme's polarity. There the card takes its edge, text and send colours from that palette, over
-   shadows light enough to sit on either polarity. */
+   theme's polarity. */
 .daily-chat :where(.chat-view[data-matching-terminal]) .chat-composer {
   --fc-ink: var(--chat-text);
-  --fc-ink-hover: color-mix(in srgb, var(--chat-text) 86%, var(--chat-canvas));
+  --fc-ink-hover: color-mix(in srgb, var(--chat-text) 84%, var(--chat-canvas));
   --fc-on-ink: var(--chat-canvas);
-  --fc-ring: var(--chat-border);
-  --fc-ring-focus: color-mix(in srgb, var(--fc-warm) 28%, color-mix(in srgb, var(--chat-text) 26%, var(--chat-canvas)));
-  --fc-card-shadow:
-    0 0 0 0 transparent,
-    0 1px 2px rgb(0 0 0 / 6%),
-    0 12px 32px -12px rgb(0 0 0 / 20%);
-  --fc-card-shadow-focus:
-    0 0 18px 1px var(--fc-halo),
-    0 2px 4px rgb(0 0 0 / 8%),
-    0 16px 38px -12px rgb(0 0 0 / 26%);
-  --fc-send-shadow:
-    0 1px 2px rgb(0 0 0 / 18%),
-    0 4px 10px -3px rgb(0 0 0 / 28%);
-  --fc-send-shadow-hover:
-    0 2px 4px rgb(0 0 0 / 20%),
-    0 8px 16px -4px rgb(0 0 0 / 34%);
+  --fc-ring: transparent;
+  --fc-ring-focus: transparent;
+  --fc-card-shadow: var(--chat-composer-shadow);
+  --fc-card-shadow-focus: var(--chat-composer-shadow-focus);
   color: var(--chat-text);
-  background-color: color-mix(in srgb, var(--chat-text) 3%, var(--chat-canvas));
+  background-color: var(--chat-composer-fill);
 }
 
 .daily-chat :where(.chat-view[data-matching-terminal]) .chat-composer > textarea::placeholder { color: var(--chat-fainter); }
 
-/* A focused card warms its hairline, gains a soft halo and lifts a touch; never an accent rim. */
+/* Focused composer uses neutral --uk-focus-field, never a colored tint [C1]. */
 .daily-chat .chat-composer:focus-within,
 .daily-chat .new-session__composer:focus-within {
   border-color: var(--fc-ring-focus);
@@ -535,33 +503,32 @@
 .daily-chat-draft__composer > .att-strip { margin: -4px 0 10px; }
 .daily-chat-draft__composer > .att-drop-overlay { overflow: hidden; border-radius: inherit; }
 
-/* The draft card's padding is the text inset. The toolbar reaches out of it, so the send circle
-   rests 14px from the right and bottom edges, as in the Work card. */
 .daily-chat-draft__content > .daily-chat-draft__composer {
   position: relative;
   width: 100%;
-  margin-top: 26px;
-  padding: 20px 22px 14px;
+  margin-top: var(--uk-gap-5, 24px);
+  padding: 14px 16px 10px;
 }
 
 .new-session__composer.daily-chat-draft__composer > textarea {
   field-sizing: content;
   height: auto;
-  min-height: 78px;
+  min-height: 56px;
   max-height: 40vh;
   box-shadow: none;
-  line-height: 1.55;
+  font-size: var(--uk-t-body, 14px);
+  line-height: 22px;
 }
 
 .new-session__composer.daily-chat-draft__composer > textarea::placeholder {
-  color: var(--elo-muted, var(--mac-tertiary));
-  opacity: 0.85;
+  color: var(--uk-fg-3);
+  opacity: 1;
 }
 
 .daily-chat-draft__composer > .daily-chat-draft__toolbar {
   justify-content: flex-end;
-  gap: 4px;
-  margin: 18px -8px 0 -6px;
+  gap: var(--uk-gap-1, 4px);
+  margin: var(--uk-gap-3, 12px) -4px 0 -4px;
 }
 
 .daily-chat-draft__toolbar .chat-composer__add { margin-inline-end: auto; }
@@ -576,10 +543,9 @@
 }
 
 .daily-chat-draft__toolbar .chat-composer__attachments {
-  border-radius: 16px;
-  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  backdrop-filter: blur(22px);
-  font-size: 13px;
+  border-radius: var(--uk-r-menu, 12px);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font-size: var(--uk-t-menu, 13px);
 }
 
 .daily-chat-draft__composer .chat-composer__snapshots {
@@ -591,109 +557,79 @@
 .daily-chat-draft__composer > .daily-chat__error {
   margin: 10px 0 2px;
   padding: 8px 12px;
-  border-radius: 12px;
-  background: var(--mac-danger-soft);
+  border-radius: var(--uk-r-card, 16px);
+  background: var(--uk-fill-1);
+  box-shadow: var(--uk-ring);
 }
 
 .daily-chat-draft__composer[data-drop="true"] {
-  border-color: var(--mac-accent, #30d158);
-  box-shadow: var(--fc-card-shadow-focus);
+  box-shadow: var(--uk-focus-field), var(--uk-highlight), var(--uk-shadow-1);
 }
 
-@supports (corner-shape: superellipse(1.7)) {
-  .daily-chat-draft__composer > .att-drop-overlay {
-    corner-shape: inherit;
-  }
-}
-
-/* Existing conversations share Work Chat’s composer and textarea metrics. */
+/* Existing conversations share Work Chat's composer and textarea metrics. */
 .daily-chat .chat-composer {
   grid-template-columns: minmax(0, 1fr);
   container-type: inline-size;
 }
 
 .daily-chat .chat-composer :is(.chat-citations, .chat-composer__snapshots, .chat-composer__images-wrap) { padding: 4px 8px 6px; }
-.daily-chat .chat-composer__image { border-radius: 10px; }
+.daily-chat .chat-composer__image { border-radius: var(--uk-r-row, 7px); }
 
 .daily-chat .chat-composer__bar {
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
   padding: 0 0 0 2px;
 }
 
 /* The line above the dock card starts where the card's text does. */
-.daily-chat .chat-view__status { padding-inline: 17px; }
+.daily-chat .chat-view__status { padding-inline: 14px; }
 
-/*
- * The send circle, and the dock's stop circle beside it. Crisp ink that lifts a touch on hover and
- * settles on press, so it reads as a button rather than a stamp. Elevation and the keyboard focus
- * ring are separate shadow layers: a state swaps one without dropping the other.
- */
+/* Send & stop circles: solid foreground circle, no press scale bounce [C2, F10]. */
 .daily-chat-draft__toolbar .new-session__send,
 .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop) {
-  --send-elevation: var(--fc-send-shadow);
-  --send-ring: 0 0 0 0 transparent;
-  width: 34px;
-  height: 34px;
+  width: var(--uk-h, 28px);
+  height: var(--uk-h, 28px);
   flex: none;
   margin-left: 2px;
-  border-radius: 999px;
-  box-shadow: var(--send-ring), var(--send-elevation);
-  cursor: pointer;
-  transition:
-    transform var(--dur-press, 160ms) var(--ease-out),
-    box-shadow var(--dur-press, 160ms) var(--ease-out),
-    background-color 130ms var(--ease-out),
-    opacity 130ms var(--ease-out);
-}
-
-.daily-chat-draft__toolbar .new-session__send,
-.daily-chat .chat-composer__bar .chat-composer__send {
+  border-radius: var(--uk-r-full, 999px);
   color: var(--fc-on-ink);
   background: var(--fc-ink);
+  box-shadow: none;
+  cursor: pointer;
+  transition:
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    opacity var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
-/* A bolder arrow than a line icon: it has to carry a filled circle. */
 .daily-chat-draft__toolbar .new-session__send > svg,
 .daily-chat .chat-composer__bar .chat-composer__send > .bot-symbol {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   stroke-width: 2.2;
 }
 
 .daily-chat-draft__toolbar .new-session__send:hover:not(:disabled),
 .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):hover:not(:disabled) {
-  --send-elevation: var(--fc-send-shadow-hover);
-  transform: scale(1.04);
-}
-
-.daily-chat-draft__toolbar .new-session__send:hover:not(:disabled),
-.daily-chat .chat-composer__bar .chat-composer__send:hover:not(:disabled) {
   background: var(--fc-ink-hover);
 }
 
 .daily-chat-draft__toolbar .new-session__send:active:not(:disabled),
 .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):active:not(:disabled) {
-  --send-elevation: var(--fc-send-shadow);
-  transform: scale(0.96);
-  transition-duration: 90ms;
+  opacity: 0.85;
 }
 
 .daily-chat-draft__toolbar .new-session__send:focus-visible,
 .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):focus-visible {
-  --send-ring: var(--mac-focus-ring);
   outline: none;
-  box-shadow: var(--send-ring), var(--send-elevation);
-}
-
-.daily-chat .chat-composer__bar .chat-composer__stop:focus-visible {
-  --send-ring: 0 0 0 3px color-mix(in srgb, var(--mac-danger) 34%, transparent);
+  box-shadow: var(--uk-focus);
 }
 
 .daily-chat-draft__toolbar .new-session__send:disabled,
 .daily-chat .chat-composer__bar .chat-composer__send:disabled {
-  opacity: 0.32;
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-3);
+  opacity: 1;
   box-shadow: none;
   cursor: default;
 }
@@ -704,63 +640,58 @@
 /* One keyboard focus ring in the dock's bar, the pane's own, instead of that and an outline. */
 .daily-chat .chat-composer__bar button:focus-visible { outline: none; }
 
-/* The dock's attach button is the Work card's icon button: a 32px circle, quiet until hovered. */
+/* Composer toolbar buttons: height --uk-h (28px), pill radius --uk-r-full, font size --uk-t-menu (13px). */
 .daily-chat :is(.chat-composer__bar, .daily-chat-draft__toolbar) .chat-control-attach {
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  color: color-mix(in srgb, var(--chat-text) 80%, var(--chat-canvas));
+  width: var(--uk-h, 28px);
+  height: var(--uk-h, 28px);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast, 150ms) var(--uk-ease, ease), color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
-/*
- * Capsule triggers: the model picker in either composer and the options under the draft card.
- * Quiet at rest, full ink on hover and while their popover is open.
- */
 .daily-chat .new-session__agent,
 .daily-chat-draft__options .new-session__option {
   gap: 6px;
-  height: 32px;
-  padding: 0 11px;
-  border-radius: 999px;
-  font-weight: 450;
+  height: var(--uk-h, 28px);
+  padding: 0 10px;
+  border-radius: var(--uk-r-full, 999px);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-normal, 400);
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast, 150ms) var(--uk-ease, ease), color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat .new-session__agent {
-  color: var(--elo-secondary, var(--mac-secondary));
-  font-size: 13px;
+  color: var(--uk-fg-2);
 }
 
 .daily-chat-draft__options .new-session__option {
-  color: var(--elo-muted, var(--mac-secondary));
-  font-size: 12.5px;
+  color: var(--uk-fg-3);
 }
 
-.daily-chat .new-session__agent:is(:hover, [aria-expanded="true"]):not(:disabled) {
-  color: var(--fc-ink);
-  background: var(--elo-hover, var(--mac-hover));
+.daily-chat .new-session__agent:is(:hover, [aria-expanded="true"]):not(:disabled),
+.daily-chat-draft__options .new-session__option:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat :is(.new-session__agent, .daily-chat-draft__options .new-session__option):active:not(:disabled) {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
-/* In the dock the bar's controls take the transcript's own colours, so 对比度 and 匹配终端外观
-   carry into them. */
-.daily-chat .chat-composer__bar .new-session__agent { color: color-mix(in srgb, var(--chat-text) 80%, var(--chat-canvas)); }
+/* In the dock the bar's controls take the transcript's own colours, so 对比度 and 匹配终端外观 carry into them. */
+.daily-chat .chat-composer__bar .new-session__agent { color: var(--chat-faint, var(--uk-fg-2)); }
 .daily-chat .chat-composer__bar .new-session__mark { color: inherit; }
-.daily-chat .chat-composer__bar :is(.new-session__muted, .daily-chat-model-picker__trigger-account) { color: var(--chat-fainter); }
+.daily-chat .chat-composer__bar :is(.new-session__muted, .daily-chat-model-picker__trigger-account) { color: var(--chat-fainter, var(--uk-fg-3)); }
 
 .daily-chat .chat-composer__bar :is(.new-session__agent, .chat-control-attach):is(:hover, [aria-expanded="true"]):not(:disabled) {
-  color: var(--chat-text);
-  background: var(--chat-hover);
+  color: var(--chat-text, var(--uk-fg));
+  background: var(--uk-fill-2);
 }
 
 .daily-chat .chat-composer__bar :is(.new-session__agent, .chat-control-attach):active:not(:disabled) {
-  background: color-mix(in srgb, var(--chat-text) 9%, transparent);
+  background: var(--uk-fill-3);
 }
 
 .daily-chat-draft__send-status {
@@ -772,12 +703,11 @@
   white-space: nowrap;
 }
 
-/* The quiet strip under the draft card: 10px in from the card's edges, close beneath it. */
 .daily-chat .daily-chat-draft__options {
-  gap: 4px 8px;
+  gap: var(--uk-gap-1, 4px) var(--uk-gap-2, 8px);
   width: 100%;
   min-height: 0;
-  padding: 10px 10px 0;
+  padding: 10px 8px 0;
 }
 
 .daily-chat-draft__meta {
@@ -787,8 +717,8 @@
   align-items: center;
   gap: 6px;
   padding-inline: 8px;
-  color: var(--elo-muted, var(--mac-tertiary));
-  font-size: 12.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .daily-chat-draft__meta,
@@ -802,48 +732,48 @@
 
 .daily-chat-draft__shortcut {
   margin-inline-start: auto;
-  color: var(--elo-muted, var(--mac-tertiary));
-  font-size: 11.5px;
-  opacity: 0.65;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
   text-align: end;
   white-space: nowrap;
 }
 
-:root:not([data-theme="light"]) .daily-chat-draft :is(.daily-chat-draft__shortcut, .daily-chat-draft__meta, .new-session__option),
-:root:not([data-theme="light"]) .daily-chat-draft .new-session__composer.daily-chat-draft__composer > textarea::placeholder,
-:root:not([data-theme="light"]) .daily-chat-model-picker__filter input::placeholder {
-  color: var(--elo-secondary, var(--mac-secondary));
-  opacity: 1;
-}
-
-:root:not([data-theme="light"]) .daily-chat .chat-composer > textarea::placeholder {
-  color: color-mix(in srgb, var(--chat-text) 68%, var(--chat-canvas));
-  opacity: 1;
-}
-
 .daily-chat-button {
-  min-height: 27px;
-  padding: 4px 8px;
-  background: var(--mac-control);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--uk-h, 28px);
+  padding: 0 12px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-medium, 500);
   white-space: nowrap;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .daily-chat-button--primary {
-  color: var(--mac-on-primary);
-  background: var(--mac-primary);
-  font-weight: 650;
+  color: var(--uk-on-primary);
+  background: var(--uk-primary);
+  box-shadow: var(--uk-shadow-1);
+  font-weight: var(--uk-w-medium, 500);
 }
 
-.daily-chat-button:disabled { opacity: .48; cursor: default; }
+.daily-chat-button:disabled { opacity: 0.5; cursor: default; }
 
 .daily-chat-button:not(:disabled):hover,
-.daily-chat .daily-chat__title:hover { background: var(--mac-control-hover); }
+.daily-chat .daily-chat__title:hover {
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
+}
 
-.daily-chat-menu button:hover { background: var(--elo-hover, var(--mac-hover)); }
+.daily-chat-button--primary:not(:disabled):hover {
+  color: var(--uk-on-primary);
+  background: var(--uk-primary-hover);
+}
 
-.daily-chat-button--primary:not(:disabled):hover { background: var(--mac-primary-hover); }
-
-.daily-chat__error { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.daily-chat__error { margin: 6px 0 0; font-size: var(--uk-t-note, 12px); overflow-wrap: anywhere; }
 
 .daily-chat-popover {
   min-width: 0;
@@ -856,77 +786,53 @@
 }
 
 .daily-chat-popover--permission > button { anchor-name: --daily-chat-permission-trigger; }
-.daily-chat-popover > button > svg { flex: none; color: var(--mac-tertiary); }
+.daily-chat-popover > button > svg { flex: none; color: var(--uk-fg-3); }
 .daily-chat-popover > button > .new-session__muted { flex: none; white-space: nowrap; }
 .daily-chat-popover > button:disabled { opacity: 0.5; background: transparent; cursor: default; }
 
-/* The picker's trigger is also mounted outside this pane (the floating chat), which keeps the
-   rules above as they are. In the pane the capsule is tuned: :where() keeps these at the
-   specificity of the rules above, so the dock's own colours still win. */
 :where(.daily-chat) .daily-chat-popover > button > svg { color: inherit; }
-/* The chevron gives up part of its own side bearing, so the capsule's two ends weigh the same. */
 :where(.daily-chat) .daily-chat-popover > button > svg:last-child { margin-inline: -1px -2px; opacity: 0.58; }
 
-/* A default model is named 「Antigravity（默认）」. A full-width bracket carries half an em of blank,
-   which left a hole before the next segment; its half-width form closes it. */
 :where(.daily-chat) .daily-chat-popover > button > .daily-chat-model-picker__label { font-feature-settings: "halt"; }
 
-/* The account and the effort trail the model name in one quieter voice at one size. */
 :where(.daily-chat) .daily-chat-popover > button > :is(.new-session__muted, .daily-chat-model-picker__trigger-account) {
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
   font-size: inherit;
 }
 
 .daily-chat-popover > .new-session__option[aria-expanded="true"] {
-  color: var(--mac-text);
-  background: var(--mac-hover, var(--mac-control-hover));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
-/* The popovers join the Work family: an 18px frosted surface, a 6px inset and 12px rows. A panel
-   is its own themed surface and is also mounted outside this pane (the floating chat), so it
-   declares the tokens its contents read: the theme's ink, taken back from a terminal-matched dock
-   card, the warm accent, and a recessed well. On dark surfaces a field or a slider track sits
-   darker than the menu around it. */
+/* Popover panels: 12px menu radius, 5px padding, concentric 7px items, no blur [S2, S3, S4]. */
 .new-session__menu.daily-chat-popover__panel {
-  --fc-ink: var(--elo-fg, var(--mac-text));
-  --fc-warm: var(--elo-terracotta, #d97757);
-  --fc-well: rgba(0, 0, 0, 0.26);
+  --fc-ink: var(--uk-fg);
+  --fc-well: var(--uk-fill-1);
   top: calc(100% + 6px);
   min-width: 0;
   max-width: 100%;
   max-height: min(440px, 45dvh);
   margin: 0;
-  padding: 6px;
+  padding: 5px;
   border: 0;
-  border-radius: 18px;
-  background: var(--elo-menu, var(--mac-menu));
-  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  -webkit-backdrop-filter: blur(22px);
-  backdrop-filter: blur(22px);
-  font-size: 13px;
-  animation: daily-chat-pop-in 130ms var(--ease-out);
-}
-
-[data-theme="light"] .new-session__menu.daily-chat-popover__panel { --fc-well: var(--elo-elevated, var(--mac-control)); }
-
-/* 28px reads as the 18px arc above, by the same ratio as the card's 40px for 26px. */
-@supports (corner-shape: superellipse(1.7)) {
-  .new-session__menu.daily-chat-popover__panel,
-  .daily-chat-menu {
-    border-radius: 28px;
-    corner-shape: superellipse(1.7);
-  }
+  border-radius: var(--uk-r-menu, 12px);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font-size: var(--uk-t-menu, 13px);
+  animation: daily-chat-pop-in var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat-popover__panel .new-session__item {
-  min-height: 36px;
-  gap: 10px;
-  padding: 7px 11px;
-  border-radius: 12px;
-  font-size: 13px;
+  min-height: var(--uk-h-menu, 28px);
+  gap: var(--uk-gap-2, 8px);
+  padding: 5px 8px;
+  border-radius: var(--uk-r-row, 7px);
+  font-size: var(--uk-t-menu, 13px);
 }
 
-.daily-chat-popover__panel .new-session__item small { font-size: 11.5px; }
+.daily-chat-popover__panel .new-session__item small { font-size: var(--uk-t-note, 12px); }
 
 .daily-chat-popover .daily-chat-popover__panel--models {
   right: 0;
@@ -948,8 +854,8 @@
   align-items: center;
   justify-content: space-between;
   padding-inline: 4px;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-strong, 600);
 }
 
 .daily-chat-model-picker__caption > button[type="button"] {
@@ -957,7 +863,7 @@
   align-items: center;
   gap: 3px;
   padding: 3px 6px;
-  color: var(--mac-accent-text);
+  color: var(--uk-link);
   cursor: pointer;
 }
 
@@ -983,11 +889,11 @@
 .daily-chat-model-picker__search {
   flex: none;
   padding: 3px 5px 5px;
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
-.daily-chat-model-picker__search > input[type="search"] { font-family: var(--mac-font); }
-.daily-chat-model-picker__search input::placeholder { color: var(--mac-tertiary); }
+.daily-chat-model-picker__search > input[type="search"] { font-family: var(--uk-font, var(--mac-font)); }
+.daily-chat-model-picker__search input::placeholder { color: var(--uk-fg-3); }
 .daily-chat-model-picker__search > button { white-space: nowrap; }
 
 .daily-chat-model-picker__groups {
@@ -1004,7 +910,7 @@
 }
 
 .daily-chat-model-picker__groups ul { margin: 0; padding: 0; list-style: none; }
-.daily-chat .new-session__mark[data-provider="deepseek"] { color: var(--mac-blue-text); }
+.daily-chat .new-session__mark[data-provider="deepseek"] { color: var(--uk-link); }
 
 .daily-chat-model-picker__label {
   min-width: 0;
@@ -1014,19 +920,19 @@
 }
 
 .daily-chat-model-picker__row .new-session__status { padding-left: 0; }
-.daily-chat-model-picker__row[data-status="ready"] .new-session__status { color: var(--mac-accent-text); }
-.daily-chat-model-picker__row[data-status="candidate"] .new-session__status { color: var(--mac-blue-text); }
-.daily-chat-model-picker__row[data-status="unconfigured"] .new-session__status { color: var(--mac-orange-text); }
-.daily-chat-model-picker__row[data-status="unavailable"] .new-session__status { color: var(--mac-danger-text); }
+.daily-chat-model-picker__row[data-status="ready"] .new-session__status { color: var(--uk-done); }
+.daily-chat-model-picker__row[data-status="candidate"] .new-session__status { color: var(--uk-link); }
+.daily-chat-model-picker__row[data-status="unconfigured"] .new-session__status { color: var(--uk-waiting); }
+.daily-chat-model-picker__row[data-status="unavailable"] .new-session__status { color: var(--uk-danger-text); }
 
 .daily-chat-model-picker__details {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 6px;
-  padding: 0 9px 5px 32px;
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  padding: 0 8px 5px 30px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny, 11px);
 }
 
 .daily-chat-model-picker__details > span { overflow-wrap: anywhere; }
@@ -1034,30 +940,35 @@
 
 .daily-chat-model-picker__effort {
   flex: none;
-  border-top: 1px solid var(--mac-separator);
+  border-top: 1px solid var(--uk-line);
 }
 
 .daily-chat-model-picker__effort .new-session__efforts button:hover:not(.is-on) {
-  color: var(--mac-text);
-  background: var(--mac-control-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat-popover__panel--permission .new-session__item small { overflow-wrap: anywhere; }
 
-/* Anyone who asks the system for less motion keeps the colour and shadow feedback, not the
-   scale, the rise or the spin. */
 @media (prefers-reduced-motion: reduce) {
   .daily-chat-draft .new-session__spinner { animation: none; }
 
   .daily-chat-menu,
   .new-session__menu.daily-chat-popover__panel { animation: none; }
 
-  .daily-chat-draft__toolbar .new-session__send:is(:hover, :active):not(:disabled),
-  .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):is(:hover, :active):not(:disabled) {
-    transform: none;
+  .daily-chat :is(.chat-composer, .daily-chat-draft__composer),
+  .daily-chat-draft__toolbar .new-session__send,
+  .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop),
+  .daily-chat :is(.chat-composer__bar, .daily-chat-draft__toolbar) .chat-control-attach,
+  .daily-chat .new-session__agent,
+  .daily-chat-draft__options .new-session__option,
+  .daily-chat-button,
+  .daily-chat-menu button {
+    transition: none;
   }
 }
 
+/* Promote dialog: 24px dialog radius, dimmed backdrop, translucent ring + dialog shadow [S2, S4]. */
 .daily-chat-promote__backdrop {
   position: fixed;
   z-index: 160;
@@ -1065,8 +976,8 @@
   display: grid;
   grid-template-rows: minmax(0, 1fr);
   place-items: center;
-  padding: 14px;
-  background: var(--mac-backdrop);
+  padding: var(--uk-gap-5, 24px);
+  background: var(--uk-backdrop);
   -webkit-app-region: no-drag;
 }
 
@@ -1078,26 +989,26 @@
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--mac-separator);
-  border-radius: var(--mac-radius-xl);
-  color: var(--mac-text);
-  background: var(--mac-elevated);
-  box-shadow: var(--mac-shadow-sheet);
-  font: 13px var(--mac-font);
+  border: 0;
+  border-radius: var(--uk-r-dialog, 24px);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-dialog);
+  font: var(--uk-w-normal, 400) var(--uk-t-menu, 13px)/var(--uk-lh-ui, 20px) var(--uk-font, var(--mac-font));
 }
 
 .daily-chat-promote :is(header, footer) {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
-  padding: 12px 16px;
+  gap: var(--uk-gap-2, 8px);
+  padding: 14px 16px;
 }
 
-.daily-chat-promote header { justify-content: space-between; border-bottom: 1px solid var(--mac-separator); }
-.daily-chat-promote header h2 { margin: 0; font-size: 16px; font-weight: 650; }
-.daily-chat-promote header p { margin: 3px 0 0; color: var(--mac-secondary); font-size: 12px; }
-.daily-chat-promote footer { justify-content: end; border-top: 1px solid var(--mac-separator); }
+.daily-chat-promote header { justify-content: space-between; border-bottom: 1px solid var(--uk-line); }
+.daily-chat-promote header h2 { margin: 0; font-size: var(--uk-t-head, 16px); font-weight: var(--uk-w-strong, 600); }
+.daily-chat-promote header p { margin: 3px 0 0; color: var(--uk-fg-3); font-size: var(--uk-t-note, 12px); }
+.daily-chat-promote footer { justify-content: end; border-top: 1px solid var(--uk-line); }
 
 .daily-chat-promote form {
   display: flex;
@@ -1106,7 +1017,7 @@
 }
 
 .daily-chat-promote__body {
-  padding: 14px 16px;
+  padding: var(--uk-gap-4, 16px);
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -1115,13 +1026,13 @@
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: var(--uk-gap-3, 12px);
   margin: 0;
   padding: 0;
   border: 0;
 }
 
-.daily-chat-promote label { display: grid; gap: 4px; color: var(--mac-secondary); }
+.daily-chat-promote label { display: grid; gap: var(--uk-gap-1, 4px); color: var(--uk-fg-2); font-size: var(--uk-t-note, 12px); }
 .daily-chat-promote :is(.daily-chat-promote__check, .daily-chat-promote__files label) {
   display: flex;
   align-items: center;
@@ -1135,47 +1046,71 @@
 .daily-chat-sidebar__edit {
   box-sizing: border-box;
   min-width: 0;
-  border: 1px solid var(--mac-field-border);
-  border-radius: var(--mac-radius-sm);
-  color: var(--mac-text);
-  background: var(--mac-control);
+  border: 0;
+  border-radius: var(--uk-r-row, 7px);
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
   font: inherit;
+  font-size: var(--uk-t-menu, 13px);
 }
 
 .daily-chat-promote :is(input:not([type="checkbox"]), select, textarea) {
   width: 100%;
-  padding: 6px 7px;
+  padding: 6px 10px;
 }
 
-.daily-chat-promote textarea { min-height: 72px; max-height: 42vh; resize: vertical; }
-.daily-chat-promote input[type="checkbox"] { accent-color: var(--mac-accent); }
+.daily-chat-promote :is(input:not([type="checkbox"]), select) {
+  height: var(--uk-h-lg, 32px);
+  border-radius: var(--uk-r-full, 999px);
+}
+
+.daily-chat-promote textarea {
+  min-height: 72px;
+  max-height: 42vh;
+  border-radius: var(--uk-r-menu, 12px);
+  resize: vertical;
+}
+
+.daily-chat-promote :is(input, select, textarea):focus,
+.daily-chat__title-edit:focus,
+.daily-chat-sidebar__edit:focus {
+  outline: none;
+  box-shadow: var(--uk-focus-field);
+}
+
+.daily-chat-promote input[type="checkbox"] {
+  accent-color: var(--uk-primary);
+  box-shadow: none;
+}
 
 .daily-chat-promote__destination {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   margin: 0 0 10px;
 }
 
-.daily-chat-promote__destination dt { color: var(--mac-secondary); font-size: 11px; }
+.daily-chat-promote__destination dt { color: var(--uk-fg-3); font-size: var(--uk-t-tiny, 11px); }
 .daily-chat-promote__destination dd { margin: 2px 0 0; overflow-wrap: anywhere; }
-.daily-chat-promote__note { margin: 7px 0 0; color: var(--mac-orange-text); }
+.daily-chat-promote__note { margin: 7px 0 0; color: var(--uk-waiting); }
 
 .daily-chat-promote__files {
   min-width: 0;
   margin: 10px 0 0;
-  padding: 6px 8px;
-  border: 1px solid var(--mac-field-border);
-  border-radius: var(--mac-radius);
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--uk-r-card, 16px);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
 }
 
 .daily-chat-promote__files label { padding: 3px 0; }
-.daily-chat-promote__files span { flex: 1; color: var(--mac-text); overflow-wrap: anywhere; }
+.daily-chat-promote__files span { flex: 1; color: var(--uk-fg); overflow-wrap: anywhere; }
 .daily-chat-promote__files small { flex: none; }
 
 :is(.daily-chat, .daily-chat-sidebar, .daily-chat-menu, .daily-chat-promote) :focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
 .daily-chat .chat-composer textarea:focus-visible,

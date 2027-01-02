@@ -3,7 +3,9 @@ import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import type { WorktreeDetails } from "../../../shared/worktrees";
 import { worktreeLabel, type SidebarWorktreeView } from "./worktree-groups";
+import "../ui-kit/tokens.css";
 import "./worktrees.css";
+import "../forms/dialogs.css";
 
 const copy = {
   "zh-CN": {
@@ -80,10 +82,10 @@ export function WorktreeDetailsDialog({
   };
 
   return (
-    <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section
         ref={dialog}
-        className="wtd-dialog"
+        className="wtd-dialog dialog-uk"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-details-title"
@@ -104,7 +106,7 @@ export function WorktreeDetailsDialog({
             placeholder={t.titlePlaceholder(fallback)}
             onChange={(event) => setTitle(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
                 submit();
               }
@@ -157,14 +159,15 @@ export function WorktreeParentPickerDialog({
   const t = copy[language];
   const [selected, setSelected] = useState<string>(worktree.parentKey ?? "");
   const dialogRef = useRef<HTMLElement>(null);
-  useFocusScope(dialogRef, { kind: "modal", onEscape: onClose });
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useFocusScope(dialogRef, { kind: "modal", initialFocus: cancelRef, onEscape: onClose });
 
   return (
-    <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section
         ref={dialogRef}
         tabIndex={-1}
-        className="wtd-dialog"
+        className="wtd-dialog dialog-uk"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-parent-title"
@@ -195,7 +198,7 @@ export function WorktreeParentPickerDialog({
           </div>
         )}
         <footer className="wtd-footer">
-          <button type="button" onClick={onClose}>{t.cancel}</button>
+          <button type="button" ref={cancelRef} onClick={onClose}>{t.cancel}</button>
           <button
             type="button"
             className="wtd-primary"
@@ -241,10 +244,10 @@ export function WorktreeProjectGroupDialog({
   };
 
   return (
-    <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section
         ref={dialog}
-        className="wtd-dialog"
+        className="wtd-dialog dialog-uk"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-group-title"
@@ -264,7 +267,7 @@ export function WorktreeProjectGroupDialog({
             placeholder={t.groupPlaceholder}
             onChange={(event) => setName(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
                 submit();
               }

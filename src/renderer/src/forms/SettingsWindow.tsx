@@ -31,6 +31,7 @@ import { botSettingsPageId } from "../bot/settings/bot-settings-navigation";
 import { useSettingsBots } from "./use-settings-bots";
 import { SettingsIcon } from "./settings-icons";
 import { RuntimeProfileBadge } from "./RuntimeProfileBadge";
+import "../ui-kit/tokens.css";
 import "./dialogs.css";
 import "./settings-page.css";
 
@@ -162,6 +163,9 @@ const chrome = {
   "zh-CN": { title: "设置", back: "返回应用", search: "搜索设置", noMatch: "没有匹配的设置", pages: "设置页面", match: (term: string) => `含「${term}」`, newHost: "添加主机", bots: "Bots", botHint: "这个 Bot 的身份、Agent、计划、记忆和访问设置。", botsLoading: "正在读取 Bots…", botsError: "暂时无法读取 Bots" },
   en: { title: "Settings", back: "Back to app", search: "Search settings", noMatch: "No matching settings", pages: "Settings pages", match: (term: string) => `Has “${term}”`, newHost: "Add host", bots: "Bots", botHint: "Identity, Agent, schedule, memory and access for this Bot.", botsLoading: "Loading Bots…", botsError: "Bots are unavailable" },
 } as const;
+
+/** Pages built from lists, tables or side-by-side cards; the rest keep the narrow settings column. */
+const listWidthPages: ReadonlySet<SettingsPage> = new Set<SettingsPage>(["agents", "plugins", "stats", "hosts", "worktrees"]);
 
 const alwaysOffered: readonly SettingsPage[] = ["profile", "appearance", "chat", "sidebar", "terminal", "codeEditor", "notifications", "shortcuts"];
 
@@ -342,11 +346,15 @@ export function SettingsWindow({
   const botEntry = visibleBotEntries.find((entry) => entry.id === page);
   const staticPage: StaticSettingsPage | undefined = botEntry ? undefined : isBotsSubpage(page) ? "bots" : (page as StaticSettingsPage);
   const info = botEntry ? { label: botEntry.label, hint: t.botHint } : settingsPageInfo(staticPage!)[language];
-  const groupLabel = botEntry ? t.bots : settingsGroups.find((group) => group.pages.includes(staticPage!))?.label[language];
   const editingHost = hostView.kind === "edit" ? hosts?.hosts.find((snapshot) => snapshot.host.id === hostView.hostId)?.host : undefined;
   const hostCrumb = page === "hosts" && hostView.kind !== "list" ? (hostView.kind === "new" ? t.newHost : editingHost?.displayName) : undefined;
   const botsCrumb = botsSubpage ? botsSubpageInfo(botsSubpage)[language].label : undefined;
   const agentCrumb = page === "agentLaunch" && selectedAgent ? (terminalAgentLabel(selectedAgent) ?? selectedAgent) : undefined;
+  // A page's own title and the list on the left already name it, so only the pages under one say where they are.
+  const subpage = hostCrumb ? { name: hostCrumb, up: () => setHostView({ kind: "list" }) }
+    : botsCrumb ? { name: botsCrumb, up: () => choose("bots") }
+    : agentCrumb ? { name: agentCrumb, up: () => setSelectedAgent(undefined) }
+    : undefined;
 
   let content: ReactNode;
   switch (page) {
@@ -645,31 +653,16 @@ export function SettingsWindow({
 
       <div className="settings-screen__content">
         <header className="settings-screen__crumb">
-          <span>{t.title}</span>
-          <span aria-hidden="true">/</span>
-          {groupLabel ? <><span>{groupLabel}</span><span aria-hidden="true">/</span></> : null}
-          {hostCrumb ? (
+          {subpage ? (
             <>
-              <button type="button" onClick={() => setHostView({ kind: "list" })}>{info.label}</button>
+              <button type="button" onClick={subpage.up}>{info.label}</button>
               <span aria-hidden="true">/</span>
-              <b aria-current="page">{hostCrumb}</b>
+              <b aria-current="page">{subpage.name}</b>
             </>
-          ) : botsCrumb ? (
-            <>
-              <button type="button" onClick={() => choose("bots")}>{info.label}</button>
-              <span aria-hidden="true">/</span>
-              <b aria-current="page">{botsCrumb}</b>
-            </>
-          ) : agentCrumb ? (
-            <>
-              <button type="button" onClick={() => setSelectedAgent(undefined)}>{info.label}</button>
-              <span aria-hidden="true">/</span>
-              <b aria-current="page">{agentCrumb}</b>
-            </>
-          ) : <b aria-current="page">{info.label}</b>}
+          ) : null}
         </header>
         <div className="settings-screen__scroll" ref={scroller}>
-          <div className="settings-screen__inner">
+          <div className="settings-screen__inner" data-width={listWidthPages.has(page) ? "list" : undefined}>
             {page === "hosts" || (page === "agentLaunch" && selectedAgent) ? null : (
               <div className="settings-page-title">
                 <div>

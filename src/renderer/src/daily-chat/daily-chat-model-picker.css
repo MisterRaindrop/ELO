@@ -1,6 +1,4 @@
-/* The model picker's panel. Its surface, radius, shadow and the --fc-* tokens come from
-   daily-chat.css; this file lays out its two views, the effort card and the model list, in the
-   same rounded grammar: circles for icon buttons, capsules for fields and chips, 12px rows. */
+/* The model picker's panel: ui-kit menu grammar with concentric 7px rows inside a 12px surface [S1–S3]. */
 .daily-chat-popover .daily-chat-popover__panel--models[data-view] {
   position: fixed;
   box-sizing: border-box;
@@ -24,24 +22,26 @@
 }
 
 .daily-chat-model-picker__trigger-account {
-  color: var(--mac-secondary);
-  font-size: 12px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .daily-chat-popover__panel--models button {
   min-width: 0;
   padding: 0;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--uk-r-row, 7px);
   color: inherit;
   background: transparent;
   font: inherit;
   cursor: pointer;
-  transition: background-color 110ms var(--ease-out), color 110ms var(--ease-out);
+  transition:
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat-popover__panel--models button:not(:disabled, [aria-disabled="true"]):hover {
-  background: var(--elo-hover, var(--mac-control-hover));
+  background: var(--uk-fill-2);
 }
 
 .daily-chat-popover__panel--models button:disabled {
@@ -51,17 +51,17 @@
 .daily-chat-popover__panel--models .daily-chat-model-picker__icon {
   position: relative;
   display: grid;
-  width: 32px;
-  height: 32px;
+  width: var(--uk-h, 28px);
+  height: var(--uk-h, 28px);
   flex: none;
   place-items: center;
-  border-radius: 999px;
-  color: var(--elo-secondary, var(--mac-secondary));
-  font-size: 18px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-head, 16px);
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__icon:not([aria-disabled="true"]):hover {
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
 }
 
 .daily-chat-model-picker__icon[data-picker-tooltip]::after {
@@ -69,29 +69,27 @@
   z-index: 30;
   bottom: calc(100% + 6px);
   inset-inline-start: 0;
-  padding: 4px 8px;
+  padding: 4px 9px;
   border: 0;
-  border-radius: 7px;
-  color: var(--mac-text);
-  background: var(--mac-menu);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
-  box-shadow: 0 0 0 1px var(--mac-separator-strong), 0 6px 18px -4px rgb(0 0 0 / 0.28);
-  font-size: 11px;
-  font-weight: 450;
-  line-height: 1.45;
+  border-radius: var(--uk-r-menu, 12px);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-shadow-float);
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-normal, 400);
+  line-height: var(--uk-lh-note, 16px);
   white-space: nowrap;
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
   content: attr(data-picker-tooltip);
-  transition: opacity 120ms ease, visibility 120ms;
+  transition: opacity var(--uk-fast, 150ms) var(--uk-ease, ease), visibility var(--uk-fast, 150ms);
 }
 
 .hub-layout[data-skin] .daily-chat-model-picker__icon[data-picker-tooltip]::after {
   background: var(--elo-menu, var(--skin-card));
   color: var(--skin-text);
-  box-shadow: 0 0 0 1px var(--skin-border), 0 6px 18px -4px rgb(0 0 0 / 0.28);
+  box-shadow: 0 0 0 1px var(--skin-border), var(--uk-shadow-float);
 }
 
 .daily-chat-model-picker__icon[data-tooltip-align="end"]::after {
@@ -105,12 +103,15 @@
 
 @media (forced-colors: active) {
   .daily-chat-model-picker__icon[data-picker-tooltip]::after {
+    /* ui-kit-ignore: forced-colors fallback */
     border: 1px solid CanvasText;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .daily-chat-model-picker__icon[data-picker-tooltip]::after { transition: none; }
+  .daily-chat-model-picker__icon[data-picker-tooltip]::after,
+  .daily-chat-popover__panel--models button,
+  .daily-chat-model-picker__filter { transition: none; }
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__icon[aria-disabled="true"] {
@@ -118,7 +119,7 @@
 }
 
 .daily-chat-model-picker__icon[aria-disabled="true"] > svg {
-  opacity: .45;
+  opacity: 0.45;
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__effort-header .daily-chat-model-picker__icon {
@@ -145,38 +146,38 @@
   height: 26px;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
   padding: 0 10px;
-  border-radius: 999px;
-  background: var(--elo-hover, var(--mac-control));
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-fill-2);
 }
 
 .daily-chat-popover__panel--models button.daily-chat-model-picker__current:hover {
-  background: var(--elo-active, var(--mac-control-hover));
+  background: var(--uk-fill-3);
 }
 
 .daily-chat-model-picker__current strong {
   flex: none;
-  color: var(--elo-fg, var(--mac-text));
-  font-size: 12.5px;
-  font-weight: 600;
+  color: var(--uk-fg);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-strong, 600);
   line-height: 1.15;
   white-space: nowrap;
 }
 
 .daily-chat-model-picker__current strong[data-warm="true"] {
-  color: var(--mac-orange-text, #f59e0b);
+  color: var(--uk-waiting);
 }
 
 .daily-chat-model-picker__current .daily-chat-model-picker__label {
-  color: var(--elo-secondary, var(--mac-secondary));
-  font-size: 12px;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .daily-chat-model-picker__separator,
 .daily-chat-model-picker__current > svg {
   flex: none;
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
 }
 
 /* A recessed capsule track. The fill covers the stops it has passed; the rest stay as dots. */
@@ -186,9 +187,9 @@
   height: 22px;
   flex: none;
   overflow: hidden;
-  border-radius: 999px;
-  background: var(--fc-well);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc-ink) 7%, transparent);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--fc-well, var(--uk-fill-1));
+  box-shadow: inset 0 0 0 1px var(--uk-line);
   cursor: pointer;
   touch-action: none;
   user-select: none;
@@ -208,8 +209,8 @@
   position: absolute;
   z-index: 1;
   inset: 0 auto 0 calc(-1 * var(--daily-chat-slider-inset));
-  border-radius: 999px;
-  background: var(--fc-warm);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-primary);
 }
 
 .daily-chat-model-picker__ticks {
@@ -223,8 +224,8 @@
 .daily-chat-model-picker__ticks span {
   width: 3px;
   height: 3px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--fc-ink) 40%, transparent);
+  border-radius: var(--uk-r-full, 999px);
+  background: color-mix(in srgb, var(--uk-fg) 35%, transparent);
 }
 
 .daily-chat-model-picker__thumb {
@@ -234,12 +235,9 @@
   width: 20px;
   height: 20px;
   transform: translateX(-50%);
-  border-radius: 50%;
-  background: #fff;
-  box-shadow:
-    0 0 0 0.5px rgb(0 0 0 / .1),
-    0 1px 2px rgb(0 0 0 / .22),
-    0 2px 6px rgb(0 0 0 / .18);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-on-primary);
+  box-shadow: var(--uk-ring), var(--uk-shadow-1);
 }
 
 .daily-chat-model-picker__list-header,
@@ -255,23 +253,20 @@
   padding-bottom: 6px;
 }
 
-/* The search field is focused whenever the list opens, so its focus is a warm hairline and a faint
-   halo, the composer card's own, instead of the full keyboard ring. */
+/* Search field uses neutral --uk-focus-field focus [C1]. */
 .daily-chat-model-picker__filter {
   flex: 1;
   gap: 7px;
   padding: 0 11px;
-  border-radius: 999px;
-  color: var(--elo-muted, var(--mac-secondary));
-  background: var(--fc-well);
-  box-shadow: 0 0 0 1px transparent, 0 0 0 3px transparent;
-  transition: box-shadow 140ms var(--ease-out);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-3);
+  background: var(--fc-well, var(--uk-fill-1));
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  transition: box-shadow var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .daily-chat-model-picker__filter:focus-within {
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 45%, var(--fc-ink)) 22%, transparent),
-    0 0 0 3px color-mix(in srgb, var(--fc-warm) 13%, transparent);
+  box-shadow: var(--uk-focus-field);
 }
 
 .daily-chat-model-picker__filter svg {
@@ -282,18 +277,19 @@
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  height: 32px;
+  height: var(--uk-h-lg, 32px);
   padding: 0;
   outline: none;
   border: 0;
-  color: var(--elo-fg, var(--mac-text));
+  color: var(--uk-fg);
   background: transparent;
   box-shadow: none;
   font: inherit;
+  font-size: var(--uk-t-menu, 13px);
 }
 
 .daily-chat-model-picker__filter input::placeholder {
-  color: var(--elo-muted, var(--mac-tertiary));
+  color: var(--uk-fg-3);
 }
 
 /* The engine's clear button is accent blue; here it is one more quiet glyph. */
@@ -306,15 +302,15 @@
 .daily-chat-model-picker__group > h3 {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin: 8px 0 3px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--fc-ink) 5.5%, transparent);
-  color: var(--elo-fg, var(--mac-text));
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  gap: 6px;
+  margin: var(--uk-gap-2, 8px) 0 2px;
+  padding: 4px 8px;
+  border-radius: var(--uk-r-row, 7px);
+  background: transparent;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
+  line-height: var(--uk-lh-note, 16px);
 }
 
 .daily-chat-model-picker__group:first-child > h3 {
@@ -322,10 +318,10 @@
 }
 
 .daily-chat-model-picker__extra > h3 {
-  padding: 4px 10px 4px;
-  color: var(--elo-fg, var(--mac-text));
-  font-size: 12px;
-  font-weight: 700;
+  padding: 4px 8px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__item,
@@ -333,10 +329,10 @@
   display: flex;
   box-sizing: border-box;
   width: 100%;
-  min-height: 34px;
+  min-height: var(--uk-h-menu, 28px);
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: var(--uk-gap-2, 8px);
+  padding: 5px 8px;
   text-align: start;
 }
 
@@ -354,15 +350,15 @@
 .daily-chat-model-picker__row small,
 .daily-chat-model-picker__row-note,
 .daily-chat-model-picker__note {
-  color: var(--elo-muted, var(--mac-secondary));
-  font-size: 11.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .daily-chat-model-picker__check {
   flex: none;
-  color: var(--mac-accent-strong, currentColor);
-  font-size: 14px;
-  font-weight: 700;
+  color: var(--uk-fg);
+  font-size: var(--uk-t-ui, 14px);
+  font-weight: var(--uk-w-medium, 500);
 }
 
 .daily-chat-model-picker__row-note {
@@ -370,33 +366,33 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 6px;
-  padding: 0 10px 6px;
+  padding: 0 8px 6px;
   overflow-wrap: anywhere;
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__settings {
   flex: none;
   padding: 3px 9px;
-  border-radius: 999px;
-  color: var(--mac-blue-text);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-link);
 }
 
 .daily-chat-popover__panel--models .daily-chat-model-picker__disclosure {
   justify-content: space-between;
-  color: var(--elo-secondary, var(--mac-secondary));
+  color: var(--uk-fg-2);
 }
 
 .daily-chat-model-picker__extra {
   margin-top: 6px;
   padding-top: 6px;
-  border-top: 1px solid var(--elo-border, var(--mac-separator));
+  border-top: 1px solid var(--uk-line);
 }
 
 .daily-chat-model-picker__note {
-  padding: 6px 10px;
+  padding: 6px 8px;
   overflow-wrap: anywhere;
 }
 
 .daily-chat-model-picker__note[role="alert"] {
-  color: var(--mac-danger-text);
+  color: var(--uk-danger-text);
 }

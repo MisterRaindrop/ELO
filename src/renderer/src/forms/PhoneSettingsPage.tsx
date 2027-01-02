@@ -465,7 +465,6 @@ export function PhoneSettingsPage({
           </span>
           <select
             aria-label={t.accessMode}
-            className="settings-select--compact"
             value={accessMode}
             disabled={busy}
             onChange={(event) => handleAccessModeChange(event.currentTarget.value as MobilePairingAccessMode)}
@@ -532,7 +531,6 @@ export function PhoneSettingsPage({
           </span>
           <select
             aria-label={t.mode}
-            className="settings-select--compact"
             value={viewMode}
             disabled={busy}
             onChange={(event) => selectMode(event.currentTarget.value as ConnectionMode)}

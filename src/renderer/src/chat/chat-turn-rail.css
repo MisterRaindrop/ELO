@@ -39,7 +39,7 @@
   overscroll-behavior: contain;
   pointer-events: auto;
   opacity: 0.55;
-  transition: opacity 300ms ease;
+  transition: opacity var(--uk-open, 200ms) var(--uk-ease, ease);
 }
 
 /* At rest the rail stays behind the conversation. Reaching for it, or for its preview, brings it forward. */
@@ -53,7 +53,7 @@
   width: 100%;
   height: 12px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full, 999px);
   padding: 0;
   background: transparent;
   cursor: pointer;
@@ -63,16 +63,19 @@
   content: "";
   width: 4px;
   height: 4px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--chat-text) 40%, var(--chat-canvas));
-  transition: width 200ms cubic-bezier(0.16, 1, 0.3, 1), height 200ms cubic-bezier(0.16, 1, 0.3, 1), scale 200ms cubic-bezier(0.16, 1, 0.3, 1), background-color 200ms ease;
+  border-radius: var(--uk-r-full, 999px);
+  background: color-mix(in srgb, var(--chat-text, var(--uk-fg)) 40%, var(--chat-canvas, var(--uk-bg)));
+  transition:
+    width var(--uk-open, 200ms) var(--uk-ease, cubic-bezier(0.16, 1, 0.3, 1)),
+    height var(--uk-open, 200ms) var(--uk-ease, cubic-bezier(0.16, 1, 0.3, 1)),
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 /* The turn being read and hovered/focused dots step cleanly to 6px while inactive turns stay at 4px. */
 .chat-turn-rail__track button[aria-current]::before {
   width: 6px;
   height: 6px;
-  background: var(--chat-text);
+  background: var(--chat-text, var(--uk-fg));
   box-shadow: none;
   scale: 1;
 }
@@ -84,16 +87,15 @@
 }
 
 .chat-turn-rail__track button:not([aria-current]):is(:hover, :focus-visible)::before {
-  background: var(--chat-faint);
+  background: var(--chat-faint, var(--uk-fg-2));
 }
 
 .chat-turn-rail__track button:focus-visible {
-  outline: 1.5px solid var(--mac-focus-color);
-  outline-offset: -1px;
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .chat-turn-rail__preview {
-  --rail-shade: oklch(from var(--chat-canvas) 0 0 0 / calc(0.44 - 0.36 * l));
   position: absolute;
   top: 0;
   left: calc(100% + 10px);
@@ -102,17 +104,11 @@
   overflow: hidden;
   padding: 13px 15px;
   border: 0;
-  border-radius: 16px;
-  color: var(--chat-text);
-  /* Raised off the canvas like the artifact card, and a little higher: see chat-artifact-card.css. */
-  background: oklch(from var(--chat-canvas) max(0.19, l + 0.04) calc(c * min(1, 8 - 8 * l)) h);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 6%),
-    0 0 0 1px color-mix(in srgb, var(--chat-text) 9%, transparent),
-    0 1px 2px var(--rail-shade),
-    0 8px 18px -8px var(--rail-shade),
-    0 22px 44px -18px var(--rail-shade);
-  font-size: 12.5px;
+  border-radius: var(--uk-r-card, 16px);
+  color: var(--chat-text, var(--uk-fg));
+  background: var(--chat-float-fill, var(--uk-raised));
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font-size: var(--uk-t-note, 12px);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -125,35 +121,35 @@
 }
 
 .chat-turn-rail__preview strong {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-strong, 600);
 }
 
 .chat-turn-rail__preview p {
   -webkit-line-clamp: 3;
   margin: 4px 0 0;
-  color: color-mix(in srgb, var(--chat-text) 72%, var(--chat-canvas));
+  color: var(--chat-faint, var(--uk-fg-2));
 }
 
 .chat-turn-rail__preview footer {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
-  margin-top: 8px;
-  color: var(--chat-fainter);
-  font-size: 11px;
+  gap: var(--uk-gap-3, 12px);
+  margin-top: var(--uk-gap-2, 8px);
+  color: var(--chat-fainter, var(--uk-fg-3));
+  font-size: var(--uk-t-tiny, 11px);
   font-variant-numeric: tabular-nums;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-reduce-effects="true"]) .chat-turn-rail__preview {
-    animation: chat-turn-rail-preview 120ms var(--ease-out, ease-out);
-    transition: translate 140ms var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+    animation: chat-turn-rail-preview var(--uk-fast, 150ms) var(--uk-ease, ease-out);
+    transition: translate var(--uk-fast, 150ms) var(--uk-ease, cubic-bezier(0.16, 1, 0.3, 1));
   }
 }
 
 @keyframes chat-turn-rail-preview {
-  from { opacity: 0; transform: translateX(-4px); }
+  from { opacity: 0; translate: -4px 0; }
 }
 
 :root[data-reduce-effects="true"] .chat-turn-rail__track,
@@ -174,5 +170,6 @@
 
 /* Forced colours drop the shadow that edges the preview. */
 @media (forced-colors: active) {
+  /* ui-kit-ignore: forced-colors fallback */
   .chat-turn-rail__preview { border: 1px solid CanvasText; }
 }

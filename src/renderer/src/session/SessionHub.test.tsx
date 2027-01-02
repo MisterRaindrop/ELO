@@ -429,21 +429,19 @@ describe("SessionHub workspace quick create", () => {
     expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith("hosts");
   });
 
-  it("follows the add button on scroll and keeps the menu inside the viewport on resize", () => {
+  it("positions the add menu with 4px button gap and dismisses on scroll or resize (M17/M18)", () => {
     renderHub();
     const add = button("添加项目或任务");
     const anchor = vi.spyOn(add, "getBoundingClientRect").mockReturnValue(new DOMRect(240, 100, 26, 26));
     fireEvent.click(add);
     const menu = screen.getByRole("menu");
-    expect(menu.style.top).toBe("132px");
-    Object.defineProperties(menu, { offsetWidth: { value: 214 }, offsetHeight: { value: 165 } });
-    anchor.mockReturnValue(new DOMRect(240, 50, 26, 26));
+    expect(menu.style.top).toBe("130px");
     fireEvent.scroll(add.closest(".session-hub__list")!);
-    expect(menu).toHaveStyle({ left: "52px", top: "82px" });
-    vi.stubGlobal("innerWidth", 266);
-    vi.stubGlobal("innerHeight", 220);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(add);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
     fireEvent.resize(window);
-    expect(menu).toHaveStyle({ left: "44px", top: "47px" });
+    expect(screen.queryByRole("menu")).toBeNull();
     anchor.mockRestore();
   });
 
@@ -693,7 +691,7 @@ describe("SessionHub flat projects", () => {
     renderHub({ onProjectsChange, onCleanupWorktrees, onNewSession });
     const menu = () => contextMenu(toggle(), "目录操作");
     const scope = { hostId: "host-1", directory: "/srv/app" };
-    fireEvent.click(menu().getByRole("menuitem", { name: "固定在列表里" }));
+    fireEvent.click(menu().getByRole("menuitem", { name: "固定" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ directories: [{ hostId: "host-1", path: "/srv/app" }] }));
     fireEvent.click(menu().getByRole("menuitem", { name: "取消固定" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ directories: [] }));
@@ -724,7 +722,7 @@ describe("SessionHub flat projects", () => {
     fireEvent.click(checkout);
     expect(onNewSession).toHaveBeenCalledExactlyOnceWith({ hostId: "host-1", directory: path, fromWorktree: true });
     const menu = contextMenu(checkout, "worktree 操作");
-    fireEvent.click(menu.getByRole("menuitem", { name: "标记为未读" }));
+    fireEvent.click(menu.getByRole("menuitem", { name: "标为未读" }));
     expect(onProjectsChange).toHaveBeenCalledWith(expect.objectContaining({ unreadWorktrees: [worktreeKey("host-1", path)] }));
     expect(within(row("review")).getByRole("img", { name: "未读" })).toHaveClass("elo-status-dot--unread");
     expect(within(row("1")).queryByRole("img")).toBeNull();
@@ -877,12 +875,12 @@ describe("SessionHub session status", () => {
     expect(dot).toHaveClass("elo-status-dot--unread");
     expect(getComputedStyle(dot).background).toBe("var(--elo-accent)");
     const menu = contextMenu(row("1"), "会话操作");
-    fireEvent.click(menu.getByRole("menuitem", { name: "标记完成通知为已读" }));
+    fireEvent.click(menu.getByRole("menuitem", { name: "标为已读" }));
     expect(onAcknowledgeSession).toHaveBeenCalledExactlyOnceWith(completed.id);
     expect(onSelectSession).not.toHaveBeenCalled();
     rerender({ unreadCompletedSessionIds: new Set() });
     expect(within(row("1")).queryByRole("img")).toBeNull();
-    expect(contextMenu(row("1"), "会话操作").queryByRole("menuitem", { name: "标记完成通知为已读" })).toBeNull();
+    expect(contextMenu(row("1"), "会话操作").queryByRole("menuitem", { name: "标为已读" })).toBeNull();
   });
 
   it("shows a single pulsing blue working dot or orange waiting dot ahead of stale unread state", () => {
@@ -1067,7 +1065,7 @@ describe("SessionHub ordering and filing", () => {
     // Default recency order: newest terminal (Nov 21) -> chat (Nov 20) -> older terminal (Nov 19).
     expect(titles()).toEqual(["今天天气如何", chat.title, "Older session"]);
     const topMenu = contextMenu(row("今天天气如何"), "会话操作");
-    expect(topMenu.getByRole("menuitem", { name: "上移" })).toBeDisabled();
+    expect(topMenu.queryByRole("menuitem", { name: "上移" })).toBeNull();
     fireEvent.click(topMenu.getByRole("menuitem", { name: "下移" }));
     expect(titles()).toEqual([chat.title, "今天天气如何", "Older session"]);
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1086,12 +1084,12 @@ describe("SessionHub ordering and filing", () => {
       onProjectsChange,
     });
     const firstMenu = contextMenu(row("1"), "会话操作");
-    expect(firstMenu.getByRole("menuitem", { name: "上移" })).toBeDisabled();
+    expect(firstMenu.queryByRole("menuitem", { name: "上移" })).toBeNull();
     fireEvent.click(firstMenu.getByRole("menuitem", { name: "下移" }));
     expect(onMoveSession).toHaveBeenCalledExactlyOnceWith(manual.id, undefined);
     expect(titles()).toEqual(["second", "1", chat.title]);
     const chatMenu = contextMenu(row(chat.title), "聊天操作");
-    expect(chatMenu.getByRole("menuitem", { name: "下移" })).toBeDisabled();
+    expect(chatMenu.queryByRole("menuitem", { name: "下移" })).toBeNull();
     fireEvent.click(chatMenu.getByRole("menuitem", { name: "上移" }));
     expect(titles()).toEqual(["second", chat.title, "1"]);
     expect(onMoveSession).toHaveBeenCalledOnce();
@@ -1108,10 +1106,10 @@ describe("SessionHub ordering and filing", () => {
     renderHub({ hosts: [{ ...host, sessions: [manual, other] }, mac], localUser: "me" });
     const labels = () => [...document.querySelectorAll(".flat-project-group__repo")].map((node) => node.textContent);
     const menu = () => contextMenu(toggle("other ☁ host-b"), "目录操作");
-    expect(menu().getByRole("menuitem", { name: "下移" })).toBeDisabled();
+    expect(menu().queryByRole("menuitem", { name: "下移" })).toBeNull();
     fireEvent.click(menuItem("上移"));
     expect(labels()).toEqual(["other", "app", "app"]);
-    expect(menu().getByRole("menuitem", { name: "上移" })).toBeDisabled();
+    expect(menu().queryByRole("menuitem", { name: "上移" })).toBeNull();
     fireEvent.click(menuItem("下移"));
     expect(labels()).toEqual(["app", "other", "app"]);
   });
@@ -1194,7 +1192,7 @@ describe("SessionHub host menus", () => {
     const onMoveHost = vi.fn();
     renderHub({ hosts: [host, mac], localUser: "me", language: "en", onMoveHost });
     fireEvent.click(contextMenu(toggle("app · local"), "Directory actions").getByRole("menuitem", { name: /Folder actions · Laptop/ }));
-    expect(menuItem("Move Down")).toBeDisabled();
+    expect(screen.queryByRole("menuitem", { name: "Move Down" })).toBeNull();
     fireEvent.click(menuItem("Move Up"));
     expect(onMoveHost).toHaveBeenCalledWith("mac", "host-1");
   });

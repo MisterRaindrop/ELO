@@ -1,45 +1,40 @@
 /*
  * The cards an Agent leaves in the transcript, and the turn's diff bar in the dock.
- * Every colour is taken from the chat's own canvas and text instead of the app theme, because
- * 匹配终端外观 can put a dark palette under a light theme and the other way round.
+ * Built on ui-kit tokens while respecting --chat-canvas / --chat-text for terminal-matched palettes.
  */
 .chat-artifact,
 .chat-turn-diff {
-  --card-blue: #3e63d8;
-  --card-green: color-mix(in srgb, #2fae5d 72%, var(--chat-text));
-  --card-red: color-mix(in srgb, #e5534b 72%, var(--chat-text));
-  --card-soft: color-mix(in srgb, var(--chat-text) 72%, var(--chat-canvas));
-  --card-line: color-mix(in srgb, var(--chat-text) 10%, transparent);
-  /* One step lighter than the canvas, and never below 0.19, so the card still lifts off a black
-     terminal. The tint fades out towards white, where it would no longer fit in sRGB and turn
-     green. The shadow deepens as the canvas darkens. */
-  --card-fill: oklch(from var(--chat-canvas) max(0.19, l + 0.035) calc(c * min(1, 8 - 8 * l)) h);
-  --card-shade: oklch(from var(--chat-canvas) 0 0 0 / calc(0.36 - 0.3 * l));
+  --card-blue: var(--uk-primary);
+  --card-green: var(--uk-done);
+  --card-red: var(--uk-danger-text);
+  --card-soft: var(--chat-faint, var(--uk-fg-2));
+  --card-line: var(--chat-border, var(--uk-line));
+  --card-fill: var(--chat-float-fill, var(--uk-raised));
   min-width: 0;
-  border: 1px solid var(--card-line);
-  color: var(--chat-text);
+  border: 0;
+  color: var(--chat-text, var(--uk-fg));
   background: var(--card-fill);
 }
 
 .chat-artifact > * > :is(button, summary):focus-visible,
 .chat-turn-diff > button:focus-visible,
 :is(.chat-artifact, .chat-turn-diff) .chat-code:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--card-blue) 65%, transparent);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 :is(.chat-artifact, .chat-turn-diff) > :is(header, button, details, [role="status"]) svg {
   flex: none;
 }
 
-/* A preview and a patch read alike, in a well of the canvas colour. The scrollbar stays clear of
-   the rounded corners. */
+/* A preview and a patch read alike, in a well of the canvas colour. */
 :is(.chat-artifact > details, .chat-turn-diff > .chat-diff) .chat-code {
   max-height: min(36vh, 380px);
   padding: 12px 14px;
-  border-color: var(--card-line);
-  background: var(--chat-canvas);
-  line-height: 1.65;
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--card-line);
+  background: var(--chat-canvas, var(--uk-bg));
+  line-height: 20px;
   overscroll-behavior: contain;
 }
 
@@ -53,8 +48,8 @@
 
 :is(.chat-artifact, .chat-turn-diff) .chat-code::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--chat-text) 20%, transparent) padding-box;
+  border-radius: var(--uk-r-full, 999px);
+  background: color-mix(in srgb, var(--chat-text, var(--uk-fg)) 20%, transparent) padding-box;
 }
 
 /* A plan, a document or a patch, with the decision it waits on. */
@@ -69,14 +64,11 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   margin-block: 2px 6px;
-  padding: 16px 18px;
-  border-radius: 16px;
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 4%),
-    0 1px 2px var(--card-shade),
-    0 10px 24px -14px var(--card-shade);
-  font-size: 13.5px;
-  line-height: 1.55;
+  padding: var(--uk-gap-4, 16px) 18px;
+  border-radius: var(--uk-r-card, 16px);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);
+  font-size: var(--uk-t-ui, 14px);
+  line-height: var(--uk-lh-ui, 20px);
   overflow-wrap: anywhere;
 }
 
@@ -84,7 +76,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 4px 8px;
+  gap: var(--uk-gap-1, 4px) var(--uk-gap-2, 8px);
   margin-bottom: -4px;
   line-height: 20px;
 }
@@ -98,8 +90,8 @@
 .chat-artifact__title-btn {
   flex: 1 1 10em;
   min-width: 0;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--uk-t-ui, 14px);
+  font-weight: var(--uk-w-strong, 600);
 }
 
 .chat-artifact__title-btn {
@@ -113,7 +105,7 @@
   cursor: pointer;
   text-decoration: underline transparent;
   text-underline-offset: 3px;
-  transition: text-decoration-color 120ms ease;
+  transition: text-decoration-color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .chat-artifact__title-btn:hover {
@@ -126,10 +118,10 @@
   overflow: hidden;
   padding: 3px 10px;
   border: 0;
-  border-radius: 999px;
-  color: var(--chat-faint);
-  background: var(--chat-hover);
-  font-size: 12px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--chat-faint, var(--uk-fg-2));
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note, 12px);
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -139,12 +131,15 @@ button.chat-artifact__file {
   cursor: pointer;
   text-decoration: underline transparent;
   text-underline-offset: 3px;
-  transition: color 120ms ease, background-color 120ms ease, text-decoration-color 120ms ease;
+  transition:
+    color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    text-decoration-color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 button.chat-artifact__file:hover {
-  color: var(--chat-text);
-  background: color-mix(in srgb, var(--chat-text) 9%, transparent);
+  color: var(--chat-text, var(--uk-fg));
+  background: var(--uk-fill-2);
   text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
 }
 
@@ -157,26 +152,26 @@ button.chat-artifact__file:hover {
 .chat-artifact summary {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   width: fit-content;
   margin-left: -9px;
   padding: 3px 10px 3px 4px;
-  border-radius: 999px;
-  color: var(--chat-faint);
-  font-size: 12.5px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--chat-faint, var(--uk-fg-3));
+  font-size: var(--uk-t-menu, 13px);
   line-height: 18px;
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: color var(--uk-fast, 150ms), background-color var(--uk-fast, 150ms);
 }
 
 .chat-artifact summary:hover {
-  color: var(--chat-text);
-  background: var(--chat-hover);
+  color: var(--chat-text, var(--uk-fg));
+  background: var(--uk-fill-1);
 }
 
 .chat-artifact summary svg,
 .chat-turn-diff-chevron {
-  transition: rotate 180ms var(--ease-out, ease-out);
+  transition: rotate var(--uk-fast, 150ms) var(--uk-ease, ease-out);
 }
 
 .chat-artifact details[open] > summary svg {
@@ -184,8 +179,8 @@ button.chat-artifact__file:hover {
 }
 
 .chat-artifact > details .chat-code {
-  margin-top: 8px;
-  border-radius: 10px;
+  margin-top: var(--uk-gap-2, 8px);
+  border-radius: var(--uk-r-menu, 12px);
   color: var(--card-soft);
 }
 
@@ -193,7 +188,7 @@ button.chat-artifact__file:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
+  gap: 6px var(--uk-gap-3, 12px);
 }
 
 .chat-artifact > :is(footer, [role="status"]) {
@@ -206,35 +201,38 @@ button.chat-artifact__file:hover {
   display: inline-flex;
   align-items: center;
   justify-self: start;
-  padding: 6px 16px;
+  height: var(--uk-h, 28px);
+  padding: 0 14px;
   border: 0;
-  border-radius: 999px;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 16px;
+  border-radius: var(--uk-r-full, 999px);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-medium, 500);
+  line-height: 1;
   white-space: nowrap;
 }
 
 /* The button's own text names it in one string and takes no room. Its children draw it, with the
    shortcut smaller and quieter than the action. */
 .chat-artifact > footer > button.chat-artifact__proceed {
-  color: #ffffff;
+  color: var(--uk-on-primary);
   background: var(--card-blue);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 1px 2px var(--card-shade);
+  box-shadow: var(--uk-shadow-1);
+  /* ui-kit-ignore: hides duplicate accessible text node drawn by span and kbd children */
   font-size: 0;
-  transition: background-color 140ms ease, box-shadow 140ms ease, scale 140ms var(--ease-out, ease-out);
+  transition: background-color var(--uk-fast, 150ms), opacity var(--uk-fast, 150ms);
 }
 
 .chat-artifact > footer > button.chat-artifact__proceed > span {
-  font-size: 13px;
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-medium, 500);
 }
 
 .chat-artifact > footer > button.chat-artifact__proceed > kbd {
-  margin-left: 8px;
-  color: rgb(255 255 255 / 66%);
+  margin-left: var(--uk-gap-2, 8px);
+  color: color-mix(in srgb, var(--uk-on-primary) 72%, transparent);
   font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--uk-t-tiny, 11px);
+  font-weight: var(--uk-w-medium, 500);
   letter-spacing: 0.04em;
 }
 
@@ -243,12 +241,12 @@ button.chat-artifact__file:hover {
 }
 
 .chat-artifact > footer > button.chat-artifact__proceed:enabled:hover {
-  background: color-mix(in srgb, var(--card-blue) 90%, #000000);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 4px 14px -4px color-mix(in srgb, var(--card-blue) 60%, transparent);
+  background: var(--uk-primary-hover);
 }
 
 .chat-artifact > footer > button.chat-artifact__proceed:enabled:active {
-  scale: 0.98;
+  background: var(--uk-primary-hover);
+  opacity: 0.85;
 }
 
 .chat-artifact > footer > button.chat-artifact__proceed:disabled {
@@ -256,19 +254,21 @@ button.chat-artifact__file:hover {
 }
 
 .chat-artifact > footer > button.chat-artifact__review-btn {
-  padding: 6px 13px;
-  border: 1px solid var(--card-line);
-  border-radius: 999px;
-  color: var(--chat-text);
-  background: transparent;
-  font-size: 12.5px;
-  font-weight: 540;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-medium, 500);
   cursor: pointer;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .chat-artifact > footer > button.chat-artifact__review-btn:hover:not(:disabled),
 .chat-artifact > footer > button.chat-artifact__review-btn--open {
-  background: var(--chat-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .chat-artifact > footer > button.chat-artifact__review-btn:disabled {
@@ -278,75 +278,79 @@ button.chat-artifact__file:hover {
 
 .chat-artifact__feedback-sent {
   color: var(--card-green);
-  font-size: 12px;
+  font-size: var(--uk-t-note, 12px);
 }
 
-/* Artifact review comment popup */
+/* Artifact review panel: flat section inside the card separated by a hairline, no nested border box [S4]. */
 .chat-artifact-review {
   display: grid;
-  gap: 8px;
-  margin-top: 4px;
-  padding: 12px;
-  border: 1px solid var(--card-line);
-  border-radius: 12px;
-  background: var(--chat-canvas);
-  font-size: 12.5px;
+  gap: var(--uk-gap-2, 8px);
+  margin-top: var(--uk-gap-1, 4px);
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--card-line);
+  background: transparent;
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact-review__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
 }
 
 .chat-artifact-review__title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
 }
 
 .chat-artifact-review__rev {
   padding: 1px 7px;
-  border-radius: 999px;
-  color: var(--chat-faint);
-  background: var(--chat-hover);
-  font-size: 11px;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny, 11px);
 }
 
 .chat-artifact-review__close {
-  width: 24px;
-  height: 24px;
+  display: grid;
+  place-items: center;
+  width: var(--uk-h-sm, 24px);
+  height: var(--uk-h-sm, 24px);
   padding: 0;
   border: 0;
-  border-radius: 6px;
-  color: var(--chat-faint);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-3);
   background: transparent;
-  font-size: 16px;
+  font-size: var(--uk-t-head, 16px);
   cursor: pointer;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .chat-artifact-review__close:hover {
-  color: var(--chat-text);
-  background: var(--chat-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .chat-artifact-review__note,
 .chat-artifact-review__empty {
   margin: 0;
-  color: var(--chat-faint);
-  font-size: 11.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact-review__stale {
   display: grid;
   gap: 6px;
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, #e08a12 50%, transparent);
-  border-radius: 8px;
-  color: color-mix(in srgb, #e08a12 80%, var(--chat-text));
-  background: color-mix(in srgb, #e08a12 12%, transparent);
-  font-size: 12px;
+  border: 0;
+  border-radius: var(--uk-r-menu, 12px);
+  color: var(--uk-waiting);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact-review__stale p {
@@ -377,13 +381,26 @@ button.chat-artifact__file:hover {
 .chat-artifact-review__textarea {
   box-sizing: border-box;
   width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--card-line);
-  border-radius: 7px;
-  color: var(--chat-text);
-  background: var(--card-fill);
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--uk-r-menu, 12px);
+  outline: none;
+  color: var(--chat-text, var(--uk-fg));
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--card-line);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--uk-t-menu, 13px);
+  transition: box-shadow var(--uk-fast, 150ms);
+}
+
+.chat-artifact-review__input {
+  height: var(--uk-h-lg, 32px);
+  border-radius: var(--uk-r-full, 999px);
+}
+
+.chat-artifact-review__input:focus,
+.chat-artifact-review__textarea:focus {
+  box-shadow: var(--uk-focus-field);
 }
 
 .chat-artifact-review__textarea {
@@ -400,19 +417,19 @@ button.chat-artifact__file:hover {
 
 .chat-artifact-review__item {
   display: grid;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
   padding: 8px 10px;
-  border: 1px solid var(--card-line);
-  border-radius: 8px;
-  background: var(--card-fill);
+  border: 0;
+  border-radius: var(--uk-r-row, 7px);
+  background: var(--uk-fill-1);
 }
 
 .chat-artifact-review__quote {
   margin: 0;
-  padding-left: 8px;
-  border-left: 2px solid var(--card-blue);
-  color: var(--chat-faint);
-  font-size: 11.5px;
+  padding-left: var(--uk-gap-2, 8px);
+  border-left: 2px solid var(--uk-line-strong);
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note, 12px);
   white-space: pre-wrap;
 }
 
@@ -420,7 +437,7 @@ button.chat-artifact__file:hover {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
 }
 
 .chat-artifact-review__item-text {
@@ -435,77 +452,98 @@ button.chat-artifact__file:hover {
 
 .chat-artifact-review__preview {
   display: grid;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
 }
 
 .chat-artifact-review__preview small {
-  color: var(--chat-faint);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny, 11px);
 }
 
 .chat-artifact-review__preview .chat-code {
   max-height: 140px;
   margin: 0;
   padding: 8px 10px;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact-review__error {
   margin: 0;
   color: var(--card-red);
-  font-size: 12px;
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact-review__btn {
-  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--uk-h-sm, 24px);
   padding: 0 10px;
-  border: 1px solid var(--card-line);
-  border-radius: 7px;
-  color: var(--chat-text);
-  background: transparent;
+  border: 0;
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .chat-artifact-review__btn:hover:not(:disabled) {
-  background: var(--chat-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .chat-artifact-review__btn:disabled {
-  opacity: 0.45;
+  opacity: 0.5;
   cursor: default;
 }
 
 .chat-artifact-review__btn--primary,
 .chat-artifact-review__btn--accent {
-  border-color: transparent;
-  color: #ffffff;
+  color: var(--uk-on-primary);
   background: var(--card-blue);
-  font-weight: 560;
+  font-weight: var(--uk-w-medium, 500);
+}
+
+.chat-artifact-review__btn--primary:hover:not(:disabled),
+.chat-artifact-review__btn--accent:hover:not(:disabled) {
+  color: var(--uk-on-primary);
+  background: var(--uk-primary-hover);
 }
 
 .chat-artifact-review__btn--danger {
   color: var(--card-red);
+  background: transparent;
+}
+
+.chat-artifact-review__btn--danger:hover:not(:disabled) {
+  color: var(--card-red);
+  background: color-mix(in srgb, var(--uk-danger) 10%, transparent);
 }
 
 .chat-artifact > footer > [role="alert"] {
   color: var(--card-red);
-  font-size: 12.5px;
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-artifact > [role="status"] {
-  gap: 3px;
-  padding-inline: 10px 14px;
+  gap: 5px;
+  padding-inline: 10px 12px;
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-1);
+  font-weight: var(--uk-w-medium, 500);
+}
+
+.chat-artifact > [role="status"] > svg {
   color: var(--card-green);
-  background: color-mix(in srgb, var(--card-green) 12%, transparent);
-  font-weight: 550;
 }
 
 /* An embedded page is the card. The artifact adds a file name above it and no second frame. */
 .chat-artifact--embed {
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   padding: 0;
   border: 0;
   background: none;
@@ -516,7 +554,7 @@ button.chat-artifact__file:hover {
   align-items: center;
   gap: 0;
   margin: 0;
-  color: var(--chat-faint);
+  color: var(--chat-faint, var(--uk-fg-3));
 }
 
 .chat-artifact--embed > header > svg {
@@ -531,10 +569,9 @@ button.chat-artifact__file:hover {
 
 .chat-artifact--embed > .visual-reply-card {
   margin: 0;
-  border-color: var(--card-line);
-  border-radius: 16px;
+  border-radius: var(--uk-r-card, 16px);
   background: var(--card-fill);
-  box-shadow: 0 1px 2px var(--card-shade), 0 10px 24px -14px var(--card-shade);
+  box-shadow: var(--uk-ring), var(--uk-shadow-1);
 }
 
 .chat-artifact--embed > .visual-reply-card > .visual-reply-card__header {
@@ -543,53 +580,51 @@ button.chat-artifact__file:hover {
   background: none;
 }
 
-/* What the running turn has changed so far. */
+/* What the running turn has changed so far. Keep overflow visible so --uk-ring is never clipped [A10]. */
 .chat-turn-diff {
   margin-bottom: var(--chat-card-gap, 6px);
-  overflow: clip;
-  border-radius: 12px;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%), 0 1px 2px var(--card-shade);
-  font-size: 12.5px;
+  border-radius: var(--uk-r-card, 16px);
+  box-shadow: var(--uk-ring), var(--uk-shadow-1);
+  font-size: var(--uk-t-note, 12px);
   line-height: 18px;
 }
 
 .chat-turn-diff > button {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   width: 100%;
   padding: 8px 12px;
   border: 0;
-  border-radius: 11px;
+  border-radius: var(--uk-r-card, 16px);
   color: inherit;
   background: transparent;
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color var(--uk-fast, 150ms);
+}
+
+.chat-turn-diff > button[aria-expanded="true"] {
+  border-radius: var(--uk-r-card, 16px) var(--uk-r-card, 16px) 0 0;
 }
 
 .chat-turn-diff[data-compact="true"] > button {
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 5px 10px;
+  font-size: var(--uk-t-note, 12px);
 }
 
 .chat-turn-diff > button:hover {
-  background: var(--chat-hover);
-}
-
-/* The bar clips what it holds, so its focus rings are drawn inside. */
-.chat-turn-diff :is(button, .chat-code):focus-visible {
-  outline-offset: -2px;
+  background: var(--uk-fill-1);
 }
 
 .chat-turn-diff > button > svg,
 .chat-turn-diff-files {
-  color: var(--chat-faint);
+  color: var(--chat-faint, var(--uk-fg-3));
 }
 
 .chat-turn-diff strong {
-  font-weight: 550;
+  font-weight: var(--uk-w-medium, 500);
 }
 
 .chat-turn-diff-files {
@@ -599,8 +634,8 @@ button.chat-artifact__file:hover {
 }
 
 .chat-turn-diff :is(.chat-turn-diff-added, .chat-turn-diff-removed) {
-  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
-  font-size: 12px;
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, Menlo, monospace));
+  font-size: var(--uk-t-note, 12px);
   font-variant-numeric: tabular-nums;
 }
 
@@ -617,9 +652,15 @@ button.chat-artifact__file:hover {
   rotate: 180deg;
 }
 
+.chat-turn-diff > .chat-diff {
+  overflow: hidden;
+  border-radius: 0 0 var(--uk-r-card, 16px) var(--uk-r-card, 16px);
+}
+
 .chat-turn-diff > .chat-diff > .chat-code {
-  border-width: 1px 0 0;
+  border-top: 1px solid var(--card-line);
   border-radius: 0;
+  box-shadow: none;
 }
 
 .chat-turn-diff .chat-diff__truncated {
@@ -629,9 +670,8 @@ button.chat-artifact__file:hover {
 
 @media (prefers-reduced-motion: no-preference) {
   .chat-turn-diff > .chat-diff {
-    overflow: clip;
     interpolate-size: allow-keywords;
-    animation: chat-turn-diff-open 180ms var(--ease-out, ease-out);
+    animation: chat-turn-diff-open var(--uk-fast, 150ms) var(--uk-ease, ease-out);
   }
 }
 
@@ -643,7 +683,14 @@ button.chat-artifact__file:hover {
   .chat-artifact > * > :is(button, summary),
   .chat-artifact summary svg,
   .chat-turn-diff > button,
-  .chat-turn-diff-chevron {
+  .chat-turn-diff-chevron,
+  .chat-artifact-review__close,
+  .chat-artifact-review__btn,
+  .chat-artifact-review__input,
+  .chat-artifact-review__textarea {
     transition: none;
+  }
+  .chat-turn-diff > .chat-diff {
+    animation: none;
   }
 }

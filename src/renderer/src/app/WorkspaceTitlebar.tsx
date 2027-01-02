@@ -65,9 +65,9 @@ function buttonClass(active?: boolean): string {
 }
 
 const cloudBadgeStyle: CSSProperties = {
-  display: "inline-block", flex: "none", padding: "1px 5px", borderRadius: 5,
-  fontSize: 10.5, lineHeight: "15px", fontWeight: 550, whiteSpace: "nowrap",
-  color: "var(--mac-accent-text)", background: "var(--mac-accent-soft)",
+  display: "inline-block", flex: "none", padding: "1px 7px", borderRadius: 999,
+  fontSize: 11, lineHeight: "16px", fontWeight: 500, whiteSpace: "nowrap",
+  color: "var(--uk-fg-2)", background: "var(--uk-fill-2)",
 };
 
 /** Shared by the project rows, board and terminal headers. */

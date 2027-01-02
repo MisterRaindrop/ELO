@@ -889,7 +889,6 @@ export function ProviderAccountsSettingsPage({
           <input
             type="checkbox"
             role="switch"
-            className="provider-accounts__switch"
             aria-label={t.cursorUsagePolling}
             checked={snapshot?.preferences.cursorUsagePolling === true}
             disabled={savingPrefs}
@@ -983,7 +982,6 @@ export function ProviderAccountsSettingsPage({
             <input
               type="checkbox"
               role="switch"
-              className="provider-accounts__switch"
               aria-label={t.claudeUsagePolling}
               checked={snapshot.preferences.claudeUsagePolling}
               disabled={savingPrefs}
@@ -1027,7 +1025,6 @@ export function ProviderAccountsSettingsPage({
           <input
             type="checkbox"
             role="switch"
-            className="provider-accounts__switch"
             aria-label={t.autoFailoverTitle}
             checked={snapshot.preferences.autoFailoverOnUsageLimit === true}
             disabled={savingPrefs}
@@ -1047,7 +1044,6 @@ export function ProviderAccountsSettingsPage({
           <input
             type="checkbox"
             role="switch"
-            className="provider-accounts__switch"
             aria-label={t.antigravityUsagePolling}
             checked={snapshot.preferences.antigravityUsagePolling === true}
             disabled={savingPrefs}
@@ -1070,7 +1066,6 @@ export function ProviderAccountsSettingsPage({
           <input
             type="checkbox"
             role="switch"
-            className="provider-accounts__switch"
             aria-label={t.opencodeUsagePolling}
             checked={snapshot.preferences.opencodeUsagePolling === true}
             disabled={savingPrefs}

@@ -1,6 +1,7 @@
 // Orca-inspired reusable settings controls shared across Terminal, Appearance, and Chat pages.
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { SettingsIcon } from "./settings-icons";
 import "./orca-settings-controls.css";
 
 export function SettingsGroupCard({
@@ -81,7 +82,6 @@ export function SettingsSwitchRowControl({
           id={id}
           type="checkbox"
           role="switch"
-          className="orca-switch"
           aria-label={ariaLabel ?? label}
           checked={checked}
           disabled={disabled}
@@ -179,8 +179,8 @@ export function SettingsDisclosure({
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
       >
-        <span className={`orca-disclosure__chevron${open ? " orca-disclosure__chevron--open" : ""}`} aria-hidden="true">▶</span>
         <span>{label}</span>
+        <span className={`orca-disclosure__chevron${open ? " orca-disclosure__chevron--open" : ""}`} aria-hidden="true"><SettingsIcon name="chevron" size={12} /></span>
       </button>
       {open ? <div className="orca-disclosure__content">{children}</div> : null}
     </div>

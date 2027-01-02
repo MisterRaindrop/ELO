@@ -225,7 +225,7 @@ describe("SessionHub worktrees", () => {
     render(<><button type="button">Outside</button>{hub()}</>);
     const before = screen.getByRole("button", { name: "Outside" });
     before.focus();
-    fireEvent.click(menuItem(openSessionWorktree(), "编辑详情…"));
+    fireEvent.click(menuItem(openSessionWorktree(), "编辑详情"));
     const dialog = screen.getByRole("dialog", { name: "编辑工作树详情" });
     const first = within(dialog).getAllByRole("textbox")[0]!;
     const last = within(dialog).getByRole("button", { name: "保存" });
@@ -339,7 +339,7 @@ describe("SessionHub worktrees", () => {
     fireEvent.click(menuItem(openDirectoryMenu("app ☁ host-b"), "清理 worktree…"));
     expect(onCleanupWorktrees).toHaveBeenCalledExactlyOnceWith({ hostId: "host-2", directory: REPO });
 
-    fireEvent.click(menuItem(openEmptyWorktree(BRANCH, projectGroup("app ☁ host-b")), "标记为未读"));
+    fireEvent.click(menuItem(openEmptyWorktree(BRANCH, projectGroup("app ☁ host-b")), "标为未读"));
     expect(stored.unreadWorktrees).toEqual([worktreeKey("host-2", WT)]);
     rerender(hub(props));
     const first = row(BRANCH, projectGroup("app ☁ host-a"));
@@ -633,7 +633,7 @@ describe("SessionHub worktrees", () => {
     rerender(hub(props, updated));
     expect(rowTitles()).toEqual(["main-src", "main-docs", "main-lib", "wt-pkg", "review-pkg"]);
     expect(within(projectGroup()).getAllByText("main", { selector: ".flat-project-row__branch-text" })).toHaveLength(3);
-    fireEvent.click(menuItem(openSubmenu(openSessionWorktree("wt-pkg"), "打开于"), "在此目录新建会话"));
+    fireEvent.click(menuItem(openSessionWorktree("wt-pkg"), "在此目录新建会话"));
     expect(onNewSession).toHaveBeenCalledWith({ hostId: "host-1", directory: WT, fromWorktree: true });
     fireEvent.click(menuItem(openSessionWorktree("wt-pkg"), "删除工作树"));
     const dialog = await screen.findByRole("dialog");
@@ -674,7 +674,7 @@ describe("SessionHub worktrees", () => {
     const onHandToBot = vi.fn();
     const props = { onCleanupWorktrees, onHandToBot };
     const { rerender } = render(hub(props));
-    fireEvent.click(menuItem(openDirectoryMenu(), "固定在列表里"));
+    fireEvent.click(menuItem(openDirectoryMenu(), "固定"));
     expect(stored.directories).toEqual([{ hostId: "host-1", path: REPO }]);
     rerender(hub(props));
     const menu = openDirectoryMenu();
@@ -709,19 +709,24 @@ describe("SessionHub worktrees", () => {
     const onNewSession = vi.fn();
     render(hub({ onNewSession }));
     const mainMenu = openSessionWorktree("s-main", "main");
-    expect(menuItem(mainMenu, "删除工作树")).toBeDisabled();
-    expect(menuItem(mainMenu, "从 ELO 中移除项目")).toBeEnabled();
+    // M8: unavailable Delete Worktree is hidden on the main checkout; M7: Remove Project is the last danger item.
+    expect(within(mainMenu).queryByRole("menuitem", { name: "删除工作树" })).toBeNull();
+    const mainItems = within(mainMenu).getAllByRole("menuitem");
+    expect(mainItems.at(-1)).toHaveTextContent("从 ELO 中移除项目");
+    expect(mainItems.at(-1)).toHaveClass("uk-menu__item--danger");
     expect(within(mainMenu).queryByRole("menuitem", { name: "隐藏" })).toBeNull();
     fireEvent.click(menuItem(openSubmenu(mainMenu, "复制"), "复制路径"));
     expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: REPO });
 
     const wtMenu = openSessionWorktree();
-    expect(menuItem(wtMenu, "删除工作树")).toBeEnabled();
+    const wtItems = within(wtMenu).getAllByRole("menuitem");
+    expect(wtItems.at(-1)).toHaveTextContent("删除工作树");
+    expect(wtItems.at(-1)).toHaveClass("uk-menu__item--danger");
     expect(within(wtMenu).queryByRole("menuitem", { name: "从 ELO 中移除项目" })).toBeNull();
     fireEvent.click(menuItem(openSubmenu(wtMenu, "复制"), "复制分支名"));
     expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: BRANCH });
 
-    fireEvent.click(menuItem(openSubmenu(openSessionWorktree("s-main", "main"), "打开于"), "在此目录新建会话"));
+    fireEvent.click(menuItem(openSessionWorktree("s-main", "main"), "在此目录新建会话"));
     expect(onNewSession).toHaveBeenCalledWith({ hostId: "host-1", directory: REPO, fromWorktree: true });
   });
 
@@ -766,7 +771,7 @@ describe("SessionHub worktrees", () => {
     if (source === "header") {
       fireEvent.click(menuItem(openDirectoryMenu(), "worktree 设置…"));
     } else {
-      fireEvent.click(menuItem(openSessionWorktree(), "编辑详情…"));
+      fireEvent.click(menuItem(openSessionWorktree(), "编辑详情"));
       const details = screen.getByRole("dialog", { name: "编辑工作树详情" });
       fireEvent.click(within(details).getByRole("button", { name: "仓库 Worktree 设置…" }));
     }
@@ -1012,11 +1017,11 @@ describe("SessionHub worktrees", () => {
   it("marks an empty worktree unread and clears its dot when marked read", () => {
     const sessions = [session("s-main", REPO)];
     const { rerender } = render(hub({}, sessions));
-    fireEvent.click(menuItem(openEmptyWorktree(BRANCH), "标记为未读"));
+    fireEvent.click(menuItem(openEmptyWorktree(BRANCH), "标为未读"));
     expect(stored.unreadWorktrees).toEqual([WT_KEY]);
     rerender(hub({}, sessions));
     expect(within(row(BRANCH)).getByRole("img", { name: "未读" })).toHaveClass("elo-status-dot--unread");
-    fireEvent.click(menuItem(openEmptyWorktree(BRANCH), "标记为已读"));
+    fireEvent.click(menuItem(openEmptyWorktree(BRANCH), "标为已读"));
     expect(stored.unreadWorktrees).toBeUndefined();
     rerender(hub({}, sessions));
     expect(row(BRANCH).querySelector(".elo-status-dot")).toBeNull();
@@ -1030,7 +1035,7 @@ describe("SessionHub worktrees", () => {
       session("shell", WT),
     ];
     render(hub({ onAcknowledgeSession, unreadCompletedSessionIds: new Set(["s-main", "s-wt"]) }, sessions));
-    fireEvent.click(menuItem(openSessionWorktree(), "标记为已读"));
+    fireEvent.click(menuItem(openSessionWorktree(), "标为已读"));
     expect(onAcknowledgeSession).toHaveBeenCalledExactlyOnceWith("s-wt");
   });
 
@@ -1059,7 +1064,7 @@ describe("SessionHub worktrees", () => {
   it("uses the edited checkout alias for Bot handoff and deletion while retaining the branch and session title", async () => {
     const onHandToBot = vi.fn();
     const { rerender } = render(hub({ onHandToBot }));
-    fireEvent.click(menuItem(openSessionWorktree(), "编辑详情…"));
+    fireEvent.click(menuItem(openSessionWorktree(), "编辑详情"));
     const dialog = screen.getByRole("dialog", { name: "编辑工作树详情" });
     expect(within(dialog).getByText(WT)).toBeInTheDocument();
     fireEvent.change(within(dialog).getByLabelText("显示名称（别名）"), { target: { value: "支付重构" } });
@@ -1087,7 +1092,7 @@ describe("SessionHub worktrees", () => {
   it("links a parent without nesting rows, opens the parent session and sleeps its descendants", async () => {
     const props = { onSelectSession: vi.fn(), onSleepWorktrees: vi.fn() };
     const { rerender } = render(hub(props));
-    fireEvent.click(menuItem(openSubmenu(openSessionWorktree(), "父级与子级"), "设为子项…"));
+    fireEvent.click(menuItem(openSubmenu(openSessionWorktree(), "父级与子级"), "设为子项"));
     const dialog = screen.getByRole("dialog", { name: "选择父工作树" });
     fireEvent.click(within(dialog).getByLabelText(/main/u));
     fireEvent.click(within(dialog).getByRole("button", { name: "确定" }));
@@ -1097,8 +1102,9 @@ describe("SessionHub worktrees", () => {
     fireEvent.click(menuItem(openSubmenu(openSessionWorktree(), "父级与子级"), "打开父工作树"));
     expect(props.onSelectSession).toHaveBeenCalledWith(expect.objectContaining({ id: "s-main" }));
 
-    const sleep = openSubmenu(openSessionWorktree("s-main", "main"), "休眠");
-    await act(async () => { fireEvent.click(menuItem(sleep, "休眠所有子工作树 (1)")); });
+    // M10: 2 sleep options are flattened directly in the end zone instead of a 2-item submenu.
+    const mainMenu = openSessionWorktree("s-main", "main");
+    await act(async () => { fireEvent.click(menuItem(mainMenu, "休眠所有子工作树 (1)")); });
     expect(props.onSleepWorktrees).toHaveBeenCalledWith([
       expect.objectContaining({ key: MAIN_KEY }), expect.objectContaining({ key: WT_KEY }),
     ]);
@@ -1109,7 +1115,7 @@ describe("SessionHub worktrees", () => {
     const props = { onRemoveProject: vi.fn(), onNewSession: vi.fn() };
     const { rerender } = render(hub(props));
     const main = () => openSessionWorktree("s-main", "main");
-    fireEvent.click(menuItem(openSubmenu(main(), "项目组"), "新建项目组…"));
+    fireEvent.click(menuItem(openSubmenu(main(), "项目组"), "新建项目组"));
     const dialog = screen.getByRole("dialog", { name: "新建项目组" });
     fireEvent.change(within(dialog).getByLabelText("项目组名称"), { target: { value: "核心业务" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "创建并加入" }));
@@ -1125,7 +1131,7 @@ describe("SessionHub worktrees", () => {
     stored.sidebarViewSettings = { groupBy: "project" };
     rerender(hub(props));
     expect(rowTitles(projectGroup())).toEqual(["s-wt", "s-main"]);
-    fireEvent.click(menuItem(openSubmenu(main(), "父级与子级"), "新建子工作树…"));
+    fireEvent.click(menuItem(openSubmenu(main(), "父级与子级"), "新建子工作树"));
     expect(props.onNewSession).toHaveBeenCalledWith({
       hostId: "host-1", directory: REPO, parentWorktreeKey: MAIN_KEY, forceWorktree: true,
     });
@@ -1179,43 +1185,43 @@ describe("SessionHub worktrees", () => {
     render(hub());
     const rootMenu = openSessionWorktree();
 
-    // Adjacent hover transition: moving from 移至状态 to 复制 must not let 移至状态's close timer close 复制.
+    // M16: hover opens submenu after 100ms intent delay and cleanly switches to adjacent submenu.
     vi.useFakeTimers();
     try {
       const statusSub = within(rootMenu).getByRole("menuitem", { name: "移至状态" }).parentElement!;
       const copySub = within(rootMenu).getByRole("menuitem", { name: "复制" }).parentElement!;
-      fireEvent.mouseEnter(statusSub);
+      fireEvent.mouseEnter(statusSub, { clientX: 50, clientY: 50 });
+      expect(screen.queryByRole("menu", { name: "移至状态" })).toBeNull();
+      act(() => { vi.advanceTimersByTime(100); });
       expect(screen.getByRole("menu", { name: "移至状态" })).toBeInTheDocument();
-      fireEvent.mouseLeave(statusSub);
-      fireEvent.mouseEnter(copySub);
-      expect(screen.getByRole("menu", { name: "复制" })).toBeInTheDocument();
-      act(() => { vi.advanceTimersByTime(200); });
+      fireEvent.mouseEnter(copySub, { clientX: 50, clientY: 120 });
+      act(() => { vi.advanceTimersByTime(300); });
       expect(screen.getByRole("menu", { name: "复制" })).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
 
     // Keyboard navigation: ArrowRight opens submenu & focuses first enabled item; ArrowLeft closes only submenu & returns focus to trigger.
-    const lineageTrigger = within(rootMenu).getByRole("menuitem", { name: "父级与子级" });
-    lineageTrigger.focus();
-    fireEvent.keyDown(lineageTrigger, { key: "ArrowRight" });
-    const lineageMenu = screen.getByRole("menu", { name: "父级与子级" });
-    const firstItem = within(lineageMenu).getByRole("menuitem", { name: "新建子工作树…" });
+    const copyTrigger = within(rootMenu).getByRole("menuitem", { name: "复制" });
+    copyTrigger.focus();
+    fireEvent.keyDown(copyTrigger, { key: "ArrowRight" });
+    const copyMenu = screen.getByRole("menu", { name: "复制" });
+    const firstItem = within(copyMenu).getByRole("menuitem", { name: "复制路径" });
     expect(document.activeElement).toBe(firstItem);
 
     fireEvent.keyDown(firstItem, { key: "ArrowLeft" });
-    expect(screen.queryByRole("menu", { name: "父级与子级" })).toBeNull();
+    expect(screen.queryByRole("menu", { name: "复制" })).toBeNull();
     expect(screen.getByRole("menu", { name: "worktree 操作" })).toBeInTheDocument();
-    expect(document.activeElement).toBe(lineageTrigger);
+    expect(document.activeElement).toBe(copyTrigger);
 
     // Escape closes only the open submenu first, keeping root menu open; second Escape closes root menu.
-    fireEvent.keyDown(lineageTrigger, { key: "ArrowRight" });
-    const reopenedSub = screen.getByRole("menu", { name: "父级与子级" });
-    fireEvent.keyDown(within(reopenedSub).getByRole("menuitem", { name: "新建子工作树…" }), { key: "Escape" });
-    expect(screen.queryByRole("menu", { name: "父级与子级" })).toBeNull();
+    fireEvent.keyDown(copyTrigger, { key: "ArrowRight" });
+    const reopenedSub = screen.getByRole("menu", { name: "复制" });
+    fireEvent.keyDown(within(reopenedSub).getByRole("menuitem", { name: "复制路径" }), { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "复制" })).toBeNull();
     expect(screen.getByRole("menu", { name: "worktree 操作" })).toBeInTheDocument();
-    expect(document.activeElement).toBe(lineageTrigger);
-    fireEvent.keyDown(lineageTrigger, { key: "Escape" });
+    expect(document.activeElement).toBe(copyTrigger);
+    fireEvent.keyDown(copyTrigger, { key: "Escape" });
     expect(screen.queryByRole("menu", { name: "worktree 操作" })).toBeNull();
   });
 });
@@ -1233,11 +1239,11 @@ it("reorders mixed rows only in their checkout, highlights a split tab for its f
   const { rerender } = render(hub(props, list));
   expect(rowTitles()).toEqual(["s-main", "conversation", "second", "tab"]);
   expect(row("tab")).toHaveAttribute("aria-current", "true");
-  expect(menuItem(openSessionMenu("s-main"), "下移")).toBeDisabled();
+  expect(within(openSessionMenu("s-main")).queryByRole("menuitem", { name: "下移" })).toBeNull();
 
   fireEvent.contextMenu(row("conversation"));
   const chatMenu = screen.getByRole("menu", { name: "聊天操作" });
-  expect(menuItem(chatMenu, "上移")).toBeDisabled();
+  expect(within(chatMenu).queryByRole("menuitem", { name: "上移" })).toBeNull();
   fireEvent.click(menuItem(chatMenu, "下移"));
   expect(stored.sessionOrders).toEqual({ [key]: ["session:second", "chat:c", "session:tab"] });
   rerender(hub(props, [...list, session("new", WT)]));

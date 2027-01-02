@@ -4,6 +4,7 @@ import type { WorktreeCleanupJob, WorktreeCleanupRemoveResult } from "../../shar
 import { chatDraft, forgetChatDraft, hasChatDraft, registerSideChatParent, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
 import { useChatActions, useMountedChats } from "./app/use-chat-tabs";
 import { lazyPage, PageBoundary } from "./app/PageBoundary";
+import { useOptimisticAction } from "./feel/feel-primitives";
 import { useReducedMotion } from "./motion";
 import { notifyTerminalRestoreFailure, terminalRedrawPending } from "./terminal/terminal-recovery";
 import { useConversationSwitch } from "./app/use-conversation-switch";
@@ -57,10 +58,22 @@ import { DEFAULT_WORKSPACE_STATUSES, summarizeInitialPrompt } from "../../shared
 import type { AutopilotSidebarRun, AutopilotWorkspace } from "./autopilot/AutopilotWorkspace";
 import type { BotWorkspace } from "./bot/BotWorkspace";
 
-const ChatTab = memo(lazyPage(() => import("./app/ChatTab").then((m) => ({ default: m.ChatTab }))));
+const LazyChatTab = lazyPage(() => import("./app/ChatTab").then((m) => ({ default: m.ChatTab })));
+// Bind the host inside the memo boundary so unrelated workspace updates skip every warm chat.
+const ChatTab = memo(function ChatTab({
+  openSurface,
+  ...props
+}: ComponentProps<typeof LazyChatTab> & {
+  openSurface(intent: Omit<SurfaceOpenIntent, "nonce">): void;
+}) {
+  const hostId = props.chat.hostId;
+  const attachBrowser = useCallback(() => openSurface({ kind: "browser", hostId }), [hostId, openSurface]);
+  return <LazyChatTab {...props} onAttachBrowserContext={attachBrowser} />;
+});
 const loadWorkspaceBoard = () => import("./workspace-board/WorkspaceBoard").then((m) => ({ default: m.WorkspaceBoard }));
-const TerminalWorkspacePane = lazyPage(() => import("./app/TerminalWorkspacePane")
+const LazyTerminalWorkspacePane = lazyPage(() => import("./app/TerminalWorkspacePane")
   .then((m) => ({ default: m.TerminalWorkspacePane })));
+const TerminalWorkspacePane = memo(LazyTerminalWorkspacePane);
 const LazyWorkspaceBoard = lazyPage(loadWorkspaceBoard);
 const prefetchWorkspaceBoard = LazyWorkspaceBoard.preload;
 const loadSessionSearchPage = () => import("./search/SessionSearchPage").then((m) => ({ default: m.SessionSearchPage }));
@@ -284,7 +297,7 @@ import { focusTargetSession, markChatThreadRead, markSessionThreadRead } from ".
 import { noteSessionCompletion } from "./activity/activity-store";
 import { dailyChatNeedsOf } from "../../shared/activity-inbox";
 import { SetPaletteOpen, useWorkspaceCovered, WorkspaceExposure, WorkspaceOverlayProvider, WorkspaceRightSurface } from "./app/WorkspaceExposure";
-import type { DailyChatCreateAndSendResponse, DailyChatPromotedTarget } from "../../shared/daily-chat";
+import type { DailyChatCreateAndSendResponse, DailyChatPromotedTarget, DailyChatSummary, DailyChatSummaryResponse } from "../../shared/daily-chat";
 import { DailyChatSidebarSection } from "./daily-chat/DailyChatSidebarSection";
 import { useDailyChats } from "./daily-chat/use-daily-chats";
 import type { NeedsYouRow } from "../../shared/needs-you";
@@ -406,6 +419,182 @@ function terminalChatAgent(session: SessionRecord | undefined) {
   return isStructuredChatAgentId(agent) ? agent : undefined;
 }
 
+// DailyChatSidebarSection owns its menu and sorts by timestamps. Hold just those
+// sort keys during hover or menu use, so unread marks and explicit edits stay live.
+const DailySidebar = memo(function DailySidebar({
+  shell,
+  chats,
+  ...props
+}: ComponentProps<typeof DailyChatSidebarSection> & { shell: React.RefObject<HTMLElement | null> }) {
+  const latest = useRef(chats);
+  useLayoutEffect(() => {
+    latest.current = chats;
+  }, [chats]);
+  const [held, setHeld] = useState<readonly DailyChatSummary[]>();
+  useEffect(() => {
+    const section = shell.current?.querySelector<HTMLElement>(".daily-chat-sidebar");
+    if (!section || !props.sidebarVisible) {
+      setHeld(undefined);
+      return;
+    }
+    let over = false;
+    const sync = () => {
+      if (over || section.querySelector("[data-menu-open]")) {
+        const rows = latest.current;
+        setHeld((current) => current ?? rows);
+      } else setHeld(undefined);
+    };
+    const enter = (event: PointerEvent) => {
+      over = event.pointerType !== "touch";
+      sync();
+    };
+    const leave = () => {
+      over = false;
+      sync();
+    };
+    section.addEventListener("pointerenter", enter);
+    section.addEventListener("pointerleave", leave);
+    const menu = new MutationObserver(sync);
+    menu.observe(section, { subtree: true, childList: true, attributeFilter: ["data-menu-open"] });
+    return () => {
+      section.removeEventListener("pointerenter", enter);
+      section.removeEventListener("pointerleave", leave);
+      menu.disconnect();
+    };
+  }, [shell, props.sidebarVisible]);
+  const rows = useMemo(() => {
+    if (!held || held === chats) return chats;
+    const order = new Map(held.map((row) => [row.id, row]));
+    return chats.map((chat) => {
+      const before = order.get(chat.id);
+      if (
+        !before ||
+        chat.pinned !== before.pinned ||
+        (before.updatedAt === chat.updatedAt && before.pinnedAt === chat.pinnedAt)
+      )
+        return chat;
+      return { ...chat, updatedAt: before.updatedAt, pinnedAt: before.pinnedAt };
+    });
+  }, [chats, held]);
+  return <DailyChatSidebarSection {...props} chats={rows} />;
+});
+
+// Keep only the fields the user changed over the versioned summary stream. A new
+// reply, a title update or a deletion must still be visible while a save is pending.
+type DailyEdit = {
+  id: string;
+  apply(chat: DailyChatSummary): DailyChatSummary;
+  confirmedAt?: number;
+};
+
+function useDailySidebar(chats: ReturnType<typeof useDailyChats>, language: Language) {
+  const { chats: summaries, summaryVersion, pin, rename, markRead } = chats;
+  const optimistic = useOptimisticAction();
+  const [edits, setEdits] = useState(() => new Map<string, DailyEdit>());
+  const retries = useRef(new Map<string, DailyEdit>());
+  useLayoutEffect(() => () => retries.current.clear(), []);
+  const zh = language === "zh-CN";
+  const rows = useMemo(() => {
+    if (!edits.size) return summaries;
+    return summaries.map((chat) => {
+      let row = chat;
+      for (const edit of edits.values()) {
+        if (edit.id === chat.id && (edit.confirmedAt === undefined || edit.confirmedAt > (summaryVersion ?? -1))) {
+          row = edit.apply(row);
+        }
+      }
+      return row;
+    });
+  }, [edits, summaries, summaryVersion]);
+  useEffect(() => {
+    if (!edits.size || summaryVersion === undefined) return;
+    const done = [...edits].filter(([, edit]) => edit.confirmedAt !== undefined && edit.confirmedAt <= summaryVersion);
+    if (!done.length) return;
+    setEdits((current) => {
+      const next = new Map(current);
+      for (const [key, edit] of done) if (next.get(key) === edit) next.delete(key);
+      return next;
+    });
+  }, [edits, summaryVersion]);
+
+  const update = useCallback(
+    async function submit(
+      key: string,
+      edit: DailyEdit,
+      commit: () => Promise<DailyChatSummaryResponse>,
+      title: string,
+    ): Promise<void> {
+      retries.current.delete(key);
+      const result = await optimistic.run(key, {
+        apply: () => setEdits((current) => new Map(current).set(key, edit)),
+        commit,
+        revert: () =>
+          setEdits((current) => {
+            const next = new Map(current);
+            next.delete(key);
+            return next;
+          }),
+        failed: (error) => {
+          retries.current.set(key, edit);
+          showToast(title, errorMessage(error), {
+            tone: "error",
+            action: {
+              label: zh ? "重试" : "Retry",
+              onClick: () => {
+                if (retries.current.get(key) === edit) void submit(key, edit, commit, title);
+              },
+            },
+          });
+        },
+      });
+      if (result)
+        setEdits((current) =>
+          current.get(key) === edit
+            ? new Map(current).set(key, { ...edit, confirmedAt: result.summaryVersion })
+            : current,
+        );
+    },
+    [optimistic, zh],
+  );
+  const onPin = useCallback(
+    (id: string, pinned: boolean) => {
+      const pinnedAt = pinned ? new Date().toISOString() : undefined;
+      return update(
+        `pin:${id}`,
+        { id, apply: (chat) => ({ ...chat, pinned, pinnedAt }) },
+        () => pin(id, pinned),
+        zh ? "未能保存固定状态" : "Could not save the pin",
+      );
+    },
+    [pin, update, zh],
+  );
+  const onRename = useCallback(
+    (id: string, title: string) =>
+      update(
+        `title:${id}`,
+        { id, apply: (chat) => ({ ...chat, title }) },
+        () => rename(id, title),
+        zh ? "未能重命名聊天" : "Could not rename chat",
+      ),
+    [rename, update, zh],
+  );
+  const onRead = useCallback(
+    (id: string, seq: number) =>
+      update(
+        `read:${id}`,
+        {
+          id,
+          apply: (chat) =>
+            chat.readReplySeq >= seq ? chat : { ...chat, readReplySeq: seq, unread: chat.lastReplySeq > seq },
+        },
+        () => markRead(id, seq),
+        zh ? "未能标记为已读" : "Could not mark chat as read",
+      ),
+    [markRead, update, zh],
+  );
+  return { rows, onPin, onRename, onRead };
+}
+
 export function App(): React.JSX.Element {
   const { snapshot, ...connection } = useMoshiState({ structuralSharing: true });
   const { hosts, language, stages, tasks } = snapshot;
@@ -430,9 +619,16 @@ type AppWorkspaceProps = Omit<ReturnType<typeof useMoshiState>, "snapshot"> & {
   tasksRef: React.RefObject<AppSnapshot["tasks"]>;
 };
 
-const AppWorkspace = memo(function AppWorkspace({
-  snapshot, tasksRef, loading, error, coreConnectionState, reconnectAttempt, reconnectReason, invoke, reconnect, dismissError,
-}: AppWorkspaceProps): React.JSX.Element {
+// The guard has internal state and returns new handlers on every render. Keep
+// that subscription outside the workspace's chat, sidebar and overlay updates.
+const AppWorkspace = memo(function AppWorkspace(props: AppWorkspaceProps) {
+  const takeoverGuard = useTakeoverGuard();
+  return <WorkspaceContent {...props} takeoverGuard={takeoverGuard} />;
+});
+
+function WorkspaceContent({
+  snapshot, tasksRef, loading, error, coreConnectionState, reconnectAttempt, reconnectReason, invoke, reconnect, dismissError, takeoverGuard,
+}: AppWorkspaceProps & { takeoverGuard: ReturnType<typeof useTakeoverGuard> }): React.JSX.Element {
   const [surfacePanels, setSurfacePanels] = useState<Record<string, { open: boolean; intent: SurfaceOpenIntent | null }>>({});
   const [surfaceDockMode, setSurfaceDockMode] = useState<SurfaceDockMode>(readSurfaceDockMode);
   const [surfaceOutwardState, setSurfaceOutwardState] = useState<{ expanded: boolean; panelWidth: number }>({
@@ -476,6 +672,7 @@ const AppWorkspace = memo(function AppWorkspace({
     setFloatingChatOpen(true);
   }, []);
   const dailyChats = useDailyChats();
+  const dailySidebar = useDailySidebar(dailyChats, snapshot.language);
   const [dailyChatRoute, setDailyChatRoute] = useState<DailyChatRoute | undefined>(() => dailyChatMode
     ? readWorkspaceHistory(window.history.state)?.route.dailyChat ?? { draftId: crypto.randomUUID() }
     : undefined);
@@ -690,9 +887,6 @@ const AppWorkspace = memo(function AppWorkspace({
     });
   }, [openedSessions]);
   const [runtime] = useState(() => new SessionRuntimeStore());
-  const takeoverGuard = useTakeoverGuard();
-  const takeoverGuardRef = useRef(takeoverGuard);
-  takeoverGuardRef.current = takeoverGuard;
   // Settings › Agent Client (聊天 vs 终端) governs how new sessions open, matching Orca;
   // already-open terminals and chats keep their surface until the user switches them explicitly.
   const chatSettings = useChatSettings();
@@ -1392,7 +1586,50 @@ const AppWorkspace = memo(function AppWorkspace({
   // Worktree cleanup: open (from the palette, or a project's menu with its directory as the scope).
   const [worktreeCleanup, setWorktreeCleanup] = useState<{ scope?: { hostId: string; directory?: string }; onClosed?(): void }>();
   const sidebarProjectsRef = useRef(sidebarProjects);
-  sidebarProjectsRef.current = sidebarProjects;
+  const committedProjects = useRef(sidebarProjects);
+  const savingProjects = useRef(false);
+  const failedProjects = useRef<SidebarProjectsState | undefined>(undefined);
+  const publishProjects = useCallback((next: SidebarProjectsState) => {
+    sidebarProjectsRef.current = next;
+    setSidebarProjects(next);
+  }, []);
+  // IPC replaces the whole document. Serialize writes and coalesce intermediate
+  // revisions so a slow write cannot overwrite a newer pin or unread change.
+  const persistProjects = useCallback(async () => {
+    if (savingProjects.current) return;
+    savingProjects.current = true;
+    failedProjects.current = undefined;
+    try {
+      while (sidebarProjectsRef.current !== committedProjects.current) {
+        const saving = sidebarProjectsRef.current;
+        try {
+          await window.moshi.invoke(ipcChannels.sidebarProjectsSave, saving);
+          committedProjects.current = saving;
+        } catch (error) {
+          if (sidebarProjectsRef.current !== saving) continue;
+          if (!terminalOwnerMounted.current) return;
+          failedProjects.current = saving;
+          const previous = committedProjects.current;
+          publishProjects(previous);
+          const zh = languageRef.current === "zh-CN";
+          showToast(zh ? "未能保存侧边栏更改" : "Could not save sidebar changes", errorMessage(error), {
+            tone: "error",
+            action: {
+              label: zh ? "重试" : "Retry",
+              onClick: () => {
+                if (failedProjects.current !== saving || !terminalOwnerMounted.current) return;
+                publishProjects(saving);
+                void persistProjects();
+              },
+            },
+          });
+          break;
+        }
+      }
+    } finally {
+      savingProjects.current = false;
+    }
+  }, [publishProjects]);
   const mutedPaths = useMemo(() => mutedWorktreePaths(sidebarProjects), [sidebarProjects]);
   mutedWorktreePathsRef.current = mutedPaths;
   const sidebarProjectsLoadedRef = useRef(false);
@@ -1414,38 +1651,31 @@ const AppWorkspace = memo(function AppWorkspace({
         sidebarProjectsLoadedRef.current = true;
         const base = loaded && Array.isArray(loaded.directories) && Array.isArray(loaded.expanded)
           ? loaded
-          : sidebarProjectsRef.current;
+          : committedProjects.current;
+        committedProjects.current = base;
         const queued = pendingSidebarUpdatersRef.current.splice(0);
-        const merged = queued.reduce((acc, updater) => updater(acc), base);
-        sidebarProjectsRef.current = merged;
-        setSidebarProjects(merged);
-        if (queued.length > 0) {
-          void invoke(ipcChannels.sidebarProjectsSave, merged).catch(() => undefined);
-        }
+        publishProjects(queued.reduce((acc, updater) => updater(acc), base));
+        if (queued.length > 0) void persistProjects();
       })
       .catch(() => {
         if (!active) return;
         sidebarProjectsLoadedRef.current = true;
-        const queued = pendingSidebarUpdatersRef.current.splice(0);
-        if (queued.length > 0) {
-          void invoke(ipcChannels.sidebarProjectsSave, sidebarProjectsRef.current).catch(() => undefined);
-        }
+        if (pendingSidebarUpdatersRef.current.splice(0).length > 0) void persistProjects();
       });
     return () => { active = false; };
-  }, [invoke]);
+  }, [persistProjects, publishProjects]);
   const changeSidebarProjects = useCallback((nextOrUpdater: SidebarProjectsState | ((current: SidebarProjectsState) => SidebarProjectsState)): void => {
     const updater = typeof nextOrUpdater === "function" ? nextOrUpdater : () => nextOrUpdater;
     const current = sidebarProjectsRef.current;
     const next = updater(current);
     if (next === current) return;
-    sidebarProjectsRef.current = next;
-    setSidebarProjects(next);
+    publishProjects(next);
     if (!sidebarProjectsLoadedRef.current) {
       pendingSidebarUpdatersRef.current.push(updater);
       return;
     }
-    void invoke(ipcChannels.sidebarProjectsSave, next).catch(() => undefined);
-  }, [invoke]);
+    void persistProjects();
+  }, [persistProjects, publishProjects]);
   const pinLocalDirectory = useCallback((hostId: string, directory: string): void => {
     const normalized = normalizeDirectory(directory);
     if (!normalized) return;
@@ -1833,7 +2063,7 @@ const AppWorkspace = memo(function AppWorkspace({
    * not read then, only when the user actually sees it (the terminal-area rule further down).
    */
   const activateSession = useCallback((chosen: SessionRecord, focusTerminal = true, reveal = true) => {
-    TerminalWorkspacePane.preload();
+    LazyTerminalWorkspacePane.preload();
     // A pane's session opens its tab, with the focus on that pane.
     let session = chosen;
     const tabId = Object.entries(terminalLayoutsRef.current)
@@ -3880,7 +4110,7 @@ const AppWorkspace = memo(function AppWorkspace({
     setCreatedDailyChat(result);
     navigateWorkspace({ mode: "terminal", dailyChat: { chatId: result.chat.id } }, true);
   }, [navigateWorkspace]);
-  const dailyChatNeeds = useMemo(() => dailyChatNeedsOf(dailyChats.chats), [dailyChats.chats]);
+  const dailyChatNeeds = useMemo(() => dailyChatNeedsOf(dailySidebar.rows), [dailySidebar.rows]);
   const dailyChatPromoteHosts = useMemo(() => displayHosts.map(({ host }) => ({
     id: host.id, label: host.displayName, isLocal: isLocalHost(host, window.moshi?.localUser),
   })), [displayHosts]);
@@ -4289,6 +4519,8 @@ const AppWorkspace = memo(function AppWorkspace({
   const { busy: switching, continueOrHandoffChatInTerminal, handoffToChat } = useConversationSwitch({
     language,
     invoke,
+    prepareChat: LazyChatTab.prepare,
+    prepareTerminal: LazyTerminalWorkspacePane.prepare,
     addChat: structuredChats.add,
     extraInstructionForChat: (chatId) => {
       const queued = structuredFeeds.current!.queuedMessages(chatId);
@@ -4322,10 +4554,10 @@ const AppWorkspace = memo(function AppWorkspace({
         try {
           await endAndCleanupSession(sourceSession);
         } catch (error) {
-          closeTab(source.id);
           showToast(
             language === "zh-CN" ? "已切到新聊天，但未能关闭原终端" : "Switched to new chat, but could not close the original terminal",
-            error instanceof Error ? error.message : String(error),
+            errorMessage(error),
+            { tone: "error" },
           );
         }
       };
@@ -4344,6 +4576,7 @@ const AppWorkspace = memo(function AppWorkspace({
           showToast(
             language === "zh-CN" ? "交接聊天未能启动，已保留原终端" : "Handoff chat failed to start; original terminal kept",
             snap.reason ?? "",
+            { tone: "error" },
           );
         }
       }, source.id);
@@ -4369,7 +4602,8 @@ const AppWorkspace = memo(function AppWorkspace({
         } catch (error) {
           showToast(
             language === "zh-CN" ? "已切到新终端，但未能停止原聊天进程" : "Switched to new terminal, but could not stop the original chat",
-            error instanceof Error ? error.message : String(error),
+            errorMessage(error),
+            { tone: "error" },
           );
           return;
         }
@@ -4402,9 +4636,27 @@ const AppWorkspace = memo(function AppWorkspace({
     shareOpened: (request) => setChatShareTarget((pending) => pending?.request === request ? undefined : pending),
     openQuota: () => openSettings("stats"),
   });
-  const continueSessionInChat = (session: SessionRecord, options?: Parameters<typeof handoffToChat>[1]) => {
-    if (sessionCapabilities(session).canHandoffToChat) return handoffToChat({ kind: "terminal", id: session.id }, options);
-  };
+  const continueSessionInChat = useCallback(
+    (session: SessionRecord, options?: Parameters<typeof handoffToChat>[1]) => {
+      if (sessionCapabilities(session).canHandoffToChat)
+        return handoffToChat({ kind: "terminal", id: session.id }, options);
+    },
+    [handoffToChat],
+  );
+  const terminalGuard = useMemo<typeof takeoverGuard>(
+    () => ({
+      ...takeoverGuard,
+      // Check Ctrl-V before staging any native clipboard image.
+      allowInput: (sessionId, data) => {
+        if (data === "\x16" && !sessionCapabilities(sessionsById.get(sessionId)).canPasteLocalImagePath) {
+          showToast(cloudImagePasteNotice(language));
+          return false;
+        }
+        return takeoverGuard.allowInput(sessionId, data);
+      },
+    }),
+    [language, sessionsById, takeoverGuard],
+  );
   const toggleChat = !terminalAreaVisible || displaySettingsOpen ? undefined
     : activeChat ? () => void continueOrHandoffChatInTerminal(activeChat)
       : focusedSession && focusedAgent ? () => void continueSessionInChat(focusedSession)
@@ -4444,7 +4696,7 @@ const AppWorkspace = memo(function AppWorkspace({
     displayHosts,
     sessionNamesById,
     sessionTitlesById,
-    dailyChats: dailyChats.chats,
+    dailyChats: dailySidebar.rows,
     structuredChats: structuredChats.chats,
     botsEnabled,
     botConversations: botSummary.conversations ?? [],
@@ -4476,7 +4728,7 @@ const AppWorkspace = memo(function AppWorkspace({
     label: language === "zh-CN" ? "语音聊天" : "Voice Chat",
     detail: language === "zh-CN" ? "打开语音助手" : "Open Voice Assistant",
     run: openVoiceAssistant,
-  }] : []), [activateAutopilot, activateBots, botSummary.conversations, botsEnabled, contextSession?.id, dailyChats.chats, displayHosts, sessionNamesById, foundDirectories, language, navigateWorkspace, openAddHost, openBoard, openBotConversation, openDailyChat, openNewDailyChat, openNewSession, openSearchPage, openSettings, openStructuredChat, openVoiceAssistant, requestRuntimeCenter, selectSession, selectedSessionId, setExperienceMode, setSettingsOpen, sharedWorktreeState.overviews, structuredChats.chats, t, terminalNotes, toggleSidebar, updater, voicePluginEnabled]);
+  }] : []), [activateAutopilot, activateBots, botSummary.conversations, botsEnabled, contextSession?.id, dailySidebar.rows, displayHosts, sessionNamesById, foundDirectories, language, navigateWorkspace, openAddHost, openBoard, openBotConversation, openDailyChat, openNewDailyChat, openNewSession, openSearchPage, openSettings, openStructuredChat, openVoiceAssistant, requestRuntimeCenter, selectSession, selectedSessionId, setExperienceMode, setSettingsOpen, sharedWorktreeState.overviews, structuredChats.chats, t, terminalNotes, toggleSidebar, updater, voicePluginEnabled]);
 
   const openBotDiff = useCallback((target: Parameters<typeof openBotWorkbenchTarget>[0]) => openBotWorkbenchTarget(target, true), [openBotWorkbenchTarget]);
   const openBotFile = useCallback((target: Parameters<typeof openBotWorkbenchTarget>[0]) => openBotWorkbenchTarget(target, false), [openBotWorkbenchTarget]);
@@ -4644,7 +4896,7 @@ const AppWorkspace = memo(function AppWorkspace({
       language={language}
       dailyReadId={dailyChatVisible && !displaySettingsOpen ? activeDailyChatId : undefined}
       unreadDailyChatSeq={activeDailyChat?.unread ? activeDailyChat.lastReplySeq : undefined}
-      markDailyChatRead={dailyChats.markRead}
+      markDailyChatRead={dailySidebar.onRead}
     />
     <HoverTooltip />
     {/* The terminal workspace stays mounted under the other views. */}
@@ -4777,17 +5029,18 @@ const AppWorkspace = memo(function AppWorkspace({
           botActive={botMode && !pageShown}
           botNeeds={botsEnabled ? botNeeds : undefined}
           dailyChatSection={
-            <DailyChatSidebarSection
+            <DailySidebar
+              shell={sidebarShellRef}
               hideNewAction
               language={language}
-              chats={dailyChats.chats}
+              chats={dailySidebar.rows}
               sidebarVisible={sidebarShown}
               activeChatId={dailyChatVisible ? activeDailyChatId : undefined}
               draftActive={dailyChatVisible && Boolean(dailyChatRoute?.draftId)}
               onNewChat={openNewDailyChat}
               onOpenChat={openDailyChat}
-              onRename={dailyChats.rename}
-              onPin={dailyChats.pin}
+              onRename={dailySidebar.onRename}
+              onPin={dailySidebar.onPin}
               onDelete={dailyChats.delete}
               onPromote={promoteDailyChat}
             />
@@ -5112,17 +5365,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     splitTerminalPane={splitTerminalPane}
                     requestClosePane={requestClosePane}
                     discardGoneSession={discardGoneSession}
-                    takeoverGuard={{
-                      ...takeoverGuard,
-                      // SessionTerminalView checks Ctrl-V here before staging any native clipboard image.
-                      allowInput: (sessionId, data) => {
-                        if (data === "\x16" && !sessionCapabilities(sessionsById.get(sessionId)).canPasteLocalImagePath) {
-                          showToast(cloudImagePasteNotice(language));
-                          return false;
-                        }
-                        return takeoverGuard.allowInput(sessionId, data);
-                      },
-                    }}
+                    takeoverGuard={terminalGuard}
                     parkedTerminals={parkedTerminals}
                     onTerminalInput={cancelTerminalHandoff}
                     terminalSubscriptionGenerations={terminalSubscriptionGenerations}
@@ -5174,7 +5417,7 @@ const AppWorkspace = memo(function AppWorkspace({
                   appearance={chatAppearance}
                   hostName={chatHost?.displayName}
                   isRemoteHost={chatIsRemoteHost}
-                  onAttachBrowserContext={() => triggerSurfaceIntent({ kind: "browser", hostId: chat.hostId })}
+                  openSurface={triggerSurfaceIntent}
                   accountQuota={rateLimits?.providers.find((entry) => entry.provider === chat.agent)}
                   revealPromptRequest={visible && chatPromptTarget?.chatId === id ? chatPromptTarget.request : undefined}
                   openShareRequest={visible && chatShareTarget?.chatId === id ? chatShareTarget.request : undefined}
@@ -5603,4 +5846,4 @@ const AppWorkspace = memo(function AppWorkspace({
     </SessionRuntimeContext.Provider>
     </WorktreeJobsContext.Provider>
   );
-});
+}

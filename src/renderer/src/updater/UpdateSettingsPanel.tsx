@@ -376,7 +376,7 @@ export function UpdateSettingsPanel({
                 />
                 <button
                   type="button"
-                  className="settings-button settings-button--primary"
+                  className="settings-button"
                   disabled={tokenBusy || !tokenDraft.trim()}
                   onClick={() => {
                     setTokenBusy(true);

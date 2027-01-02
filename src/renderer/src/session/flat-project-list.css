@@ -29,8 +29,8 @@
 .flat-projects .flat-project-group__toggle,
 .flat-projects .flat-project-group__more,
 .flat-projects .flat-project-row {
-  font-size: 13.5px;
-  line-height: 20px;
+  font-size: var(--uk-t-ui);
+  line-height: var(--uk-lh-ui);
 }
 
 /* The 30px header and its first row keep the 33px pitch of the rows below them. */
@@ -47,9 +47,9 @@
   gap: 4px;
   height: 30px;
   padding: 0 6px 0 10px;
-  border-radius: 7px;
+  border-radius: var(--uk-r-row);
   color: var(--elo-secondary);
-  transition: color 130ms var(--ease-out);
+  transition: color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-project-group__header:hover {
@@ -81,14 +81,14 @@
 .flat-project-group__toggle:focus-visible {
   outline: none;
   box-shadow: var(--mac-focus-ring);
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
 }
 
 .flat-project-group__repo {
   display: flex;
   min-width: 0;
   flex: 1 1 0;
-  font-weight: 500;
+  font-weight: var(--uk-w-medium);
   letter-spacing: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -108,14 +108,14 @@
 .flat-project-group__prefix {
   max-width: 34%;
   flex-shrink: 2;
-  font-weight: 400;
+  font-weight: var(--uk-w-normal);
 }
 
 .flat-project-group__host {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   color: var(--elo-muted);
   flex: 0 1 auto;
   max-width: 32%;
@@ -138,11 +138,11 @@
 }
 
 .flat-project-group__add {
-  width: 22px;
-  height: 22px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-full);
   background: transparent;
   color: var(--elo-muted);
   display: grid;
@@ -150,7 +150,7 @@
   flex: 0 0 auto;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 130ms var(--ease-out), background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+  transition: opacity var(--uk-fast) var(--uk-ease), background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-project-group__header:hover .flat-project-group__add,
@@ -159,7 +159,7 @@
 }
 
 .flat-project-group__add:hover {
-  background: var(--elo-hover);
+  background: var(--uk-fill-2);
   color: var(--elo-fg);
 }
 
@@ -171,16 +171,16 @@
 
 .flat-project-group__more {
   width: 100%;
-  min-height: 30px;
+  min-height: 31px;
   padding: 4px 10px 4px 34px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-muted);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-project-group__more:hover {
@@ -196,10 +196,10 @@
 .flat-project-row {
   min-width: 0;
   width: 100%;
-  min-height: 32px;
-  padding: 6px 10px;
+  min-height: 31px;
+  padding: 5px 10px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-secondary);
   font: inherit;
@@ -209,18 +209,18 @@
   gap: 10px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 90ms ease-out, color 90ms ease-out;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 /* Status sections and filed rows have no project header above them, so they keep the 10px inset. */
 .flat-project-group .flat-project-row {
-  padding: 6px 10px 6px 34px;
+  padding: 5px 10px 5px 34px;
 }
 
 .flat-project-row:hover:not(.flat-project-row--active) {
   background: var(--elo-hover);
   color: var(--elo-fg);
-  transition: background-color 150ms cubic-bezier(.30, .10, .30, 1), color 150ms cubic-bezier(.30, .10, .30, 1);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-project-row:is(:active, :focus-visible, .flat-project-row--active) {
@@ -268,7 +268,7 @@
 }
 
 .flat-project-row__branch[draggable="true"]:hover {
-  color: var(--elo-accent);
+  color: var(--elo-fg);
 }
 
 .flat-project-row__branch {
@@ -278,7 +278,7 @@
   min-width: 0;
   max-width: 100%;
   font-family: var(--mac-mono);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   color: var(--elo-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -323,17 +323,17 @@
 
 .flat-projects__idle-toggle {
   width: 100%;
-  min-height: 34px;
-  padding: 6px 10px;
+  min-height: var(--uk-h-nav);
+  padding: 5px 10px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-muted);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-projects__idle-toggle:hover {
@@ -343,7 +343,7 @@
 
 .flat-projects__guidance {
   padding: 8px 10px;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   color: var(--elo-muted);
   text-align: left;
 }
@@ -351,7 +351,7 @@
 .flat-projects__guidance small {
   display: block;
   margin-top: 5px;
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   line-height: 1.55;
 }
 
@@ -376,9 +376,9 @@
 
 .flat-folder__header {
   position: relative;
-  height: 28px;
+  height: var(--uk-h);
   padding-inline: 6px 4px;
-  border-radius: 7px;
+  border-radius: var(--uk-r-row);
 }
 
 .flat-folder > .flat-folder__header + :is(.flat-project-row, .flat-project-group) {
@@ -405,7 +405,7 @@
   left: 6px;
   right: 6px;
   height: 2px;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: var(--elo-blue, var(--mac-blue));
   pointer-events: none;
 }
@@ -427,7 +427,7 @@
   justify-content: center;
   cursor: grab;
   opacity: 0.34;
-  transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: opacity var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .flat-folder__header:is(:hover, :focus-within) .flat-folder__grip,
@@ -439,7 +439,7 @@
 .flat-folder__toggle,
 .flat-folder__menu {
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
   padding: 0;
   background: transparent;
   height: 100%;
@@ -459,25 +459,27 @@
 
 .flat-folder__name {
   margin-right: auto;
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   color: var(--elo-secondary);
 }
 
 .flat-folder__menu {
-  width: 22px;
-  height: 22px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
+  border-radius: var(--uk-r-full);
   justify-content: center;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
-.flat-folder__menu:hover { background: var(--elo-active); }
+.flat-folder__menu:hover { background: var(--uk-fill-2); color: var(--elo-fg); }
 
 .flat-folder__count,
 .flat-project-row__state,
 .flat-project-row__time,
 .flat-project-row__location,
 .flat-project-row__main {
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   font-variant-numeric: tabular-nums;
   color: var(--elo-muted);
   white-space: nowrap;
@@ -485,7 +487,7 @@
 
 .flat-project-row__time {
   flex: none;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
 }
 
 .flat-project-row__dirty {
@@ -493,7 +495,7 @@
   width: 6px;
   height: 6px;
   background: var(--elo-orange);
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   flex: none;
 }
 
@@ -515,9 +517,9 @@
 }
 
 .flat-project-row__main {
-  background: var(--elo-active);
-  padding: 1px 3px;
-  border-radius: 4px;
+  background: var(--uk-fill-2);
+  padding: 1px 6px;
+  border-radius: var(--uk-r-full);
 }
 
 @media (prefers-reduced-motion: reduce) {

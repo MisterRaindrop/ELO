@@ -203,7 +203,7 @@ function RuntimeFeatureSwitch({ label, description, checked, disabled, onChange 
         <strong id={`${id}-label`}>{label}</strong>
         <small id={`${id}-description`} title={description}>{description}</small>
       </span>
-      <input type="checkbox" role="switch" className="orca-switch" checked={checked} disabled={disabled}
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled}
         aria-labelledby={`${id}-label`} aria-describedby={`${id}-description`}
         onChange={(event) => onChange(event.currentTarget.checked)} />
     </label>

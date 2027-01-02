@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
+import { isImeComposing } from "./feel/feel-primitives";
 
 /**
  * Edits a piece of text in place, as Finder renames a file: the field takes focus with the text
@@ -24,6 +25,7 @@ export function InlineTextEdit({
   const initialValue = useRef(value.trim());
   const field = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
   const done = useRef(false);
+  const composing = useRef(false);
   useLayoutEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     const element = field.current;
@@ -54,12 +56,21 @@ export function InlineTextEdit({
     "aria-label": label,
     defaultValue: value,
     onBlur: () => finish("blur"),
+    onCompositionStart: () => {
+      composing.current = true;
+    },
+    onCompositionEnd: () => {
+      composing.current = false;
+    },
     // A right-click is for the field (cut, paste), not the tab or row around it, whose menu would
     // take focus and save a half-typed name.
     onContextMenu: (event: React.MouseEvent) => event.stopPropagation(),
     onKeyDown: (event: React.KeyboardEvent) => {
-      // Keys inside an IME only drive the candidate window.
-      if (event.nativeEvent.isComposing) return;
+      // F22: keys inside an IME only drive the candidate window; never commit or cancel rename.
+      if (composing.current || isImeComposing(event)) {
+        if (event.key === "Escape" || event.key === "Enter") event.stopPropagation();
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         // The sheet around the field closes on Esc too; this Esc is the field's.

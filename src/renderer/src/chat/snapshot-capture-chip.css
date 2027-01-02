@@ -1,8 +1,8 @@
-/* Window SnapShots composer chip and capture preview styles */
+/* Window SnapShots composer chip and capture preview styles (ui-kit tokens). */
 
 .snapshot-chip-wrap {
   display: grid;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   min-width: 0;
 }
 
@@ -12,15 +12,15 @@
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: var(--settings-radius-md, 10px);
-  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
-  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.2));
+  border-radius: var(--uk-r-menu, 12px);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
   min-width: 0;
 }
 
 .snapshot-chip--compact {
   padding: 6px 8px;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
 }
 
 .snapshot-chip__thumb-btn {
@@ -32,9 +32,9 @@
   height: 42px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row, 7px);
   overflow: hidden;
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--uk-fill-2);
   cursor: pointer;
   flex: none;
 }
@@ -73,15 +73,15 @@
 }
 
 .snapshot-chip__app {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--mac-text);
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-strong, 600);
+  color: var(--uk-fg, var(--mac-text));
   white-space: nowrap;
 }
 
 .snapshot-chip__window {
-  font-size: 12px;
-  color: var(--mac-secondary);
+  font-size: var(--uk-t-note, 12px);
+  color: var(--uk-fg-2, var(--mac-secondary));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -93,39 +93,40 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
-  color: var(--mac-tertiary);
+  font-size: var(--uk-t-tiny, 11px);
+  color: var(--uk-fg-3, var(--mac-tertiary));
 }
 
 .snapshot-chip__dims {
-  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
 }
 
 .snapshot-chip__badge {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  background: rgba(10, 132, 255, 0.14);
-  color: var(--mac-accent, #0a84ff);
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--uk-r-full, 999px);
+  font-size: var(--uk-t-tiny, 11px);
+  font-weight: var(--uk-w-medium, 500);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
 }
 
 .snapshot-chip__badge--warn {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: var(--uk-fill-2);
+  color: var(--uk-waiting);
 }
 
 .snapshot-chip__badge--muted {
-  background: rgba(127, 127, 127, 0.16);
-  color: var(--mac-secondary);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-3);
 }
 
 .snapshot-chip__actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
   flex: none;
 }
 
@@ -133,52 +134,61 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
-  padding: 0 8px;
+  height: var(--uk-h-sm, 24px);
+  padding: 0 9px;
   border: 0;
-  border-radius: 6px;
-  background: var(--mac-control, rgba(127, 127, 127, 0.14));
-  color: var(--mac-text);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
   cursor: pointer;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .snapshot-chip__icon-btn:hover {
-  background: var(--mac-control-hover, rgba(127, 127, 127, 0.22));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
+}
+
+.snapshot-chip__icon-btn:focus-visible,
+.snapshot-trigger-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .snapshot-chip__remove-btn {
-  width: 26px;
+  width: var(--uk-h-sm, 24px);
   padding: 0;
-  font-size: 14px;
+  font-size: var(--uk-t-ui, 14px);
   line-height: 1;
 }
 
 .snapshot-chip__details {
   display: grid;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   padding: 10px;
-  border-radius: var(--settings-radius-md, 10px);
-  background: var(--settings-fill, rgba(127, 127, 127, 0.06));
-  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
+  border-radius: var(--uk-r-menu, 12px);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
 }
 
 .snapshot-chip__preview-img {
   width: 100%;
   max-height: 220px;
   object-fit: contain;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.25);
+  border-radius: var(--uk-r-row, 7px);
+  background: var(--uk-fill-2);
 }
 
 .snapshot-chip__ax-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--mac-secondary);
+  gap: var(--uk-gap-2, 8px);
+  font-size: var(--uk-t-note, 12px);
+  color: var(--uk-fg-2);
 }
 
 .snapshot-chip__ax-pre {
@@ -186,49 +196,59 @@
   padding: 8px 10px;
   max-height: 160px;
   overflow: auto;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.12);
-  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11px;
-  line-height: 1.45;
+  border-radius: var(--uk-r-row, 7px);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
+  font-size: var(--uk-t-tiny, 11px);
+  line-height: var(--uk-lh-note, 16px);
   white-space: pre-wrap;
   word-break: break-word;
-  color: var(--mac-text);
+  color: var(--uk-fg);
 }
 
 .snapshot-trigger-wrap {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
 }
 
 .snapshot-trigger-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: var(--uk-h, 28px);
   padding: 0 10px;
   border: 0;
-  border-radius: 7px;
-  background: var(--mac-control, rgba(127, 127, 127, 0.14));
-  color: var(--mac-text);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
   font: inherit;
-  font-size: 12px;
-  font-weight: 550;
+  font-size: var(--uk-t-menu, 13px);
+  font-weight: var(--uk-w-medium, 500);
   cursor: pointer;
+  transition: background-color var(--uk-fast, 150ms), color var(--uk-fast, 150ms);
 }
 
 .snapshot-trigger-btn:hover:not(:disabled) {
-  background: var(--mac-control-hover, rgba(127, 127, 127, 0.22));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .snapshot-trigger-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 
 .snapshot-trigger-error {
-  font-size: 11px;
-  color: var(--mac-danger-text, #ef4444);
+  font-size: var(--uk-t-tiny, 11px);
+  color: var(--uk-danger-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .snapshot-chip__icon-btn,
+  .snapshot-trigger-btn {
+    transition: none;
+  }
 }

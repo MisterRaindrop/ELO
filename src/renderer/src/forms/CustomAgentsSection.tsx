@@ -469,7 +469,7 @@ export function CustomAgentsSection({
           !unavailable && !loading && editingMode === "closed" ? (
             <button
               type="button"
-              className="settings-button settings-button--primary settings-button--small"
+              className="settings-button settings-button--small"
               disabled={busy}
               onClick={startNew}
             >

@@ -7,7 +7,7 @@ exports[`automation preserves Chinese product text 1`] = `
 `;
 
 exports[`knowledge preserves Chinese product text 1`] = `
-"打开知识库经验、工作总结、skill 和待审核的条目都在这里。知识库WikiMCPSkills知识库 v0.1.0收集各台主机上 Claude、Codex 的对话（脱敏后存进原始层），沉淀经验、工作总结和 skill（知识层，经验和 skill 审核后入库），通过 MCP 给 Agent 按需查询。启用后台程序：运行中重启后台程序命令知识库：立即收集对话知识库：打开待审核知识库：生成工作总结知识库：发现重复流程设置收集哪些主机还没有添加主机。只收集最近几天改动过的对话（0 表示全部）原始层磁盘上限 (GB)知识层 Git 仓库邮箱和内网 IP 也脱敏总是脱敏的词（每行一个）永不脱敏的词（每行一个）搜索时包含待审核草稿（降权标注，不写入正式库）保存设置定时任务增量收集 · 上次 2026/11/24 10:00:00（成功）立即运行发现重复流程 · 上次 2026/11/24 10:00:00（成功）立即运行▶提供给 Agent 的 MCP 工具（11）kb_list_sessions · 只读kb_search · 只读kb_read_session · 只读kb_get_document · 只读kb_list_documents · 只读kb_save_document · 会写入kb_index · 只读kb_search_knowledge · 只读kb_read_entry · 只读kb_propose_entry · 会写入kb_generate_report · 会写入▶权限声明（9）读取主机列表（不含地址和凭据）读取主机上声明过的路径： ~/.claude/projects/**读取 Agent 会话信息自己的数据目录自己的钥匙串密钥自己的设置项调用「插件用的模型」（设置 → AI 提供商账户）显示系统通知向 Agent 提供 MCP 工具
+"打开知识库经验、工作总结、skill 和待审核的条目都在这里。知识库WikiMCPSkills知识库 v0.1.0收集各台主机上 Claude、Codex 的对话（脱敏后存进原始层），沉淀经验、工作总结和 skill（知识层，经验和 skill 审核后入库），通过 MCP 给 Agent 按需查询。启用后台程序：运行中重启后台程序命令知识库：立即收集对话知识库：打开待审核知识库：生成工作总结知识库：发现重复流程设置收集哪些主机还没有添加主机。只收集最近几天改动过的对话（0 表示全部）原始层磁盘上限 (GB)知识层 Git 仓库邮箱和内网 IP 也脱敏总是脱敏的词（每行一个）永不脱敏的词（每行一个）搜索时包含待审核草稿（降权标注，不写入正式库）保存设置定时任务增量收集 · 上次 2026/11/24 10:00:00（成功）立即运行发现重复流程 · 上次 2026/11/24 10:00:00（成功）立即运行提供给 Agent 的 MCP 工具（11）kb_list_sessions · 只读kb_search · 只读kb_read_session · 只读kb_get_document · 只读kb_list_documents · 只读kb_save_document · 会写入kb_index · 只读kb_search_knowledge · 只读kb_read_entry · 只读kb_propose_entry · 会写入kb_generate_report · 会写入权限声明（9）读取主机列表（不含地址和凭据）读取主机上声明过的路径： ~/.claude/projects/**读取 Agent 会话信息自己的数据目录自己的钥匙串密钥自己的设置项调用「插件用的模型」（设置 → AI 提供商账户）显示系统通知向 Agent 提供 MCP 工具
 知识库  
 启用知识库  
 只收集最近几天改动过的对话（0 表示全部）  
