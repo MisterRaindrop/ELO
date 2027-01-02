@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import CryptoKit
 
 /// Small read-only slices for views. The Codable document remains the single
 /// source of truth for persistence, bindings and the Mac protocol.
@@ -72,6 +73,12 @@ public struct SystemPreferences: Equatable, Sendable {
     // directly to preserve CoW storage and avoid observing the aggregate.
     public private(set) var hostsRevision: UInt64 = 0
     public private(set) var sessionsRevision: UInt64 = 0
+    public private(set) var workspaceRevision: UInt64 = 0
+    public private(set) var inboxRevision: UInt64 = 0
+    public private(set) var remoteChatEventVersion: UInt64 = 0
+    private var chatHealth: [String: RemoteChatHostHealth] = [:]
+    @ObservationIgnored private var pendingChats: [String: TerminalSession] = [:]
+    @ObservationIgnored private var lastChatCreation: (sessionID: String, result: RemoteChatCreateResponse)?
     public private(set) var tasksRevision: UInt64 = 0
     public private(set) var topologyRevision: UInt64 = 0
     public private(set) var localBotRevision: UInt64 = 0
@@ -121,6 +128,7 @@ public struct SystemPreferences: Equatable, Sendable {
             if tasksChanged { taskIndices = Self.indices(value.tasks) }
             if hostsChanged || tasksChanged || stagesChanged { selectionNeedsValidation = true }
             storedSnapshot = value
+            workspaceRevision &+= 1
             if hostsChanged { hostsRevision &+= 1 }
             if sessionsChanged { sessionsRevision &+= 1 }
             if tasksChanged { tasksRevision &+= 1 }
@@ -258,13 +266,32 @@ public struct SystemPreferences: Equatable, Sendable {
     public private(set) var lastSyncedAt: Date?
     public private(set) var capabilities: [String] = [] {
         didSet {
-            let hasEvents = capabilities.contains("mobile:events")
+            let hasEvents = !isFederated && capabilities.contains("mobile:events")
             if hasEvents != oldValue.contains("mobile:events") { eventCapabilityUpdates?.yield(hasEvents) }
         }
     }
     public private(set) var macName = "Mac"
     public private(set) var macClient: MacClient?
-    public var isUplink: Bool { macClient?.isUplink == true }
+    public let federation = HostClientPool()
+    public var primaryMacClient: MacClient? { federation.primaryMacClient }
+    public var isFederated: Bool { federation.isDirect }
+    public var isUplink: Bool { isFederated || macClient?.isUplink == true }
+    public private(set) var federatedClientsByHostID: [String: MacClient] = [:]
+    public private(set) var federatedInbox: MobileInboxSnapshot?
+    public private(set) var primaryLastSyncedAt: Date?
+    public private(set) var primaryLatencyMs: Int?
+    public private(set) var activeSessionID: String?
+    private(set) var retainedSession: FederatedSessionRoute?
+    @ObservationIgnored var federatedOutput = FederatedSnapshotBuilder.Output()
+    @ObservationIgnored private var hubSnapshot: WorkspaceSnapshot?
+    @ObservationIgnored private var hubCapabilities: [String] = []
+    @ObservationIgnored private var topologyCache = FederatedTopologyCache()
+    @ObservationIgnored private var topologyKey: String?
+    @ObservationIgnored private var savedTopology: FederatedTopologyCache?
+    @ObservationIgnored private var topologyWrite: Task<Void, Never>?
+    @ObservationIgnored private var federationDefaults: UserDefaults = .standard
+    @ObservationIgnored private var primaryFailed = false
+    public var workspaceCacheKey: String { macClient?.pairingCacheKey ?? federation.scope ?? "" }
     public private(set) var activeRoute = TransportRouteStatus(kind: .direct)
     public private(set) var isEventStreamConnected = false
     public private(set) var botEventVersion: UInt64 = 0
@@ -292,6 +319,7 @@ public struct SystemPreferences: Equatable, Sendable {
             asyncWrites: true
         )
         drainPendingWrites()
+        resetFederation()
         detachAgentQueues()
         canSave = false
         isRestoringCache = true
@@ -333,9 +361,10 @@ public struct SystemPreferences: Equatable, Sendable {
         }
         guard generation == connectionGeneration else { throw MacError.disconnected }
         cacheBackups = backups
-        if let document { snapshot = document.snapshot }
+        if let document { snapshot = document.snapshot.projectingStructuredChats() }
         if let restored = document?.preferences ?? fallbackPreferences { preferences = restored }
         macClient = client
+        federation.reset(primary: client.isUplink ? nil : client)
         isRestoringCache = false
         let preferred = PreferredConnectionRoute(preferenceString: preferences.resolvedConnectionPath(forNodeID: client.pairedNodeID))
         Task { await client.setPreferredRoute(preferred) }
@@ -377,6 +406,7 @@ public struct SystemPreferences: Equatable, Sendable {
     /// Leave the current workspace without removing the saved Mac pairing.
     public func detach() {
         drainPendingWrites()
+        resetFederation()
         detachAgentQueues()
         canSave = false
         isRestoringCache = false
@@ -450,7 +480,7 @@ public struct SystemPreferences: Equatable, Sendable {
         let (workspaceUpdates, invalidateWorkspace) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         eventCapabilityUpdates = continuation
         if snapshotRefreshRequested { invalidateWorkspace.yield(()) }
-        continuation.yield(capabilities.contains("mobile:events"))
+        continuation.yield(!isFederated && capabilities.contains("mobile:events"))
         let worker = Task {
             await previous?.value
             guard !Task.isCancelled, eventStreamID == id else { return }
@@ -489,7 +519,7 @@ public struct SystemPreferences: Equatable, Sendable {
             guard status != activeRoute else { continue }
             let changedPath = activeRoute.kind != status.kind
             activeRoute = status
-            if changedPath, capabilities.contains("mobile:events") {
+            if changedPath, !isFederated, capabilities.contains("mobile:events") {
                 eventCapabilityUpdates?.yield(true)
             }
         }
@@ -521,7 +551,7 @@ public struct SystemPreferences: Equatable, Sendable {
         reconnectSleep: @Sendable (Duration) async throws -> Void
     ) async {
         var backoff = 1
-        while !Task.isCancelled, eventStreamID == id, capabilities.contains("mobile:events") {
+        while !Task.isCancelled, eventStreamID == id, !isFederated, capabilities.contains("mobile:events") {
             do {
                 let stream = try await client.openEventStream()
                 for try await event in stream {
@@ -536,7 +566,12 @@ public struct SystemPreferences: Equatable, Sendable {
                         botEventVersion &+= 1
                         dailyChatEventVersion &+= 1
                         unscopedDailyChatEventVersion &+= 1
-                    case "workspace":
+                        remoteChatEventVersion &+= 1
+                    case "workspace", "workspace.changed":
+                        workspaceRevision &+= 1
+                        requestWorkspaceRefresh(invalidateWorkspace)
+                    case "inbox", "inbox.changed", "approvals", "approvals.changed":
+                        inboxRevision &+= 1
                         requestWorkspaceRefresh(invalidateWorkspace)
                     case "bot":
                         botEventVersion &+= 1
@@ -545,7 +580,10 @@ public struct SystemPreferences: Equatable, Sendable {
                         if let chatId = event.chatId { dailyChatEventVersions[chatId, default: 0] &+= 1 }
                         else { unscopedDailyChatEventVersion &+= 1 }
                     default:
-                        break
+                        if event.isRemoteChatEvent {
+                            receivedChatEvent(event)
+                            requestWorkspaceRefresh(invalidateWorkspace)
+                        }
                     }
                 }
             } catch {
@@ -561,6 +599,15 @@ public struct SystemPreferences: Equatable, Sendable {
     }
 
     public func refreshRemote() async {
+        if isFederated {
+            for uid in federation.uplinkClients.keys { federation.refresh(uid) }
+            return
+        }
+        await probePrimaryMac()
+    }
+
+    /// The primary stays attached during failover. Never persist a composite as a Hub response.
+    public func probePrimaryMac() async {
         await refreshRemote(explicit: true)
     }
 
@@ -574,7 +621,7 @@ public struct SystemPreferences: Equatable, Sendable {
         if explicit { snapshotRefreshRequested = false }
         repeat {
             await fetchSnapshot(client: client, generation: generation, updateSyncTime: updateSyncTime) {
-                try await client.snapshotIfModified(etag: snapshotETag)
+                try await client.snapshotIfModified(etag: isFederated ? nil : snapshotETag)
             }
             // A late response must not consume a new connection's invalidation.
             guard connectionGeneration == generation, refreshID == operation else { return }
@@ -603,14 +650,29 @@ public struct SystemPreferences: Equatable, Sendable {
     private func fetchSnapshot(client: MacClient, generation: UUID, updateSyncTime: Bool,
                                using fetch: () async throws -> MacSnapshotFetchResult) async {
         let request = responseOrder.begin()
+        let started = Date()
         do {
             let result = try await fetch()
             guard macClient === client, generation == connectionGeneration, !isRepairingCache, !Task.isCancelled else { return }
+            primaryLatencyMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
             switch result {
             case .unchanged:
+                if isFederated, let hubSnapshot {
+                    capabilities = hubCapabilities
+                    applyRemote(hubSnapshot)
+                    return
+                }
                 markConnectionRecovered(updateSyncTime: updateSyncTime || connectionDiagnosis != nil)
             case let .updated(response, etag):
-                guard responseOrder.accept(response.sync, for: request) else { return }
+                guard responseOrder.accept(response.sync, for: request) else {
+                    // An unchanged Hub revision can still prove recovery after the grace window.
+                    if isFederated, response.sync != nil, response.sync?.instanceID == remoteInstanceID,
+                       !responseOrder.hasAcceptedResponse(since: request), let hubSnapshot {
+                        capabilities = hubCapabilities
+                        applyRemote(hubSnapshot)
+                    }
+                    return
+                }
                 applyMetadata(response)
                 applyRemote(response.workspace, updateSyncTime: updateSyncTime)
                 snapshotETag = etag
@@ -619,6 +681,12 @@ public struct SystemPreferences: Equatable, Sendable {
         } catch {
             guard macClient === client, generation == connectionGeneration, !isRepairingCache, !Task.isCancelled,
                   !responseOrder.hasAcceptedResponse(since: request) else { return }
+            primaryFailed = true
+            if isFederated { return }
+            if !federation.nodes.isEmpty, !client.isUplink {
+                beginFederation()
+                return
+            }
             let diagnosis = ConnectionDiagnosis.explain(error, isUplink: client.isUplink, targetName: client.credentials.name)
             lastConnectionFailure = error
             lastConnectionWasUplink = client.isUplink
@@ -634,7 +702,10 @@ public struct SystemPreferences: Equatable, Sendable {
     private func applyMetadata(_ response: MacSnapshotResponse) {
         if capabilities != response.capabilities { capabilities = response.capabilities }
         if macName != response.name { macName = response.name }
-        if remoteInstanceID != response.sync?.instanceID { remoteInstanceID = response.sync?.instanceID }
+        if remoteInstanceID != response.sync?.instanceID {
+            chatHealth.removeAll()
+            remoteInstanceID = response.sync?.instanceID
+        }
     }
 
     private func updateDirectRoute(for client: MacClient, endpoints: [DirectEndpoint]?, generation: UUID) async {
@@ -664,8 +735,8 @@ public struct SystemPreferences: Equatable, Sendable {
         guard generation == connectionGeneration else { throw MacError.disconnected }
         var nextOrder = responseOrder
         let useResponse = nextOrder.accept(response.sync, for: request)
-        guard useResponse || lastSyncedAt != nil else { throw MacError.invalidResponse }
-        let workspace = useResponse ? response.workspace : snapshot
+        guard useResponse || (isFederated ? primaryLastSyncedAt : lastSyncedAt) != nil else { throw MacError.invalidResponse }
+        let workspace = useResponse ? response.workspace : (hubSnapshot ?? snapshot)
         let next = validatedPreferences(preferences, for: workspace)
         let replacement = WorkspaceDocument(snapshot: workspace, preferences: next)
         let rebuild = Task {
@@ -688,7 +759,14 @@ public struct SystemPreferences: Equatable, Sendable {
         }
         // A command or preference edit may have completed during the backup.
         let accepted = responseOrder.accept(response.sync, for: request)
-        if accepted { snapshot = workspace; applyMetadata(response) }
+        if accepted {
+            applyMetadata(response)
+            if isFederated { leaveFederation(retainSession: true) }
+            snapshot = workspace
+            if topologyKey != nil {
+                cacheHubTopology(workspace)
+            }
+        }
         preferences = validatedPreferences(preferences, for: snapshot)
         cacheNeedsRepair = false; canSave = true; persistenceError = nil
         if snapshot != workspace || preferences != next { persist(.all) }
@@ -707,15 +785,17 @@ public struct SystemPreferences: Equatable, Sendable {
         guard generation == connectionGeneration else { throw MacError.disconnected }
     }
     @discardableResult public func command(_ name: String, input: JSONValue = [:], requestID: String = UUID().uuidString) async throws -> JSONValue {
-        guard let client = macClient else { throw MacError.disconnected }
-        return try await performRemoteCommand(using: { try await client.command(name, input: input, requestID: requestID) }).result
+        return try await routedCommand(name, input: input) { client, wire in
+            try await client.command(name, input: wire, requestID: requestID)
+        }.result
     }
     @discardableResult public func command<Result: Decodable & Sendable>(
         _ name: String, input: JSONValue = [:], requestID: String = UUID().uuidString,
         as type: Result.Type = Result.self
     ) async throws -> Result {
-        guard let client = macClient else { throw MacError.disconnected }
-        return try await performRemoteCommand(using: { try await client.command(name, input: input, requestID: requestID, as: type) }).result
+        return try await routedCommand(name, input: input) { client, wire in
+            try await client.command(name, input: wire, requestID: requestID, as: type)
+        }.result
     }
     @discardableResult func performRemoteCommand<Response: WorkspaceCommandResponse>(
         applyingWorkspaceIf shouldApply: () -> Bool = { true },
@@ -725,7 +805,7 @@ public struct SystemPreferences: Equatable, Sendable {
         let generation = connectionGeneration; let request = responseOrder.begin()
         let response = try await execute()
         guard macClient === client, generation == connectionGeneration else { throw MacError.disconnected }
-        if shouldApply(), responseOrder.accept(response.sync, for: request) {
+        if !isFederated, shouldApply(), responseOrder.accept(response.sync, for: request) {
             if remoteInstanceID != response.sync?.instanceID {
                 snapshotETag = nil
                 remoteInstanceID = response.sync?.instanceID
@@ -786,10 +866,15 @@ public struct SystemPreferences: Equatable, Sendable {
     }
 
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
+        if isFederated { leaveFederation(retainSession: true) }
         // Some bridges provide projects only via RPC. An explicit [] clears the list.
-        var workspace = value
+        var workspace = value.projectingStructuredChats()
+        includePendingChats(in: &workspace)
         if workspace.cloudProjects == nil { workspace.cloudProjects = storedSnapshot.cloudProjects }
         let snapshotChanged = replaceSnapshot(workspace)
+        if topologyKey != nil, !isUplink, snapshotChanged || primaryLastSyncedAt == nil {
+            cacheHubTopology(workspace)
+        }
         let firstSync = !hasCompletedInitialSync
         let hadFailure = connectionDiagnosis != nil || connectionError != nil || connectionStatus != "已连接"
         if snapshotChanged { snapshotETag = nil }
@@ -801,6 +886,8 @@ public struct SystemPreferences: Equatable, Sendable {
         markConnectionRecovered(updateSyncTime: updateSyncTime || snapshotChanged || firstSync || hadFailure)
     }
     private func markConnectionRecovered(updateSyncTime: Bool = true) {
+        primaryFailed = false
+        if primaryMacClient != nil, updateSyncTime || primaryLastSyncedAt == nil { primaryLastSyncedAt = .now }
         if connectionDiagnosis != nil {
             connectionLog.record("已恢复连接")
             connectionDiagnosis = nil
@@ -815,6 +902,7 @@ public struct SystemPreferences: Equatable, Sendable {
 
     public func localizedConnectionStatus(in language: ResolvedAppLanguage) -> String {
         switch connectionStatus {
+        case "自动直连": language.t("Direct hosts", zh: "自动直连")
         case "本地预览": language.t("Local Preview", zh: "本地预览")
         case "正在连接": language.t("Connecting", zh: "正在连接")
         case "无法恢复连接": language.t("Could Not Restore Connection", zh: "无法恢复连接")
@@ -852,6 +940,7 @@ public struct SystemPreferences: Equatable, Sendable {
     }
 
     public init(initialSnapshot: WorkspaceSnapshot = PreviewData.workspace()) {
+        let initialSnapshot = initialSnapshot.projectingStructuredChats()
         storedSnapshot = initialSnapshot
         storedPreferences = Preferences()
         hostIndices = Self.indices(initialSnapshot.hosts)
@@ -859,6 +948,17 @@ public struct SystemPreferences: Equatable, Sendable {
         taskIndices = Self.indices(initialSnapshot.tasks)
         storedPreferences = validatedPreferences(storedPreferences, for: initialSnapshot)
         navigationPreferences = NavigationPreferences(storedPreferences)
+        // Observe the pool's existing stream. A second subscription would double the
+        // number of open connections on a direct Relay.
+        federation.transport.events = { [weak self] client in
+            try await client.openEventStream { [weak self] event in
+                if event.isRemoteChatEvent || event.type == "hello" || event.type.hasPrefix("inbox") ||
+                    event.type == "approvals" || event.type == "approvals.changed" ||
+                    event.type == "workspace" || event.type == "workspace.changed" {
+                    await self?.receivedChatEvent(event, from: client)
+                }
+            }
+        }
     }
 
     public convenience init(persistence: any WorkspacePersistence) async {
@@ -879,8 +979,8 @@ public struct SystemPreferences: Equatable, Sendable {
         guard generation == connectionGeneration else { return }
         persistence = disk
         document.preferences.terminalSize = min(24, max(10, document.preferences.terminalSize))
-        snapshot = document.snapshot
-        preferences = validatedPreferences(document.preferences, for: document.snapshot)
+        snapshot = document.snapshot.projectingStructuredChats()
+        preferences = validatedPreferences(document.preferences, for: snapshot)
         isRestoringCache = false
         if let failure { persistenceError = "无法读取本地数据，原文件已保留。\n\(failure.localizedDescription)" }
         else { canSave = true }
@@ -893,14 +993,17 @@ public struct SystemPreferences: Equatable, Sendable {
 
     public func host(_ id: String?) -> Host? {
         let rows = hosts
-        return id.flatMap { hostIndices[$0] }.map { rows[$0] }
+        if let id, let index = hostIndices[id] { return rows[index] }
+        if let retainedSession, id == retainedSession.host.id { return retainedSession.host }
+        return nil
     }
 
     public func session(_ id: String?) -> TerminalSession? {
         let rows = sessions
+        if let retainedSession, id == retainedSession.session.id { return retainedSession.session }
         return id.flatMap { sessionIndices[$0] }.map { rows[$0] }
     }
-    public func hostForTask(_ task: WorkTask) -> Host? { host(session(task.sessionID)?.hostID) }
+    public func hostForTask(_ task: WorkTask) -> Host? { host(task.hostID ?? session(task.sessionID)?.hostID) }
     public func tasks(in stageID: String? = nil) -> [WorkTask] {
         let hostID = navigationPreferences.selectedHostID
         if stageID == nil, hostID == nil { return workTasks }
@@ -908,6 +1011,7 @@ public struct SystemPreferences: Equatable, Sendable {
         return workTasks.filter { task in
             guard stageID == nil || task.stageID == stageID else { return false }
             guard let hostID else { return true }
+            if let owner = task.hostID { return owner == hostID }
             guard let id = task.sessionID, let index = sessionIndices[id] else { return false }
             return sessions[index].hostID == hostID
         }
@@ -968,7 +1072,43 @@ public struct SystemPreferences: Equatable, Sendable {
         guard let host = host(id) else { throw WorkspaceError.missingHost }
         guard host.online else { throw WorkspaceError.offlineHost }
     }
-    @discardableResult public func createSession(hostID: String, name: String, directory: String, kind: SessionKind) throws -> TerminalSession {
+    /// The store's terminal creation endpoints accept only PTY transports. In
+    /// particular, openSession must never forward "structured_chat" to session:create.
+    public enum TerminalKind: String, Sendable {
+        case tmux, shell
+
+        var modelKind: MoshiCore.SessionKind { self == .tmux ? .tmux : .shell }
+
+        init(_ kind: MoshiCore.SessionKind) throws {
+            guard let transport = Self(rawValue: kind.rawValue) else { throw WorkspaceError.invalidSession }
+            self = transport
+        }
+
+        static func == (lhs: MoshiCore.SessionKind, rhs: Self) -> Bool { lhs == rhs.modelKind }
+    }
+
+    /// The unqualified kind in WorkspaceStore.openSession is a terminal kind.
+    public typealias SessionKind = TerminalKind
+
+    // Keep callers passing a stored MoshiCore.SessionKind source-compatible.
+    // Contextual .tmux and .shell should resolve to the terminal overloads.
+    @_disfavoredOverload
+    @discardableResult public func openSession(
+        hostID: String, name: String, directory: String, kind: MoshiCore.SessionKind, existing: Bool = false,
+        backend: String? = nil, target: String? = nil
+    ) async throws -> TerminalSession {
+        try await openSession(hostID: hostID, name: name, directory: directory, kind: TerminalKind(kind),
+                              existing: existing, backend: backend, target: target)
+    }
+
+    @_disfavoredOverload
+    @discardableResult public func createSession(
+        hostID: String, name: String, directory: String, kind: MoshiCore.SessionKind
+    ) throws -> TerminalSession {
+        try createSession(hostID: hostID, name: name, directory: directory, kind: TerminalKind(kind))
+    }
+
+    @discardableResult public func createSession(hostID: String, name: String, directory: String, kind: TerminalKind) throws -> TerminalSession {
         try validateHost(hostID)
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let directory = directory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -977,7 +1117,7 @@ public struct SystemPreferences: Equatable, Sendable {
                   directory.isEmpty || directory.hasPrefix("/") || directory.hasPrefix("~/") else { throw WorkspaceError.invalidSession }
             guard !snapshot.sessions.contains(where: { $0.hostID == hostID && $0.kind == .tmux && $0.name == name }) else { throw WorkspaceError.duplicateSession }
         }
-        let session = TerminalSession(id: UUID().uuidString, hostID: hostID, name: kind == .shell ? "普通终端" : name, kind: kind, directory: directory.isEmpty ? "~" : directory)
+        let session = TerminalSession(id: UUID().uuidString, hostID: hostID, name: kind == .shell ? "普通终端" : name, kind: kind.modelKind, directory: directory.isEmpty ? "~" : directory)
         snapshot.sessions.append(session)
         persist()
         return session
@@ -1055,6 +1195,7 @@ public struct SystemPreferences: Equatable, Sendable {
 
     /// A lifecycle boundary must not leave the latest edit waiting for a timer.
     public func flushPersistence() async {
+        flushTopology()
         drainPendingWrites()
         _ = await writeTail?.result
     }
@@ -1124,7 +1265,7 @@ public struct SystemPreferences: Equatable, Sendable {
         in scope: ConversationScope, delivery: AgentDelivery? = nil,
         _ edit: @escaping @MainActor (inout AgentMessageQueue) throws -> Void
     ) async throws {
-        guard let client = macClient, conversationScope(scope.sessionID) == scope.session else {
+        guard let client = client(forSessionID: scope.sessionID), conversationScope(scope.sessionID) == scope.session else {
             throw MacError.disconnected
         }
         guard canSave, let disk = activeDisk else { throw MacError.server("无法保存队列，请先恢复手机缓存。") }
@@ -1164,7 +1305,7 @@ public struct SystemPreferences: Equatable, Sendable {
             pendingSnapshot?.cancel()
             pendingSnapshot = nil
         }
-        let captured = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
+        let captured = WorkspaceDocument(snapshot: hubSnapshot ?? snapshot, preferences: preferences ?? self.preferences)
         let task = Task { [weak self, previous = writeTail, generation = connectionGeneration, queueState] in
             _ = await previous?.result
             // Rebase snapshots captured while an earlier transaction was waiting on disk.
@@ -1193,5 +1334,406 @@ public struct SystemPreferences: Equatable, Sendable {
         }
         writeTail = task
         return task
+    }
+}
+
+// MARK: - Automatic Hub / Space transitions
+
+extension WorkspaceStore {
+    /// The catalog has already verified the owner signature, device grant and allowed host scope.
+    public func configureFederation(catalog: NodeCatalog, discovery: SpaceDiscoverySnapshot) async {
+        guard let account = catalog.account else {
+            if federation.scope != nil { removeFederation() }
+            return
+        }
+        let identity = [account.relayURL.absoluteString, account.spaceID, account.clientID,
+                        account.ownerPublicKey.base64EncodedString(), primaryMacClient?.pairingCacheKey ?? ""]
+        let scope = SHA256.hash(data: Data(identity.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
+        if primaryMacClient == nil, federation.scope != scope {
+            guard !isRestoringCache else { return }
+            // Space-only enrollment has one preferences file independent of roster order.
+            let disk = FileWorkspacePersistence(url: URL.applicationSupportDirectory.appending(path: "Moshi/space-\(scope).json"),
+                                                asyncWrites: true)
+            detach()
+            let generation = connectionGeneration
+            isRemote = true
+            isRestoringCache = true
+            remotePersistence = disk
+            do {
+                let document = try await disk.load(defaultSnapshot: .empty)
+                guard connectionGeneration == generation else { return }
+                if let document { preferences = document.preferences }
+                canSave = true
+            } catch {
+                guard connectionGeneration == generation else { return }
+                persistenceError = error.localizedDescription
+            }
+            isRestoringCache = false
+        }
+        guard !Task.isCancelled else { return }
+        configureFederation(scope: scope, nodes: catalog.uplinkNodes, discovery: discovery) { node in
+            try catalog.makeClient(for: node.id)
+        }
+    }
+
+    func configureFederation(scope: String, nodes: [PairedNode], discovery: SpaceDiscoverySnapshot,
+                             defaults: UserDefaults = .standard, makeClient: @escaping (PairedNode) throws -> MacClient) {
+        let scopeChanged = federation.scope != scope
+        let addedHost = nodes.contains { !federation.nodes.contains($0) }
+        if scopeChanged {
+            if isFederated { leaveFederation(retainSession: false) }
+            retainedSession = nil
+            flushTopology()
+            federationDefaults = defaults
+            topologyKey = "elo.hostTopology.v1." + scope
+            savedTopology = topologyKey.flatMap { defaults.data(forKey: $0) }
+                .flatMap { try? JSONDecoder().decode(FederatedTopologyCache.self, from: $0) }
+            topologyCache = savedTopology ?? .init()
+        }
+        // The first signed roster can arrive after the Hub snapshot. Do not overwrite newer
+        // direct projections with the on-disk Hub document on a cold launch.
+        if scopeChanged || addedHost, primaryMacClient != nil, !isFederated, !snapshot.hosts.isEmpty {
+            if savedTopology == nil || primaryLastSyncedAt != nil {
+                topologyCache.recordHub(snapshot, name: macName)
+            } else if nodes.contains(where: { $0.uplinkHostID.map { topologyCache.hosts[$0] == nil } == true }) {
+                var disk = FederatedTopologyCache()
+                disk.recordHub(snapshot, name: macName)
+                topologyCache.hosts.merge(disk.hosts) { current, _ in current }
+            }
+        }
+        if let retainedSession, !nodes.contains(retainedSession.node) { self.retainedSession = nil }
+        federation.onUpdate = { [weak self] in self?.publishFederation() }
+        topologyCache.restrictToRoster(Set(nodes.compactMap(\.uplinkHostID)))
+        federation.configure(scope: scope, nodes: nodes, discovery: discovery, makeClient: makeClient)
+        saveTopology()
+        if primaryMacClient == nil || primaryFailed { beginFederation() }
+    }
+
+    public func updateFederationPresence(_ value: SpaceDiscoverySnapshot, returned: String? = nil) {
+        if let retainedSession, let uid = retainedSession.node.uplinkHostID,
+           value.lastSnapshotSeq != nil, value.discoveredHost(for: uid)?.isCoreReadyOnline != true {
+            self.retainedSession = nil
+        }
+        federation.updatePresence(value, returned: returned)
+    }
+
+    public func beginFederation() {
+        guard !isFederated, federation.scope != nil, !isRestoringCache,
+              primaryMacClient == nil || !federation.nodes.isEmpty && (primaryFailed || primaryLastSyncedAt == nil) else { return }
+        hubSnapshot = snapshot
+        chatHealth.removeAll()
+        hubCapabilities = capabilities
+        snapshotETag = nil
+        snapshotRefreshRequested = false
+        eventCapabilityUpdates?.yield(false)
+        isEventStreamConnected = false
+        isRemote = true
+        connectionError = nil
+        connectionDiagnosis = nil
+        connectionStatus = "自动直连"
+        federation.activate()
+    }
+
+    private func publishFederation() {
+        guard isFederated else { return }
+        let snapshots = federation.workers.compactMapValues { worker -> MacSnapshotResponse? in
+            guard var response = worker.snapshot else { return nil }
+            response.workspace = response.workspace.projectingStructuredChats()
+            return response
+        }
+        let output = FederatedSnapshotBuilder.build(
+            primaryName: primaryMacClient == nil ? nil : macName, nodes: federation.nodes,
+            discovery: federation.discovery, snapshots: snapshots,
+            inboxes: federation.workers.compactMapValues { $0.inbox?.applying($0.pendingInboxActions) },
+            cache: &topologyCache)
+        federatedOutput = output
+        var clients: [String: MacClient] = [:]
+        for uid in snapshots.keys { clients[topologyCache.hostID(for: uid)] = federation.uplinkClients[uid] }
+        if clients.count != federatedClientsByHostID.count || clients.contains(where: { federatedClientsByHostID[$0.key] !== $0.value }) {
+            chatHealth = chatHealth.filter { clients[$0.key] != nil && clients[$0.key] === federatedClientsByHostID[$0.key] }
+            federatedClientsByHostID = clients
+        }
+        let union = Set(snapshots.values.flatMap(\.capabilities)).sorted()
+        if capabilities != union { capabilities = union }
+        var workspace = output.workspace
+        includePendingChats(in: &workspace)
+        snapshot = workspace
+        if federatedInbox?.items != output.inbox?.items { inboxRevision &+= 1 }
+        if federatedInbox != output.inbox { federatedInbox = output.inbox }
+        if let latest = snapshots.keys.compactMap({ federation.status[$0]?.lastSync }).max(), lastSyncedAt != latest {
+            lastSyncedAt = latest
+            hasCompletedInitialSync = true
+        }
+        saveTopology()
+    }
+
+    /// Keep the visible PTY and chat bound to their original Core until the screen closes.
+    public func setActiveSession(_ id: String?) {
+        activeSessionID = id
+        if id != retainedSession?.session.id { retainedSession = nil }
+    }
+
+    private func leaveFederation(retainSession: Bool) {
+        chatHealth.removeAll()
+        if retainSession, let activeSessionID, let session = session(activeSessionID),
+           let host = host(session.hostID), let uid = host.uplinkHostID, let worker = federation.workers[uid],
+           let node = federation.nodes.first(where: { $0.uplinkHostID == uid }) {
+            retainedSession = FederatedSessionRoute(node: node, host: host, session: session, wire: wireSession(session),
+                                                    client: worker.client, capabilities: worker.snapshot?.capabilities ?? [])
+        } else if !retainSession { retainedSession = nil }
+        federation.deactivate()
+        federatedClientsByHostID = [:]
+        federatedInbox = nil
+        federatedOutput = .init()
+        if let hubSnapshot { snapshot = hubSnapshot }
+        hubSnapshot = nil
+        if capabilities.contains("mobile:events") { eventCapabilityUpdates?.yield(true) }
+    }
+
+    public func removeFederation() {
+        if primaryMacClient == nil { detach(); return }
+        if isFederated {
+            capabilities = hubCapabilities
+            leaveFederation(retainSession: false)
+            lastSyncedAt = primaryLastSyncedAt
+            connectionStatus = "正在连接"
+        }
+        retainedSession = nil
+        topologyWrite?.cancel()
+        if let topologyKey { federationDefaults.removeObject(forKey: topologyKey) }
+        topologyKey = nil
+        savedTopology = nil
+        topologyCache = .init()
+        federation.reset(primary: primaryMacClient)
+    }
+
+    private func resetFederation() {
+        chatHealth.removeAll()
+        pendingChats.removeAll()
+        lastChatCreation = nil
+        flushTopology()
+        topologyKey = nil
+        savedTopology = nil
+        topologyCache = .init()
+        retainedSession = nil
+        activeSessionID = nil
+        primaryLastSyncedAt = nil
+        primaryLatencyMs = nil
+        primaryFailed = false
+        hubSnapshot = nil
+        hubCapabilities = []
+        federatedClientsByHostID = [:]
+        federatedInbox = nil
+        federatedOutput = .init()
+        federation.reset(primary: nil)
+    }
+
+    private func cacheHubTopology(_ workspace: WorkspaceSnapshot) {
+        topologyCache.recordHub(workspace, name: macName)
+        topologyCache.restrictToRoster(Set(federation.nodes.compactMap(\.uplinkHostID)))
+        saveTopology()
+    }
+
+    public func cacheSessionTitles(_ titles: [String: String]) {
+        guard topologyKey != nil else { return }
+        topologyCache.recordTitles(titles, sessions: sessions)
+        saveTopology()
+    }
+
+    func applySessionTitle(_ title: String?, to target: TerminalSession, confirmed: Bool) {
+        guard let current = session(target.id), current.hostID == target.hostID,
+              current.conversationKey == target.conversationKey else { return }
+        if retainedSession?.session.id == target.id {
+            retainedSession?.session.title = title
+            retainedSession?.wire.title = title
+        } else if let index = sessionIndices[target.id] {
+            snapshot.sessions[index].title = title
+        }
+        guard confirmed else { return }
+        invalidateMobileActivityPreviews()
+        if let uid = host(target.hostID)?.uplinkHostID {
+            topologyCache.hosts[uid]?.setTitle(title, for: target)
+            // A cleared title must also disappear from a former Hub ID retained by a board task.
+            if let key = target.conversationKey, let hubSnapshot {
+                for alias in hubSnapshot.sessions where alias.hostID == target.hostID && alias.conversationKey == key {
+                    topologyCache.hosts[uid]?.setTitle(title, for: alias)
+                }
+            }
+            saveTopology()
+            // A sibling publishing its workspace must not restore this worker's pre-rename title.
+            if let worker = federation.workers[uid], let raw = federatedOutput.wireSessions[target.id],
+               let index = worker.snapshot?.workspace.sessions.firstIndex(where: { $0.id == raw }) {
+                worker.snapshot?.workspace.sessions[index].title = title
+            }
+        }
+        if !isFederated, retainedSession?.session.id != target.id {
+            snapshotETag = nil
+            persist()
+        }
+    }
+
+    private func saveTopology() {
+        guard topologyKey != nil, topologyWrite == nil, topologyCache != savedTopology else { return }
+        topologyWrite = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.flushTopology()
+        }
+    }
+
+    private func flushTopology() {
+        topologyWrite?.cancel()
+        topologyWrite = nil
+        guard let topologyKey, topologyCache != savedTopology else { return }
+        topologyCache.trim(sessions: sessions)
+        if let bytes = try? JSONEncoder().encode(topologyCache) {
+            federationDefaults.set(bytes, forKey: topologyKey)
+            savedTopology = topologyCache
+        }
+    }
+}
+
+// MARK: - Structured chats on the primary Hub and individual Cores
+
+extension WorkspaceStore {
+    /// Supply the canonical host to the same router used by files and Git. It translates
+    /// hostId for a direct Core and applies replies only to the owning worker.
+    @discardableResult public func command(
+        _ name: String, input: JSONValue = [:], targetHostID: String,
+        requestID: String = UUID().uuidString
+    ) async throws -> JSONValue {
+        try await command(name, input: input, targetHostID: targetHostID, requestID: requestID, as: JSONValue.self)
+    }
+
+    @discardableResult public func command<Result: Decodable & Sendable>(
+        _ name: String, input: JSONValue = [:], targetHostID: String,
+        requestID: String = UUID().uuidString, as type: Result.Type
+    ) async throws -> Result {
+        guard !targetHostID.isEmpty, case .object(var fields) = input else { throw WorkspaceError.offlineHost }
+        fields["hostID"] = nil
+        if ["remote-chat:snapshot", "remote-chat:models", "remote-chat:list", "mobile:server-info"].contains(name) {
+            guard let owner = client(forHostID: targetHostID) else { throw WorkspaceError.offlineHost }
+            let generation = connectionGeneration
+            fields["hostId"] = .string(wireHostID(targetHostID))
+            let value = try await owner.chatRead(name, input: .object(fields), requestID: requestID,
+                                                core: isFederated || owner.isUplink, as: type)
+            guard connectionGeneration == generation, client(forHostID: targetHostID) === owner else {
+                throw MacError.disconnected
+            }
+            return value
+        }
+        fields["hostId"] = .string(targetHostID)
+        return try await command(name, input: .object(fields), requestID: requestID, as: type)
+    }
+
+    public func chatHostHealth(forHostID id: String) -> RemoteChatHostHealth? {
+        guard host(id)?.online == true, supports(command: "mobile:server-info", forHostID: id) else { return nil }
+        return chatHealth[id]
+    }
+
+    public func refreshChatHostHealth(forHostID id: String) async {
+        guard let owner = client(forHostID: id), host(id)?.online == true,
+              supports(command: "mobile:server-info", forHostID: id) else { return }
+        let generation = connectionGeneration
+        let info = try? await command("mobile:server-info", targetHostID: id, as: ServerInfo.self)
+        guard !Task.isCancelled, generation == connectionGeneration, client(forHostID: id) === owner else { return }
+        if chatHealth[id] != info?.chatHost { chatHealth[id] = info?.chatHost }
+    }
+
+    private func receivedChatEvent(_ event: MacPushEvent, from client: MacClient? = nil) {
+        if let client {
+            guard isFederated, let uid = federation.uplinkClients.first(where: { $0.value === client })?.key else { return }
+            if event.type == "approvals" || event.type == "approvals.changed" {
+                inboxRevision &+= 1
+                return // HostClientPool handles the workspace invalidation.
+            }
+            if event.type == "workspace" || event.type == "workspace.changed" {
+                // The pool already invalidates the workspace. A streaming token
+                // may only change the chat version and leave all rows identical.
+                if let activeSessionID, self.client(forSessionID: activeSessionID) === client { workspaceRevision &+= 1 }
+                return
+            }
+            if event.type != "hello" { federation.refresh(uid, invalidating: true) }
+            if event.type.hasPrefix("inbox") { inboxRevision &+= 1; return }
+            if let activeSessionID, self.client(forSessionID: activeSessionID) !== client { return }
+        }
+        if let chatID = event.chatId, let current = session(activeSessionID)?.resolvedChatID, current != chatID { return }
+        remoteChatEventVersion &+= 1
+    }
+
+    public func createRemoteChat(hostID: String, input: JSONValue) async throws
+        -> (session: TerminalSession, result: RemoteChatCreateResponse) {
+        guard supports(command: "remote-chat:create", forHostID: hostID) else { throw WorkspaceError.offlineHost }
+        let response = try await command("remote-chat:create", input: input, targetHostID: hostID,
+                                         as: RemoteChatCreateResponse.self)
+        guard !response.chat.id.isEmpty else { throw MacError.invalidResponse }
+        var created: TerminalSession
+        if let current = sessions.first(where: { $0.hostID == hostID && $0.resolvedChatID == response.chat.id }) {
+            created = current
+        } else {
+            created = response.chat.asTerminalSession(hostID: hostID)
+            if let existing = session(created.id), existing.hostID != hostID {
+                guard let uid = host(hostID)?.uplinkHostID else { throw WorkspaceError.invalidSession }
+                created.id = "uplink:\(uid):\(created.id)"
+            }
+            // A deferred launch may return the preceding workspace through several
+            // command replies, including a sibling Core's first refresh.
+            pendingChats[created.id] = created
+            snapshot.sessions.append(created)
+        }
+        lastChatCreation = (created.id, response)
+        return (created, response)
+    }
+
+    /// Carry the first message's delivery status across the New Work dismissal.
+    public func takeRemoteChatCreation(for sessionID: String) -> RemoteChatCreateResponse? {
+        guard lastChatCreation?.sessionID == sessionID else { return nil }
+        defer { lastChatCreation = nil }
+        return lastChatCreation?.result
+    }
+
+    private func includePendingChats(in workspace: inout WorkspaceSnapshot) {
+        guard !pendingChats.isEmpty else { return }
+        for (id, chat) in pendingChats {
+            if workspace.sessions.contains(where: { $0.id == id || ($0.hostID == chat.hostID && $0.resolvedChatID == chat.chatID) }) {
+                pendingChats[id] = nil
+            } else if workspace.hosts.contains(where: { $0.id == chat.hostID && $0.online }) {
+                workspace.sessions.append(chat)
+            }
+        }
+    }
+
+    public func renameRemoteChat(_ session: TerminalSession, title: String) async throws {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let chatID = session.resolvedChatID, !chatID.isEmpty,
+              self.session(session.id)?.hostID == session.hostID else { throw WorkspaceError.invalidSession }
+        let generation = connectionGeneration
+        applySessionTitle(name, to: session, confirmed: false)
+        do {
+            let result = try await command("remote-chat:rename", input: ["chatId": .string(chatID), "title": .string(name)],
+                                           targetHostID: session.hostID)
+            let confirmed = result["chat"]["title"].string ?? name
+            applySessionTitle(confirmed, to: session, confirmed: true)
+            pendingChats[session.id]?.title = confirmed
+        } catch {
+            if generation == connectionGeneration, self.session(session.id)?.title == name {
+                applySessionTitle(session.title, to: session, confirmed: false)
+            }
+            throw error
+        }
+    }
+
+    public func removeRemoteChat(_ session: TerminalSession, delete: Bool) async throws {
+        guard let chatID = session.resolvedChatID, !chatID.isEmpty,
+              self.session(session.id)?.hostID == session.hostID else { throw WorkspaceError.invalidSession }
+        var fields: [String: JSONValue] = ["chatId": .string(chatID)]
+        if !delete { fields["archived"] = true }
+        try await command(delete ? "remote-chat:delete" : "remote-chat:archive",
+                          input: .object(fields), targetHostID: session.hostID)
+        pendingChats[session.id] = nil
+        if lastChatCreation?.sessionID == session.id { lastChatCreation = nil }
+        snapshot.sessions.removeAll { $0.id == session.id && $0.hostID == session.hostID }
+        if let uid = host(session.hostID)?.uplinkHostID, let worker = federation.workers[uid] {
+            worker.snapshot?.workspace.sessions.removeAll { $0.resolvedChatID == chatID }
+        }
     }
 }

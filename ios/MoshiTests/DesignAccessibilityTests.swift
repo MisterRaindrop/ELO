@@ -3,6 +3,50 @@ import XCTest
 @testable import Moshi
 
 @MainActor final class DesignAccessibilityTests: XCTestCase {
+    func testSessionTitleMaxWidthFitsWithinCompactAndRegularContainers() {
+        for container: CGFloat in [320, 375, 390, 430, 1024] {
+            var previousWidth = CGFloat(440)
+            for buttons in 1...3 {
+                let width = SessionTitleView.maxTitleWidth(containerWidth: container, trailingButtonCount: buttons)
+                let context = "\(container) pt, \(buttons) trailing buttons"
+                XCTAssertTrue(width.isFinite, context)
+                XCTAssertGreaterThan(width, 0, context)
+                XCTAssertLessThanOrEqual(width, previousWidth, context)
+                // A centered title must clear each group independently, including its outer inset.
+                let left = (container - width) / 2
+                let right = left + width
+                XCTAssertGreaterThanOrEqual(left, 44 + 16, context)
+                XCTAssertLessThanOrEqual(right, container - CGFloat(buttons * 40 + 20), context)
+                previousWidth = width
+            }
+        }
+    }
+
+    func testHoldToTalkButtonBorderVisibleInLightDarkAndHighContrast() {
+        for dark in [false, true] {
+            var palette = Palette(dark: dark, terminalDark: !dark)
+            for increased in [false, true] {
+                palette.increasedContrast = increased
+                XCTAssertEqual(HoldToTalkButton.borderWidth(for: palette), increased ? 2 : 1)
+                for terminal in [false, true] {
+                    let stroke = HoldToTalkButton.borderColor(for: palette, terminal: terminal)
+                    let canvas = terminal ? palette.terminalBackground : palette.background
+                    let theme = Palette(dark: terminal ? palette.terminalDark : dark)
+                    let resolved = stroke.resolve(in: EnvironmentValues())
+                    let background = canvas.resolve(in: EnvironmentValues())
+                    XCTAssertGreaterThan(resolved.opacity, 0)
+                    // On these black/white canvases even the composited stroke must be visible.
+                    XCTAssertGreaterThan(abs(resolved.red - background.red) * resolved.opacity, 0.1)
+                    if increased {
+                        XCTAssertEqual(stroke, theme.ink2)
+                    } else {
+                        XCTAssertEqual(stroke, HoldToTalkButton.borderColor(for: theme))
+                    }
+                }
+            }
+        }
+    }
+
     func testSmallTextContrastInBothThemes() {
         for dark in [false, true] {
             var palette = Palette(dark: dark)
@@ -36,13 +80,14 @@ import XCTest
         XCTAssertEqual(size.height, 44, accuracy: 0.5)
     }
 
-    func testLargerHitTargetsPreserveSingleLineComposerHeight() {
+    func testLargerHitTargetsPreserveTwoRowComposerGeometry() {
         let composer = MinimalCapsuleComposer(text: .constant("hi"), placeholder: "输入", context: .chat,
                                               models: [], selectedModelID: .constant("codex"),
                                               effort: .constant(.medium), onSend: {})
         let host = UIHostingController(rootView: composer)
         let size = host.sizeThatFits(in: CGSize(width: 320, height: 180))
-        XCTAssertEqual(size.height, 46, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(size.height, 80)
+        XCTAssertLessThanOrEqual(size.height, 108)
         XCTAssertLessThanOrEqual(size.width, 320)
     }
 
@@ -101,5 +146,26 @@ extension DesignAccessibilityTests {
         callbacks.action(.photos)?()
         XCTAssertEqual(photoTaps, 1)
         XCTAssertTrue(MinimalCapsuleComposerCallbacks().available(in: .work).isEmpty)
+    }
+
+    func testPlusMenuKeepsActionsInRowsWithAtMostOneMediaItem() {
+        let menus: [[PendingPlusAction]] = [
+            [.photos, .voice, .permission], [.photos], [.camera, .voice], [.files], [.voice, .permission], []
+        ]
+        for actions in menus {
+            let menu = MinimalCapsuleComposerCallbacks.splitPlusMenu(actions)
+            XCTAssertTrue(menu.mediaTiles.isEmpty, "\(actions)")
+            XCTAssertEqual(menu.rows, actions)
+        }
+    }
+
+    func testPlusMenuGroupsTwoOrThreeMediaItemsAboveOtherRows() {
+        let pair = MinimalCapsuleComposerCallbacks.splitPlusMenu([.photos, .files, .voice])
+        XCTAssertEqual(pair.mediaTiles, [.photos, .files])
+        XCTAssertEqual(pair.rows, [.voice])
+
+        let trio = MinimalCapsuleComposerCallbacks.splitPlusMenu([.camera, .photos, .files, .voice])
+        XCTAssertEqual(trio.mediaTiles, [.camera, .photos, .files])
+        XCTAssertEqual(trio.rows, [.voice])
     }
 }

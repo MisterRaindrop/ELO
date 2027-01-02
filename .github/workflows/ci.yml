@@ -32,6 +32,8 @@ jobs:
       go: ${{ steps.paths.outputs.go }}
       python: ${{ steps.paths.outputs.python }}
       js: ${{ steps.paths.outputs.js }}
+      mac: ${{ steps.paths.outputs.mac }}
+      changed_files: ${{ steps.paths.outputs.changed_files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,33 +46,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           RELEASE_TESTS_ONLY: ${{ inputs.release_tests_only }}
-        run: |
-          files="$RUNNER_TEMP/changed-paths"
-          all=true
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$RELEASE_TESTS_ONLY" != true && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
-            # Match both sides of moves, including paths with embedded newlines.
-            if git diff --name-only --no-renames -z "$PR_BASE...$PR_HEAD" -- > "$files"; then
-              all=false
-            else
-              echo "::warning::Cannot diff PR commits. Running all checks."
-            fi
-          fi
-
-          changed() {
-            if [[ "$all" == true ]] || grep -zE "$2" "$files" > /dev/null; then
-              echo "$1=true"
-            elif [[ $? == 1 ]]; then
-              echo "$1=false"
-            else
-              echo "$1=true"
-            fi
-          }
-          {
-            changed rust '^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|scripts/ci/|scripts/uplink/|scripts/remote-daemon/|\.github/workflows/ci\.yml)'
-            changed go '^(services/moshi-relay/|\.github/workflows/ci\.yml)'
-            changed python '^(services/(qwen-voice|livekit-voice)/|\.github/workflows/ci\.yml)'
-            changed js '^(src/|scripts/|tests/|plugins/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github/workflows/ci\.yml)'
-          } >> "$GITHUB_OUTPUT"
+        run: node scripts/ci/detect-changed-scopes.mjs
 
   lint-and-security:
     permissions:
@@ -85,7 +61,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -247,19 +223,12 @@ jobs:
 
       - name: Check full workspace compilation and test macOS-specific crates in parallel
         if: needs.changes.outputs.rust == 'true' && matrix.os == 'macos-15'
+        env:
+          CHANGED_FILES: ${{ needs.changes.outputs.changed_files }}
+          RELEASE_TESTS_ONLY: ${{ inputs.release_tests_only }}
         run: |
-          # Ubuntu tests all 20 crates; macOS verifies full-workspace compilation plus every crate with macOS cfg/runtime code in parallel.
           cargo check --locked --workspace
-          node scripts/ci/run-rust-tests-parallel.mjs --jobs 3 --test-threads 4 --lib --tests --bins \
-            -p moshi-daemon \
-            -p elo-uplink \
-            -p elo-cli \
-            -p elo-core-infra \
-            -p elo-core-net \
-            -p elo-core-runtime \
-            -p elo-mobile \
-            -p elo-agent-hub \
-            -p elo-voice-control
+          node scripts/ci/select-macos-rust-crates.mjs
 
   linux-musl-checks:
     needs: changes
@@ -327,7 +296,7 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.changes.outputs.rust == 'true'
         with:
           node-version: "24"
@@ -377,7 +346,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: needs.changes.outputs.go == 'true'
         with:
           go-version: '1.26.x'
@@ -407,7 +376,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: needs.changes.outputs.python == 'true'
         with:
           python-version: '3.11'
@@ -419,6 +388,45 @@ jobs:
       - name: Run Qwen voice unit tests
         if: needs.changes.outputs.python == 'true'
         run: python3 -m unittest discover -s services/qwen-voice
+
+  mac-release-resources:
+    # Runs before release approval. Keep the runner and Xcode in step with the package job in release.yml.
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare macOS native, simulator, and voice resources
+        run: |
+          brew install uv livekit
+          MOSHI_LIVEKIT_VERSION="$(livekit-server --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" \
+            node scripts/prepare-local-voice-runtime.cjs
+          npm run prepackage:mac
+
+      # The first cargo call installs the pinned toolchain, which outlasts the build script's 5s probe.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build the macOS Rust binaries including elo-uplink
+        env:
+          MOSHI_SIGNED: "1"
+        run: npm run build:rust-binaries
 
   typecheck-and-build:
     needs: changes
@@ -451,7 +459,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"
@@ -501,7 +509,7 @@ jobs:
           run_parallel \
             "typecheck" "npm run typecheck" \
             "build-app" "npm run build:app" \
-            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/run-rust-tests-parallel.test.mjs"
+            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/*.test.mjs"
 
       - name: Typecheck and run macOS suites in parallel
         if: needs.changes.outputs.js == 'true' && matrix.os == 'macos-15'
@@ -535,7 +543,7 @@ jobs:
             "typecheck" "npm run typecheck" \
             "test-models" "npm run test:models" \
             "test-e2e-scripts" "npm run test:e2e-scripts" \
-            "test-moshi-home" "npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts"
+            "test-moshi-home" "npx --no-install vitest run src/main/moshi-home.test.ts"
 
   test:
     needs: changes
@@ -562,7 +570,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"
@@ -582,7 +590,7 @@ jobs:
 
       - name: Test (${{ matrix.shard }})
         if: needs.changes.outputs.js == 'true'
-        run: xvfb-run -a npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
+        run: xvfb-run -a npx --no-install vitest run --shard=${{ matrix.shard }}
 
   e2e-flywheel-and-nightly-code:
     needs: changes
@@ -604,7 +612,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"

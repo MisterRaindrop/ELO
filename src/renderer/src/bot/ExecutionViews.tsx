@@ -1,11 +1,13 @@
 import "../markdown/rich-text.css";
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isBuiltinAgent, terminalAgentLabel } from "../../../shared/agent-catalog";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type UrlTransform } from "react-markdown";
+import { ChatFileOpener, routeChatLink } from "../chat/chat-file-links";
 import remarkGfm from "remark-gfm";
 import type { Root } from "mdast";
 import { visit } from "unist-util-visit";
-import { incrementalMarkdown, markdownChildren, markdownParseDelay, type MarkdownStream } from "./incremental-markdown";
+import { createCodeBlockDecorator, incrementalMarkdown, markdownChildren, markdownParseDelay, type MarkdownStream } from "./incremental-markdown";
+import { copyTextToClipboard } from "../autopilot/autopilot-client";
 import type { HostSnapshot, Language, SessionRecord } from "../../../shared/contracts";
 import { activeLanguage, localeTag } from "../locale";
 import type { LiveTmux } from "./live-tmux";
@@ -883,7 +885,7 @@ let lastInsertedMarkdownKey: string | undefined;
 
 function parseMarkdownNow(text: string, inspect?: (tree: Root) => void): React.ReactElement {
   const remarkPlugins = inspect ? [...markdownPlugins, () => inspect] : markdownPlugins;
-  return ReactMarkdown({ children: text, remarkPlugins, components: markdownComponents });
+  return ReactMarkdown({ children: text, remarkPlugins, components: markdownComponents, urlTransform: chatUrlTransform });
 }
 
 function evictMarkdown(text: string): void {
@@ -945,6 +947,47 @@ export function prepareMarkdown(texts: readonly string[], done: () => void): () 
   };
 }
 
+function CodeBlock({ lang, children }: { lang: string; children: React.ReactElement }): React.JSX.Element {
+  const block = useRef<HTMLDivElement>(null);
+  const [copies, setCopies] = useState(0);
+  const en = activeLanguage() === "en";
+  const label = copies ? (en ? "Copied" : "已复制") : (en ? "Copy code" : "复制代码");
+  useEffect(() => {
+    if (!copies) return;
+    const timer = window.setTimeout(() => setCopies(0), 1200);
+    return () => window.clearTimeout(timer);
+  }, [copies]);
+
+  const copy = async () => {
+    // Read the latest streamed code and remove only the final LF added by remark.
+    const text = block.current?.querySelector("pre code")?.textContent;
+    if (text != null && await copyTextToClipboard(text.replace(/\n$/u, ""))) setCopies((count) => count + 1);
+  };
+
+  return (
+    <div ref={block} className="bot-code" data-lang={lang || undefined}>
+      <div className="bot-code__bar">
+        {lang && <span className="bot-code__lang">{lang}</span>}
+        <button type="button" className="bot-code__copy" aria-label={label} title={label} onClick={() => void copy()}>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            {copies ? <path d="m5 12 4 4L19 6" /> : (
+              <>
+                <rect x="8" y="8" width="13" height="13" rx="2" />
+                <path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1" />
+              </>
+            )}
+          </svg>
+        </button>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+const decorateCodeBlocks = createCodeBlockDecorator((pre, lang) => (
+  <CodeBlock key={pre.key} lang={lang}>{pre}</CodeBlock>
+));
+
 /**
  * Bot messages as GitHub-flavoured Markdown; a single newline stays a line break, as Bots write it.
  * Parsing is the costly part of a conversation's render. A stored message's text does not change,
@@ -968,7 +1011,7 @@ export const RichText = memo(function RichText({ text, streaming = false }: { te
     const timer = setTimeout(() => setFlush((value) => value + 1), delay);
     return () => clearTimeout(timer);
   }, [delay]);
-  return <div className="bot-markdown">{stream?.children ?? markdownElement(text)}</div>;
+  return <div className="bot-markdown">{decorateCodeBlocks(stream?.children ?? markdownElement(text))}</div>;
 });
 
 function remarkTrimCjkAutolinks() {
@@ -1020,8 +1063,32 @@ function keepLineBreaks() {
 }
 
 const markdownPlugins = [remarkGfm, remarkTrimCjkAutolinks, keepLineBreaks];
-// Links open in the browser: the window's open handler sends `_blank` to shell.openExternal.
-const markdownComponents = { a: ({ node: _node, ...props }: React.ComponentProps<"a"> & { node?: unknown }) => <a {...props} target="_blank" rel="noreferrer" /> };
+
+const chatUrlTransform: UrlTransform = (url, key, node) => {
+  const safe = defaultUrlTransform(url);
+  // Restrict the exception for file: URIs, drive letters and notes.md:5 to
+  // clickable links. Never enable file: for embedded resources.
+  if (safe || key !== "href" || node.tagName !== "a") return safe;
+  return routeChatLink(url).kind === "file" ? url : "";
+};
+
+function ChatMarkdownLink({ node: _node, ...props }: React.ComponentProps<"a"> & { node?: unknown }) {
+  const openFile = useContext(ChatFileOpener);
+  if (routeChatLink(props.href ?? null).kind === "web") {
+    return <a {...props} target="_blank" rel="noreferrer" />;
+  }
+  const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button > 1) return;
+    // .href would resolve a workspace path against the Electron renderer URL.
+    const route = routeChatLink(event.currentTarget.getAttribute("href"));
+    if (route.kind === "file") openFile?.(route.pathText, route.line ?? undefined);
+  };
+  return <a {...props} onClick={follow} onAuxClick={follow} />;
+}
+
+const markdownComponents = { a: ChatMarkdownLink };
 
 export function ScheduleDialog({
   conversationId, conversationOptions, initialScheduleId, initialCreating, schedules, language, onCancel, onSave, onDelete, onRun, onResetBreaker, workspaceLabel, agentLabel, outputLabel,

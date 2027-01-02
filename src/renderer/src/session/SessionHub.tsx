@@ -81,6 +81,7 @@ import {
 } from "./projects";
 import { NeedsYouHoverCard } from "./NeedsYouBell";
 import { ActivityPanel } from "../activity/ActivityPanel";
+import { useUnreadChatIds } from "../activity/activity-store";
 import { type ActivityTerminalObservations, type DailyChatNeedRow } from "../activity/activity-threads";
 import { type ActivityThreads, useActivityThreads } from "../activity/use-activity";
 import { useRuntimeHosts, useRuntimeSnapshot } from "../app/session-runtime";
@@ -805,6 +806,7 @@ export function SessionHub({
   }, [activeMode, botActive, autopilotActive, selectedSessionId, chats?.activeId]);
 
   const chatList = chats?.list ?? noChats;
+  const unreadChatIds = useUnreadChatIds(chatList);
   const where = useMemo(() => ({ notes: terminalNotes, found: foundDirectories }), [terminalNotes, foundDirectories]);
   const baseFolders = useMemo(() => deriveFolders(hosts, projects, chatList, paneParents, where), [hosts, projects, chatList, paneParents, where]);
   // Poll and resolve checkout actions for filed sessions too. File the resulting
@@ -1336,6 +1338,7 @@ export function SessionHub({
       sessionNamesById,
       sessionTitlesById: effectiveSessionTitlesById,
       unreadCompletedSessionIds,
+      unreadChatIds,
       selectedSessionId: selectedProjectSessionId,
       activeChatId: activeProjectChatId,
       paneParents,
@@ -1363,7 +1366,7 @@ export function SessionHub({
       selectedSessionId: selectedProjectSessionId, activeChatId: activeProjectChatId,
     });
   }, [
-    showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds,
+    showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds, unreadChatIds,
     selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects, defaultWorkspaceStatuses,
     viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths, cloudLabels,
   ]);
@@ -2114,7 +2117,7 @@ export function SessionHub({
                 title={t.hideSidebar}
                 onClick={onCollapseSidebar}
               >
-                <PanelLeftIcon size={16} />
+                <PanelLeftIcon size={16} open />
               </button>
             ) : null}
             <div className="session-hub__history-nav">
@@ -2126,7 +2129,7 @@ export function SessionHub({
                 disabled={!(canGoBack ?? historyBack)}
                 onClick={() => (onHistoryBack ? onHistoryBack() : window.history.back())}
               >
-                <HistoryBackIcon size={13} />
+                <HistoryBackIcon size={14} />
               </button>
               <button
                 type="button"
@@ -2136,11 +2139,12 @@ export function SessionHub({
                 disabled={!(canGoForward ?? historyForward)}
                 onClick={() => (onHistoryForward ? onHistoryForward() : window.history.forward())}
               >
-                <HistoryForwardIcon size={13} />
+                <HistoryForwardIcon size={14} />
               </button>
             </div>
           </div>
-          <div className="mode-switch-pill" role="tablist" aria-label={t.modeSwitch}>
+          <div className="mode-switch-pill" role="tablist" aria-label={t.modeSwitch} data-mode={activeMode}>
+            <span className="mode-switch-pill__indicator" aria-hidden="true" />
             <button
               type="button"
               className={`mode-switch-pill__btn${activeMode === "chat" ? " mode-switch-pill__btn--active" : ""}`}
@@ -2174,6 +2178,7 @@ export function SessionHub({
         <Activity.Consumer>{(activity) => activity && <ActivityPanel
           language={language}
           threads={activity.threads}
+          sessionTitlesById={effectiveSessionTitlesById}
           prefs={activity.state.prefs}
           hosts={hosts}
           attention={activity.attention}

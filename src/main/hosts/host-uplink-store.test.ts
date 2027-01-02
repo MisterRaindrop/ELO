@@ -49,6 +49,31 @@ beforeEach(async () => {
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
 describe("HostUplinkStore recovery", () => {
+  it("cannot restore consent from the previous backup after an opt-out", async () => {
+    await store.saveSpace(space);
+    const saved = await store.saveBinding(binding);
+    await store.setSummarySync(saved, true);
+    await store.setSummarySync(saved, false);
+    await writeFile(file, "corrupt");
+    expect((await reopen().getBinding(host.id))?.summarySyncEnabled).toBe(false);
+  });
+
+  it("persists explicit consent only on the current binding and rejects stale settings updates", async () => {
+    await store.saveSpace(space);
+    const saved = await store.saveBinding({ ...binding, summarySyncEnabled: true });
+    expect(saved.summarySyncEnabled).toBeUndefined();
+    await store.setSummarySync(saved, true);
+    const optedIn = (await reopen().getBinding(host.id))!;
+    expect(optedIn.summarySyncEnabled).toBe(true);
+    expect((await store.saveBinding({ ...saved, routePolicy: "auto" })).summarySyncEnabled).toBe(true);
+    await store.setSummarySync(saved, false);
+    await store.saveBinding(optedIn);
+    expect((await reopen().getBinding(host.id))?.summarySyncEnabled).toBe(false);
+    const replaced = await store.saveBinding({ ...optedIn, boundTarget: { ...target, username: "other" } });
+    expect(replaced.summarySyncEnabled).toBeUndefined();
+    await expect(store.setSummarySync(optedIn, true)).rejects.toThrow("Stale");
+  });
+
   it("does not initialize on read and writes only private, checksummed snapshots", async () => {
     expect(await store.read()).toMatchObject({ schemaVersion: 1, revision: 0, bindings: [], operations: [], pendingOps: [] });
     expect(await readdir(dir)).toEqual([]);

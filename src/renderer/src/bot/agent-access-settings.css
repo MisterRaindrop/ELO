@@ -1128,7 +1128,7 @@
 
 .agent-access-settings .agent-access-settings__scope-select:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 70%, transparent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .agent-access-settings__editor-hint {
@@ -1170,7 +1170,7 @@
 
 /* Focus is drawn on the card the text fills, where a ring has room to be one. */
 .agent-access-settings .orca-settings-group__body:has(> .agent-access-settings__editor-text:focus-visible) {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 70%, transparent), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
 }
 
 .agent-access-settings__editor-foot {
@@ -2723,7 +2723,7 @@
 
 .agent-access-settings__compact-switch:disabled {
   opacity: 0.45;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .agent-access-settings__targets-divider {

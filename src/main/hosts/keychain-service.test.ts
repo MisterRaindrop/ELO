@@ -40,6 +40,22 @@ function macosKeychain(runner: RecordingRunner): KeychainService {
 }
 
 describe("KeychainService", () => {
+  it("notifies subscribers with just the reference after a successful key change", async () => {
+    const runner = new RecordingRunner();
+    const store = macosKeychain(runner);
+    const ref = store.referenceForAgent("openai");
+    const listener = vi.fn();
+    const off = store.onSecretChanged(listener);
+    await store.setSecret(ref, "value-one");
+    await store.deleteSecret(ref);
+    runner.error = new Error("locked");
+    await expect(store.setSecret(ref, "value-two")).rejects.toThrow();
+    off();
+    runner.error = undefined;
+    await store.setSecret(ref, "value-three");
+    expect(listener.mock.calls).toEqual([[ref], [ref]]);
+  });
+
   it("keeps the secret out of the macOS security argv and hex-encodes it over security -i stdin", async () => {
     const runner = new RecordingRunner();
     const keychain = macosKeychain(runner);

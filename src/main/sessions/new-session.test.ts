@@ -1242,6 +1242,8 @@ describe("startNewSession with other catalog Agents", () => {
 });
 
 describe("parseStartSessionInput", () => {
+  const worktree = { hostId: "h", agent: "claude", directory: "/srv/app", checkout: "worktree" };
+
   it("drops Agent options for a plain terminal and refuses what is not documented", () => {
     expect(parseStartSessionInput({ hostId: "h", agent: "shell", model: "opus", effort: "high", permission: "full", prompt: " " }))
       .toEqual({ hostId: "h", agent: "shell", checkout: "current" });
@@ -1255,7 +1257,6 @@ describe("parseStartSessionInput", () => {
   });
 
   it("keeps a new worktree's start, task and branch only for a worktree, and checks them first", () => {
-    const worktree = { hostId: "h", agent: "claude", directory: "/srv/app", checkout: "worktree" };
     expect(parseStartSessionInput({ ...worktree, baseCommit: " ABCDEF12 ", taskName: " fix login ", branchName: "feature/login", runSetup: false }))
       .toEqual({ ...worktree, baseCommit: "abcdef12", taskName: "fix login", branchName: "feature/login", runSetup: false });
     expect(parseStartSessionInput({ ...worktree, checkout: "current", baseRemote: "refs/remotes/origin/x", taskName: "t" }))
@@ -1265,6 +1266,30 @@ describe("parseStartSessionInput", () => {
     expect(() => parseStartSessionInput({ ...worktree, taskName: "x".repeat(201) })).toThrow("任务名太长");
     expect(() => parseStartSessionInput({ ...worktree, runSetup: "no" })).toThrow("runSetup 无效");
   });
+
+  it.each([
+    ["main", "refs/heads/main"],
+    [" feat/login ", "refs/heads/feat/login"],
+    ["refs/heads/release", "refs/heads/release"],
+  ])("normalizes the local worktree base %s", (baseRef, expected) => {
+    expect(parseStartSessionInput({ ...worktree, baseRef }).baseRef).toBe(expected);
+  });
+
+  it.each(["HEAD", " HEAD ", "", "   "])("uses the checkout's HEAD for %j", (baseRef) => {
+    expect(parseStartSessionInput({ ...worktree, baseRef })).not.toHaveProperty("baseRef");
+  });
+
+  it.each([{ baseCommit: "abcd1234" }, { baseRemote: "refs/remotes/origin/main" }])(
+    "counts explicit HEAD as a start before considering %j", (other) => {
+      expect(() => parseStartSessionInput({ ...worktree, baseRef: "HEAD", ...other })).toThrow("新 worktree 只能有一个起点");
+    },
+  );
+
+  it.each(["refs/remotes/origin/main", "main; rm -rf /", "bad..name"])(
+    "leaves invalid local base %s for worktree validation", (baseRef) => {
+      expect(parseStartSessionInput({ ...worktree, baseRef }).baseRef).toBe(baseRef);
+    },
+  );
 });
 
 describe("freeSessionName", () => {

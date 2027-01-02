@@ -17,6 +17,7 @@ services/livekit-voice/speaker-data/
 *.log
 /build/mobile-pairing-qr
 /build/mac-window-capture
+/build/mac-icloud-keychain
 scripts/mac-window-capture/.build/
 
 # Validation logs agents keep while they work
@@ -32,6 +33,7 @@ scripts/mac-window-capture/.build/
 *.pfx
 *.key
 *.mobileprovision
+*.provisionprofile
 
 # Local databases and journals
 *.sqlite

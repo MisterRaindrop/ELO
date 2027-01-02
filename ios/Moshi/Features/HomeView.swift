@@ -323,8 +323,8 @@ struct HomeView: View {
               store.navigationPreferences.mode == .task, coordinator.feedPath.isEmpty,
               SessionNavigation.shared.requestedSessionID == nil,
               BotMonitor.shared.requestedConversationID == nil,
-              store.navigationPreferences.lastTerminalMacFingerprint == store.macClient?.credentials.fingerprint,
-              let id = store.navigationPreferences.lastTerminalSessionID, store.session(id) != nil else { return }
+              let id = store.navigationPreferences.lastTerminalSessionID, store.session(id) != nil,
+              store.navigationPreferences.lastTerminalMacFingerprint == store.client(forSessionID: id)?.credentials.fingerprint else { return }
         restoredSession = true
         coordinator.openTerminal(id, siblings: store.topology.siblings(for: id).map(\.id))
     }

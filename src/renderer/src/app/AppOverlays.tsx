@@ -33,6 +33,7 @@ import type { TerminalNotes } from "../session/projects";
 import { SessionDeleteDialog } from "../session/SessionDeleteDialog";
 import type { useSkinLibrary } from "../skins/useSkinLibrary";
 import { ClosePaneDialog } from "../terminal/ClosePaneDialog";
+import { ConfirmSheetHost } from "../components/ConfirmSheet";
 import { Toaster } from "../Toasts";
 import type { useAppUpdater } from "../updater";
 import type { SurfaceOpenIntent } from "../workbench/surfaces/RightSurfacePanel";
@@ -294,6 +295,7 @@ export function AppOverlays({
         onClose={closePalette}
       />
       <Toaster label={t.toasts} dismissLabel={t.toastDismiss} />
+      <ConfirmSheetHost language={language} />
       <Presence open={displaySettingsOpen} ms={140}>
         <TerminalSettingsContext.Provider value={{
           hosts: snapshotHosts,
@@ -446,29 +448,32 @@ export function AppOverlays({
           }}
         />
       ) : null}
-      {closePaneRequest ? (
-        <ClosePaneDialog
-          session={closePaneRequest.session}
-          name={sessionDisplayName(closePaneRequest.session, sessions)}
-          language={language}
-          busy={closePaneRequest.busy}
-          onCancel={() => {
-            setClosePaneRequest(undefined);
-            refocusTerminalPane();
-          }}
-          onKeep={() => {
-            setClosePaneRequest(undefined);
-            void closePane(closePaneRequest.session.id, false);
-          }}
-          onEnd={() => {
-            setClosePaneRequest({ ...closePaneRequest, busy: true });
-            // A session that would not end keeps its pane; the reason shows in the error line.
-            void closePane(closePaneRequest.session.id, true)
-              .catch(() => refocusTerminalPane())
-              .finally(() => setClosePaneRequest(undefined));
-          }}
-        />
-      ) : null}
+      <ClosePaneDialog
+        open={Boolean(closePaneRequest)}
+        session={closePaneRequest?.session}
+        name={closePaneRequest ? sessionDisplayName(closePaneRequest.session, sessions) : ""}
+        language={language}
+        busy={closePaneRequest?.busy}
+        onCancel={() => {
+          setClosePaneRequest(undefined);
+          refocusTerminalPane();
+        }}
+        onKeep={() => {
+          if (!closePaneRequest) return;
+          const targetId = closePaneRequest.session.id;
+          setClosePaneRequest(undefined);
+          void closePane(targetId, false);
+        }}
+        onEnd={() => {
+          if (!closePaneRequest) return;
+          const targetId = closePaneRequest.session.id;
+          setClosePaneRequest({ ...closePaneRequest, busy: true });
+          // A session that would not end keeps its pane; the reason shows in the error line.
+          void closePane(targetId, true)
+            .catch(() => refocusTerminalPane())
+            .finally(() => setClosePaneRequest(undefined));
+        }}
+      />
       {worktreeCleanup ? (
         <OverlayBoundary language={language} label={language === "en" ? "Worktree cleanup" : "清理工作树"} onClose={() => { worktreeCleanup.onClosed?.(); setWorktreeCleanup(undefined); }}>
           <LazyWorktreeCleanupDialog

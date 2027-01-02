@@ -605,6 +605,7 @@ export interface SplitTerminalInput {
 
 export interface TerminalErrorEvent {
   connectionId?: string;
+  kind?: "transport" | "input-blocked";
   message: string;
 }
 
@@ -1021,6 +1022,7 @@ export const ipcChannels = {
   structuredChatReconnect: "structured-chat:reconnect",
   structuredChatSearchFiles: "structured-chat:search-files",
   structuredChatClear: "structured-chat:clear",
+  structuredChatCompact: "structured-chat:compact",
   structuredChatRewind: "structured-chat:rewind",
   structuredChatLoadEarlier: "structured-chat:load-earlier",
   structuredChatClose: "structured-chat:close",
@@ -1035,6 +1037,10 @@ export const ipcChannels = {
   structuredChatQueueSteer: "structured-chat:queue-steer",
   structuredChatQueueSendAll: "structured-chat:queue-send-all",
   structuredChatQueueResume: "structured-chat:queue-resume",
+  /** On-demand redacted list of running background tasks / subagents for a local structured chat (main window only). */
+  structuredChatRunningItems: "structured-chat:running-items",
+  /** On-demand redacted tail log / step inspection for one registered running item (main window only). */
+  structuredChatInspectRunningItem: "structured-chat:inspect-running-item",
   /** Main → window: a StructuredChatPatch. */
   structuredChatChanged: "structured-chat:changed",
   /** Desktop composer attachments (pick, inspect, clipboard, local/remote staging, progress). */
@@ -1061,6 +1067,7 @@ export const structuredChatInvokeChannels = [
   ipcChannels.structuredChatReconnect,
   ipcChannels.structuredChatSearchFiles,
   ipcChannels.structuredChatClear,
+  ipcChannels.structuredChatCompact,
   ipcChannels.structuredChatRewind,
   ipcChannels.structuredChatLoadEarlier,
   ipcChannels.structuredChatClose,
@@ -1072,4 +1079,6 @@ export const structuredChatInvokeChannels = [
   ipcChannels.structuredChatQueueSteer,
   ipcChannels.structuredChatQueueSendAll,
   ipcChannels.structuredChatQueueResume,
+  ipcChannels.structuredChatRunningItems,
+  ipcChannels.structuredChatInspectRunningItem,
 ] as const;

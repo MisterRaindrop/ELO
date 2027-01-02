@@ -1,7 +1,7 @@
 import { useWindowWorktreeJobs, WorktreeJobsContext } from "./cleanup/worktree-jobs";
 import { WorktreeNotices } from "./cleanup/WorktreeNotices";
 import type { WorktreeCleanupJob, WorktreeCleanupRemoveResult } from "../../shared/worktree-cleanup";
-import { chatDraft, forgetChatDraft, hasChatDraft, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
+import { chatDraft, forgetChatDraft, hasChatDraft, registerSideChatParent, structuredDraftKey, terminalDraftKey } from "./chat/chat-draft";
 import { useChatActions, useMountedChats } from "./app/use-chat-tabs";
 import { lazyPage, PageBoundary } from "./app/PageBoundary";
 import { useReducedMotion } from "./motion";
@@ -13,6 +13,7 @@ import { cloudSessionCloseNote, sessionDeleteWarning } from "./session/SessionDe
 import { useFocusScope } from "./focus-scope";
 import { coreHostId } from "../../shared/execution-contracts";
 import { HoverTooltip } from "./components/HoverTooltip";
+import { alertAction, confirmAction } from "./components/ConfirmSheet";
 import { SecretRequestCard } from "./components/SecretRequestCard";
 import { CoreReconnectBanner } from "./terminal/CoreReconnectBanner";
 import { prepareReviewPaste, recordReviewPaste, refreshReviewReceipts } from "./workbench/review-delivery";
@@ -112,6 +113,46 @@ function RuntimeWorkspaceBoard(props: Omit<ComponentProps<typeof LazyWorkspaceBo
   return <LazyWorkspaceBoard {...props} hosts={runtime.hosts} unreadCompletedSessionIds={runtime.unread} sessionTitlesById={titlesById} />;
 }
 
+const SIDEBAR_FLIP_DURATION_MS = 220;
+const SIDEBAR_FLIP_SELECTOR = ".chat-view__column, .chat-view__dock";
+const SIDEBAR_FLIP_CONTAINER_SELECTOR = ".workspace__content";
+const SIDEBAR_FLIP_PANE_SELECTOR = ".workspace, .daily-chat-workspace, .bot-workspace, .plugin-workspace, .tasks-page";
+
+interface SidebarFlipSnapshotEntry {
+  element: HTMLElement;
+  container: HTMLElement;
+  relCenter: number;
+  width: number;
+}
+
+interface SidebarFlipPlanEntry {
+  element: HTMLElement;
+  container: HTMLElement;
+  beforeRelCenter: number;
+  targetRelCenter: number;
+}
+
+function snapshotSidebarFlip(layout: HTMLElement | null): SidebarFlipSnapshotEntry[] {
+  if (!layout) return [];
+  const entries: SidebarFlipSnapshotEntry[] = [];
+  for (const element of layout.querySelectorAll<HTMLElement>(SIDEBAR_FLIP_SELECTOR)) {
+    if (element.closest("[hidden]") || element.getClientRects().length === 0) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const container = element.closest<HTMLElement>(SIDEBAR_FLIP_CONTAINER_SELECTOR)
+      ?? element.closest<HTMLElement>(SIDEBAR_FLIP_PANE_SELECTOR);
+    if (!container) continue;
+    const containerRect = container.getBoundingClientRect();
+    entries.push({
+      element,
+      container,
+      relCenter: (rect.left + rect.width / 2) - containerRect.left,
+      width: rect.width,
+    });
+  }
+  return entries;
+}
+
 function WorkspacePageFrame({ label, sidebarToggle, closeLabel, closeTestId, onClose, children }: {
   label: string;
   sidebarToggle?: React.ReactNode;
@@ -167,7 +208,8 @@ import { useSessionDirectories } from "./session/use-session-directories";
 import { StatusBar, useHookStatuses } from "./shell/StatusBar";
 import { SidebarFooter } from "./shell/SidebarFooter";
 import { agentOfProcess, inferAgentFromSessionName, isTerminalAgentId, type TerminalAgentId, type TerminalAgentSpec } from "../../shared/agent-catalog";
-import { agentCatalogChannels, type AgentDetection, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import type { AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import { getCachedAgentDetection, loadAgentDetection, loadLaunchDefaults, subscribeAgentDetection } from "./lib/model-catalog-store";
 import { rateLimitChannels, type RateLimitsSnapshot } from "../../shared/rate-limits";
 import { buildPromptLink } from "../../shared/prompt-links";
 import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
@@ -224,7 +266,9 @@ import {
 } from "./workbench/workbench-state";
 import { WorkbenchShell } from "./workbench/WorkbenchShell";
 import type { GitSidebarState, RemoteExplorerState, WorkbenchDocumentState } from "./workbench";
+import { resolveChatFilePath } from "./chat/chat-file-links";
 import {
+  isMarkdownPath,
   readSurfaceDockMode,
   saveSurfaceDockMode,
   type SurfaceDockMode,
@@ -236,7 +280,7 @@ import { useActivated, useWorkspaceSummaries } from "./app/use-workspace-summari
 import { requestBotItem } from "./bot/items/item-request";
 import { useBotNeedsYou } from "./session/NeedsYouBell";
 import { activityChannels, type ActivityFocusTarget } from "../../shared/activity";
-import { focusTargetSession, markSessionThreadRead } from "./activity/activity-focus";
+import { focusTargetSession, markChatThreadRead, markSessionThreadRead } from "./activity/activity-focus";
 import { noteSessionCompletion } from "./activity/activity-store";
 import { dailyChatNeedsOf } from "../../shared/activity-inbox";
 import { SetPaletteOpen, useWorkspaceCovered, WorkspaceExposure, WorkspaceOverlayProvider, WorkspaceRightSurface } from "./app/WorkspaceExposure";
@@ -308,6 +352,14 @@ import {
 } from "./app/workspace-helpers";
 
 export { bracketedPaste };
+
+function updateTerminalMessage(current: Record<string, string>, sessionId: string, message?: string): Record<string, string> {
+  if (message) return current[sessionId] === message ? current : { ...current, [sessionId]: message };
+  if (!(sessionId in current)) return current;
+  const next = { ...current };
+  delete next[sessionId];
+  return next;
+}
 
 function cloudImagePasteNotice(language: Language): string {
   return language === "zh-CN"
@@ -562,6 +614,7 @@ const AppWorkspace = memo(function AppWorkspace({
   const [editingHost, setEditingHost] = useState<HostRecord>();
   const [displaySettingsOpen, setDisplaySettingsOpen] = useState(initialSettingsDialogOpen);
   const [displaySettings, setDisplaySettings] = useState(loadDisplaySettings);
+  const effectiveSurfaceDockMode = displaySettings.surfaceDockingEnabled ? surfaceDockMode : "right";
   const botsEnabled = displaySettings.botsEnabled !== false;
   const botsEnabledRef = useRef(botsEnabled);
   botsEnabledRef.current = botsEnabled;
@@ -622,6 +675,7 @@ const AppWorkspace = memo(function AppWorkspace({
     });
   }, []);
   const [terminalErrors, setTerminalErrors] = useState<Record<string, string>>({});
+  const [terminalNotices, setTerminalNotices] = useState<Record<string, string>>({});
   // Keep an unsent first message with its terminal, even if a newer composer is open.
   // It must never go through the automatic terminal startup queue.
   const [launchWarnings, setLaunchWarnings] = useState<Record<string, { title: string; detail: string; prompt?: string }>>({});
@@ -678,12 +732,23 @@ const AppWorkspace = memo(function AppWorkspace({
       return { ...current, [scope]: { ...previous, open: typeof value === "function" ? value(previous.open) : value } };
     });
   }, [showHomeComposer, surfaceScopeKey]);
+  const clearMarkdownIntent = useCallback((scope: string, nonce: number) => {
+    setSurfacePanels(current => {
+      const panel = current[scope];
+      return panel?.intent?.nonce === nonce ? { ...current, [scope]: { ...panel, intent: null } } : current;
+    });
+  }, []);
   const triggerSurfaceIntent = useCallback((next: Omit<SurfaceOpenIntent, "nonce">, options?: { allowFallbackScope?: boolean; scopeKey?: string }): void => {
     const targetScopeKey = options?.scopeKey ?? surfaceScopeKey ?? (options?.allowFallbackScope ? fallbackSurfaceScopeKey : undefined);
     if (!targetScopeKey) return;
     if (!surfaceScopeKey && newSessionContext) setNewSessionContext(undefined);
     setBotStepInTarget(undefined);
-    setSurfacePanels((current) => ({ ...current, [targetScopeKey]: { open: true, intent: { ...next, nonce: Date.now() + Math.random() } } }));
+    // Markdown first checks for a detached owner. Let the panel expand only
+    // when it actually needs a tab (home still needs an explicit workspace).
+    setSurfacePanels(current => ({ ...current, [targetScopeKey]: {
+      open: next.kind === "markdown" && surfaceScopeKey === targetScopeKey ? !!current[targetScopeKey]?.open : true,
+      intent: { ...next, nonce: Date.now() + Math.random() },
+    } }));
   }, [fallbackSurfaceScopeKey, newSessionContext, surfaceScopeKey]);
 
   const activeChatIdRef = useRef(activeChatId);
@@ -841,6 +906,19 @@ const AppWorkspace = memo(function AppWorkspace({
   const restoreSidebarToggleFocus = useRef(false);
   const sidebarResizeCapture = useRef<{ element: HTMLDivElement; pointerId: number }>(null);
   const sidebarPendingWidth = useRef<number | null>(null);
+  const sidebarMotionSeqRef = useRef(0);
+  const sidebarFlipSnapshotRef = useRef<SidebarFlipSnapshotEntry[]>([]);
+  const pendingSidebarFlipRef = useRef<{ seq: number; entries: SidebarFlipPlanEntry[] } | null>(null);
+  const activeSidebarFlipRef = useRef<Map<HTMLElement, string>>(new Map());
+  const cleanupSidebarFlip = useCallback((): void => {
+    if (activeSidebarFlipRef.current.size === 0) return;
+    for (const [element, prevTransition] of activeSidebarFlipRef.current) {
+      if (prevTransition) element.style.transition = prevTransition;
+      else element.style.removeProperty("transition");
+      element.style.removeProperty("translate");
+    }
+    activeSidebarFlipRef.current.clear();
+  }, []);
   const applySidebarWidth = (width: number): void => {
     const layout = layoutRef.current;
     layout?.style.setProperty("--sidebar-panel-width", `${width}px`);
@@ -871,6 +949,7 @@ const AppWorkspace = memo(function AppWorkspace({
     } else if (focused === sidebarToggleRef.current) {
       restoreSidebarToggleFocus.current = true;
     }
+    sidebarFlipSnapshotRef.current = snapshotSidebarFlip(layoutRef.current);
     setSidebarOpen(!sidebarOpen);
     persistSidebarOpen(!sidebarOpen);
   }, [sidebarOpen, stopSidebarResize]);
@@ -1103,6 +1182,7 @@ const AppWorkspace = memo(function AppWorkspace({
       return next;
     });
     clearTerminalNotes(sessionId);
+    setTerminalNotices((current) => updateTerminalMessage(current, sessionId));
     if (storedCatalogRef.current.byId.has(sessionId)) activityTracker.disconnected(sessionId);
     else {
       activityTracker.remove(sessionId);
@@ -1205,7 +1285,9 @@ const AppWorkspace = memo(function AppWorkspace({
   const openedSessionNames = useMemo(() => new Map(openedSessions.map((opened) => [
     opened.id, sessionNamesById.get(opened.id) ?? sessionDisplayName(sessionsById.get(opened.id) ?? opened, sessions),
   ])), [openedSessions, sessionNamesById, sessions, sessionsById]);
-  const surfaceTargetHostId = botSurfaceTarget?.hostId ?? activeWorkbenchHostId;
+  // A structured chat can be on a different host from the underlying terminal.
+  const surfaceWorkspace = botSurfaceTarget ?? activeChat;
+  const surfaceTargetHostId = surfaceWorkspace?.hostId ?? activeWorkbenchHostId;
   const surfaceTargetHost = surfaceTargetHostId ? hostsById.get(surfaceTargetHostId) : undefined;
   const activeWorkbench = activeWorkbenchHostId ? workbenches[activeWorkbenchHostId] : undefined;
   const activeWorkbenchHost = activeWorkbenchHostId
@@ -1563,7 +1645,9 @@ const AppWorkspace = memo(function AppWorkspace({
       if (!event.connectionId) return;
       const sessionId = sessionIdByConnectionIdRef.current.get(event.connectionId);
       if (!sessionId || connectionIdsRef.current[sessionId] !== event.connectionId) return;
-      setTerminalErrors((current) => ({ ...current, [sessionId]: event.message }));
+      const inputBlocked = event.kind === "input-blocked";
+      setTerminalNotices((current) => updateTerminalMessage(current, sessionId, inputBlocked ? event.message : undefined));
+      if (!inputBlocked) setTerminalErrors((current) => updateTerminalMessage(current, sessionId, event.message));
     });
   }, []);
 
@@ -1594,6 +1678,17 @@ const AppWorkspace = memo(function AppWorkspace({
     };
   }, []);
 
+  const lastWindowAppearanceRef = useRef<{
+    preference: DisplaySettings["appearance"];
+    colorScheme: "light" | "dark";
+    opaqueWindow: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.platform =
+      typeof navigator !== "undefined" && navigator.platform.startsWith("Mac") ? "mac" : "other";
+  }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = colorScheme;
     document.documentElement.style.colorScheme = colorScheme;
@@ -1605,12 +1700,35 @@ const AppWorkspace = memo(function AppWorkspace({
     } else {
       delete document.documentElement.dataset.editorTheme;
     }
+    const opaqueWindow = Boolean(displaySettings.performanceMode || displaySettings.reduceVisualEffects);
+    const prev = lastWindowAppearanceRef.current;
+    if (
+      prev &&
+      prev.preference === displaySettings.appearance &&
+      prev.colorScheme === colorScheme &&
+      prev.opaqueWindow === opaqueWindow
+    ) {
+      return;
+    }
+    lastWindowAppearanceRef.current = {
+      preference: displaySettings.appearance,
+      colorScheme,
+      opaqueWindow,
+    };
     void invoke(ipcChannels.windowAppearanceSet, {
       preference: displaySettings.appearance,
       colorScheme,
-      opaqueWindow: displaySettings.performanceMode,
+      opaqueWindow,
     }).catch(() => undefined);
-  }, [colorScheme, displaySettings.appearance, displaySettings.performanceMode, displaySettings.editorThemeDark, displaySettings.editorThemeLight, invoke]);
+  }, [
+    colorScheme,
+    displaySettings.appearance,
+    displaySettings.performanceMode,
+    displaySettings.reduceVisualEffects,
+    displaySettings.editorThemeDark,
+    displaySettings.editorThemeLight,
+    invoke,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -1797,6 +1915,8 @@ const AppWorkspace = memo(function AppWorkspace({
       }
       activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
+      const chat = structuredChatsRef.current.find((candidate) => candidate.id === chatId);
+      if (chat) markChatThreadRead(chat);
     } else if (route.mode === "terminal" && route.sessionId) {
       const session = sessionCatalogRef.current.find(
         (candidate) => candidate.id === route.sessionId,
@@ -2016,7 +2136,7 @@ const AppWorkspace = memo(function AppWorkspace({
       reconnectingCloud.current.delete(session.id);
     }
   }, [dismissLaunchWarning, invoke, language, selectSession]);
-  const openBotWorkbenchTarget = useCallback((target: { cwd?: string; filePath?: string; hostId?: string; branch?: string }, diff: boolean): void => {
+  const openBotWorkbenchTarget = useCallback((target: { cwd?: string; filePath?: string; hostId?: string; branch?: string; line?: number }, diff: boolean): void => {
     const local = !target.hostId || target.hostId === coreHostId || target.hostId === FLOATING_LOCAL_HOST_ID;
     const hostId = snapshot.hosts.find(({ host }) => local ? isLocalHost(host, window.moshi?.localUser) : host.id === target.hostId)?.host.id;
     if (!hostId) {
@@ -2042,13 +2162,13 @@ const AppWorkspace = memo(function AppWorkspace({
       .find(([id, layout]) => id !== session.id && leafIds(layout.root).includes(session.id))?.[0] : undefined;
     const scopeKey = session ? `session:${tabId ?? session.id}` : "workspace";
     const directory = cwd ?? session?.cwd ?? (target.filePath?.startsWith("/") ? target.filePath.slice(0, target.filePath.lastIndexOf("/")) || "/" : undefined);
-    const filePath = target.filePath && !target.filePath.startsWith("/") && directory
-      ? `${directory.replace(/\/+$/u, "")}/${target.filePath}` : target.filePath;
+    const filePath = target.filePath && resolveChatFilePath(target.filePath, directory);
+    const markdown = !diff && filePath && isMarkdownPath(filePath);
     setBotStepInTarget({ scopeKey, hostId, cwd: directory });
     // Write to the destination scope immediately; React has not committed session selection yet.
     setSurfacePanels((current) => ({ ...current, [scopeKey]: { open: true, intent: {
-      nonce: Date.now() + Math.random(), kind: "code", hostId,
-      ...(filePath ? { filePath } : {}), ...(diff ? { openSidebarView: "git" as const } : {}),
+      nonce: Date.now() + Math.random(), kind: markdown ? "markdown" : "code", hostId,
+      ...(filePath ? { filePath, line: target.line } : {}), ...(diff ? { openSidebarView: "git" as const } : {}),
     } } }));
     if (diff && directory) void inspectRemoteGit(hostId, directory);
   }, [inspectRemoteGit, language, navigateWorkspace, readSession, selectSession, snapshot.hosts]);
@@ -2444,6 +2564,9 @@ const AppWorkspace = memo(function AppWorkspace({
         ...(options.upToEventId ? { upToEventId: options.upToEventId } : {}),
       });
       structuredChats.add(result.chat);
+      if (source.kind === "chat") {
+        registerSideChatParent(structuredDraftKey(result.chat.id), structuredDraftKey(source.id));
+      }
       openStructuredChat(result.chat);
       if (result.sendError) {
         showToast(zh ? "侧聊已建好，但首条消息没能发出" : "Side chat created, but the first message could not be sent", result.sendError);
@@ -2666,7 +2789,13 @@ const AppWorkspace = memo(function AppWorkspace({
           ? `从 ELO 中移除项目「${project.name}」？这会结束该项目下的活跃会话，但不会删除磁盘上的任何文件。`
           : `Remove project "${project.name}" from ELO? Active sessions in this project will be stopped, but no files on disk will be deleted.`;
         const hasCloudSession = targetSessions.some((session) => sessionCapabilities(session).isCloud);
-        if (!window.confirm(hasCloudSession ? `${message}\n\n${cloudSessionCloseNote(language)}` : message)) return;
+        const confirmed = await confirmAction({
+          title: zh ? `移除项目「${project.name}」` : `Remove project "${project.name}"`,
+          message: hasCloudSession ? `${message}\n\n${cloudSessionCloseNote(language)}` : message,
+          confirmLabel: zh ? "移除" : "Remove",
+          danger: true,
+        });
+        if (!confirmed) return;
         await stopWorktreeResources(targetSessions, runningChats);
       }
       changeSidebarProjects(hideProject(sidebarProjectsRef.current, project.hostId, project.repo, worktreePaths));
@@ -2810,11 +2939,14 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const deleteHost = useCallback(
     async (host: HostRecord): Promise<void> => {
-      const confirmed = window.confirm(
-        language === "zh-CN"
+      const confirmed = await confirmAction({
+        title: language === "zh-CN" ? "删除主机" : "Delete host",
+        message: language === "zh-CN"
           ? "从 ELO 删除此主机？只删除配置、连接入口和已保存凭据，不会影响服务器或远端 tmux。"
           : "Delete this host from ELO? This only removes settings, connection shortcuts, and saved credentials. The server and remote tmux sessions are unaffected.",
-      );
+        confirmLabel: language === "zh-CN" ? "删除" : "Delete",
+        danger: true,
+      });
       if (!confirmed) return;
 
       const hostSessionIds = new Set(
@@ -2932,6 +3064,9 @@ const AppWorkspace = memo(function AppWorkspace({
     : !frontLayout ? frontTerminalSessionId
       : frontLayout.expandedLeafId ?? leafIds(frontLayout.root).join("\0");
   const frontTerminalIds = useMemo(() => new Set(frontTerminalKey ? frontTerminalKey.split("\0") : []), [frontTerminalKey]);
+  const focusedConnectionId = frontTerminalSessionId && focusedTerminalSessionId && frontTerminalIds.has(focusedTerminalSessionId)
+    ? connectionIds[focusedTerminalSessionId]
+    : undefined;
   // A tmux session open elsewhere too (another Moshi, another terminal) takes the size of the
   // terminals shown here while this window is on screen, and they take it back when it is focused
   // again (TmuxClientSizing); hidden or minimized, the window leaves it to the others.
@@ -3419,7 +3554,7 @@ const AppWorkspace = memo(function AppWorkspace({
         ? "关联的 Session 尚未连接。"
         : "The linked Session is not connected.");
     }
-    if (!takeoverGuard.confirmWrite(sessionId)) {
+    if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
       throw new Error(language === "zh-CN"
         ? "Bot 正在推进这个会话，已取消发送。"
         : "A Bot is driving this Session; sending was cancelled.");
@@ -3446,7 +3581,7 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const handleSurfaceRefreshGit = useCallback((): void => {
     if (!surfaceTargetHostId) return;
-    const directory = botSurfaceTarget?.cwd ?? paneGitDirectory ?? gitStates[surfaceTargetHostId]?.requestedDirectory
+    const directory = surfaceWorkspace?.cwd ?? paneGitDirectory ?? gitStates[surfaceTargetHostId]?.requestedDirectory
       ?? (activeWorkbenchSession ? (terminalNotes[activeWorkbenchSession.id]?.cwd ?? activeWorkbenchSession.cwd) : undefined)
       ?? activeWorkbench?.toolSidebar.gitDirectory
       ?? activeWorkbench?.toolSidebar.explorerPath
@@ -3459,7 +3594,7 @@ const AppWorkspace = memo(function AppWorkspace({
     activeWorkbench?.toolSidebar.gitDirectory,
     surfaceTargetHostId,
     activeWorkbenchSession,
-    botSurfaceTarget?.cwd,
+    surfaceWorkspace?.cwd,
     sharedWorktreeState.overviews,
     paneGitDirectory,
     gitStates,
@@ -3518,15 +3653,109 @@ const AppWorkspace = memo(function AppWorkspace({
   useLayoutEffect(() => {
     if (reduced) {
       sidebarShownBefore.current = sidebarShown;
+      sidebarMotionSeqRef.current += 1;
+      sidebarFlipSnapshotRef.current = [];
+      pendingSidebarFlipRef.current = null;
+      cleanupSidebarFlip();
       setSidebarMotion(undefined);
       return;
     }
     if (sidebarShownBefore.current === sidebarShown) return;
     sidebarShownBefore.current = sidebarShown;
-    setSidebarMotion(sidebarShown ? "showing" : "hiding");
-    const settled = window.setTimeout(() => setSidebarMotion(undefined), SIDEBAR_MOTION_MS);
-    return () => window.clearTimeout(settled);
-  }, [reduced, sidebarShown]);
+    const seq = ++sidebarMotionSeqRef.current;
+    const direction: "showing" | "hiding" = sidebarShown ? "showing" : "hiding";
+
+    // Clear any in-flight FLIP translate before reading the new resting layout.
+    cleanupSidebarFlip();
+    const beforeEntries = sidebarFlipSnapshotRef.current;
+    sidebarFlipSnapshotRef.current = [];
+    const planEntries: SidebarFlipPlanEntry[] = [];
+    for (const before of beforeEntries) {
+      const { element, container } = before;
+      if (!element.isConnected || !container.isConnected || element.closest("[hidden]")) continue;
+      const targetRect = element.getBoundingClientRect();
+      if (targetRect.width <= 0 || targetRect.height <= 0) continue;
+      // Skip FLIP when column width changes significantly (causes text re-wrap).
+      if (Math.abs(targetRect.width - before.width) > 4) continue;
+      const targetContainerRect = container.getBoundingClientRect();
+      planEntries.push({
+        element,
+        container,
+        beforeRelCenter: before.relCenter,
+        targetRelCenter: (targetRect.left + targetRect.width / 2) - targetContainerRect.left,
+      });
+    }
+    pendingSidebarFlipRef.current = planEntries.length > 0 ? { seq, entries: planEntries } : null;
+
+    setSidebarMotion(direction);
+    const finish = (): void => {
+      if (sidebarMotionSeqRef.current !== seq) return;
+      setSidebarMotion(undefined);
+    };
+    const settled = window.setTimeout(finish, SIDEBAR_MOTION_MS);
+    const shell = sidebarShellRef.current;
+    const startedAt = performance.now();
+    let seenStart = false;
+    const onTransitionStart = (event: TransitionEvent): void => {
+      if (event.target === shell && event.propertyName === "transform" && sidebarMotionSeqRef.current === seq) {
+        seenStart = true;
+      }
+    };
+    const onTransitionEnd = (event: TransitionEvent): void => {
+      if (event.target === shell && event.propertyName === "transform" && sidebarMotionSeqRef.current === seq) {
+        if (!seenStart && event.elapsedTime > 0 && performance.now() - startedAt < 50) return;
+        finish();
+      }
+    };
+    shell?.addEventListener("transitionstart", onTransitionStart);
+    shell?.addEventListener("transitionend", onTransitionEnd);
+    return () => {
+      window.clearTimeout(settled);
+      shell?.removeEventListener("transitionstart", onTransitionStart);
+      shell?.removeEventListener("transitionend", onTransitionEnd);
+    };
+  }, [cleanupSidebarFlip, reduced, sidebarShown]);
+
+  useLayoutEffect(() => {
+    if (!sidebarMotion) {
+      pendingSidebarFlipRef.current = null;
+      cleanupSidebarFlip();
+      return;
+    }
+    const plan = pendingSidebarFlipRef.current;
+    pendingSidebarFlipRef.current = null;
+    if (!plan || plan.seq !== sidebarMotionSeqRef.current) return;
+
+    const started: Array<{ element: HTMLElement; toX: number }> = [];
+    for (const entry of plan.entries) {
+      const { element, container, beforeRelCenter, targetRelCenter } = entry;
+      if (!element.isConnected || !container.isConnected) continue;
+      const animRect = element.getBoundingClientRect();
+      if (animRect.width <= 0) continue;
+      const animContainerRect = container.getBoundingClientRect();
+      const animLayoutRelCenter = (animRect.left + animRect.width / 2) - animContainerRect.left;
+      const fromX = beforeRelCenter - animLayoutRelCenter;
+      const toX = targetRelCenter - animLayoutRelCenter;
+      if (Math.abs(toX - fromX) < 0.5 && Math.abs(toX) < 0.5) continue;
+      if (!activeSidebarFlipRef.current.has(element)) {
+        activeSidebarFlipRef.current.set(element, element.style.transition);
+      }
+      element.style.transition = "none";
+      element.style.translate = `${fromX}px 0`;
+      started.push({ element, toX });
+    }
+    if (started.length === 0) return;
+    void layoutRef.current?.offsetWidth;
+    for (const { element, toX } of started) {
+      element.style.transition = `translate ${SIDEBAR_FLIP_DURATION_MS}ms var(--ease-out)`;
+      element.style.translate = `${toX}px 0`;
+    }
+  }, [cleanupSidebarFlip, sidebarMotion]);
+
+  useEffect(() => () => {
+    pendingSidebarFlipRef.current = null;
+    cleanupSidebarFlip();
+  }, [cleanupSidebarFlip]);
 
   // A page in the main area instead of the terminals: 对话搜索 or a plugin panel.
   const pageShown = searchPage.open || Boolean(activePluginEntry);
@@ -3605,7 +3834,7 @@ const AppWorkspace = memo(function AppWorkspace({
     if (!connectionId) {
       throw new Error(zh ? "关联的 Session 尚未连接。" : "The linked Session is not connected.");
     }
-    if (!takeoverGuard.confirmWrite(sessionId)) {
+    if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
       throw new Error(zh ? "Bot 正在推进这个会话，已取消发送。" : "A Bot is driving this Session; sending was cancelled.");
     }
     let finalPrompt = payload.prompt;
@@ -3803,11 +4032,36 @@ const AppWorkspace = memo(function AppWorkspace({
     else invokeCompanion("open", { mode: "orb" });
   }, [companionState.mode, companionState.open, invokeCompanion]);
 
+  // A Code window can return while another terminal or chat is in front.
+  const revealSurfaceScope = useCallback((scope: string): void => {
+    if (scope === panelScopeKey && !workspaceHidden && !boardShown) return;
+    if (scope.startsWith("session:")) {
+      navigateWorkspace({ mode: "terminal", sessionId: scope.slice("session:".length) });
+    } else if (scope.startsWith("chat:")) {
+      navigateWorkspace({ mode: "terminal", chatId: scope.slice("chat:".length) });
+    } else if (scope === "workspace") {
+      activeChatIdRef.current = undefined;
+      setActiveChatId(undefined);
+      setSelectedSessionId(undefined);
+      navigateWorkspace({ mode: "terminal" });
+    }
+  }, [boardShown, navigateWorkspace, panelScopeKey, workspaceHidden]);
   const retainedSurfaceScopes = useMemo(() => [
     "workspace",
     ...sessions.filter((session) => !closedTabs.has(session.id)).map((session) => `session:${session.id}`),
     ...chatTabs.map((id) => `chat:${id}`),
   ], [sessions, closedTabs, chatTabs]);
+  const routeMarkdownReturn = useCallback((owner: string): string => {
+    const available = retainedSurfaceScopes.includes(owner);
+    const target = available ? owner : retainedSurfaceScopes.includes(fallbackSurfaceScopeKey) ? fallbackSurfaceScopeKey : "workspace";
+    if (!available) showToast(language === "en"
+      ? "The original session is closed. The document is returning to this workspace."
+      : "原会话已关闭，文档将返回当前工作区。");
+    setNewSessionContext(undefined);
+    revealSurfaceScope(target);
+    setSurfacePanels(current => ({ ...current, [target]: { open: true, intent: null } }));
+    return target;
+  }, [fallbackSurfaceScopeKey, language, retainedSurfaceScopes, revealSurfaceScope]);
   const retainedSurfaceScopeIds = useMemo(() => retainedSurfaceScopes.join("\0"), [retainedSurfaceScopes]);
   useEffect(() => {
     const retained = new Set(retainedSurfaceScopeIds.split("\0"));
@@ -3872,29 +4126,20 @@ const AppWorkspace = memo(function AppWorkspace({
   }, [bridgeInvoke]);
 
   useEffect(() => {
-    if (!bridgeInvoke || displaySettingsOpen) return;
+    if (!window.moshi || displaySettingsOpen) return;
     let active = true;
-    void bridgeInvoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet)
+    void loadLaunchDefaults(window.moshi)
       .then((value) => {
         if (active && value && typeof value === "object" && "agents" in value) setAgentLaunchDefaults(value);
       })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [bridgeInvoke, displaySettingsOpen]);
+  }, [displaySettingsOpen]);
 
-  const probeInstalledAgents = useCallback(async (hostIds: readonly string[], refresh = false): Promise<void> => {
-    if (!bridgeInvoke) return;
-    await Promise.all(hostIds.map(async (hostId) => {
-      try {
-        const result = await bridgeInvoke<AgentDetection>(agentCatalogChannels.detect, { hostId, refresh });
-        if (result && Array.isArray(result.installed)) {
-          setDetectedByHost((current) => ({ ...current, [hostId]: result.installed }));
-        }
-      } catch {
-        // Ignore transient host detection failures in the status bar.
-      }
-    }));
-  }, [bridgeInvoke]);
+  const probeInstalledAgents = useCallback((hostIds: readonly string[], refresh = false): void => {
+    if (!window.moshi) return;
+    for (const id of hostIds) void loadAgentDetection(window.moshi, id, { refresh }).catch(() => undefined);
+  }, []);
 
   const onlineAgentHostsKey = useMemo(() => snapshot.hosts
     .filter((entry) => entry.runtimeState === "online")
@@ -3921,11 +4166,19 @@ const AppWorkspace = memo(function AppWorkspace({
   useEffect(() => {
     const live = new Set(allHostIdsKey ? allHostIdsKey.split("\u0000") : []);
     for (const id of [...detectedHostsRef.current]) if (!live.has(id)) detectedHostsRef.current.delete(id);
-    setDetectedByHost((current) => {
-      const keys = Object.keys(current);
-      if (keys.every((id) => live.has(id))) return current;
-      return Object.fromEntries(Object.entries(current).filter(([id]) => live.has(id)));
-    });
+    const bridge = window.moshi;
+    if (!bridge) return;
+    const update = () => {
+      const installed: Record<string, readonly TerminalAgentId[]> = {};
+      for (const id of live) {
+        const result = getCachedAgentDetection(bridge, id);
+        if (result) installed[id] = result.installed;
+      }
+      setDetectedByHost(installed);
+    };
+    const stops = [...live].map((id) => subscribeAgentDetection(bridge, id, update));
+    update();
+    return () => { for (const stop of stops) stop(); };
   }, [allHostIdsKey]);
 
   const installedAgents = useMemo<TerminalAgentId[] | undefined>(() => {
@@ -4012,7 +4265,7 @@ const AppWorkspace = memo(function AppWorkspace({
       aria-controls="hub-sidebar"
       onClick={toggleSidebar}
     >
-      <PanelLeftIcon size={17} />
+      <PanelLeftIcon size={16} open={false} />
     </button>
   ) : undefined;
   const alternateHeaderControls = sidebarToggle;
@@ -4134,7 +4387,11 @@ const AppWorkspace = memo(function AppWorkspace({
     },
   });
   const chatActions = useChatActions({
-    openFile: (hostId, remotePath) => {
+    openFile: (hostId, remotePath, line) => {
+      if (isMarkdownPath(remotePath)) {
+        triggerSurfaceIntent({ kind: "markdown", hostId, filePath: remotePath, line });
+        return;
+      }
       void invoke(ipcChannels.remoteVsCodeOpen, { hostId, remotePath }).catch(() => undefined);
     },
     fork: (id, options) => forkSideChatFromSource({ kind: "chat", id }, options),
@@ -4242,11 +4499,12 @@ const AppWorkspace = memo(function AppWorkspace({
       if (fallbackStartup) {
         void invoke(ipcChannels.clipboardWriteText, { text: fallbackStartup }).catch(() => undefined);
       }
-      window.alert(
-        language === "zh-CN"
+      void alertAction({
+        title: language === "zh-CN" ? "未找到可用主机" : "No host found",
+        message: language === "zh-CN"
           ? `未找到可用的本机/目标主机连接（请先在左侧添加 localhost 主机）。${fallbackStartup ? `\n\n已将启动命令复制到剪贴板：\n${fallbackStartup}` : ""}`
           : `No matching host found (add a localhost host first).${fallbackStartup ? `\n\nStartup command copied to clipboard:\n${fallbackStartup}` : ""}`,
-      );
+      });
     }
   }, [displayHosts, invoke, language, openHostShell]);
 
@@ -4297,12 +4555,18 @@ const AppWorkspace = memo(function AppWorkspace({
     }
   };
 
-  const workspaceStyle = useMemo((): CSSProperties => ({
-    ...(hasSkin ? skinVariables(activeSkin, skinController.library.settings, colorScheme === "light") : {}),
-    "--rail-width": `${RAIL_WIDTH}px`,
-    "--sidebar-panel-width": `${renderedPanelWidth}px`,
-    "--sidebar-width": `${RAIL_WIDTH + renderedPanelWidth}px`,
-  } as CSSProperties), [activeSkin, colorScheme, hasSkin, renderedPanelWidth, skinController.library.settings]);
+  const workspaceStyle = useMemo((): CSSProperties => {
+    const zoomFactor = displaySettings.uiZoomPercent / 100;
+    return {
+      ...(hasSkin ? skinVariables(activeSkin, skinController.library.settings, colorScheme === "light") : {}),
+      "--rail-width": `${RAIL_WIDTH}px`,
+      "--sidebar-panel-width": `${renderedPanelWidth}px`,
+      "--sidebar-width": `${RAIL_WIDTH + renderedPanelWidth}px`,
+      ...(displaySettings.uiZoomPercent !== 100 && zoomFactor > 0
+        ? { "--traffic-light-inset": `${Math.max(84, Math.ceil((66 + 10) / zoomFactor + 12))}px` }
+        : {}),
+    } as CSSProperties;
+  }, [activeSkin, colorScheme, displaySettings.uiZoomPercent, hasSkin, renderedPanelWidth, skinController.library.settings]);
 
   // An empty host list before the first snapshot must not invalidate a saved draft's target.
   const awaitingDraftHost = loading && !displayHosts.length && newSessionDraft.getSnapshot().hostId;
@@ -4360,10 +4624,12 @@ const AppWorkspace = memo(function AppWorkspace({
     <SessionRuntimeContext.Provider value={runtime}>
     <WorkspaceExposure
       frontConnectionKey={frontConnectionKey}
+      focusedConnectionId={focusedConnectionId}
       frontTerminalIds={frontTerminalIds}
       focusedTerminalSessionId={focusedTerminalSessionId}
       focusedSessionChatShown={false}
       activeChatId={activeChatId}
+      visibleChat={contextChat}
       visibleTerminalRef={visibleTerminalRef}
       acknowledgeSessionCompletion={acknowledgeSessionCompletion}
       botMode={botMode || autopilotMode}
@@ -4400,9 +4666,6 @@ const AppWorkspace = memo(function AppWorkspace({
         ref={sidebarShellRef}
         id="hub-sidebar"
         className="hub-sidebar-shell"
-        onTransitionEnd={(event) => {
-          if (event.target === event.currentTarget && event.propertyName === "transform") setSidebarMotion(undefined);
-        }}
         aria-hidden={!sidebarShown}
         inert={!sidebarShown}
       >
@@ -4649,7 +4912,7 @@ const AppWorkspace = memo(function AppWorkspace({
         </div>
       ) : null}
 
-      <section className={`workspace workspace--dock-${surfaceDockMode}`} hidden={workspaceHidden}>
+      <section className={`workspace workspace--dock-${effectiveSurfaceDockMode}`} hidden={workspaceHidden}>
         <div className="workspace__main">
         <WorkspaceTitlebar
           language={language}
@@ -4717,7 +4980,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     ? "关联的 Session 尚未连接。"
                     : "The linked Session is not connected.");
                 }
-                if (!takeoverGuard.confirmWrite(sessionId)) {
+                if (!(await takeoverGuard.confirmWriteAsync(sessionId))) {
                   throw new Error(language === "zh-CN"
                     ? "Bot 正在推进这个会话，已取消发送。"
                     : "A Bot is driving this Session; sending was cancelled.");
@@ -4833,6 +5096,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     setConnectionIds={setConnectionIds}
                     terminalErrors={terminalErrors}
                     setTerminalErrors={setTerminalErrors}
+                    terminalNotices={terminalNotices}
                     terminalNotes={terminalNotes}
                     foundDirectories={foundDirectories}
                     switching={switching}
@@ -4927,19 +5191,23 @@ const AppWorkspace = memo(function AppWorkspace({
           visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup && !reconnectSession}
           open={surfacePanelOpen}
           onOpenChange={setSurfacePanelOpen}
-          dockMode={surfaceDockMode}
+          onRevealScope={revealSurfaceScope}
+          onRouteMarkdownReturn={routeMarkdownReturn}
+          onMarkdownIntentHandled={clearMarkdownIntent}
+          dockingEnabled={displaySettings.surfaceDockingEnabled}
+          dockMode={effectiveSurfaceDockMode}
           onDockModeChange={handleSurfaceDockModeChange}
           onOutwardStateChange={handleSurfaceOutwardStateChange}
           hostId={surfaceTargetHostId}
           hostName={surfaceTargetHost?.displayName}
           targetSessionName={targetSessionName}
-          gitLabLogSource={!botSurfaceTarget && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
+          gitLabLogSource={!surfaceWorkspace && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
             hostId: activeWorkbenchSession.hostId, sessionId: activeWorkbenchSession.id,
             sessionName: targetSessionName || activeWorkbenchSession.id, directory: popoutSessionDirectory,
           } : undefined}
           isLocalHost={surfaceTargetHostId === FLOATING_LOCAL_HOST_ID || Boolean(surfaceTargetHost && isLocalHost(surfaceTargetHost, window.moshi?.localUser))}
           workspacePath={
-            botSurfaceTarget?.cwd ?? popoutSessionDirectory
+            surfaceWorkspace?.cwd ?? popoutSessionDirectory
             ?? explorerStates[surfaceTargetHostId ?? ""]?.listing?.path
             ?? activeWorkbench?.toolSidebar.explorerPath
           }
@@ -4958,7 +5226,7 @@ const AppWorkspace = memo(function AppWorkspace({
           onRefreshExplorer={() => {
             if (!surfaceTargetHostId) return;
             const path = explorerStates[surfaceTargetHostId]?.listing?.path
-              ?? activeWorkbench?.toolSidebar.explorerPath;
+              ?? surfaceWorkspace?.cwd ?? activeWorkbench?.toolSidebar.explorerPath;
             void browseRemoteDirectory(surfaceTargetHostId, path);
           }}
           onOpenFileInWorkbench={(entry) => {

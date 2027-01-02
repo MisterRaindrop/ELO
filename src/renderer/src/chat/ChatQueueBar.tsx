@@ -1,7 +1,13 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { Language } from "../../../shared/contracts";
 import type { QueuedChatMessage } from "../../../shared/structured-chat";
+import { GripDotsIcon } from "../shell/icons";
+
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reduceEffects === "true") return true;
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
 
 export interface ChatQueueBarProps {
   queuedMessages?: readonly QueuedChatMessage[];
@@ -66,14 +72,88 @@ export function ChatQueueBar({
   onResume,
 }: ChatQueueBarProps): React.JSX.Element | null {
   const t = copy[language] ?? copy["zh-CN"];
+  const [expanded, setExpanded] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<{ id: string; edge: "before" | "after" } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const listRef = useRef<HTMLOListElement | null>(null);
+  const itemRefs = useRef(new Map<string, HTMLLIElement>());
+  const prevPositionsRef = useRef(new Map<string, number>());
+  const prevOrderRef = useRef<string[]>([]);
+  const animationsRef = useRef(new Map<string, Animation>());
+  const orderKey = queuedMessages?.map((item) => item.id).join("\u0000") ?? "";
+
+  useEffect(() => () => {
+    for (const anim of animationsRef.current.values()) anim.cancel();
+    animationsRef.current.clear();
+  }, []);
+
+  useLayoutEffect(() => {
+    const items = queuedMessages ?? [];
+    if (items.length === 0) {
+      for (const anim of animationsRef.current.values()) anim.cancel();
+      animationsRef.current.clear();
+      prevPositionsRef.current.clear();
+      prevOrderRef.current = [];
+      return;
+    }
+
+    for (const anim of animationsRef.current.values()) anim.cancel();
+    animationsRef.current.clear();
+
+    const listTop = listRef.current?.getBoundingClientRect().top ?? 0;
+    const nextPositions = new Map<string, number>();
+    const nextOrder: string[] = [];
+    for (const item of items) {
+      nextOrder.push(item.id);
+      const el = itemRefs.current.get(item.id);
+      if (el) nextPositions.set(item.id, el.getBoundingClientRect().top - listTop);
+    }
+
+    const prevOrder = prevOrderRef.current;
+    const prevPositions = prevPositionsRef.current;
+    const reduced = prefersReducedMotion();
+    if (!reduced && prevOrder.length > 0 && prevPositions.size > 0) {
+      const orderChanged = prevOrder.length !== nextOrder.length
+        || prevOrder.some((id, idx) => nextOrder[idx] !== id);
+      if (orderChanged) {
+        for (const item of items) {
+          const el = itemRefs.current.get(item.id);
+          const prevTop = prevPositions.get(item.id);
+          const nextTop = nextPositions.get(item.id);
+          if (!el || prevTop === undefined || nextTop === undefined) continue;
+          const deltaY = prevTop - nextTop;
+          if (Math.abs(deltaY) <= 0.5 || typeof el.animate !== "function") continue;
+          const anim = el.animate(
+            [{ transform: `translateY(${deltaY}px)` }, { transform: "translateY(0)" }],
+            { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+          animationsRef.current.set(item.id, anim);
+          const clear = () => {
+            if (animationsRef.current.get(item.id) === anim) animationsRef.current.delete(item.id);
+          };
+          anim.onfinish = clear;
+          anim.oncancel = clear;
+        }
+      }
+    }
+
+    prevPositionsRef.current = nextPositions;
+    prevOrderRef.current = nextOrder;
+  }, [orderKey]);
 
   if (!queuedMessages || queuedMessages.length === 0) return null;
+
+  const isExpanded = expanded || editingId !== null;
+
+  const computeDropEdge = (element: HTMLElement, clientY: number): "before" | "after" => {
+    const rect = element.getBoundingClientRect();
+    if (rect.height > 0 && clientY < rect.top + rect.height / 2) return "before";
+    return "after";
+  };
 
   const runAction = async (action: () => Promise<void>): Promise<void> => {
     setBusy(true);
@@ -97,10 +177,26 @@ export function ChatQueueBar({
   };
 
   return (
-    <section className={`chat-queue${queuePaused ? " chat-queue--paused" : ""}`} aria-label={t.region}>
+    <section
+      className={`chat-queue${queuePaused ? " chat-queue--paused" : ""}${!isExpanded ? " chat-queue--collapsed" : ""}`}
+      data-testid="queued-messages-card"
+      aria-label={t.region}
+    >
       <header className="chat-queue__head">
         <div className="chat-queue__title">
-          <strong>{t.heading(queuedMessages.length)}</strong>
+          <button
+            type="button"
+            className="chat-queue__toggle"
+            data-testid="queue-toggle"
+            aria-expanded={isExpanded}
+            onClick={() => {
+              if (editingId !== null) return;
+              setExpanded((value) => !value);
+            }}
+          >
+            <span className="chat-queue__chevron" aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+            <strong>{t.heading(queuedMessages.length)}</strong>
+          </button>
           {queuePaused ? (
             <span className="chat-queue__paused-badge" role="status">
               {queuePauseReason || t.paused}
@@ -133,41 +229,69 @@ export function ChatQueueBar({
 
       {error ? <p className="chat-queue__error" role="alert">{error}</p> : null}
 
-      <ol className="chat-queue__list">
+      {isExpanded ? <ol className="chat-queue__list" ref={listRef}>
         {queuedMessages.map((item, index) => {
           const isEditing = editingId === item.id;
-          const isDragOver = dragOverId === item.id && draggingId !== item.id;
+          const isDragOver = dragOver?.id === item.id && draggingId !== item.id;
           return (
             <li
               key={item.id}
+              ref={(node) => {
+                if (node) itemRefs.current.set(item.id, node);
+                else itemRefs.current.delete(item.id);
+              }}
               className={`chat-queue__item${isDragOver ? " chat-queue__item--drag-over" : ""}${draggingId === item.id ? " chat-queue__item--dragging" : ""}`}
+              data-drop-edge={isDragOver ? dragOver.edge : undefined}
               draggable={Boolean(onReorder) && !isEditing && !busy}
               onDragStart={(event) => {
                 setDraggingId(item.id);
-                event.dataTransfer?.setData("text/plain", item.id);
+                if (event.dataTransfer) {
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", item.id);
+                }
               }}
               onDragOver={(event) => {
                 if (!onReorder || !draggingId || draggingId === item.id) return;
                 event.preventDefault();
-                setDragOverId(item.id);
+                if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                const edge = computeDropEdge(event.currentTarget, event.clientY);
+                if (dragOver?.id !== item.id || dragOver.edge !== edge) {
+                  setDragOver({ id: item.id, edge });
+                }
               }}
-              onDragLeave={() => {
-                if (dragOverId === item.id) setDragOverId(null);
+              onDragLeave={(event) => {
+                if (dragOver?.id !== item.id) return;
+                const related = event.relatedTarget;
+                if (related instanceof Node && event.currentTarget.contains(related)) return;
+                setDragOver(null);
               }}
               onDrop={(event) => {
                 event.preventDefault();
                 const sourceId = draggingId || event.dataTransfer?.getData("text/plain");
+                const edge = dragOver?.id === item.id
+                  ? dragOver.edge
+                  : computeDropEdge(event.currentTarget, event.clientY);
                 setDraggingId(null);
-                setDragOverId(null);
-                if (sourceId && sourceId !== item.id && onReorder) {
-                  void runAction(() => onReorder(sourceId, index));
-                }
+                setDragOver(null);
+                if (!sourceId || sourceId === item.id || !onReorder) return;
+                const sourceIndex = queuedMessages.findIndex((candidate) => candidate.id === sourceId);
+                const insertionSlot = edge === "before" ? index : index + 1;
+                const toIndex = sourceIndex >= 0
+                  ? (sourceIndex < insertionSlot ? insertionSlot - 1 : insertionSlot)
+                  : index;
+                if (sourceIndex >= 0 && toIndex === sourceIndex) return;
+                void runAction(() => onReorder(sourceId, toIndex));
               }}
               onDragEnd={() => {
                 setDraggingId(null);
-                setDragOverId(null);
+                setDragOver(null);
               }}
             >
+              {onReorder && !isEditing ? (
+                <span className="chat-queue__grip" aria-hidden="true">
+                  <GripDotsIcon size={12} />
+                </span>
+              ) : null}
               <span className="chat-queue__index" aria-hidden="true">{index + 1}</span>
               <div className="chat-queue__body">
                 {isEditing ? (
@@ -239,7 +363,9 @@ export function ChatQueueBar({
                         disabled={busy || index === 0}
                         onClick={() => void runAction(() => onReorder(item.id, index - 1))}
                       >
-                        ↑
+                        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7" />
+                        </svg>
                       </button>
                       <button
                         type="button"
@@ -249,7 +375,9 @@ export function ChatQueueBar({
                         disabled={busy || index === queuedMessages.length - 1}
                         onClick={() => void runAction(() => onReorder(item.id, index + 1))}
                       >
-                        ↓
+                        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
+                        </svg>
                       </button>
                     </>
                   ) : null}
@@ -293,7 +421,7 @@ export function ChatQueueBar({
             </li>
           );
         })}
-      </ol>
+      </ol> : null}
     </section>
   );
 }

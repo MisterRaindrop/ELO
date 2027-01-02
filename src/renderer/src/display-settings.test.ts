@@ -23,6 +23,18 @@ function memoryStorage(initial?: string): Storage {
 }
 
 describe("display settings", () => {
+  it("only enables legacy surface docking on explicit opt-in and persists both states", () => {
+    expect(defaultDisplaySettings.surfaceDockingEnabled).toBe(false);
+    for (const surfaceDockingEnabled of [undefined, false, "true", 1, null]) {
+      expect(loadDisplaySettings(memoryStorage(JSON.stringify({ surfaceDockingEnabled }))).surfaceDockingEnabled).toBe(false);
+    }
+    const storage = memoryStorage();
+    for (const surfaceDockingEnabled of [true, false]) {
+      saveDisplaySettings({ ...defaultDisplaySettings, surfaceDockingEnabled }, storage);
+      expect(loadDisplaySettings(storage).surfaceDockingEnabled).toBe(surfaceDockingEnabled);
+    }
+  });
+
   it("defaults UI and chat to Google Sans Flex and preserves the CJK line height across saves", () => {
     const stack = '"ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif';
     for (const initial of [undefined, {}, { appFontFamily: "", fontFamily: "" }, { appFontFamily: null, fontFamily: 42 }]) {

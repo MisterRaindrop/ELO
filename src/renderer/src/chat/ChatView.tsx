@@ -5,7 +5,7 @@
  * terminal and a structured chat show the same way.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import { agentLabel } from "./agent-label";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { ComposerAttachment } from "../../../shared/attachments";
@@ -15,6 +15,7 @@ import { ipcChannels } from "../../../shared/contracts";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import type { PromptLinkDraft } from "../../../shared/prompt-links";
 import type { ProviderQuotaSnapshot } from "../../../shared/rate-limits";
+import { hasActiveRunningItems } from "../../../shared/structured-chat";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
 import {
   AttachmentDropOverlay,
@@ -30,23 +31,28 @@ import {
 import { RichText } from "../bot/ExecutionViews";
 import { PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
 import { ComposerIdleScene } from "../composer-idle-scene";
-import { AgentGlyph } from "../shell/icons";
-import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot } from "./chat-feed";
+import { useFocusScope } from "../focus-scope";
+import { AgentGlyph, MicroChevronIcon, MicroSteerIcon } from "../shell/icons";
+import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatImage, ChatInteractionAnswer, ChatPlanStep, ChatRunningItem, ChatRunningSummary, ChatSlashCommand, ChatSnapshot, QueuedChatMessage } from "./chat-feed";
+import { ChatFileOpener, resolveChatFilePath } from "./chat-file-links";
 import { ChatArtifactCard } from "./ChatArtifactCard";
 import { ChatContextRing } from "./ChatContextRing";
 import { ChatDictationButton, type DictationAdapter } from "./ChatDictationButton";
 import { ChatDiffView } from "./ChatDiffView";
 import { ChatFindBar } from "./ChatFindBar";
 import { ChatInteractionDock } from "./ChatInteractionDock";
+import { ChatLiveStatusBar } from "./ChatLiveStatusBar";
 import { ChatMentionMenu, extractMentionToken } from "./ChatMentionMenu";
+import { ComposerMenus, type ComposerMenuHandle } from "./composer-menus";
 import { ChatPermissionPicker } from "./ChatPermissionPicker";
-import { ChatPlanDock } from "./ChatPlanDock";
+import { ChatPlanDock, StepPlanChip } from "./ChatPlanDock";
+import { ChatRunningItemDrawer } from "./ChatRunningItemDrawer";
 import { ChatTurnDiffPanel } from "./ChatTurnDiffPanel";
 import { ChatTurnRail } from "./ChatTurnRail";
 import { deriveChatTurns, type ChatTurnNode } from "./chat-turns";
-import { buildSlashCandidates, ChatSlashMenu, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
+import { buildSlashCandidates, ChatSlashMenu, completesSlashCommand, extractSlashQuery, type SlashMenuCandidate } from "./ChatSlashMenu";
 import { fitStructuredChatImage, type StructuredChatFileMatch } from "./structured-chat-feed";
-import { chatDraft } from "./chat-draft";
+import { appendChatDraftText, chatDraft, getSideChatParentDraftKey } from "./chat-draft";
 import { TurnActivityCard } from "./TurnActivityCard";
 import { ChatMessageActions, type RewindOutcome } from "./ChatMessageActions";
 import { ChatMarkdownContent, extractMcpAppFromToolOutput, type McpAppChatHandlers } from "./ChatMarkdownContent";
@@ -79,6 +85,8 @@ import {
   buildEventToRowKeyMap,
   buildProcessSegments,
   computeTurnEndRowKeys,
+  PROCESS_TAIL_VISIBLE_ITEMS,
+  findActiveStreamingAssistantId,
   formatCollapsedProcessSegment,
   isToolRowFailed,
   latestTurnStartIndex,
@@ -188,7 +196,7 @@ export interface ChatViewProps {
   isRemoteHost?: boolean;
   /** Optional handler to pull context from the embedded right-side browser surface. */
   onAttachBrowserContext?(): void | Promise<void>;
-  /** Called when the user clicks a file target in a tool row to open/preview it. */
+  /** Opens a file from a message, tool row or artifact review. */
   onOpenFile?(filePath: string, line?: number): void;
   /** Workspace file search handler for `@` file mentions. */
   onSearchFiles?(query: string): Promise<{ files: StructuredChatFileMatch[] }>;
@@ -284,12 +292,13 @@ export function parseSideChatCommand(raw: string): { question: string } | undefi
 }
 
 export function parseClearCommand(raw: string): boolean {
-  return /^\/clear$/iu.test(raw.trim());
+  return /^\/(?:clear|new)$/iu.test(raw.trim());
 }
 
 /** Rows drawn at first and added per 「加载更早的消息」; older ones wait above. */
 const PAGE_ROWS = 150;
 const RE_STICK_THRESHOLD_PX = 24;
+const QUEUE_UNDO_TIMEOUT_MS = 5000;
 const TOP = "\u0000top";
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
 const MAX_IMAGES = MAX_ATTACHED_IMAGES;
@@ -301,6 +310,8 @@ const copy = {
     working: "正在工作…", waiting: "等你回答", starting: "正在连接 Agent…", stopped: "Agent 已停止", unavailable: "无法显示聊天",
     empty: "还没有对话。", emptyHint: "在下面输入消息开始。", latest: "回到最新",
     placeholder: (agent: string) => `给 ${agent} 发消息`, send: "发送", stop: "停止", stopping: "正在停止…", sending: "发送中…",
+    stopConfirmTitle: "停止主会话，关联后台任务或子 Agent 可能仍在运行",
+    stopConfirmProceed: "确认停止", stopConfirmCancel: "取消",
     newline: "⏎ 发送 · ⇧⏎ 换行", removeImage: "移去图片", previewImage: "放大查看图片", image: "图片",
     add: "附件与工具", attachImage: "添加图片",
     imageCount: (count: number) => `${count} / ${MAX_IMAGES} 张图片`,
@@ -316,12 +327,16 @@ const copy = {
     pendingSubmissionNotice: "上一条消息的送达状态尚未确认，请核对上方记录后再决定是否继续。",
     openFile: "打开文件", collapsedFailed: (count: number) => `含 ${count} 步失败`,
     approvedBadge: "已批准", deniedBadge: "已拒绝",
+    stopGuardedHint: "准备中，再点一次停止",
+    queueRemovedToast: "已从队列移除", undo: "撤销",
   },
   en: {
     region: "Chat", earlier: "Load earlier messages", loadingEarlier: "Loading…",
     working: "Working…", waiting: "Waiting for you", starting: "Connecting to the Agent…", stopped: "The Agent stopped", unavailable: "The chat cannot be shown",
     empty: "No conversation yet.", emptyHint: "Type a message below to start.", latest: "Jump to latest",
     placeholder: (agent: string) => `Message ${agent}`, send: "Send", stop: "Stop", stopping: "Stopping…", sending: "Sending…",
+    stopConfirmTitle: "Stop the main session? Linked background tasks or subagents may keep running.",
+    stopConfirmProceed: "Stop session", stopConfirmCancel: "Cancel",
     newline: "⏎ send · ⇧⏎ new line", removeImage: "Remove image", previewImage: "Preview image", image: "Image",
     add: "Attachments and tools", attachImage: "Attach image",
     imageCount: (count: number) => `${count} / ${MAX_IMAGES} images`,
@@ -337,6 +352,8 @@ const copy = {
     pendingSubmissionNotice: "Previous message delivery is unconfirmed. Check the transcript before retrying.",
     openFile: "Open file", collapsedFailed: (count: number) => `${count} failed`,
     approvedBadge: "Approved", deniedBadge: "Denied",
+    stopGuardedHint: "Starting — click again to stop",
+    queueRemovedToast: "Removed from queue", undo: "Undo",
   },
 } as const;
 
@@ -357,6 +374,11 @@ function chatFontPresetAttr(fontFamily?: string): "inter" | "system" | undefined
   if (/^\s*(?:"?Inter\b|inter$)/i.test(fontFamily ?? "")) return "inter";
   if (/^\s*(?:-apple-system\b|system$)/i.test(fontFamily ?? "")) return "system";
   return undefined;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reduceEffects === "true") return true;
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
 /** The chat's colours and type as CSS variables. */
@@ -392,9 +414,12 @@ export function ChatView({
   threadId, environmentId, repo, guestLinkTransport, guestShareBaseUrl, pendingGuestMessages,
   onApproveGuestMessage, onDismissGuestMessage, initialPromptLink, mcpAppHandlers, snapShotClient, snapShotInvoke,
   accountQuota, onOpenQuota, showHeader = true, openShareRequest, onShareOpened, cwd, hostId, hostName, isRemoteHost,
-  onAttachBrowserContext, onOpenFile, onSearchFiles,
+  onAttachBrowserContext, onOpenFile: openFile, onSearchFiles,
   dictationAdapter, onPermissionChange, permissionChangePending,
 }: ChatViewProps): React.JSX.Element {
+  const onOpenFile = useMemo<ChatViewProps["onOpenFile"]>(() => openFile
+    ? (path, ...location) => openFile(resolveChatFilePath(path, cwd), ...location)
+    : undefined, [cwd, openFile]);
   const acceptGlobalSnapshots = takeFocus !== false;
   const t = copy[language];
   const [snapshot, setSnapshot] = useState<ChatSnapshot | undefined>(() => (visible ? feed.getSnapshot?.() : undefined));
@@ -431,15 +456,167 @@ export function ChatView({
     [snapshot?.events, snapshot?.status, snapshot?.activeTurn, snapshot?.lastTurn]);
   const rows = useMemo(() => (tail ? [...history, tail] : history), [history, tail]);
   const status = snapshot?.status ?? "starting";
-  const turnEndRowKeys = useMemo(() => computeTurnEndRowKeys(rows, status), [rows, status]);
-  const eventToRowKey = useMemo(() => buildEventToRowKeyMap(rows), [rows]);
-  const turns = useMemo(
-    () => deriveChatTurns(snapshot?.events ?? [], eventToRowKey, {
-      activeTurnUserEventId: snapshot?.activeTurn?.userEventId,
-      status: snapshot?.status,
-    }),
-    [snapshot?.events, eventToRowKey, snapshot?.activeTurn?.userEventId, snapshot?.status],
+  const hasActiveProcessStatusRole = useMemo(
+    () => rows.some((row) => row.kind === "process" && row.placeholder),
+    [rows],
   );
+  const lastRow = rows.at(-1);
+  const hasTrailingActiveProcessRow = status === "working"
+    && lastRow?.kind === "process"
+    && lastRow.running;
+  const turnActive = status === "working" || status === "waiting";
+  const latestTurnStart = useMemo(() => latestTurnStartIndex(rows), [rows]);
+  const latestTurnProcessRowId = useMemo(() => {
+    const from = Math.max(0, latestTurnStart);
+    for (let i = rows.length - 1; i >= from; i--) {
+      const candidate = rows[i];
+      if (candidate?.kind === "process" && !candidate.placeholder) return candidate.id;
+    }
+    return undefined;
+  }, [rows, latestTurnStart]);
+  const activeInlinePlan = snapshot?.plan?.length ? snapshot.plan : undefined;
+  const standaloneLatestPlan = Boolean(activeInlinePlan && !latestTurnProcessRowId);
+  const [planExpanded, setPlanExpanded] = useState(() => !Boolean(snapshot?.prompt));
+  const collapsedForPromptRef = useRef(false);
+  const [runningPopoverOpen, setRunningPopoverOpen] = useState(false);
+  const [inspectedRunningItem, setInspectedRunningItem] = useState<ChatRunningItem | null>(null);
+  const handleToggleActivePlan = useCallback((next?: boolean): void => {
+    collapsedForPromptRef.current = false;
+    setPlanExpanded((open) => (typeof next === "boolean" ? next : !open));
+  }, []);
+  useEffect(() => {
+    collapsedForPromptRef.current = false;
+    setPlanExpanded(!Boolean(feed.getSnapshot?.()?.prompt));
+    setRunningPopoverOpen(false);
+    setInspectedRunningItem(null);
+  }, [feed, feed.draftKey]);
+  useEffect(() => {
+    if (!snapshot?.activeTurn?.id) return;
+    collapsedForPromptRef.current = false;
+    if (!snapshot.prompt) setPlanExpanded(true);
+  }, [snapshot?.activeTurn?.id]);
+  useEffect(() => {
+    if (!visible) {
+      setRunningPopoverOpen(false);
+      setInspectedRunningItem(null);
+    }
+  }, [visible]);
+  useEffect(() => {
+    if (snapshot?.prompt) {
+      setPlanExpanded((wasExpanded) => {
+        if (wasExpanded) collapsedForPromptRef.current = true;
+        return false;
+      });
+    } else if (collapsedForPromptRef.current) {
+      collapsedForPromptRef.current = false;
+      setPlanExpanded(true);
+    }
+  }, [snapshot?.prompt?.id]);
+  useEffect(() => {
+    if (!snapshot?.runningSummary || snapshot.runningSummary.totalCount === 0) {
+      setRunningPopoverOpen(false);
+    }
+  }, [snapshot?.runningSummary?.totalCount]);
+
+  const tailKey = tail ? rowKey(tail) : undefined;
+  const tailKind = tail?.kind;
+  const tailEventKind = tail?.kind === "message" ? tail.event.kind : undefined;
+  const tailPending = tail?.kind === "message" ? Boolean(tail.event.pending) : false;
+  const tailProcessItems = tail?.kind === "process" && tail.items.length > 0 ? tail.items : undefined;
+
+  const historyTurnEnd = useMemo(() => {
+    const settledKeys = computeTurnEndRowKeys(history, "working");
+    let trailingAssistant: string | undefined;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const row = history[i]!;
+      if (row.kind !== "message") continue;
+      if (row.event.kind === "user") break;
+      if (row.event.kind === "assistant" && !row.event.pending) {
+        trailingAssistant = rowKey(row);
+        break;
+      }
+    }
+    return { settledKeys, trailingAssistant };
+  }, [history]);
+  const turnEndRowKeys = useMemo(() => {
+    const settled = status !== "working" && status !== "waiting";
+    let extra: string | undefined;
+    if (tailKind === "message" && tailEventKind === "user") {
+      extra = historyTurnEnd.trailingAssistant;
+    } else if (settled) {
+      if (tailKind === "message" && tailEventKind === "assistant" && !tailPending) {
+        extra = tailKey;
+      } else {
+        extra = historyTurnEnd.trailingAssistant;
+      }
+    }
+    if (!extra || historyTurnEnd.settledKeys.has(extra)) return historyTurnEnd.settledKeys;
+    const next = new Set(historyTurnEnd.settledKeys);
+    next.add(extra);
+    return next;
+  }, [historyTurnEnd, tailKind, tailEventKind, tailKey, tailPending, status]);
+
+  const historyEventToRowKey = useMemo(() => buildEventToRowKeyMap(history), [history]);
+  const eventToRowKey = useMemo(() => {
+    if (!tailKey) return historyEventToRowKey;
+    if (!tailProcessItems) {
+      if (historyEventToRowKey.get(tailKey) === tailKey) return historyEventToRowKey;
+      const next = new Map(historyEventToRowKey);
+      next.set(tailKey, tailKey);
+      return next;
+    }
+    const next = new Map(historyEventToRowKey);
+    next.set(tailKey, tailKey);
+    for (const item of tailProcessItems) {
+      next.set(item.event.id, tailKey);
+      if (item.kind === "tool" && item.receiptId) next.set(item.receiptId, tailKey);
+      if (item.kind === "tool" && item.result) next.set(item.result.id, tailKey);
+    }
+    return next;
+  }, [historyEventToRowKey, tailKey, tailProcessItems]);
+
+  const historyMessageEvents = useMemo(
+    () => history.flatMap((row) => (row.kind === "message" ? [row.event] : [])),
+    [history],
+  );
+  const historyTurns = useMemo(
+    () => deriveChatTurns(historyMessageEvents, historyEventToRowKey),
+    [historyMessageEvents, historyEventToRowKey],
+  );
+  const tailUserEvent = tail?.kind === "message" && tail.event.kind === "user" ? tail.event : undefined;
+  const tailAssistantEvent = status !== "working" && tail?.kind === "message" && tail.event.kind === "assistant"
+    ? tail.event
+    : undefined;
+  const turns = useMemo(() => {
+    let next: ChatTurnNode[] | undefined;
+    if (tailUserEvent && !tailUserEvent.approvalReceipt) {
+      const added = deriveChatTurns([tailUserEvent], eventToRowKey)[0];
+      if (added) {
+        next = [...historyTurns, { ...added, ordinal: historyTurns.length + 1 }];
+      }
+    } else if (tailAssistantEvent && !tailAssistantEvent.approvalReceipt && tailAssistantEvent.text.trim() && historyTurns.length > 0) {
+      const last = historyTurns[historyTurns.length - 1]!;
+      if (!tailAssistantEvent.turnId || !last.turnId || tailAssistantEvent.turnId === last.turnId) {
+        const stubUser: ChatEvent = { id: last.userEventId, kind: "user", text: "x", turnId: last.turnId };
+        const summaryMap = new Map([[last.userEventId, last.anchorRowKey]]);
+        const tailSummary = deriveChatTurns([stubUser, tailAssistantEvent], summaryMap)[0]?.assistantSummary;
+        if (tailSummary && tailSummary !== last.assistantSummary) {
+          next = [...historyTurns.slice(0, -1), { ...last, assistantSummary: tailSummary }];
+        }
+      }
+    }
+    if (snapshot?.status === "working" || snapshot?.status === "waiting") {
+      const list = next ?? historyTurns;
+      const activeId = snapshot.activeTurn?.userEventId;
+      const activeIdx = activeId === undefined ? list.length - 1 : list.findIndex((turn) => turn.userEventId === activeId);
+      if (activeIdx >= 0 && list[activeIdx]!.state !== "pending" && list[activeIdx]!.state !== snapshot.status) {
+        const target = list[activeIdx]!;
+        next = list.slice();
+        next[activeIdx] = { ...target, state: snapshot.status };
+      }
+    }
+    return next ?? historyTurns;
+  }, [historyTurns, tailUserEvent, tailAssistantEvent, eventToRowKey, snapshot?.activeTurn?.userEventId, snapshot?.status]);
   const disclosureMap = useMemo(() => getDisclosureStore(feed), [feed, feed.draftKey]);
   const [disclosureVersion, setDisclosureVersion] = useState(0);
   const getRowDisclosure = useCallback((key: string): boolean | undefined => disclosureMap.get(key), [disclosureMap, disclosureVersion]);
@@ -506,14 +683,28 @@ export function ChatView({
   }, []);
   useLayoutEffect(() => cancelGlide, [feed, feed.draftKey, visible, cancelGlide]);
   const programmaticBottomTop = useRef<number | null>(null);
+  const autoPinFrameRef = useRef<number | undefined>(undefined);
+  const autoPinTokenRef = useRef(0);
+  useEffect(() => () => {
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+  }, []);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const releaseFollow = (element: HTMLDivElement): void => {
-    if (!stuck.current) return;
+    if (!stuck.current || element.scrollHeight <= element.clientHeight + 2) return;
     cancelGlide();
+    autoPinTokenRef.current += 1;
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+    delete element.dataset.eloAutoPin;
     stuck.current = false;
     programmaticBottomTop.current = null;
     element.style.overflowAnchor = "auto";
-    if (element.scrollHeight - element.clientHeight > 1) setAwayFromLatest(true);
+    setAwayFromLatest(true);
   };
   const [earlier, setEarlier] = useState<{ loading: boolean; error?: string }>({ loading: false });
   const [anchor, setAnchor] = useState<{ key: string; offset: number }>();
@@ -528,6 +719,7 @@ export function ChatView({
       pinTail: !awayFromLatest,
       tailReservePx,
       latestTurnKey,
+      latestTurnStartIndex: latestTurnIndex >= 0 ? latestTurnIndex : undefined,
       resetKey: feed.draftKey,
       targetKey: pendingJumpId ?? (anchor?.key !== firstShown ? anchor?.key : undefined),
     },
@@ -568,10 +760,27 @@ export function ChatView({
   const pinToBottom = useCallback((element: HTMLDivElement | null): void => {
     if (!element) return;
     const before = element.scrollTop;
+    const token = ++autoPinTokenRef.current;
+    element.dataset.eloAutoPin = "true";
     element.scrollTop = element.scrollHeight;
     const after = element.scrollTop;
     if (after !== before) programmaticBottomTop.current = after;
     if (element.clientHeight > 0) onScrollMetrics(after, element.clientHeight);
+    const clearPin = (): void => {
+      if (autoPinTokenRef.current === token) delete element.dataset.eloAutoPin;
+    };
+    if (autoPinFrameRef.current !== undefined && typeof window !== "undefined") {
+      window.cancelAnimationFrame?.(autoPinFrameRef.current);
+      autoPinFrameRef.current = undefined;
+    }
+    if (after !== before && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      autoPinFrameRef.current = window.requestAnimationFrame(() => {
+        autoPinFrameRef.current = undefined;
+        clearPin();
+      });
+    } else {
+      queueMicrotask(clearPin);
+    }
   }, [onScrollMetrics]);
   const toBottom = useCallback((): void => {
     pinToBottom(scroller.current);
@@ -724,6 +933,12 @@ export function ChatView({
     return onForkSideChat?.({ upToEventId: event.id });
   }, [onForkSideChat]);
 
+  const parentDraftKey = getSideChatParentDraftKey(feed.draftKey);
+  const handleInsertToParentDraft = useMemo(
+    () => (parentDraftKey ? (event: ChatEvent) => appendChatDraftText(parentDraftKey, event.text) : undefined),
+    [parentDraftKey],
+  );
+
   const [citations, setCitationsState] = useState<ChatCitation[]>(() => readDraftCitations(feed));
   useEffect(() => {
     setCitationsState(readDraftCitations(feed));
@@ -743,8 +958,11 @@ export function ChatView({
   }, [setCitations]);
 
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flashAnimationRef = useRef<Animation | null>(null);
   useEffect(() => () => {
     if (flashTimer.current !== undefined) clearTimeout(flashTimer.current);
+    flashAnimationRef.current?.cancel();
+    flashAnimationRef.current = null;
   }, []);
 
   const pendingItem = useRef<string | undefined>(undefined);
@@ -759,10 +977,32 @@ export function ChatView({
       .find((candidate) => item ? candidate.dataset.runItem === item : candidate.dataset.row === messageId);
     if (!target) return false;
     stuck.current = false;
-    target.scrollIntoView?.({ behavior, block: options?.block ?? "center" });
+    const reduced = prefersReducedMotion();
+    target.scrollIntoView?.({ behavior: reduced ? "instant" : behavior, block: options?.block ?? "center" });
     if (options?.flash !== false) {
-      target.classList.remove("chat-row--citation-flash");
-      void target.offsetWidth;
+      flashAnimationRef.current?.cancel();
+      flashAnimationRef.current = null;
+      if (!reduced && typeof target.animate === "function") {
+        const anim = target.animate(
+          [
+            {
+              backgroundColor: "color-mix(in srgb, var(--mac-blue, #0a84ff) 24%, transparent)",
+              boxShadow: "0 0 0 2px color-mix(in srgb, var(--mac-blue, #0a84ff) 35%, transparent)",
+            },
+            {
+              backgroundColor: "transparent",
+              boxShadow: "0 0 0 0 transparent",
+            },
+          ],
+          { duration: 1200, easing: "ease" },
+        );
+        flashAnimationRef.current = anim;
+        const clearAnim = () => {
+          if (flashAnimationRef.current === anim) flashAnimationRef.current = null;
+        };
+        anim.onfinish = clearAnim;
+        anim.oncancel = clearAnim;
+      }
       target.classList.add("chat-row--citation-flash");
       if (flashTimer.current !== undefined) clearTimeout(flashTimer.current);
       flashTimer.current = setTimeout(() => {
@@ -792,7 +1032,7 @@ export function ChatView({
         setRowDisclosure(item.event.id, true);
         setRowDisclosure(row.id + ":earlier", true);
       }
-    } else if (focusMessageElement(targetRowKey, "smooth", style)) {
+    } else if (focusMessageElement(targetRowKey, prefersReducedMotion() ? "instant" : "smooth", style)) {
       setAwayFromLatest(true);
       return;
     }
@@ -813,6 +1053,13 @@ export function ChatView({
       : `Please proceed with "${artifact.title}".`;
     await feed.send(text);
   }, [feed, language]);
+
+  const handleSubmitArtifactFeedback = useCallback(async (
+    _artifact: ChatArtifact,
+    formattedFeedback: string,
+  ): Promise<void> => {
+    await feed.send(formattedFeedback);
+  }, [feed]);
 
   const handleAnswerPrompt = useCallback((
     promptId: string,
@@ -851,6 +1098,116 @@ export function ChatView({
   const effectiveThreadId = threadId ?? feed.draftKey;
   const draftStore = useMemo(() => chatDraft(feed), [feed]);
   const currentDraftText = useSyncExternalStore(draftStore.subscribe, draftStore.getSnapshot).text;
+
+  const [removedQueueUndo, setRemovedQueueUndo] = useState<{ item: QueuedChatMessage; index: number } | null>(null);
+  const [undoingQueue, setUndoingQueue] = useState(false);
+  const removedQueueUndoTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingQueueRestoreRef = useRef<{
+    text: string;
+    targetIndex: number;
+    previousIds: ReadonlySet<string>;
+    expiresAt: number;
+  } | null>(null);
+  const clearRemovedQueueUndo = useCallback((): void => {
+    if (removedQueueUndoTimerRef.current !== undefined) {
+      clearTimeout(removedQueueUndoTimerRef.current);
+      removedQueueUndoTimerRef.current = undefined;
+    }
+    setRemovedQueueUndo(null);
+  }, []);
+  useEffect(() => () => {
+    if (removedQueueUndoTimerRef.current !== undefined) {
+      clearTimeout(removedQueueUndoTimerRef.current);
+      removedQueueUndoTimerRef.current = undefined;
+    }
+  }, []);
+  useEffect(() => {
+    clearRemovedQueueUndo();
+    pendingQueueRestoreRef.current = null;
+  }, [feed, clearRemovedQueueUndo]);
+
+  const restoreRemovedItemToDraft = useCallback((text: string): void => {
+    const current = draftStore.getSnapshot().text;
+    if (!current.trim()) {
+      draftStore.setText(text);
+    } else {
+      draftStore.setText(`${current}\n${text}`);
+    }
+    textarea.current?.focus({ preventScroll: true });
+  }, [draftStore]);
+
+  const handleRemoveQueueItem = useCallback(async (id: string): Promise<void> => {
+    if (!feed.queueRemove) return;
+    const currentQueue = snapshot?.queuedMessages ?? [];
+    const removedIndex = currentQueue.findIndex((entry) => entry.id === id);
+    const removedItem = removedIndex >= 0 ? currentQueue[removedIndex] : undefined;
+    await feed.queueRemove(id);
+    if (removedItem && removedItem.text.trim().length > 0) {
+      if (removedQueueUndoTimerRef.current !== undefined) {
+        clearTimeout(removedQueueUndoTimerRef.current);
+      }
+      setRemovedQueueUndo({ item: removedItem, index: removedIndex });
+      removedQueueUndoTimerRef.current = setTimeout(() => {
+        removedQueueUndoTimerRef.current = undefined;
+        setRemovedQueueUndo(null);
+      }, QUEUE_UNDO_TIMEOUT_MS);
+    }
+  }, [feed, snapshot?.queuedMessages]);
+
+  const handleUndoRemovedQueueItem = useCallback(async (): Promise<void> => {
+    const entry = removedQueueUndo;
+    if (!entry || undoingQueue) return;
+    clearRemovedQueueUndo();
+    const { item, index } = entry;
+    const canRequeueLive = (status === "working" || status === "waiting")
+      && !snapshot?.cannotSend
+      && item.imageCount === 0
+      && item.text.trim().length > 0;
+    if (!canRequeueLive) {
+      restoreRemovedItemToDraft(item.text);
+      return;
+    }
+    setUndoingQueue(true);
+    const currentQueue = snapshot?.queuedMessages ?? [];
+    const previousIds = new Set(currentQueue.map((candidate) => candidate.id));
+    if (feed.queueReorder && index >= 0 && index < currentQueue.length) {
+      pendingQueueRestoreRef.current = {
+        text: item.text,
+        targetIndex: index,
+        previousIds,
+        expiresAt: Date.now() + QUEUE_UNDO_TIMEOUT_MS,
+      };
+    }
+    try {
+      await feed.send(item.text, [], {
+        mode: "queue",
+        ...(item.target ? { target: item.target } : {}),
+      });
+    } catch {
+      pendingQueueRestoreRef.current = null;
+      restoreRemovedItemToDraft(item.text);
+    } finally {
+      setUndoingQueue(false);
+    }
+  }, [clearRemovedQueueUndo, feed, removedQueueUndo, restoreRemovedItemToDraft, snapshot?.cannotSend, snapshot?.queuedMessages, status, undoingQueue]);
+
+  useEffect(() => {
+    const pending = pendingQueueRestoreRef.current;
+    if (!pending || !feed.queueReorder) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingQueueRestoreRef.current = null;
+      return;
+    }
+    const list = snapshot?.queuedMessages;
+    if (!list?.length) return;
+    const insertedIndex = list.findIndex((entry) => !pending.previousIds.has(entry.id) && entry.text === pending.text);
+    if (insertedIndex < 0) return;
+    pendingQueueRestoreRef.current = null;
+    const clampedTarget = Math.max(0, Math.min(pending.targetIndex, list.length - 1));
+    if (insertedIndex !== clampedTarget) {
+      void feed.queueReorder(list[insertedIndex]!.id, clampedTarget).catch(() => undefined);
+    }
+  }, [feed, snapshot?.queuedMessages]);
 
   const [guestShareOpen, setGuestShareOpen] = useState(false);
   const handledShareRequest = useRef<number | undefined>(undefined);
@@ -999,18 +1356,33 @@ export function ChatView({
 
   const hasHeader = showHeader;
   const agent = agentLabel(snapshot?.agent ?? "");
+  const activeStreamingAssistantId = useMemo(
+    () => findActiveStreamingAssistantId(snapshot?.events ?? [], status === "working"),
+    [snapshot?.events, status],
+  );
   const renderRow = (row: ChatRow) => {
     const key = rowKey(row);
+    const isLatestTurnProcess = row.kind === "process" && row.id === latestTurnProcessRowId;
+    const inlinePlan = row.kind === "process"
+      ? (isLatestTurnProcess ? (activeInlinePlan ?? row.plan) : row.plan)
+      : undefined;
+    const inlinePlanActive = Boolean(isLatestTurnProcess && turnActive);
+    const inlinePlanWorking = Boolean(isLatestTurnProcess && status === "working");
     return (
       <Row
         key={key}
         row={row}
+        inlinePlan={inlinePlan}
+        inlinePlanActive={inlinePlanActive}
+        inlinePlanWorking={inlinePlanWorking}
+        inlinePlanExpanded={inlinePlanActive ? planExpanded : undefined}
+        onToggleInlinePlan={inlinePlanActive ? () => handleToggleActivePlan() : undefined}
         isTurnEnd={turnEndRowKeys.has(key)}
         visible={visible}
         t={t}
         language={language}
         cwd={cwd}
-        streaming={Boolean(tail?.kind === "message" && tail.event.kind === "assistant" && key === tail.event.id && status === "working")}
+        streaming={key === activeStreamingAssistantId}
         disclosureOpen={getRowDisclosure(key)}
         getDisclosure={getRowDisclosure}
         onSetDisclosure={toggleDisclosure}
@@ -1018,11 +1390,13 @@ export function ChatView({
         onEditFromHere={handleEditFromHere}
         canRewindConversation={typeof feed.rewind === "function" && status !== "working" && status !== "waiting"}
         onForkFromHere={onForkSideChat ? handleForkFromMessage : undefined}
+        onInsertToParentDraft={handleInsertToParentDraft}
         fetchCheckpointDiff={fetchCheckpointDiff}
         restoreCheckpoint={restoreCheckpoint}
         mcpAppHandlers={resolvedMcpAppHandlers}
         canProceedArtifact={!snapshot?.cannotSend && status === "idle"}
         onProceedArtifact={handleProceedArtifact}
+        onSubmitArtifactFeedback={handleSubmitArtifactFeedback}
       />
     );
   };
@@ -1057,9 +1431,9 @@ export function ChatView({
     const files = Array.from(event.dataTransfer.files ?? []);
     if (files.length > 0) dropFilesRef.current?.(files);
   };
-  return (
+  const view = (
     <section
-      className={`chat-view${hasHeader ? " chat-view--with-header" : ""}`}
+      className={`chat-view${hasHeader ? " chat-view--with-header" : ""}${inspectedRunningItem ? " chat-view--drawer-open" : ""}`}
       style={appearanceStyle(appearance)}
       data-chat-font={appearance?.terminal ? undefined : chatFontPresetAttr(appearance?.fontFamily)}
       data-matching-terminal={appearance?.terminal ? "true" : undefined}
@@ -1078,6 +1452,7 @@ export function ChatView({
       <ChatFindBar
         open={findOpen && visible}
         events={snapshot?.events ?? []}
+        navigableEventIds={eventToRowKey}
         language={language}
         onJumpToEvent={handleJumpToMessage}
         onClose={() => {
@@ -1129,8 +1504,23 @@ export function ChatView({
         className="chat-view__scroll"
         ref={scroller}
         style={{ overflowAnchor: awayFromLatest ? "auto" : "none" }}
+        onPointerDown={(event) => {
+          if (event.button !== undefined && event.button !== 0) return;
+          const element = event.currentTarget;
+          if (!stuck.current || element.scrollHeight <= element.clientHeight + 2) return;
+          const target = event.target instanceof Element
+            ? event.target
+            : event.target instanceof Node
+              ? event.target.parentElement
+              : null;
+          if (!target || target === element) return;
+          if (target.closest('button, a, summary, input, textarea, [role="button"]')) return;
+          if (target.closest(".chat-row")) releaseFollow(element);
+        }}
         onWheel={(event) => {
-          if (event.deltaY < 0) releaseFollow(event.currentTarget);
+          if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight + 2) {
+            releaseFollow(event.currentTarget);
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === "PageUp" || event.key === "ArrowUp" || event.key === "Home") releaseFollow(event.currentTarget);
@@ -1187,9 +1577,103 @@ export function ChatView({
               {renderedRows.slice(0, latestTurnSplit).map(renderRow)}
               <div className="chat-turn chat-turn--latest">
                 {renderedRows.slice(latestTurnSplit).map(renderRow)}
+                {standaloneLatestPlan && activeInlinePlan ? (
+                  <div className="chat-inline-plan-standalone">
+                    <StepPlanChip
+                      plan={activeInlinePlan}
+                      language={language}
+                      expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                      working={status === "working"}
+                      variant="inline"
+                      testId={turnActive ? "step-plan-chip" : "inline-step-plan-chip"}
+                      onToggle={() => {
+                        if (turnActive) handleToggleActivePlan();
+                        else toggleDisclosure("latest:plan", getRowDisclosure("latest:plan") !== true);
+                      }}
+                    />
+                    <ChatPlanDock
+                      plan={activeInlinePlan}
+                      language={language}
+                      expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                      working={status === "working"}
+                      hideWhenCollapsed
+                      variant="inline"
+                      testId={turnActive ? "step-plan" : "inline-step-plan"}
+                      onExpandedChange={(open) => {
+                        if (turnActive) handleToggleActivePlan(open);
+                        else toggleDisclosure("latest:plan", open);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                <ChatLiveStatusBar
+                  snapshot={snapshot}
+                  feed={feed}
+                  language={language}
+                  visible={visible}
+                  hasActiveProcessStatusRole={hasActiveProcessStatusRole}
+                  hasTrailingActiveProcessRow={hasTrailingActiveProcessRow}
+                  runningPopoverOpen={runningPopoverOpen}
+                  selectedInspectId={inspectedRunningItem?.inspectId}
+                  onToggleRunningPopover={() => setRunningPopoverOpen((open) => !open)}
+                  onSelectRunningItem={(item) => {
+                    setInspectedRunningItem(item);
+                    setRunningPopoverOpen(false);
+                  }}
+                  onCloseRunningPopover={() => setRunningPopoverOpen(false)}
+                />
               </div>
             </>
-          ) : renderedRows.map(renderRow)}
+          ) : (
+            <>
+              {renderedRows.map(renderRow)}
+              {standaloneLatestPlan && activeInlinePlan ? (
+                <div className="chat-inline-plan-standalone">
+                  <StepPlanChip
+                    plan={activeInlinePlan}
+                    language={language}
+                    expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                    working={status === "working"}
+                    variant="inline"
+                    testId={turnActive ? "step-plan-chip" : "inline-step-plan-chip"}
+                    onToggle={() => {
+                      if (turnActive) handleToggleActivePlan();
+                      else toggleDisclosure("latest:plan", getRowDisclosure("latest:plan") !== true);
+                    }}
+                  />
+                  <ChatPlanDock
+                    plan={activeInlinePlan}
+                    language={language}
+                    expanded={turnActive ? planExpanded : getRowDisclosure("latest:plan") === true}
+                    working={status === "working"}
+                    hideWhenCollapsed
+                    variant="inline"
+                    testId={turnActive ? "step-plan" : "inline-step-plan"}
+                    onExpandedChange={(open) => {
+                      if (turnActive) handleToggleActivePlan(open);
+                      else toggleDisclosure("latest:plan", open);
+                    }}
+                  />
+                </div>
+              ) : null}
+              <ChatLiveStatusBar
+                snapshot={snapshot}
+                feed={feed}
+                language={language}
+                visible={visible}
+                hasActiveProcessStatusRole={hasActiveProcessStatusRole}
+                hasTrailingActiveProcessRow={hasTrailingActiveProcessRow}
+                runningPopoverOpen={runningPopoverOpen}
+                selectedInspectId={inspectedRunningItem?.inspectId}
+                onToggleRunningPopover={() => setRunningPopoverOpen((open) => !open)}
+                onSelectRunningItem={(item) => {
+                  setInspectedRunningItem(item);
+                  setRunningPopoverOpen(false);
+                }}
+                onCloseRunningPopover={() => setRunningPopoverOpen(false)}
+              />
+            </>
+          )}
           {virtualWindow.bottomSpacerPx > 0 ? (
             <div className="chat-view__virtual-spacer" aria-hidden="true" style={{ height: virtualWindow.bottomSpacerPx, marginTop: -rowGap }} />
           ) : null}
@@ -1214,11 +1698,33 @@ export function ChatView({
       />
       <footer className="chat-view__dock">
         {awayFromLatest ? (
-          <button type="button" className="chat-view__latest" onClick={() => {
-            stuck.current = true;
-            setAwayFromLatest(false);
-            toBottom();
-          }}>{t.latest} ↓</button>
+          <button
+            type="button"
+            className="chat-view__latest"
+            data-live={status === "working" ? "true" : undefined}
+            onClick={() => {
+              stuck.current = true;
+              setAwayFromLatest(false);
+              toBottom();
+            }}
+          >
+            {status === "working" ? <span className="chat-view__latest-dot" aria-hidden="true" /> : null}
+            <span>{t.latest}</span>
+            <svg
+              className="chat-view__latest-arrow"
+              aria-hidden="true"
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
+            </svg>
+          </button>
         ) : null}
         <StatusLine
           snapshot={snapshot}
@@ -1235,7 +1741,6 @@ export function ChatView({
           </div>
         ) : null}
         <ChatTurnDiffPanel turnDiff={snapshot?.turnDiff} language={language} compact={Boolean(snapshot?.prompt)} />
-        <ChatPlanDock plan={snapshot?.plan} language={language} compact={Boolean(snapshot?.prompt)} />
         <ChatRecoveryBar snapshot={snapshot} feed={feed} language={language} />
         <ChatQueueBar
           queuedMessages={snapshot?.queuedMessages}
@@ -1245,11 +1750,27 @@ export function ChatView({
           language={language}
           onReorder={feed.queueReorder ? (id, toIndex) => feed.queueReorder!(id, toIndex) : undefined}
           onEdit={feed.queueEdit ? (id, text) => feed.queueEdit!(id, text) : undefined}
-          onRemove={feed.queueRemove ? (id) => feed.queueRemove!(id) : undefined}
+          onRemove={feed.queueRemove ? handleRemoveQueueItem : undefined}
           onSteer={feed.queueSteer ? (id) => feed.queueSteer!(id) : undefined}
           onSendAll={feed.queueSendAll ? () => feed.queueSendAll!() : undefined}
           onResume={feed.queueResume ? () => feed.queueResume!() : undefined}
         />
+        {removedQueueUndo ? (
+          <div className="chat-view__status chat-queue-undo" role="status">
+            <span className="chat-queue-undo__text">
+              {t.queueRemovedToast}
+              {removedQueueUndo.item.text.trim() ? ` · ${removedQueueUndo.item.text.trim()}` : ""}
+            </span>
+            <button
+              type="button"
+              className="chat-status__action chat-queue-undo__btn"
+              disabled={undoingQueue}
+              onClick={() => void handleUndoRemovedQueueItem()}
+            >
+              {t.undo}
+            </button>
+          </div>
+        ) : null}
         <GuestMessageRequestBar
           pendingMessages={activePendingGuestMessages}
           language={language}
@@ -1273,6 +1794,7 @@ export function ChatView({
             onAnswer={handleAnswerPrompt}
             onOpenTerminal={onOpenTerminal}
             onOpenFile={onOpenFile}
+            dictationAdapter={dictationAdapter}
           />
         ) : null}
         <Composer
@@ -1287,15 +1809,19 @@ export function ChatView({
           agentId={snapshot?.agent ?? ""}
           permission={snapshot?.permission ?? "default"}
           contextUsage={snapshot?.contextUsage}
+          runningSummary={snapshot?.runningSummary}
           accountQuota={accountQuota}
           onOpenQuota={onOpenQuota}
           onAttachBrowserContext={onAttachBrowserContext}
           dropFilesRef={dropFilesRef}
+          draggingFiles={isDraggingFiles}
           status={status}
           cannotSend={snapshot?.cannotSend}
           resumable={snapshot?.resumable === true}
           supportsSteer={snapshot?.supportsSteer === true}
           availableCommands={snapshot?.availableCommands}
+          compacting={snapshot?.compacting}
+          events={snapshot?.events}
           onSearchFiles={onSearchFiles}
           onForkSideChat={onForkSideChat}
           dictationAdapter={dictationAdapter}
@@ -1334,8 +1860,16 @@ export function ChatView({
         onClose={() => setGuestShareOpen(false)}
         onPendingMessagesChange={pendingGuestMessages === undefined ? setInternalPendingGuestMessages : undefined}
       />
+      <ChatRunningItemDrawer
+        feed={feed}
+        item={inspectedRunningItem}
+        revision={snapshot?.runningSummary?.revision}
+        language={language}
+        onClose={() => setInspectedRunningItem(null)}
+      />
     </section>
   );
+  return <ChatFileOpener.Provider value={onOpenFile}>{view}</ChatFileOpener.Provider>;
 }
 
 function formatElapsed(seconds: number): string {
@@ -1399,6 +1933,11 @@ function StatusLine({
 
 type RowProps = {
   row: ChatRow;
+  inlinePlan?: readonly ChatPlanStep[];
+  inlinePlanActive?: boolean;
+  inlinePlanWorking?: boolean;
+  inlinePlanExpanded?: boolean;
+  onToggleInlinePlan?(): void;
   isTurnEnd?: boolean;
   t: Copy;
   language: Language;
@@ -1412,11 +1951,13 @@ type RowProps = {
   onEditFromHere?(event: ChatEvent, outcome?: RewindOutcome): void | Promise<void>;
   canRewindConversation?: boolean;
   onForkFromHere?(event: ChatEvent): void | Promise<void>;
+  onInsertToParentDraft?(event: ChatEvent): void;
   fetchCheckpointDiff?(checkpointId: string): Promise<CheckpointDiffResult>;
   restoreCheckpoint?(checkpointId: string): Promise<CheckpointRestoreResult>;
   mcpAppHandlers?: McpAppChatHandlers;
   canProceedArtifact?: boolean;
   onProceedArtifact?(artifact: ChatArtifact): void | Promise<void>;
+  onSubmitArtifactFeedback?(artifact: ChatArtifact, formattedFeedback: string): void | Promise<void>;
 };
 /** Rows are rebuilt on every new event; one is drawn again only when its own events changed. */
 const sameRow = (before: RowProps, after: RowProps): boolean => {
@@ -1429,13 +1970,20 @@ const sameRow = (before: RowProps, after: RowProps): boolean => {
     || before.onOpenFile !== after.onOpenFile
     || before.onEditFromHere !== after.onEditFromHere || Boolean(before.canRewindConversation) !== Boolean(after.canRewindConversation)
     || before.onForkFromHere !== after.onForkFromHere
+    || before.onInsertToParentDraft !== after.onInsertToParentDraft
     || before.fetchCheckpointDiff !== after.fetchCheckpointDiff || before.restoreCheckpoint !== after.restoreCheckpoint
     || before.mcpAppHandlers !== after.mcpAppHandlers
     || Boolean(before.canProceedArtifact) !== Boolean(after.canProceedArtifact)
     || before.onProceedArtifact !== after.onProceedArtifact
+    || before.onSubmitArtifactFeedback !== after.onSubmitArtifactFeedback
     || before.row.kind !== after.row.kind) return false;
   if (before.row.kind === "process" && after.row.kind === "process") {
-    return before.row === after.row;
+    return before.row === after.row
+      && before.inlinePlan === after.inlinePlan
+      && Boolean(before.inlinePlanActive) === Boolean(after.inlinePlanActive)
+      && Boolean(before.inlinePlanWorking) === Boolean(after.inlinePlanWorking)
+      && before.inlinePlanExpanded === after.inlinePlanExpanded
+      && before.onToggleInlinePlan === after.onToggleInlinePlan;
   }
   if (before.row.kind === "artifact" && after.row.kind === "artifact") {
     return before.row.artifact === after.row.artifact && before.row.id === after.row.id;
@@ -1451,15 +1999,20 @@ const renderChatMarkdown = (md: string, key: string): ReactNode => <RichText key
 const renderStreamingChatMarkdown = (md: string, key: string): ReactNode => <RichText key={key} text={md} streaming />;
 
 const Row = memo(function Row({
-  row, isTurnEnd, t, language, cwd, streaming, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile,
-  onEditFromHere, canRewindConversation, onForkFromHere, fetchCheckpointDiff, restoreCheckpoint, mcpAppHandlers,
-  canProceedArtifact, onProceedArtifact,
+  row, inlinePlan, inlinePlanActive, inlinePlanWorking, inlinePlanExpanded, onToggleInlinePlan, isTurnEnd, t, language, cwd, streaming, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile,
+  onEditFromHere, canRewindConversation, onForkFromHere, onInsertToParentDraft, fetchCheckpointDiff, restoreCheckpoint, mcpAppHandlers,
+  canProceedArtifact, onProceedArtifact, onSubmitArtifactFeedback,
 }: RowProps): React.JSX.Element {
   if (row.kind === "process") {
     return (
       <ProcessRowBlock
         visible={visible}
         row={row}
+        inlinePlan={inlinePlan}
+        inlinePlanActive={inlinePlanActive}
+        inlinePlanWorking={inlinePlanWorking}
+        inlinePlanExpanded={inlinePlanExpanded}
+        onToggleInlinePlan={onToggleInlinePlan}
         t={t}
         language={language}
         cwd={cwd}
@@ -1480,6 +2033,7 @@ const Row = memo(function Row({
           canProceed={canProceedArtifact}
           onOpenFile={onOpenFile}
           onProceed={onProceedArtifact}
+          onSubmitArtifactFeedback={onSubmitArtifactFeedback}
         />
       </div>
     );
@@ -1524,6 +2078,7 @@ const Row = memo(function Row({
             variant={isTurnEnd ? "turn-end" : "inline"}
             language={language}
             onForkFromHere={onForkFromHere}
+            onInsertToParentDraft={onInsertToParentDraft}
           />
         </div>
       );
@@ -1586,16 +2141,43 @@ function ElapsedClock({ row, visible }: { row: ProcessRow; visible: boolean }): 
 }
 
 function ProcessRowBlock({
-  row, t, language, cwd, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile, mcpAppHandlers,
+  row, inlinePlan, inlinePlanActive, inlinePlanWorking, inlinePlanExpanded: activePlanExpandedProp, onToggleInlinePlan, t, language, cwd, visible, disclosureOpen, getDisclosure, onSetDisclosure, onOpenFile, mcpAppHandlers,
 }: RowProps & { row: ProcessRow }): React.JSX.Element {
   const expanded = disclosureOpen === true;
   const zh = language === "zh-CN";
   const settled = !row.running && !row.waiting;
+  const planDisclosureKey = `${row.id}:plan`;
+  const showInlinePlan = Boolean(inlinePlan?.length) && (settled || Boolean(inlinePlanActive));
+  const inlinePlanExpanded = inlinePlanActive
+    ? Boolean(activePlanExpandedProp)
+    : getDisclosure?.(planDisclosureKey) === true;
+  const handleTogglePlan = (): void => {
+    if (inlinePlanActive && onToggleInlinePlan) onToggleInlinePlan();
+    else onSetDisclosure?.(planDisclosureKey, !inlinePlanExpanded);
+  };
   const pageKey = row.id + ":earlier";
   const showAll = getDisclosure?.(pageKey) === true;
+  // Pin the earliest visible tail step while an expanded running process grows past 12 steps
+  // so the step the user is reading is never silently evicted, while preserving chronological
+  // failed-step visibility and collapsed span counts.
+  const pinnedStartRef = useRef<{ rowId: string; itemId: string } | null>(null);
+  if (!expanded || showAll) {
+    if (pinnedStartRef.current?.rowId === row.id) pinnedStartRef.current = null;
+  } else if (pinnedStartRef.current?.rowId !== row.id && row.items.length > 0) {
+    const startIdx = Math.max(0, row.items.length - PROCESS_TAIL_VISIBLE_ITEMS);
+    const startItem = row.items[startIdx];
+    if (startItem) pinnedStartRef.current = { rowId: row.id, itemId: startItem.event.id };
+  }
+  const pinnedIndex = expanded && !showAll && pinnedStartRef.current?.rowId === row.id
+    ? row.items.findIndex((item) => item.event.id === pinnedStartRef.current!.itemId)
+    : -1;
+  const tailCount = pinnedIndex >= 0
+    ? Math.max(PROCESS_TAIL_VISIBLE_ITEMS, row.items.length - pinnedIndex)
+    : PROCESS_TAIL_VISIBLE_ITEMS;
   const segments = expanded
     ? buildProcessSegments(row.items, {
         showAll,
+        tailCount,
         isExpanded: (key) => getDisclosure?.(`${row.id}:${key}`) === true,
       })
     : [];
@@ -1604,6 +2186,17 @@ function ProcessRowBlock({
   const singleTool = row.toolCount === 1 ? row.items.find((item): item is ToolChatRow => item.kind === "tool") : undefined;
   const rawSingleDetail = singleTool ? toolSummary(singleTool.event.name, singleTool.event.text, language, { cwd }).target : row.activeDetail;
   const singleDetail = rawSingleDetail && rawSingleDetail.length > 48 ? `${rawSingleDetail.slice(0, 47)}…` : rawSingleDetail;
+  const detailText = row.toolCount > 0
+    ? (row.toolCount === 1 && singleDetail ? singleDetail : processSteps(row.toolCount, language))
+    : undefined;
+  const compressDetail = settled && !expanded && !row.interrupted && !row.waiting && row.failedCount === 0;
+  const isRecoveredFailure = row.failedCount > 0 && settled && !row.interrupted && !row.lastToolFailed;
+  const failureSummaryText = row.failedCount > 0
+    ? isRecoveredFailure
+      ? (zh ? `${row.failedCount} 步已恢复` : `${row.failedCount} recovered`)
+      : (zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`)
+    : undefined;
+  const summaryAccessibleLabel = [summaryText, detailText, failureSummaryText].filter(Boolean).join(" · ");
   const mcpApps = useMemo(() => {
     const cards: Array<{ id: string; descriptor: NonNullable<ReturnType<typeof extractMcpAppFromToolOutput>> }> = [];
     for (const item of row.items) {
@@ -1622,37 +2215,71 @@ function ProcessRowBlock({
   );
   return (
     <div className={`chat-row chat-row--process${row.running ? " is-running" : ""}`} data-row={row.id}>
-      {row.placeholder ? (
-        <div className="chat-process__summary" role="status">{label}</div>
-      ) : (
-        <button
-          type="button"
-          className="chat-process__summary"
-          aria-expanded={expanded}
-          onClick={() => onSetDisclosure?.(row.id, !expanded)}
-        >
-          {label}
-          {settled && !expanded && row.toolCount > 0 ? (
-            <span className="chat-process__detail">
-              · {row.toolCount === 1 && singleDetail ? singleDetail : processSteps(row.toolCount, language)}
-            </span>
-          ) : null}
-          {row.failedCount > 0 ? (
-            settled && !row.interrupted && !row.lastToolFailed ? (
-              <span className="chat-process__recovered">
-                · {zh ? `${row.failedCount} 步已恢复` : `${row.failedCount} recovered`}
+      <div className="chat-process__header">
+        {row.placeholder ? (
+          <div className="chat-process__summary" role="status">{label}</div>
+        ) : (
+          <button
+            type="button"
+            className="chat-process__summary"
+            aria-expanded={expanded}
+            aria-label={summaryAccessibleLabel}
+            title={summaryAccessibleLabel}
+            onClick={() => onSetDisclosure?.(row.id, !expanded)}
+          >
+            {label}
+            {settled && !expanded && !compressDetail && detailText ? (
+              <span className="chat-process__detail">
+                · {detailText}
               </span>
-            ) : (
-              <span className="chat-line__failed">
-                {zh ? `${row.failedCount} 步失败` : `${row.failedCount} failed`}
-              </span>
-            )
-          ) : null}
-          <span className="chat-process__arrow" aria-hidden="true">›</span>
-        </button>
-      )}
+            ) : null}
+            {failureSummaryText ? (
+              isRecoveredFailure ? (
+                <span className="chat-process__recovered">
+                  · {failureSummaryText}
+                </span>
+              ) : (
+                <span className="chat-line__failed">
+                  {failureSummaryText}
+                </span>
+              )
+            ) : null}
+            <span className="chat-process__arrow" aria-hidden="true"><MicroChevronIcon size={12} /></span>
+          </button>
+        )}
+        {showInlinePlan ? (
+          <StepPlanChip
+            plan={inlinePlan}
+            language={language}
+            expanded={inlinePlanExpanded}
+            working={Boolean(inlinePlanWorking)}
+            variant="inline"
+            testId={inlinePlanActive ? "step-plan-chip" : "inline-step-plan-chip"}
+            onToggle={handleTogglePlan}
+          />
+        ) : null}
+      </div>
+      {showInlinePlan && inlinePlanExpanded ? (
+        <ChatPlanDock
+          plan={inlinePlan}
+          language={language}
+          expanded
+          working={Boolean(inlinePlanWorking)}
+          hideWhenCollapsed
+          variant="inline"
+          testId={inlinePlanActive ? "step-plan" : "inline-step-plan"}
+          onExpandedChange={(open) => {
+            if (inlinePlanActive && onToggleInlinePlan) {
+              if (open !== inlinePlanExpanded) onToggleInlinePlan();
+            } else {
+              onSetDisclosure?.(planDisclosureKey, open);
+            }
+          }}
+        />
+      ) : null}
       {segments.length > 0 ? (
         <div className="chat-process__items">
+          {detailText ? <div className="chat-process__meta">{detailText}</div> : null}
           {segments.map((segment) => {
             if (segment.kind === "collapsed") {
               const disclosureKey = collapsedSegmentCount === 1 && segment.position === "leading"
@@ -1881,9 +2508,50 @@ export function ComposerTools({
 }): React.JSX.Element {
   const t = copy[language];
   const [open, setOpen] = useState(false);
+  const [menuLayout, setMenuLayout] = useState<{ below: boolean; maxHeight?: number; shiftX: number }>({
+    below: false,
+    shiftX: 0,
+  });
   const trigger = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback((): void => setOpen(false), []);
+
+  useFocusScope(menuRef, {
+    kind: "menu",
+    enabled: open,
+    initialFocus: "first",
+    returnFocus: trigger,
+    onEscape: closeMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuLayout({ below: false, shiftX: 0 });
+      return;
+    }
+    const triggerEl = trigger.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl || typeof window === "undefined") return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+    const menuHeight = menuEl.scrollHeight || menuEl.offsetHeight || menuRect.height;
+    const viewportHeight = window.innerHeight || 0;
+    const viewportWidth = window.innerWidth || 0;
+    if (viewportHeight <= 0 || (triggerRect.top === 0 && triggerRect.bottom === 0 && menuHeight === 0)) return;
+    const spaceAbove = Math.max(0, triggerRect.top - 12);
+    const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - 12);
+    const below = menuHeight > spaceAbove && spaceBelow > spaceAbove;
+    const available = below ? spaceBelow : spaceAbove;
+    const maxHeight = available > 0 && available < 340 ? Math.max(120, Math.floor(available)) : undefined;
+    let shiftX = 0;
+    if (viewportWidth > 0 && menuRect.width > 0) {
+      if (menuRect.right > viewportWidth - 8) shiftX = Math.round(viewportWidth - 8 - menuRect.right);
+      else if (menuRect.left < 8) shiftX = Math.round(8 - menuRect.left);
+    }
+    setMenuLayout({ below, maxHeight, shiftX });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -1912,13 +2580,6 @@ export function ComposerTools({
     <div
       className="chat-composer__add"
       ref={root}
-      onKeyDown={(event) => {
-        if (open && event.key === "Escape") {
-          event.stopPropagation();
-          setOpen(false);
-          trigger.current?.focus();
-        }
-      }}
     >
       <button
         ref={trigger}
@@ -1926,6 +2587,7 @@ export function ComposerTools({
         className="chat-control-attach"
         title={t.add}
         aria-label={t.add}
+        aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled && !contextUsage && !(accountQuota?.status === "ok" && accountQuota.windows.length)}
         onClick={() => setOpen((value) => !value)}
@@ -1951,7 +2613,17 @@ export function ComposerTools({
         }}
       />
       {/* Keep the dictation session mounted while the menu closes. Only its live stop control stays inline. */}
-      <div className={open ? "chat-control-menu chat-composer__attachments" : "chat-composer__quick"}>
+      <div
+        ref={menuRef}
+        role={open ? "menu" : undefined}
+        aria-label={open ? t.add : undefined}
+        data-placement={open ? (menuLayout.below ? "below" : "above") : undefined}
+        style={open && (menuLayout.maxHeight || menuLayout.shiftX) ? {
+          ...(menuLayout.maxHeight ? { maxHeight: `${menuLayout.maxHeight}px` } : {}),
+          ...(menuLayout.shiftX ? { transform: `translateX(${menuLayout.shiftX}px)` } : {}),
+        } : undefined}
+        className={open ? `chat-control-menu chat-composer__attachments${menuLayout.below ? " chat-control-menu--below" : ""}` : "chat-composer__quick"}
+      >
         {open ? (
           <ComposerContextMenu
             language={language}
@@ -1987,9 +2659,9 @@ export function ComposerTools({
 }
 
 function Composer({
-  feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, accountQuota, onOpenQuota,
-  onAttachBrowserContext, dropFilesRef,
-  status, cannotSend, resumable = false, supportsSteer = false, availableCommands, onSearchFiles, onForkSideChat,
+  feed, t, language, visible, takeFocus = true, hostId, agent, agentId, permission = "default", contextUsage, runningSummary, accountQuota, onOpenQuota,
+  onAttachBrowserContext, dropFilesRef, draggingFiles = false,
+  status, cannotSend, resumable = false, supportsSteer = false, availableCommands, compacting, events, onSearchFiles, onForkSideChat,
   dictationAdapter, onPermissionChange, permissionChangePending,
   textarea, spellCheck = true, composerControls, citations, onCitationsChange, onJumpToMessage, stashStore,
   snapShotClient, snapShotInvoke, onSent,
@@ -2004,16 +2676,20 @@ function Composer({
   agentId: string;
   permission?: NewSessionPermission;
   contextUsage?: ChatContextUsage;
+  runningSummary?: ChatRunningSummary;
   accountQuota?: ProviderQuotaSnapshot;
   onOpenQuota?(): void;
   onAttachBrowserContext?(): void | Promise<void>;
   dropFilesRef: React.MutableRefObject<((files: readonly File[]) => void) | null>;
+  draggingFiles?: boolean;
   status: ChatSnapshot["status"];
   cannotSend?: string;
   /** Stopped, and a message starts the Agent again (a structured chat). */
   resumable?: boolean;
   supportsSteer?: boolean;
   availableCommands?: readonly ChatSlashCommand[];
+  compacting?: boolean;
+  events?: readonly ChatEvent[];
   onSearchFiles?(query: string): Promise<{ files: StructuredChatFileMatch[] }>;
   onForkSideChat?(options: { question?: string; upToEventId?: string }): void | Promise<void>;
   dictationAdapter?: DictationAdapter;
@@ -2090,14 +2766,25 @@ function Composer({
   const [mentionFiles, setMentionFiles] = useState<StructuredChatFileMatch[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
 
+  const menuControl = useRef<ComposerMenuHandle>(null);
+  const permissionTrigger = useRef<HTMLButtonElement>(null);
+  const slashMenuId = useId();
   const slashQuery = useMemo(() => (popupDismissed ? undefined : extractSlashQuery(draft)), [draft, popupDismissed]);
+  const chain = useMemo(() => slashQuery === undefined ? []
+    : draft.slice(0, draft.lastIndexOf("/")).trim().toLowerCase().split(/\s+/u).filter(Boolean).map((name) => name.slice(1)),
+  [draft, slashQuery]);
   const slashCandidates = useMemo(
     () => buildSlashCandidates(slashQuery, availableCommands, {
       supportsSideChat: Boolean(onForkSideChat),
-      supportsClear: typeof feed.clearContext === "function",
-      language,
+      supportsClear: Boolean(feed.clearContext),
+      supportsCompact: Boolean(feed.compactContext),
+      supportsControls: Boolean(composerControls),
+      supportsPermissions: Boolean(onPermissionChange || feed.setPermission),
+      supportsRewind: Boolean(feed.rewind),
+      supportsQuota: Boolean(onOpenQuota),
+      chain, language,
     }),
-    [slashQuery, availableCommands, onForkSideChat, feed.clearContext, language],
+    [slashQuery, availableCommands, onForkSideChat, feed, composerControls, onPermissionChange, onOpenQuota, chain, language],
   );
   const mentionToken = useMemo(
     () => (!popupDismissed && slashCandidates.length === 0 && onSearchFiles ? extractMentionToken(draft) : undefined),
@@ -2136,12 +2823,6 @@ function Composer({
     };
   }, [mentionToken?.query, onSearchFiles, visible]);
 
-  const applySlashCommand = useCallback((cmd: SlashMenuCandidate): void => {
-    store.setText(cmd.name === "clear" ? "/clear" : `/${cmd.name} `);
-    setPopupDismissed(true);
-    textarea.current?.focus({ preventScroll: true });
-  }, [store, textarea]);
-
   const applyMentionFile = useCallback((file: StructuredChatFileMatch): void => {
     if (!mentionToken) return;
     const next = `${draft.slice(0, mentionToken.start)}@${file.relativePath} ${draft.slice(mentionToken.end)}`;
@@ -2156,11 +2837,13 @@ function Composer({
     }
   }, [visible]);
   const [stopping, setStopping] = useState(false);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [stopGuarded, setStopGuarded] = useState(false);
+  const [stopHint, setStopHint] = useState("");
   const stopGuardUntilRef = useRef(0);
   const stopGuardTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [forkingSide, setForkingSide] = useState(false);
-  const [clearingContext, setClearingContext] = useState(false);
+  const stopHintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [runningCommand, setRunningCommand] = useState(false);
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -2169,15 +2852,24 @@ function Composer({
       mountedRef.current = false;
       if (toastTimer.current !== undefined) clearTimeout(toastTimer.current);
       if (stopGuardTimer.current !== undefined) clearTimeout(stopGuardTimer.current);
+      if (stopHintTimer.current !== undefined) clearTimeout(stopHintTimer.current);
     };
   }, []);
   const armStopGuard = useCallback((): void => {
     stopGuardUntilRef.current = Date.now() + 650;
     setStopGuarded(true);
+    setStopHint("");
     if (stopGuardTimer.current !== undefined) clearTimeout(stopGuardTimer.current);
     stopGuardTimer.current = setTimeout(() => {
       if (mountedRef.current) setStopGuarded(false);
     }, 650);
+  }, []);
+  const showStopHint = useCallback((message: string): void => {
+    setStopHint(message);
+    if (stopHintTimer.current !== undefined) clearTimeout(stopHintTimer.current);
+    stopHintTimer.current = setTimeout(() => {
+      if (mountedRef.current) setStopHint("");
+    }, 1800);
   }, []);
   const showToast = useCallback((message: string): void => {
     setStashToast(message);
@@ -2186,16 +2878,21 @@ function Composer({
       if (mountedRef.current) setStashToast("");
     }, 2400);
   }, []);
-  // Match the Bot composer. CSS caps the growing textarea at 140px.
+  // Match the Bot composer. CSS field-sizing: content handles height natively where supported;
+  // keep the synchronous JS fallback for older engines and jsdom.
   useLayoutEffect(() => {
+    if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content")) {
+      return;
+    }
     const element = textarea.current;
     if (!element) return;
     element.style.height = "auto";
     element.style.height = `${element.scrollHeight}px`;
   }, [draft, textarea]);
 
-  const sideCommand = onForkSideChat && images.length === 0 && draftAttachments.length === 0 ? parseSideChatCommand(draft) : undefined;
-  const clearCommand = typeof feed.clearContext === "function" && images.length === 0 && draftAttachments.length === 0 && parseClearCommand(draft);
+  const sideCommand = onForkSideChat && parseSideChatCommand(draft);
+  const clearCommand = Boolean(feed.clearContext) && parseClearCommand(draft);
+  const compactCommand = Boolean(feed.compactContext) && /^\/compact(?:\s|$)/iu.test(draft.trim());
   const stopped = status === "stopped" && !resumable;
   const closed = status === "starting" || stopped || status === "unavailable";
   // Nothing can be typed into this Agent from here (none runs, it has no hooks): the box itself is
@@ -2249,18 +2946,23 @@ function Composer({
   }, [images, attachmentsCtrl.attachments, t.image]);
 
   const hasDraftContent = draft.trim() !== "" || images.length > 0 || attachmentsCtrl.attachments.length > 0 || citations.length > 0 || capturedSnapshots.length > 0;
-  const canSend = sideCommand
-    ? !forkingSide && !sending
-    : clearCommand
-      ? !clearingContext && !closed && !cannotSend && !sending
-      : !closed && !cannotSend && !sending && !restoring && !failed && hasDraftContent;
+  const canSend = !runningCommand && !compacting && !sending && (sideCommand
+    ? true : !closed && !cannotSend && !restoring && !failed && hasDraftContent);
   const working = status === "working";
   const activeTurn = status === "working" || status === "waiting";
+  const hasActiveBackgroundWork = ((runningSummary?.backgroundTaskCount ?? 0) + (runningSummary?.subagentCount ?? 0)) > 0;
+  useEffect(() => {
+    if (!visible || !activeTurn || !hasActiveBackgroundWork) setStopConfirmOpen(false);
+  }, [visible, activeTurn, hasActiveBackgroundWork]);
+  useEffect(() => {
+    if (!activeTurn && stopHint) setStopHint("");
+  }, [activeTurn, stopHint]);
   const effectiveSetPermission = onPermissionChange
     ?? (feed.setPermission ? (next: NewSessionPermission) => feed.setPermission!(next) : undefined);
   const showPermissionPicker = typeof effectiveSetPermission === "function";
-  const defaultNote = readOnly ? "" : sideCommand ? t.sideHint : clearCommand ? t.clearHint : cannotSend || t.newline;
-  const note = error || deliveryError || (composerControls == null ? defaultNote : cannotSend);
+  const compactHint = language === "zh-CN" ? "⏎ 压缩当前会话上下文" : "⏎ Compact current session context";
+  const commandHint = compactCommand ? compactHint : sideCommand ? t.sideHint : clearCommand ? t.clearHint : undefined;
+  const note = error || deliveryError || stopHint || cannotSend || commandHint || (!readOnly && !composerControls ? t.newline : undefined);
 
   const applyRestoredStash = useCallback((entry: PromptStashEntry): void => {
     store.setText(entry.text);
@@ -2291,48 +2993,78 @@ function Composer({
     }
   };
 
-  const send = async (retry = false, mode?: "queue" | "steer"): Promise<void> => {
-    if (!retry && clearCommand && feed.clearContext) {
-      const submitted = draft;
-      setClearingContext(true);
-      setError("");
-      store.setText("");
-      try {
-        await feed.clearContext();
-        onSent?.();
-      } catch (reason) {
-        if (mountedRef.current) {
-          store.setText(submitted);
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      } finally {
-        if (mountedRef.current) setClearingContext(false);
+  const runLocalCommand = async (text: string): Promise<boolean> => {
+    const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text.trim());
+    if (!command) return false;
+    const name = command[1]!.toLowerCase();
+    const argument = command[2]?.trim();
+    const zh = language === "zh-CN";
+    let run: () => void | Promise<void>;
+    let usesCitations = false;
+    if (name === "compact" && feed.compactContext) {
+      run = () => feed.compactContext!(argument || undefined);
+    } else if (parseClearCommand(text) && feed.clearContext) {
+      run = () => feed.clearContext!();
+    } else if ((name === "btw" || name === "side") && onForkSideChat) {
+      if (!argument) {
+        setError(zh ? `请在 /${name} 后面补上问题` : `Add a question after /${name}`);
+        return true;
       }
-      return;
+      usesCitations = citations.length > 0;
+      run = () => onForkSideChat({ question: usesCitations ? formatPromptWithCitations(argument, citations) : argument });
+    } else if (name === "fork" && !argument && onForkSideChat) {
+      run = () => onForkSideChat({});
+    } else if (name === "rewind" && !argument && feed.rewind) {
+      run = () => {
+        const last = events?.findLast((row) => row.kind === "user" && !row.pending);
+        if (!last) throw new Error(zh ? "还没有可回溯的用户消息" : "No user message to rewind");
+        return feed.rewind!(last.id);
+      };
+    } else if (name === "usage" && !argument && onOpenQuota
+      && !availableCommands?.some((cmd) => cmd.name.replace(/^\/+/u, "").toLowerCase() === "usage")) {
+      run = onOpenQuota;
+    } else if (!argument && (name === "context" || name === "model" || name === "effort") && composerControls) {
+      run = () => {
+        if (!menuControl.current) throw new Error(zh ? "当前会话没有可用的模型菜单" : "Model menu unavailable");
+        menuControl.current.open(name);
+      };
+    } else if (name === "permissions" && !argument && showPermissionPicker) {
+      run = () => {
+        const trigger = permissionTrigger.current;
+        if (!trigger || trigger.disabled) throw new Error(zh ? "当前无法调整权限" : "Permissions unavailable");
+        if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+        trigger.focus({ preventScroll: true });
+      };
+    } else {
+      return false;
     }
-    if (!retry && sideCommand && onForkSideChat) {
-      const submitted = draft;
-      const submittedCitations = [...citations];
-      const question = submittedCitations.length > 0
-        ? formatPromptWithCitations(sideCommand.question, submittedCitations)
-        : sideCommand.question;
-      setForkingSide(true);
-      setError("");
-      store.setText("");
-      if (submittedCitations.length > 0) onCitationsChange([]);
-      try {
-        await onForkSideChat({ question });
-      } catch (reason) {
-        if (mountedRef.current) {
-          store.setText(submitted);
-          if (submittedCitations.length > 0) onCitationsChange(submittedCitations);
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      } finally {
-        if (mountedRef.current) setForkingSide(false);
+    if (images.length || draftAttachments.length || capturedSnapshots.length || (citations.length && !usesCitations)) {
+      setError(zh ? "请先移除附件或引用，再执行此命令" : "Remove attachments or citations before running this command");
+      return true;
+    }
+    setRunningCommand(true);
+    setPopupDismissed(true);
+    setError("");
+    store.setText("");
+    if (usesCitations) onCitationsChange([]);
+    try {
+      await run();
+      if (name === "compact" || parseClearCommand(text)) onSent?.();
+    } catch (reason) {
+      if (!store.getSnapshot().text) store.setText(text);
+      if (mountedRef.current) {
+        if (usesCitations) onCitationsChange([...citations]);
+        setError(reason instanceof Error ? reason.message : String(reason));
       }
-      return;
+    } finally {
+      if (mountedRef.current) setRunningCommand(false);
     }
+    return true;
+  };
+
+  const send = async (retry = false, mode?: "queue" | "steer", submitted = draft): Promise<void> => {
+    if (compacting || runningCommand) return;
+    if (!retry && submitted.trimStart().startsWith("/") && await runLocalCommand(submitted)) return;
     if (closed || cannotSend) return;
     setError("");
     if (retry) {
@@ -2384,8 +3116,8 @@ function Composer({
 
       const snapshotPrefix = pendingSnapshots.map((snap) => formatSnapShotForPrompt(snap)).join("\n\n");
       const baseText = pendingCitations.length > 0
-        ? formatPromptWithCitations(draft, pendingCitations)
-        : draft;
+        ? formatPromptWithCitations(submitted, pendingCitations)
+        : submitted;
       const formattedText = snapshotPrefix
         ? (baseText.trim() ? `${snapshotPrefix}\n\n${baseText}` : snapshotPrefix)
         : baseText;
@@ -2416,8 +3148,23 @@ function Composer({
       onSent?.();
     }
   };
-  const stop = async (): Promise<void> => {
-    if (Date.now() < stopGuardUntilRef.current) return;
+  const applySlashCommand = (cmd: SlashMenuCandidate, tab = false): void => {
+    const prefix = draft.slice(0, draft.lastIndexOf("/"));
+    const complete = tab || completesSlashCommand(cmd, chain.length > 0);
+    const text = `${prefix}/${cmd.name}`;
+    setPopupDismissed(true);
+    if (complete) {
+      store.setText(`${text} `);
+      textarea.current?.focus({ preventScroll: true });
+    } else {
+      const submitted = cmd.exact ? draft : text;
+      store.setText(submitted);
+      void send(false, undefined, submitted);
+    }
+  };
+  const executeStop = async (): Promise<void> => {
+    setStopConfirmOpen(false);
+    setStopHint("");
     setStopping(true);
     setError("");
     try {
@@ -2427,6 +3174,20 @@ function Composer({
     } finally {
       setStopping(false);
     }
+  };
+  const stop = async (): Promise<void> => {
+    if (Date.now() < stopGuardUntilRef.current) {
+      stopGuardUntilRef.current = 0;
+      setStopGuarded(false);
+      showStopHint(t.stopGuardedHint);
+      return;
+    }
+    setStopHint("");
+    if (hasActiveBackgroundWork && !stopConfirmOpen) {
+      setStopConfirmOpen(true);
+      return;
+    }
+    await executeStop();
   };
   const attach = (files: File[]): void => {
     setError("");
@@ -2470,6 +3231,40 @@ function Composer({
         hideWhenEmpty
         onRestore={applyRestoredStash}
       />
+      {stopConfirmOpen ? (
+        <div
+          className="chat-stop-confirm"
+          data-testid="stop-confirm-bar"
+          role="alertdialog"
+          aria-label={t.stopConfirmTitle}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setStopConfirmOpen(false);
+            }
+          }}
+        >
+          <span className="chat-stop-confirm__text">{t.stopConfirmTitle}</span>
+          <div className="chat-stop-confirm__actions">
+            <button
+              type="button"
+              className="chat-button"
+              disabled={stopping}
+              onClick={() => setStopConfirmOpen(false)}
+            >
+              {t.stopConfirmCancel}
+            </button>
+            <button
+              type="button"
+              className="chat-button chat-button--danger"
+              disabled={stopping}
+              onClick={() => void executeStop()}
+            >
+              {stopping ? t.stopping : t.stopConfirmProceed}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {failed ? (
         <div className="chat-composer__failure">
           <small className="chat-composer__failed-message" title={failed.text}>{[failed.text, ...failed.images.map((image) => image.name)].filter(Boolean).join(" · ")}</small>
@@ -2483,6 +3278,9 @@ function Composer({
             candidates={slashCandidates}
             selectedIndex={Math.min(popupIndex, slashCandidates.length - 1)}
             language={language}
+            id={slashMenuId}
+            chained={chain.length > 0}
+            onHighlight={setPopupIndex}
             onSelect={applySlashCommand}
           />
         ) : !readOnly && mentionToken ? (
@@ -2542,10 +3340,14 @@ function Composer({
         rows={1}
         disabled={readOnly}
         spellCheck={spellCheck}
-        placeholder={readOnly && cannotSend ? cannotSend : t.placeholder(displayAgent)}
+        readOnly={compacting}
+        aria-controls={slashCandidates.length ? slashMenuId : undefined}
+        aria-activedescendant={slashCandidates.length ? `${slashMenuId}-${Math.min(popupIndex, slashCandidates.length - 1)}` : undefined}
+        placeholder={compacting ? (language === "zh-CN" ? "正在压缩上下文…" : "Compacting context…") : readOnly && cannotSend ? cannotSend : t.placeholder(displayAgent)}
         aria-label={t.placeholder(displayAgent)}
         onChange={(event) => {
           setPopupDismissed(false);
+          setError("");
           store.setText(event.target.value);
         }}
         onPaste={(event) => {
@@ -2580,14 +3382,8 @@ function Composer({
                 return;
               }
               if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey)) {
-                if (event.key === "Enter" && clearCommand) {
-                  event.preventDefault();
-                  setPopupDismissed(true);
-                  void send();
-                  return;
-                }
                 event.preventDefault();
-                applySlashCommand(slashCandidates[Math.min(popupIndex, slashCandidates.length - 1)]!);
+                applySlashCommand(slashCandidates[Math.min(popupIndex, slashCandidates.length - 1)]!, event.key === "Tab");
                 return;
               }
             } else if (mentionToken && mentionFiles.length > 0) {
@@ -2624,6 +3420,7 @@ function Composer({
           void send();
         }}
       />
+      <ComposerMenus.Provider value={{ controls: menuControl, permission: permissionTrigger, autocomplete: Boolean(slashCandidates.length || mentionToken) }}>
       <div className="chat-composer__bar">
         <ComposerTools
           language={language}
@@ -2654,7 +3451,7 @@ function Composer({
             textarea.current?.focus({ preventScroll: true });
           }}
           onError={setError}
-          contextUsage={contextUsage}
+          contextUsage={composerControls ? undefined : contextUsage}
           accountQuota={accountQuota}
           onOpenQuota={onOpenQuota}
         />
@@ -2670,11 +3467,12 @@ function Composer({
         ) : null}
         {working && supportsSteer && !sideCommand ? (
           <button type="button" className="chat-composer__steer" aria-label={t.steerNow} title={t.steerNow} disabled={!canSend} onClick={() => void send(false, "steer")}>
+            <MicroSteerIcon size={13} className="chat-composer__steer-icon" />
             <span>{t.steerNow}</span>
           </button>
         ) : null}
         <div className="chat-composer__spacer">
-          {note ? <small className="chat-composer__note" role={error || deliveryError ? "alert" : undefined} title={note}>{note}</small> : null}
+          {note ? <small className="chat-composer__note" role={error || deliveryError ? "alert" : stopHint ? "status" : undefined} title={note}>{note}</small> : null}
         </div>
         {composerControls}
         {activeTurn ? (
@@ -2695,11 +3493,14 @@ function Composer({
           </button>
         ) : null}
       </div>
+      </ComposerMenus.Provider>
       <ComposerIdleScene
         eligible={
           visible
           && !readOnly
-          && status !== "waiting"
+          && !activeTurn
+          && status !== "starting"
+          && !hasActiveRunningItems(runningSummary)
           && !draft.trim()
           && images.length === 0
           && attachmentsCtrl.attachments.length === 0
@@ -2707,6 +3508,7 @@ function Composer({
           && citations.length === 0
           && slashCandidates.length === 0
           && !mentionToken
+          && !draggingFiles
         }
       />
       </div>

@@ -135,12 +135,18 @@ describe("preload bridge", () => {
       on(channel: string, listener: () => void): void;
     };
     const channels = [tailscaleChannels.discover, ...Object.values(uplinkChannels)];
-    expect(new Set(channels).size).toBe(25);
+    expect(new Set(channels).size).toBe(33);
     expect(channels).toEqual(expect.arrayContaining([
       "uplink:roster:get-status", "uplink:roster:init-owner", "uplink:roster:ack-recovery-kit",
+      "uplink:roster:export-recovery-kit",
+      "uplink:roster:apple-keychain-status",
+      "uplink:roster:save-recovery-kit-to-apple-keychain",
+      "uplink:roster:recover-owner-from-apple-keychain",
+      "uplink:roster:delete-recovery-kit-from-apple-keychain",
       "uplink:roster:sync", "uplink:roster:revoke-device", "uplink:roster:recover-owner",
       "uplink:pair:create-session", "uplink:pair:poll-session", "uplink:pair:cancel-session",
-      "uplink:pair:accept-uri", "uplink:host:attach-direct-address",
+      "uplink:pair:accept-uri", "uplink:host:attach-direct-address", "uplink:host:deploy-core",
+      "uplink:set-summary-sync", "uplink:summary-sync-status",
     ]));
     expect(channels.filter((channel) => channel.startsWith("uplink:up:"))).toEqual([
       "uplink:up:create-command", "uplink:up:list-tickets", "uplink:up:poll-ticket", "uplink:up:cancel-ticket",
@@ -441,6 +447,39 @@ describe("preload bridge", () => {
     }
   });
 
+  it("forwards model and detection snapshots without exposing IPC events or permitting invokes", async () => {
+    await loadPreload("http://127.0.0.1:5173/", "http://127.0.0.1:5173/");
+    const api = bridge.exposeInMainWorld.mock.calls[0][1] as {
+      invoke(channel: string): unknown;
+      onDailyChatModelsInvalidated(listener: () => void): () => void;
+      onModelOptionsUpdated(listener: (data: unknown) => void): () => void;
+      onAgentDetectionUpdated(listener: (data: unknown) => void): () => void;
+    };
+    const invalidate = vi.fn();
+    const stop = api.onDailyChatModelsInvalidated(invalidate);
+    const [event, handler] = bridge.ipcRenderer.on.mock.calls.at(-1)!;
+    expect(event).toBe(dailyChatEventChannels.modelsInvalidated);
+    expect(() => api.invoke(event)).toThrow();
+    (handler as (event: unknown) => void)({ sender: {} });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith();
+    stop();
+    expect(bridge.ipcRenderer.removeListener).toHaveBeenLastCalledWith(event, handler);
+    for (const [subscribe, channel, data] of [
+      [api.onModelOptionsUpdated, "bot:model-options-updated", []],
+      [api.onAgentDetectionUpdated, "agent-catalog:detection-updated", { hostId: "one", installed: [] }],
+    ] as const) {
+      expect(() => api.invoke(channel)).toThrow();
+      const listener = vi.fn();
+      const stop = subscribe(listener);
+      const [name, handler] = bridge.ipcRenderer.on.mock.calls.at(-1)!;
+      expect(name).toBe(channel);
+      (handler as (e: unknown, p: unknown) => void)({ sender: {} }, data);
+      expect(listener).toHaveBeenCalledExactlyOnceWith(data);
+      stop();
+      expect(bridge.ipcRenderer.removeListener).toHaveBeenLastCalledWith(channel, handler);
+    }
+  });
+
   it("allows Agent CLI update and Bot Skill update invoke and event channels", async () => {
     const { agentCliUpdateInvokeChannels, agentCliUpdateEventChannels } = await import("../shared/agent-cli-update");
     const { botSkillUpdateChannels, botSkillUpdateEventChannels } = await import("../shared/bot-skill-updates");
@@ -695,4 +734,18 @@ describe("preload bridge", () => {
     expect(bridge.ipcRenderer.send.mock.calls).toEqual([...frames, ...frames]);
     expect(port.postMessage).not.toHaveBeenCalled();
   });
+});
+
+it("allows only the explicit structured chat inspection invokes, never arbitrary path channels", async () => {
+  const entry = "file:///moshi/renderer/index.html";
+  await loadPreload(entry, entry);
+  const api = bridge.exposeInMainWorld.mock.calls[0][1];
+  for (const channel of ["structured-chat:running-items", "structured-chat:inspect-running-item"]) {
+    const payload = { chatId: "a", inspectId: "b" };
+    api.invoke(channel, payload);
+    expect(bridge.ipcRenderer.invoke).toHaveBeenLastCalledWith(channel, payload);
+    expect(() => api.send(channel)).toThrow();
+    expect(() => api.on(channel, vi.fn())).toThrow();
+  }
+  expect(() => api.invoke("structured-chat:read-log")).toThrow("Unsupported IPC channel");
 });

@@ -1,6 +1,6 @@
 import { DaemonConnectionError, DaemonRequestError } from "../daemon/daemon-client";
 import { TerminalOpenCancelledError, TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
-import { opaqueBackground, saveWindowMaterial } from "../bootstrap/performance-window";
+import { opaqueBackground, saveWindowMaterial, shouldUseOpaqueWindow } from "../bootstrap/performance-window";
 import { resolveLocalCliHost } from "../bootstrap/connectors-bootstrap";
 import { appearanceChannels } from "../../shared/settings/appearance-channels";
 import {
@@ -35,7 +35,6 @@ import {
   nativeTheme,
   Notification,
   shell,
-  type IpcMainEvent,
   type IpcMainInvokeEvent,
   type OpenDialogOptions,
   type SaveDialogOptions,
@@ -134,11 +133,16 @@ import { isCloudAllowedForProject, type CloudExecutionPolicyStore } from "../san
 import type { CloudProjectStore } from "../sessions/CloudProjectStore";
 import { readAgentSandboxSettings, shellWord } from "../sessions/agent-launch";
 import { getAgyCloudStatus } from "../sessions/agy-cloud-status";
+import {
+  CodexCloudAutoReconnect, CodexCloudInputBlockedError, type GuardTerminalAction, type TerminalInputGuard, type TrackCloudWrite,
+} from "../sessions/codex-cloud-auto-reconnect";
 import { getCodexCloudStatus, type CodexCloudStatusOptions } from "../sessions/codex-cloud-status";
 import {
-  buildAgyCloudReconnectCommand, buildCodexCloudReconnectCommand, resolveAgyCloudLaunchEnv, resolveCodexCloudLaunchEnv,
+  buildAgyCloudReconnectCommand, buildCodexCloudReconnectCommand, resolveAgyCloudLaunchEnv, resolveCloudExecutableWords,
+  resolveCodexCloudLaunchEnv,
 } from "../sessions/cloud-launch";
 import { isShellCommand } from "../../daemon/agent/agent-state";
+import type { TypeCommandResult } from "../executions/AgentTerminal";
 import type { SessionBackendId } from "../sessions/session-backend";
 import type { RemoteCommandRunner } from "../remote";
 import type { BoardStageStore, TaskStore } from "../tasks";
@@ -202,7 +206,7 @@ export interface IpcDependencies {
   onHostIdentityChanged?: (host: HostRecord) => void;
   onHostRemoved?: (hostId: string) => void;
   uplink?: {
-    onHostEdited(previous: HostRecord, saved: HostRecord): Promise<void>;
+    onHostEdited(previous: HostRecord | undefined, saved: HostRecord): Promise<void>;
     onHostRemoved(host: HostRecord): Promise<void>;
   };
   /** The OS user this Mac's host record names (`isLocalHost`); defaults to the user Moshi runs as. */
@@ -276,7 +280,7 @@ export interface IpcDependencies {
   rateLimits?: RateLimitsIpcService;
   /** Structured chats (Claude Code / Codex with no terminal); without it their channels are not handled. */
   structuredChats?: Pick<StructuredChatService, "list" | "create" | "snapshot" | "send" | "answer" | "interrupt" | "loadEarlier" | "close" | "subscribe">
-    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume">> & {
+    & Partial<Pick<StructuredChatService, "recover" | "getRecord" | "setPermission" | "setOptions" | "reconnect" | "searchFiles" | "clearContext" | "compactContext" | "rewind" | "configureRuntimeAndPersist" | "queueReorder" | "queueEdit" | "queueRemove" | "queueSteer" | "queueSendAll" | "queueResume" | "listRunningItems" | "inspectRunningItem">> & {
       configureRuntime?(value: unknown): StructuredChatRuntimeSettings | Promise<StructuredChatRuntimeSettings>;
     };
   /** Shared turn-level shadow checkpoints store (desktop only). */
@@ -315,6 +319,7 @@ interface TerminalSubscriber {
   contents: WebContents;
   generation: number;
   legacy: boolean;
+  cloudInputBlocked?: boolean;
   hiddenByWindow?: boolean;
   usedPort?: boolean;
   exiting?: { chars: number; epoch: number; timer: ReturnType<typeof setTimeout>; finish: () => void };
@@ -327,6 +332,7 @@ type TerminalSubscriptionState = TerminalDelivery<TerminalSubscriber>;
 interface RendererSubscriptions {
   revision: number;
   terminals: Set<string>;
+  frontTerminals?: Set<string>;
   hidden?: boolean;
   snapshots?: SnapshotDelivery;
   dispose(): void;
@@ -336,6 +342,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   startSession(value: unknown): Promise<StartSessionResult>;
   endSession(sessionId: string): Promise<AppSnapshot>;
   removeConnection(sessionId: string): Promise<AppSnapshot>;
+  terminalInput: TerminalInputGuard;
+  guardTerminalAction: GuardTerminalAction;
 } {
   const {
     coordinator,
@@ -510,6 +518,36 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     dependencies.onLanguageChanged?.(value);
     return snapshot;
   });
+  let appearance: { preference: "system" | "light" | "dark"; colorScheme: "light" | "dark"; opaqueWindow?: boolean } | undefined;
+  const appliedMaterials = new WeakMap<BrowserWindow, { background: string; opaqueWindow?: boolean }>();
+  const applyWindowAppearance = () => {
+    if (!appearance) return;
+    const { preference, colorScheme, opaqueWindow } = appearance;
+    if (opaqueWindow === undefined) {
+      // Legacy callers only request a transparent background on each open window.
+      for (const win of BrowserWindow.getAllWindows()) {
+        const background = "#00000000";
+        if (appliedMaterials.get(win)?.background !== background) win.setBackgroundColor(background);
+        appliedMaterials.set(win, { background });
+      }
+      return;
+    }
+    const scheme = preference === "system" && typeof nativeTheme.shouldUseDarkColors === "boolean"
+      ? (nativeTheme.shouldUseDarkColors ? "dark" : "light") : colorScheme;
+    const opaque = shouldUseOpaqueWindow(opaqueWindow, process.platform);
+    const main = dependencies.getMainWindow?.();
+    if (main && !main.isDestroyed()) {
+      const previous = appliedMaterials.get(main);
+      if (process.platform === "darwin" && previous?.opaqueWindow !== opaque) {
+        main.setVibrancy?.(opaque ? null : "sidebar");
+      }
+      const background = opaque ? opaqueBackground(scheme) : "#00000000";
+      if (previous?.background !== background) main.setBackgroundColor(background);
+      appliedMaterials.set(main, { background, opaqueWindow: opaque });
+    }
+    // The OS override is transient. Resolve it again at launch and on nativeTheme updates.
+    return saveWindowMaterial(app.getPath("userData"), opaqueWindow, scheme, preference);
+  };
   handle(ipcChannels.windowAppearanceSet, (_event, value: unknown) => {
     const input = value as { preference?: unknown; colorScheme?: unknown; opaqueWindow?: boolean } | null;
     if (
@@ -526,17 +564,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (input.opaqueWindow !== undefined && typeof input.opaqueWindow !== "boolean") {
       throw new Error("Unsupported opaque window preference");
     }
-    nativeTheme.themeSource = input.preference;
-    if (input.opaqueWindow === undefined) {
-      for (const window of BrowserWindow.getAllWindows()) window.setBackgroundColor("#00000000");
-      return;
-    }
-    const main = dependencies.getMainWindow?.();
-    if (main && !main.isDestroyed()) {
-      if (process.platform === "darwin") main.setVibrancy?.(input.opaqueWindow ? null : "sidebar");
-      main.setBackgroundColor(input.opaqueWindow ? opaqueBackground(input.colorScheme) : "#00000000");
-    }
-    return saveWindowMaterial(app.getPath("userData"), input.opaqueWindow, input.colorScheme, input.preference);
+    if (!appearance) nativeTheme.on?.("updated", applyWindowAppearance);
+    appearance = { preference: input.preference, colorScheme: input.colorScheme, opaqueWindow: input.opaqueWindow };
+    if (nativeTheme.themeSource !== input.preference) nativeTheme.themeSource = input.preference;
+    return applyWindowAppearance();
   });
   handle(appearanceChannels.uiZoomGet, (event) => {
     const factor = event.sender?.getZoomFactor?.() ?? 1;
@@ -545,7 +576,18 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   handle(appearanceChannels.uiZoomSet, (event, value: unknown) => {
     const raw = (value as { zoomPercent?: unknown } | null)?.zoomPercent;
     const percent = typeof raw === "number" && Number.isFinite(raw) ? Math.min(150, Math.max(75, Math.round(raw))) : 100;
-    event.sender?.setZoomFactor?.(percent / 100);
+    const zoomFactor = percent / 100;
+    event.sender?.setZoomFactor?.(zoomFactor);
+    // The renderer restores its saved zoom through this handler on startup too.
+    if (process.platform === "darwin") {
+      const win = dependencies.getMainWindow?.();
+      if (win && !win.isDestroyed() && win.webContents === event.sender) {
+        win.setWindowButtonPosition?.({
+          x: 14,
+          y: Math.max(10, Math.min(24, Math.round((46 * zoomFactor - 12) / 2))),
+        });
+      }
+    }
     return { zoomPercent: percent };
   });
   handle(appearanceChannels.fontsList, () => listInstalledFontSuggestions());
@@ -806,10 +848,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         await sshRunner.closeHost(existing);
       }
       savedHost = await hostStore.save(host);
-      if (existing && (existing.address !== savedHost.address || existing.sshPort !== savedHost.sshPort ||
-          existing.username !== savedHost.username)) {
-        await dependencies.uplink?.onHostEdited(existing, savedHost);
-      }
+      await dependencies.uplink?.onHostEdited(existing, savedHost);
       if (existing && !sameSshIdentity) {
         dependencies.worktreeOverview?.forget(savedHost.id);
         dependencies.onHostIdentityChanged?.(savedHost);
@@ -865,6 +904,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       await hostStore.remove(hostId);
       dependencies.onHostRemoved?.(hostId);
       await manualSessionStore.removeHost(hostId);
+      for (const sessionId of hostSessionIds) cloudSessions.auto.forgetSession(sessionId);
       await workbenchStore.removeHost(hostId);
       await dependencies.sidebarProjects?.removeHost(hostId).catch(() => undefined);
       await worktreeSidebarStore?.removeHost(hostId).catch(() => undefined);
@@ -1078,7 +1118,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     };
   };
   handle(ipcChannels.sessionStart, (_event, value: unknown) => startSession(value));
-  const disposeCloudSessions = registerCloudSessionIpc(handle, dependencies, aiProxyEnv);
+  const cloudSessions = registerCloudSessionIpc(handle, dependencies, aiProxyEnv, updateCloudInputError);
   handle(ipcChannels.sessionStageImage, async (_event, value: unknown) => {
     const input = value as StageSessionImageInput | null;
     const host = await requireHost(hostStore, requireId(input?.hostId, "host"));
@@ -1100,6 +1140,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const removed = await manualSessionStore.remove(sessionId);
     if (!removed) throw new Error("Connection not found");
     terminalLaunches.delete(sessionId);
+    cloudSessions.auto.forgetSession(sessionId);
     // The renderer closes the connection it knows of; one still opening it cannot see.
     terminal.closeSession(sessionId);
     for (const task of snapshot.tasks.filter((candidate) => candidate.sessionId === sessionId)) {
@@ -1168,6 +1209,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
           || (candidate.nameCollision !== "secondary" && candidate.name === killTarget))) throw error;
       });
       if (!manual) {
+        cloudSessions.auto.forgetSession(sessionId);
         terminal.closeSession?.(sessionId);
         const linkedTasks = (snapshot.tasks ?? []).filter((candidate) => candidate.sessionId === sessionId);
         for (const task of linkedTasks) {
@@ -1279,9 +1321,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const input = value as { hostId?: string; sessionId?: string; text?: unknown } | null;
     const hostId = requireId(input?.hostId, "host");
     const sessionId = requireId(input?.sessionId, "session");
-    if (typeof input?.text !== "string") throw new Error("没有要填入的内容");
-    if (!dependencies.agentPaste) throw new Error("填入会话不可用");
-    return dependencies.agentPaste({ hostId, sessionId, text: input.text });
+    const text = input?.text;
+    if (typeof text !== "string") throw new Error("没有要填入的内容");
+    const paste = dependencies.agentPaste;
+    if (!paste) throw new Error("填入会话不可用");
+    return cloudSessions.auto.guardAction(sessionId, () => paste({ hostId, sessionId, text }));
   });
   // The chat view (desktop only, see desktopOnlyChannels): each request names a known host and session.
   const chatTarget = (value: unknown): Record<string, unknown> & { hostId: string; sessionId: string } => {
@@ -1568,6 +1612,32 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const rendererSubscriptions = new Map<number, RendererSubscriptions>();
   let nextTerminalGeneration = 0;
 
+  function sendTerminalError(
+    sender: WebContents, connectionId: string | undefined, error: unknown,
+    inputBlocked = error instanceof CodexCloudInputBlockedError,
+  ): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const subscriber = connectionId && terminalSubscriptions.get(connectionId)?.subscribers.get(sender.id);
+    if (subscriber) subscriber.cloudInputBlocked = inputBlocked && Boolean(message);
+    const payload: TerminalErrorEvent = {
+      ...(connectionId ? { connectionId } : {}),
+      ...(inputBlocked ? { kind: "input-blocked" } : {}),
+      message,
+    };
+    try {
+      if (!sender.isDestroyed?.()) sender.send(ipcChannels.terminalError, payload);
+    } catch {
+      // A closed view cannot receive an input error or its dismissal.
+    }
+  }
+
+  // Only refresh an existing reconnect notice. Leave newer transport errors alone.
+  function updateCloudInputError(connectionId: string, error?: CodexCloudInputBlockedError): void {
+    for (const subscriber of terminalSubscriptions.get(connectionId)?.subscribers.values() ?? []) {
+      if (subscriber.cloudInputBlocked) sendTerminalError(subscriber.contents, connectionId, error ?? "", true);
+    }
+  }
+
   const sendTerminalEvent = (subscriber: TerminalSubscriber, channel: string, payload: unknown): boolean => {
     if (subscriber.contents.isDestroyed()) return false;
     // An exit has no ACK or later frame to reveal a lost message. Keep it
@@ -1610,7 +1680,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const exiting = state?.subscribers.get(senderId)?.exiting;
     if (exiting) clearTimeout(exiting.timer);
     if (!state?.subscribers.delete(senderId)) return;
-    rendererSubscriptions.get(senderId)?.terminals.delete(connectionId);
+    const owner = rendererSubscriptions.get(senderId);
+    owner?.terminals.delete(connectionId);
+    if (owner?.frontTerminals?.delete(connectionId)) cloudSessions.auto.blur(connectionId);
     terminalOutput.removeSubscriber(connectionId, senderId);
     state.updateOutputPause();
     if (state.subscribers.size === 0) {
@@ -1640,6 +1712,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       owner.snapshots?.dispose();
       delete owner.snapshots;
       delete owner.hidden;
+      // Removing subscriptions also blurs any probes still owned by this renderer.
       for (const connectionId of owner.terminals) removeTerminalSubscriber(connectionId, id);
     };
     releaseOnRendererReset({
@@ -1760,6 +1833,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       }, terminal.authorityScreen?.(opened.connectionId),
     );
     terminalSubscriptions.set(opened.connectionId, state);
+    cloudSessions.auto.open(opened.connectionId, input);
     return { ...opened, ...addTerminalSubscriber(opened.connectionId, state, contents, input.viewNonce === undefined) };
   });
   handle(ipcChannels.terminalSubscribe, (event, value: unknown): TerminalSubscription => {
@@ -1780,12 +1854,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (state.park(subscriber)) terminalOutput.removeSubscriber(id, subscriber.contents.id);
   };
   on(ipcChannels.terminalFront, (event, value: unknown) => {
-    const input = value as { connectionIds?: unknown; focused?: unknown; visible?: unknown } | null;
+    const input = value as { connectionIds?: unknown; focusedConnectionId?: unknown; focused?: unknown; visible?: unknown } | null;
     if (!Array.isArray(input?.connectionIds) || typeof input.focused !== "boolean") return;
     // Visibility belongs to the sender. A hidden window must not stall another
     // window attached to the same PTY or wake views explicitly parked by the UI.
-    if (typeof input.visible === "boolean" && event.sender && !event.sender.isDestroyed()) {
-      const owner = watchRenderer(event.sender);
+    const owner = event.sender && !event.sender.isDestroyed() ? watchRenderer(event.sender) : undefined;
+    if (typeof input.visible === "boolean" && owner) {
       if (Boolean(owner.hidden) !== !input.visible) {
         owner.hidden = !input.visible;
         for (const id of owner.terminals) {
@@ -1803,11 +1877,23 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         }
       }
     }
-    tmuxClientSizing.setFront(
-      input.connectionIds.filter((id): id is string => typeof id === "string").slice(0, 64),
-      input.focused,
-      input.visible !== false,
-    );
+    const front = input.connectionIds.filter((id): id is string => typeof id === "string").slice(0, 64);
+    tmuxClientSizing.setFront(front, input.focused, input.visible !== false);
+    if (!owner) return;
+    // All visible splits participate in sizing. Only the pane receiving focus should start a probe.
+    const explicitFocus = "focusedConnectionId" in input;
+    const previousFront = owner.frontTerminals;
+    const nextFront = new Set(input.focused && input.visible !== false
+      ? front.filter((id) => (!explicitFocus || id === input.focusedConnectionId) &&
+        terminalSubscriptions.get(id)?.subscribers.has(event.sender.id))
+      : []);
+    for (const id of previousFront ?? []) {
+      if (!nextFront.has(id)) cloudSessions.auto.blur(id);
+    }
+    owner.frontTerminals = nextFront;
+    for (const id of nextFront) {
+      if (!explicitFocus || !previousFront?.has(id)) void cloudSessions.auto.focus(id);
+    }
   });
   handle(ipcChannels.terminalPark, (event, value: unknown) => {
     const input = value as Partial<TerminalSubscription>;
@@ -1899,13 +1985,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     try {
       const connectionId = requireId(input.connectionId, "connection");
       const state = terminalSubscriptions.get(connectionId);
-      if (state?.exited) return;
-      // A local transport can echo synchronously inside write().
-      if (state) terminalOutput.noteInput(connectionId);
-      if (input.binary === true) terminal.write(connectionId, input.data ?? "", { binary: true });
-      else terminal.write(connectionId, input.data ?? "");
+      if (state?.exited || !terminal.has(connectionId)) return;
+      const data = input.data ?? "";
+      const binary = input.binary === true;
+      cloudSessions.auto.writeDesktop(connectionId, data, () => {
+        // A local transport can echo synchronously inside write().
+        if (state) terminalOutput.noteInput(connectionId);
+        if (binary) terminal.write(connectionId, data, { binary: true });
+        else terminal.write(connectionId, data);
+      }, !binary);
     } catch (error) {
-      sendTerminalError(event, input.connectionId, error);
+      sendTerminalError(event.sender, input.connectionId, error);
     }
   });
   on(ipcChannels.terminalResize, (event, value: unknown) => {
@@ -1918,7 +2008,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       terminal.resize(connectionId, columns, rows);
       terminalSubscriptions.get(connectionId)?.resize(columns, rows);
     } catch (error) {
-      sendTerminalError(event, input.connectionId, error);
+      sendTerminalError(event.sender, input.connectionId, error);
     }
   });
   on(ipcChannels.terminalAck, (event, value: unknown) => {
@@ -1936,6 +2026,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   handle(ipcChannels.terminalClose, (event, value: unknown) => {
     const input = value as { connectionId?: string };
     const connectionId = requireId(input.connectionId, "connection");
+    cloudSessions.auto.close(connectionId);
     const closed = terminal.close(connectionId);
     const senderId = event.sender.id;
     if (terminalSubscriptions.get(connectionId)?.subscribers.get(senderId)?.output === "pending") {
@@ -1978,6 +2069,28 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const chats = dependencies.structuredChats;
   if (chats) {
     handle(ipcChannels.structuredChatList, () => chats.list());
+    // Never pass an optional predicate directly: undefined selects the broader default sender.
+    const mainOnly = (event: IpcMainInvokeEvent) => dependencies.trustedMainWindowSender?.(event) === true;
+    const runningRequest = (value: unknown) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("无效的运行项请求");
+      const { chatId, inspectId, tailLines } = value as Record<string, unknown>;
+      if (typeof chatId !== "string" || !chatId || chatId.length > 200) throw new Error("无效的聊天");
+      return { chatId, inspectId, tailLines };
+    };
+    if (chats.listRunningItems) {
+      handle(ipcChannels.structuredChatRunningItems, (_event, value: unknown) =>
+        chats.listRunningItems!(runningRequest(value).chatId), mainOnly);
+    }
+    if (chats.inspectRunningItem) {
+      handle(ipcChannels.structuredChatInspectRunningItem, (_event, value: unknown) => {
+        const { chatId, inspectId, tailLines } = runningRequest(value);
+        if (typeof inspectId !== "string" || !inspectId || inspectId.length > 128
+          || (tailLines !== undefined && (typeof tailLines !== "number" || !Number.isSafeInteger(tailLines) || tailLines < 1))) {
+          throw new Error("无效的运行项请求");
+        }
+        return chats.inspectRunningItem!(chatId, inspectId, tailLines === undefined ? undefined : Math.min(tailLines, 200));
+      }, mainOnly);
+    }
     // 「已启动 Agent」 counts a structured chat once its Agent answers (StructuredChatService.onAgentStarted), not here.
     handle(ipcChannels.structuredChatCreate, (_event, value: unknown) => chats.create(value));
     handle(ipcChannels.structuredChatSnapshot, (_event, value: unknown) => chats.snapshot(value));
@@ -1999,6 +2112,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (chats.searchFiles) {
       const searchFiles = chats.searchFiles.bind(chats);
       handle(ipcChannels.structuredChatSearchFiles, (_event, value: unknown) => searchFiles(value));
+    }
+    if (chats.compactContext) {
+      const compactContext = chats.compactContext.bind(chats);
+      handle(ipcChannels.structuredChatCompact, (_event, value: unknown) => compactContext(value));
     }
     if (chats.clearContext) {
       const clearContext = chats.clearContext.bind(chats);
@@ -2124,6 +2241,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     state.write(chunk, chunk.reset ? terminal.authorityScreen?.(chunk.connectionId) : undefined, (output) => deliverTerminalChunk(state, output));
   });
   const unsubscribeTerminalExit = terminal.onExit(({ connectionId, reason }) => {
+    cloudSessions.auto.close(connectionId);
     tmuxClientSizing.remove(connectionId);
     const state = terminalSubscriptions.get(connectionId);
     if (!state) return;
@@ -2153,7 +2271,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
 
   const dispose = () => {
-    disposeCloudSessions();
+    if (appearance) nativeTheme.removeListener?.("updated", applyWindowAppearance);
+    cloudSessions.dispose();
     for (const controller of directoryReads.values()) controller.abort();
     directoryReads.clear();
     pendingKeepers.forEach(releasePending);
@@ -2174,7 +2293,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     for (const channel of handledChannels) ipcMain.removeHandler(channel);
     for (const { channel, listener } of listenedChannels) ipcMain.removeListener(channel, listener);
   };
-  return Object.assign(dispose, { startSession, endSession, removeConnection });
+  return Object.assign(dispose, { startSession, endSession, removeConnection,
+    terminalInput: cloudSessions.auto, guardTerminalAction: cloudSessions.auto.guardAction });
 }
 
 function parseCloudReconnectInput(value: unknown): CloudReconnectInput {
@@ -2224,7 +2344,8 @@ function registerCloudSessionIpc(
   handle: (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => void,
   dependencies: IpcDependencies,
   aiProxyEnv: NonNullable<IpcDependencies["aiProxyEnv"]>,
-): () => void {
+  updateInputError: (connectionId: string, error?: CodexCloudInputBlockedError) => void,
+) {
   const { coordinator, hostStore, sessionBackends, resolveLaunchAccount } = dependencies;
   const localUser = dependencies.localUser ?? currentLocalUser();
   const reconnects = new AbortController();
@@ -2296,9 +2417,13 @@ function registerCloudSessionIpc(
     }
   });
 
-  handle(cloudChannels.reconnect, async (_event, value: unknown): Promise<CloudReconnectResult> => {
-    const { sessionId, remoteId } = parseCloudReconnectInput(value);
-    const session = coordinator.getSnapshot().hosts.flatMap((entry) => entry.sessions).find((item) => item.id === sessionId);
+  // Reuse the manual launch checks both before sending EOF and after the shell returns.
+  const resolveReconnect = async (sessionId: string, autoHostId?: string) => {
+    const hosts = coordinator.getSnapshot().hosts;
+    const session = autoHostId === undefined
+      ? hosts.flatMap((entry) => entry.sessions).find((item) => item.id === sessionId)
+      : hosts.find((entry) => entry.host.id === autoHostId)?.sessions.find((item) => item.id === sessionId);
+    if (autoHostId !== undefined && (session?.hostId !== autoHostId || session.cloud?.provider !== "codex")) return;
     if (!session) throw new Error("Session not found");
     const cloud = parseCloudSessionRef(session.cloud, session.agentType);
     if (!cloud || cloud.provider === "unknown") {
@@ -2307,7 +2432,7 @@ function registerCloudSessionIpc(
     const host = await requireHost(hostStore, session.hostId);
     if (!isLocalHost(host, localUser)) throw new Error("云端会话仅支持本机 / Cloud sessions require a local host");
     const backendId = sessionBackendId(session);
-    if (!backendId) return { sessionId, launch: "unavailable" };
+    if (!backendId) return;
     const sandbox = await readAgentSandboxSettings();
     if (sandbox && sandbox.mode !== "off") {
       const policy = await dependencies.cloudPolicyStore?.get();
@@ -2322,6 +2447,74 @@ function registerCloudSessionIpc(
     const launchEnv = { ...options, savedEnv: options.saved?.env };
     const { env, unset } = cloud.provider === "codex" ? resolveCodexCloudLaunchEnv(launchEnv) : resolveAgyCloudLaunchEnv(launchEnv);
     const commandOptions = { commandOverride: options.saved?.commandOverride, env, unsetEnv: unset, envInSession: true };
+    const codexHome = options.accountEnv?.CODEX_HOME ?? options.saved?.env?.CODEX_HOME ?? join(homedir(), ".codex");
+    if (autoHostId !== undefined && env.CODEX_HOME !== undefined && env.CODEX_HOME !== codexHome) return;
+    // Validate before EOF and identify the executable behind any supported launch wrapper.
+    const executable = cloud.provider === "codex" ? resolveCloudExecutableWords("codex", commandOptions.commandOverride).at(-1) : undefined;
+    return { session, cloud, host, backendId, commandOptions, codexHome, executable };
+  };
+
+  type Reconnect = NonNullable<Awaited<ReturnType<typeof resolveReconnect>>>;
+  const resolvePane = async (
+    { session, host, backendId }: Pick<Reconnect, "session" | "host" | "backendId">,
+    signal: AbortSignal,
+    paneId?: string,
+  ) => {
+    signal.throwIfAborted();
+    const backend = sessionBackends.get(backendId);
+    if (!backend.typeCommand) return;
+    const target = sessionTarget(session);
+    const panes = await backend.panes(host, signal);
+    // After EOF, verify the original pane still belongs to the session even if tmux focus moved.
+    const candidates = paneId === undefined ? panes : panes.filter((pane) => pane.paneId === paneId);
+    if (!candidates.length) return;
+    const pane = backend.resolveTarget(candidates, target, backendId);
+    if (!pane || (pane.paneId !== target && backend.isTerminalId(target))) return;
+    return { backend, pane, panes, typeCommand: backend.typeCommand.bind(backend) };
+  };
+  // Ctrl+C only needs the original local pane. Cloud launch permissions can change after launch.
+  const cancelLockedPaneFor = (hostId: string, sessionId: string, backendId: SessionBackendId, paneId: string) =>
+    async (cancelSignal = reconnects.signal): Promise<"sent" | "copy_mode" | "replaced"> => {
+      const session = coordinator.getSnapshot().hosts
+        .find((entry) => entry.host.id === hostId)?.sessions.find((item) => item.id === sessionId);
+      if (!session || session.hostId !== hostId || sessionBackendId(session) !== backendId) return "replaced";
+      const host = await hostStore.get(session.hostId);
+      if (!host || host.id !== hostId || !isLocalHost(host, localUser)) return "replaced";
+      cancelSignal.throwIfAborted();
+      const backend = sessionBackends.get(backendId);
+      const livePanes = await backend.panes(host, cancelSignal);
+      cancelSignal.throwIfAborted();
+      // Resolve names and optional window/pane indices only among rows for the locked pane.
+      // Otherwise a tmux focus change can select another pane in the same session.
+      const locked = livePanes.filter((pane) => pane.paneId === paneId);
+      if (!locked.length) return "replaced";
+      const target = sessionTarget(session);
+      const belongs = backend.isTerminalId(target)
+        ? target === paneId
+        : backend.resolveTarget(locked, target, backendId)?.paneId === paneId;
+      if (!belongs) return "replaced";
+      if (!backend.sendCancel) throw new Error("Terminal cancel unavailable");
+      return backend.sendCancel(host, paneId);
+    };
+  const reconnect = async (
+    { sessionId, remoteId }: CloudReconnectInput,
+    automatic?: {
+      hostId: string; accountId?: string; codexHome: string; backendId: SessionBackendId;
+      paneId: string; savedThreadId?: string; signal: AbortSignal; trackWrite: TrackCloudWrite;
+    },
+  ): Promise<CloudReconnectResult> => {
+    const context = await resolveReconnect(sessionId, automatic?.hostId);
+    if (!context) return { sessionId, launch: "unavailable" };
+    const { session, cloud, host, commandOptions, codexHome } = context;
+    if (automatic) {
+      if (!remoteId || cloud.provider !== "codex" || session.accountId !== automatic.accountId ||
+          codexHome !== automatic.codexHome || context.backendId !== automatic.backendId) {
+        return { sessionId, launch: "unavailable" };
+      }
+      // The exit hint identifies the active thread. A change to the saved default during recovery invalidates the probe.
+      if (cloud.threadId !== automatic.savedThreadId) return { sessionId, launch: "unavailable" };
+    }
+    const { env } = commandOptions;
     const codexThreadId = cloud.provider === "codex" ? remoteId ?? cloud.threadId : undefined;
     const workingDirectory = cloud.provider === "codex" && !codexThreadId && !cloud.envId && cloud.repo
       ? await dependencies.cloudProjects?.ensureRepoStub?.(cloud.repo)
@@ -2334,24 +2527,96 @@ function registerCloudSessionIpc(
     if (cloud.provider === "agy" && env.AGY_CLI_DISABLE_AUTO_UPDATE === "true") delete env.AGY_CLI_DISABLE_AUTO_UPDATE;
     let prepared: Awaited<ReturnType<typeof prepareCloudReconnect>> | undefined;
     try {
-      const backend = sessionBackends.get(backendId);
-      if (!backend.typeCommand) return { sessionId, launch: "unavailable" };
-      const target = sessionTarget(session);
-      const pane = backend.resolveTarget(await backend.panes(host), target, backendId);
-      if (!pane || (pane.paneId !== target && backend.isTerminalId(target))) return { sessionId, launch: "unavailable" };
-      if (!isShellCommand(basename(pane.currentCommand))) return { sessionId, launch: "busy" };
-      prepared = await prepareCloudReconnect(command, env, reconnects.signal);
-      reconnects.signal.throwIfAborted();
+      const signal = automatic ? AbortSignal.any([reconnects.signal, automatic.signal]) : reconnects.signal;
+      const target = await resolvePane(context, signal, automatic?.paneId);
+      if (!target || (automatic && target.pane.paneId !== automatic.paneId)) return { sessionId, launch: "unavailable" };
+      const { backend, pane } = target;
+      if (!automatic && auto.hasOtherLiveLockedPane(sessionId, pane.paneId, target.panes)) {
+        return { sessionId, launch: "busy" };
+      }
+      if (automatic && pane.inCopyMode) return { sessionId, launch: "copy_mode" };
+      // Automatic recovery already waited for shellPromptReady where supported. Recheck the foreground before launch.
+      const foreground = automatic && backend.getForegroundCommand
+        ? await backend.getForegroundCommand(pane.paneId, { fresh: true, host }) : pane.currentCommand;
+      if (!foreground || !isShellCommand(basename(foreground))) return { sessionId, launch: "busy" };
+      signal.throwIfAborted();
+      prepared = await prepareCloudReconnect(command, env, signal);
+      signal.throwIfAborted();
       // Both backends check the foreground again at the point of input. Never retry an uncertain write.
-      const launch = await backend.typeCommand(host, pane.paneId, prepared.command);
+      const { command: preparedCommand } = prepared;
+      const { paneId } = pane;
+      const write = () => target.typeCommand(host, paneId, preparedCommand);
+      let launch: TypeCommandResult;
+      if (automatic) {
+        launch = await automatic.trackWrite(write);
+      } else {
+        const sendCancel = cancelLockedPaneFor(host.id, sessionId, context.backendId, paneId);
+        const terminal = { host, backend, pane, sendCancel, executable: context.executable };
+        const endManualWrite = auto.beginManualWrite(sessionId);
+        try {
+          launch = await write();
+        } catch (error) {
+          // The paste may have reached the shell even if the Enter acknowledgement was lost.
+          if (cloud.provider === "codex") {
+            auto.manualReconnectUncertain(sessionId, { paneId, sendCancel, livePanes: target.panes, target: terminal });
+          }
+          throw error;
+        } finally {
+          endManualWrite();
+        }
+        if (launch === "sent" && cloud.provider === "codex") {
+          await auto.manualReconnectSent(sessionId, terminal);
+        }
+      }
       if (launch !== "sent") prepared.cancel?.();
       return { sessionId, launch };
     } catch {
       prepared?.cancel?.();
       return { sessionId, launch: "failed", launchError: "云端重连失败，请检查终端 / Cloud reconnect failed. Check the terminal." };
     }
+  };
+
+  const auto = new CodexCloudAutoReconnect({
+    resolve: async ({ sessionId, hostId }, signal) => {
+      const original = await resolveReconnect(sessionId, hostId);
+      if (!original || original.cloud.provider !== "codex") return;
+      const target = await resolvePane(original, signal);
+      if (!target || target.pane.inCopyMode || target.pane.active === false || target.pane.windowActive === false) return;
+      const { backendId, codexHome, session: { accountId } } = original;
+      const { paneId } = target.pane;
+      const sendEof = target.backend.sendEof?.bind(target.backend, original.host, paneId);
+      if (!sendEof || !target.backend.sendCancel) return;
+      const savedThreadId = original.cloud.threadId;
+      return {
+        ...target, host: original.host, codexHome, executable: original.executable, sendEof,
+        hasPendingInput: target.backend.hasPendingInput?.bind(target.backend, original.host, paneId),
+        captureNormalScreen: target.backend.captureNormalScreen
+          ? () => target.backend.captureNormalScreen!(original.host, paneId, { lines: 40 })
+          : undefined,
+        sendCancel: cancelLockedPaneFor(hostId, sessionId, backendId, paneId),
+        resume: async (remoteId, handoffSignal, trackWrite) => {
+          if (!trackWrite) return "unavailable";
+          const result = await reconnect({ sessionId, remoteId }, {
+            hostId, accountId, codexHome, backendId, paneId, savedThreadId, signal: handoffSignal, trackWrite,
+          });
+          return result.launch;
+        },
+      };
+    },
+    updateInputError,
   });
-  return () => reconnects.abort();
+  handle(cloudChannels.reconnect, async (_event, value: unknown): Promise<CloudReconnectResult> => {
+    const input = parseCloudReconnectInput(value);
+    const { sessionId } = input;
+    const release = auto.claimManualReconnect(sessionId);
+    if (!release) return { sessionId, launch: "busy" };
+    try {
+      return await reconnect(input);
+    } finally {
+      release();
+    }
+  });
+  return { auto, dispose: () => { auto.dispose(); reconnects.abort(); } };
 }
 
 function dailyChatInput(value: unknown): Record<string, unknown> {
@@ -2428,20 +2693,20 @@ function registerDailyChatHandlers(chats: DailyChatOperations, handle: (channel:
     if (includeImages !== undefined && typeof includeImages !== "boolean") throw new Error("图片选项无效。");
     return { chatId: dailyChatId(chatId), beforeCursor, limit, ...(includeImages === undefined ? {} : { includeImages }) };
   });
-  request("createAndSend", ({ draftId, clientMessageId, binding, permission, text, images }) => {
+  request("createAndSend", ({ draftId, clientMessageId, binding, permission, text, images, attachments }) => {
     if (permission !== undefined && permission !== "read-only" && permission !== "approve-each" && permission !== "full") throw new Error("日常 Chat 权限无效。");
     return {
       draftId: dailyChatKey(draftId), clientMessageId: dailyChatKey(clientMessageId),
-      binding: dailyChatBinding(binding), permission, ...checkChatMessage(text, images),
+      binding: dailyChatBinding(binding), permission, ...checkChatMessage(text, images, attachments),
     };
   });
-  request("send", ({ chatId, clientMessageId, binding, permission, text, images }) => {
+  request("send", ({ chatId, clientMessageId, binding, permission, text, images, attachments }) => {
     if (permission !== undefined && permission !== "read-only" && permission !== "approve-each" && permission !== "full") throw new Error("日常 Chat 权限无效。");
     return {
       chatId: dailyChatId(chatId), clientMessageId: dailyChatKey(clientMessageId),
       ...(binding !== undefined ? { binding: dailyChatBinding(binding) } : {}),
       ...(permission !== undefined ? { permission } : {}),
-      ...checkChatMessage(text, images),
+      ...checkChatMessage(text, images, attachments),
     };
   });
   request("stop", ({ chatId, turnId }) => ({ chatId: dailyChatId(chatId), turnId: turnId === undefined ? undefined : dailyChatKey(turnId) }));
@@ -2496,18 +2761,6 @@ function fileDragIcon(): ReturnType<typeof nativeImage.createFromDataURL> {
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=",
   );
   return cachedFileDragIcon;
-}
-
-function sendTerminalError(
-  event: IpcMainEvent,
-  connectionId: string | undefined,
-  error: unknown,
-): void {
-  const payload: TerminalErrorEvent = {
-    ...(connectionId ? { connectionId } : {}),
-    message: error instanceof Error ? error.message : String(error),
-  };
-  event.sender.send(ipcChannels.terminalError, payload);
 }
 
 /** The keeper to store for a host (tmux or the daemon, on any host); anything invalid is dropped. */

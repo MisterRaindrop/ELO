@@ -15,8 +15,48 @@ enum ChatRenderedSegment: Equatable, Sendable {
     case table(headers: [String], rows: [[String]])
 }
 
+struct ChatRenderedListItem: Equatable, Sendable {
+    let marker: String
+    let depth: Int
+    let text: AttributedString
+}
+
+enum ChatRenderedProseBlock: Equatable, Sendable {
+    case paragraph(AttributedString)
+    case heading(level: Int, text: AttributedString)
+    case list([ChatRenderedListItem])
+    case quote([AttributedString])
+    case rule
+
+    var typography: ChatTypography {
+        switch self {
+        case .paragraph: .body
+        case .heading(let level, _): .heading(level)
+        case .list: .listItem
+        case .quote: .quote
+        case .rule: .rule
+        }
+    }
+
+    fileprivate var estimatedBytes: Int {
+        switch self {
+        case .paragraph(let text), .heading(_, let text): 128 + text.runs.count * 112
+        case .list(let items): items.reduce(64) { $0 + 160 + $1.text.runs.count * 112 }
+        case .quote(let lines): lines.reduce(64) { $0 + 128 + $1.runs.count * 112 }
+        case .rule: 64
+        }
+    }
+}
+
+enum ChatRenderedBlock: Equatable, Sendable {
+    case prose([ChatRenderedProseBlock])
+    case code(language: String, value: String)
+    case table(headers: [String], rows: [[String]])
+}
+
 struct ChatRenderedDocument: Equatable, Sendable {
     let segments: [ChatRenderedSegment]
+    let blocks: [ChatRenderedBlock]
     let citations: [FileCitation]
     let mediaLinks: [CachedMediaLink]
 }
@@ -148,7 +188,12 @@ final class ChatMarkdownCache: @unchecked Sendable {
         128 + $0.text.utf8.count + $1.preview.utf8.count
     }
     private let renderedDocuments = ChatLRUCache<RenderKey, ChatRenderedDocument>(capacity: 1024, byteLimit: 6 << 20) { key, doc in
-        key.source.utf8.count * 3 + doc.segments.reduce(256) { sum, segment in
+        // Both representations retain prose runs. Code and table payloads share storage.
+        let structured = doc.blocks.reduce(0) { sum, block in
+            guard case .prose(let blocks) = block else { return sum + 64 }
+            return blocks.reduce(sum + 64) { $0 + $1.estimatedBytes }
+        }
+        return key.source.utf8.count * 4 + structured + doc.segments.reduce(256) { sum, segment in
             switch segment {
             case .prose(let prose): sum + 128 + prose.runs.count * 112
             case .table(let headers, let rows): sum + 96 + headers.count * 24 + rows.reduce(0) { $0 + 32 + $1.count * 24 }
@@ -346,10 +391,12 @@ final class ChatMarkdownCache: @unchecked Sendable {
             let document = value(in: documents, for: key.source, generation: generation) {
                 ChatMarkdownDocument(key.source)
             }
+            let content = Self.renderContent(from: document, dark: key.dark) {
+                linkified(for: $0, generation: generation)
+            }
             return ChatRenderedDocument(
-                segments: Self.makeSegments(from: document, dark: key.dark) {
-                    linkified(for: $0, generation: generation)
-                },
+                segments: content.segments,
+                blocks: content.blocks,
                 citations: value(in: fileCitations, for: key.source, generation: generation) {
                     FileCitationParser.extract(from: key.source)
                 },
@@ -460,65 +507,81 @@ final class ChatMarkdownCache: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func makeSegments(
+    nonisolated private static func renderContent(
         from document: ChatMarkdownDocument, dark: Bool, linkify: (String) -> AttributedString
-    ) -> [ChatRenderedSegment] {
+    ) -> (segments: [ChatRenderedSegment], blocks: [ChatRenderedBlock]) {
         var segments: [ChatRenderedSegment] = []
+        var blocks: [ChatRenderedBlock] = []
+        var proseBlocks: [ChatRenderedProseBlock] = []
         var prose = AttributedString()
         let secondary = Palette(dark: dark).secondary
 
-        func appendProse(_ value: AttributedString) {
+        func appendProse(_ block: ChatRenderedProseBlock, flattened value: AttributedString) {
+            proseBlocks.append(block)
             if !prose.characters.isEmpty { prose.append(AttributedString("\n\n")) }
             prose.append(value)
         }
 
         func flushProse() {
-            guard !prose.characters.isEmpty else { return }
-            segments.append(.prose(prose))
+            if !prose.characters.isEmpty {
+                segments.append(.prose(prose))
+                blocks.append(.prose(proseBlocks))
+            }
+            proseBlocks = []
             prose = AttributedString()
         }
 
         for block in document.blocks {
             switch block {
             case .paragraph(let value):
-                appendProse(linkify(value))
+                let text = linkify(value)
+                appendProse(.paragraph(text), flattened: text)
             case .heading(let level, let value):
-                var heading = linkify(value)
+                let text = linkify(value)
+                var heading = text
                 heading.swiftUI.font = level == 1 ? .title3.bold() : .headline.bold()
-                appendProse(heading)
+                appendProse(.heading(level: level, text: text), flattened: heading)
             case .list(let items):
                 var list = AttributedString()
+                var renderedItems: [ChatRenderedListItem] = []
+                renderedItems.reserveCapacity(items.count)
                 for (index, item) in items.enumerated() {
+                    let text = linkify(item.text)
+                    renderedItems.append(.init(marker: item.marker, depth: item.depth, text: text))
                     if index > 0 { list.append(AttributedString("\n")) }
                     let indentation = String(repeating: "  ", count: item.depth)
                     list.append(AttributedString(indentation + item.marker + " "))
-                    list.append(linkify(item.text))
+                    list.append(text)
                 }
-                appendProse(list)
+                appendProse(.list(renderedItems), flattened: list)
             case .quote(let value):
                 let content = linkify(value)
                 var quote = AttributedString("│ ")
-                let lines = content.characters.split(separator: "\n", omittingEmptySubsequences: false)
+                let lines = content.characters.split(separator: "\n", omittingEmptySubsequences: false).map {
+                    AttributedString(content[$0.startIndex..<$0.endIndex])
+                }
                 for (index, line) in lines.enumerated() {
                     if index > 0 { quote.append(AttributedString("\n│ ")) }
-                    quote.append(AttributedString(content[line.startIndex..<line.endIndex]))
+                    quote.append(line)
                 }
                 quote.swiftUI.foregroundColor = secondary
-                appendProse(quote)
+                appendProse(.quote(lines), flattened: quote)
             case .rule:
                 var rule = AttributedString("──────────")
                 rule.swiftUI.foregroundColor = secondary.opacity(0.65)
-                appendProse(rule)
+                appendProse(.rule, flattened: rule)
             case .code(let language, let value):
                 flushProse()
                 segments.append(.code(language: language, value: value))
+                blocks.append(.code(language: language, value: value))
             case .table(let headers, let rows):
                 flushProse()
                 segments.append(.table(headers: headers, rows: rows))
+                blocks.append(.table(headers: headers, rows: rows))
             }
         }
         flushProse()
-        return segments
+        return (segments, blocks)
     }
 
     private static func tokenColor(_ kind: CodeTokenKind, palette: Palette) -> Color {

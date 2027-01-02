@@ -6,7 +6,7 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 import type { Language } from "../../../shared/contracts";
-import type { ChatApprovalReceipt, ChatArtifact, ChatEvent, ChatSnapshot } from "./chat-feed";
+import type { ChatActiveTurn, ChatApprovalReceipt, ChatArtifact, ChatEvent, ChatPlanStep, ChatSnapshot } from "./chat-feed";
 import type { InlineDiffInput } from "./ChatDiffView";
 
 export interface ToolChatRow {
@@ -42,6 +42,8 @@ export interface ProcessRow {
   running: boolean;
   failedCount: number;
   lastToolFailed?: boolean;
+  /** Finalized step plan captured for this turn (rendered inline once settled, 1:1 with Antigravity Desktop). */
+  plan?: readonly ChatPlanStep[];
 }
 
 export interface ArtifactChatRow {
@@ -173,6 +175,132 @@ export function isToolRowFailed(row: ToolChatRow): boolean {
   return status ? status === "failed" : row.result?.failed === true;
 }
 
+const PLAN_META_TOOL_NAME = /^(?:run\s+)?update_steps$/iu;
+
+/**
+ * Presentation-layer predicate for Antigravity plan-sync meta-tools (`update_steps`).
+ * Keeps failed calls, calls with approval receipts, or calls with artifacts visible,
+ * and never mutates raw transcript events.
+ */
+export function isHiddenPlanMetaTool(row: ToolChatRow): boolean {
+  const isPlanMeta = row.event.metaTool === "plan" || PLAN_META_TOOL_NAME.test((row.event.name ?? "").trim());
+  if (!isPlanMeta) return false;
+  if (isToolRowFailed(row)) return false;
+  if (row.approvalReceipt || row.event.approvalReceipt) return false;
+  if (row.event.artifacts?.length) return false;
+  return true;
+}
+
+function normalizePlanStepStatus(raw: unknown): ChatPlanStep["status"] {
+  switch (String(raw ?? "").toLowerCase()) {
+    case "done":
+    case "completed":
+      return "completed";
+    case "in_progress":
+    case "running":
+      return "in_progress";
+    case "failed":
+      return "failed";
+    case "skipped":
+      return "skipped";
+    default:
+      return "pending";
+  }
+}
+
+/** Extracts normalized step-plan entries from a hidden `update_steps` tool call payload. */
+export function extractPlanStepsFromEvent(event: ChatEvent): readonly ChatPlanStep[] | undefined {
+  if (event.kind !== "tool" || !event.text.trim()) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(event.text);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const rawSteps = (parsed as { steps?: unknown }).steps;
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) return undefined;
+    const steps: ChatPlanStep[] = [];
+    for (const entry of rawSteps) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as { id?: unknown; title?: unknown; status?: unknown };
+      const title = typeof record.title === "string" ? record.title.trim() : "";
+      if (!title) continue;
+      steps.push({
+        ...(typeof record.id === "string" && record.id.trim() ? { id: record.id.trim() } : {}),
+        title,
+        status: normalizePlanStepStatus(record.status),
+      });
+    }
+    return steps.length > 0 ? steps : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extracts real tool calls in the current turn that are still running (`toolStatus === "running"`
+ * with no paired `result`), even after an intermediate assistant reply has closed their ProcessRow.
+ */
+export function extractActiveTurnTools(
+  events: readonly ChatEvent[],
+  activeTurn?: ChatActiveTurn,
+): ToolChatRow[] {
+  if (!events.length) return [];
+  let startIndex = 0;
+  if (activeTurn?.userEventId) {
+    const anchorIdx = events.findIndex((event) => event.id === activeTurn.userEventId);
+    if (anchorIdx >= 0) {
+      startIndex = anchorIdx + 1;
+    } else {
+      for (let i = events.length - 1; i >= 0; i--) {
+        const event = events[i]!;
+        if (event.kind === "user" && hasMessageContent(event)) {
+          startIndex = i + 1;
+          break;
+        }
+      }
+    }
+  } else {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]!;
+      if (event.kind === "user" && hasMessageContent(event)) {
+        startIndex = i + 1;
+        break;
+      }
+    }
+  }
+
+  const calls = new Map<string, ToolChatRow>();
+  const turnTools: ToolChatRow[] = [];
+  for (let i = startIndex; i < events.length; i++) {
+    const event = events[i]!;
+    if (activeTurn?.id && event.turnId && event.turnId !== activeTurn.id) continue;
+    if (event.kind === "tool") {
+      const row: ToolChatRow = { kind: "tool", event };
+      if (event.callID) calls.set(event.callID, row);
+      turnTools.push(row);
+      continue;
+    }
+    const callId = event.approvalReceipt?.toolCallId ?? event.callID;
+    const call = callId ? calls.get(callId) : undefined;
+    if (call && (!event.turnId || !call.event.turnId || event.turnId === call.event.turnId)) {
+      if (event.kind === "result") {
+        call.result = event;
+      } else if (event.kind === "notice" && event.approvalReceipt) {
+        call.approvalReceipt = event.approvalReceipt;
+        call.receiptId = event.id;
+      }
+    }
+  }
+
+  const active: ToolChatRow[] = [];
+  for (const row of turnTools) {
+    if (row.result) continue;
+    if (row.event.toolStatus !== "running") continue;
+    if (isHiddenPlanMetaTool(row)) continue;
+    row.running = true;
+    active.push(row);
+  }
+  return active;
+}
+
 export const PROCESS_TAIL_VISIBLE_ITEMS = 12;
 export const PROCESS_MAX_PINNED_FAILED_ITEMS = 8;
 const PROCESS_MIN_COLLAPSED_ITEMS = 2;
@@ -289,7 +417,8 @@ export function formatCollapsedProcessSegment(
   return `${thoughts} collapsed`;
 }
 
-export function projectTurnProcess(id: string, items: ProcessItem[], options: ProjectionOptions = {}): ProcessRow {
+export function projectTurnProcess(id: string, rawItems: ProcessItem[], options: ProjectionOptions = {}): ProcessRow {
+  const items = rawItems.filter((item) => !(item.kind === "tool" && isHiddenPlanMetaTool(item)));
   const running = options.status === "working";
   const waiting = options.status === "waiting";
   const active = running || waiting;
@@ -333,6 +462,10 @@ export function projectTurnProcess(id: string, items: ProcessItem[], options: Pr
   };
 }
 
+export function hasMessageContent(event: ChatEvent): boolean {
+  return !!event.text.trim() || (event.kind === "user" && !!event.attachments?.length);
+}
+
 // Pair forwards within a user turn. A later call can never capture an earlier orphan result.
 function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): ChatRow[] {
   const calls = new Map<string, ToolChatRow>();
@@ -340,7 +473,7 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
   const latest = new Map<string, ArtifactChatRow>();
   let userId: string | undefined;
   for (const event of events) {
-    if (event.kind === "user" && event.text.trim()) {
+    if (event.kind === "user" && hasMessageContent(event)) {
       calls.clear();
       userId = event.id;
     }
@@ -369,7 +502,7 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
       }
     }
     if (event.kind === "assistant" || event.kind === "user") {
-      if (event.text.trim() || event.artifacts?.length) raw.push({ kind: "message", event });
+      if (hasMessageContent(event) || event.artifacts?.length) raw.push({ kind: "message", event });
     } else raw.push({ kind: event.kind, event });
   }
 
@@ -384,19 +517,44 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
   };
   let items: ProcessItem[] = [];
   let anchor: string | undefined;
+  let turnPlan: readonly ChatPlanStep[] | undefined;
+  let turnLastProcessIndex: number | undefined;
   // Only a segment at the beginning of a partial transcript can use the bare turn ID.
   // After a notice/result boundary the same turn may already have a process row.
   let atStart = true;
   const turn = options.activeTurn;
+  const attachTurnPlan = (): void => {
+    if (turnPlan && turnLastProcessIndex !== undefined) {
+      const target = rows[turnLastProcessIndex];
+      if (target?.kind === "process") {
+        rows[turnLastProcessIndex] = { ...target, plan: turnPlan };
+      }
+    }
+  };
   const flush = (final: boolean): void => {
-    const first = items[0]?.event;
-    if (!first) return;
+    for (const item of items) {
+      if (item.kind === "tool" && isHiddenPlanMetaTool(item)) {
+        const extracted = extractPlanStepsFromEvent(item.event);
+        if (extracted) turnPlan = extracted;
+      }
+    }
+    const visibleItems = items.filter((item) => !(item.kind === "tool" && isHiddenPlanMetaTool(item)));
+    const first = visibleItems[0]?.event;
+    if (!first) {
+      for (const item of items) {
+        if (item.kind === "tool") appendCards(item.event);
+      }
+      items = [];
+      anchor = undefined;
+      return;
+    }
     const matches = (!turn?.userEventId || !userId || turn.userEventId === userId)
       && (!first.turnId || !turn || turn.id === first.turnId);
     const active = final && matches && (options.status === "working" || options.status === "waiting");
     const turnAnchor = atStart ? first.turnId ?? (active ? turn?.id : undefined) : undefined;
     const id = anchor ?? turnAnchor ?? first.id;
-    rows.push(projectTurnProcess(`process:${id}`, items, active ? options : final && !turn ? { lastTurn: options.lastTurn } : {}));
+    turnLastProcessIndex = rows.length;
+    rows.push(projectTurnProcess(`process:${id}`, visibleItems, active ? options : final && !turn ? { lastTurn: options.lastTurn } : {}));
     for (const item of items) {
       if (item.kind === "tool") appendCards(item.event);
     }
@@ -410,28 +568,51 @@ function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): C
       items.push(row);
     } else {
       flush(false);
+      if (row.kind === "message" && row.event.kind === "user") {
+        attachTurnPlan();
+        turnPlan = undefined;
+        turnLastProcessIndex = undefined;
+      }
       atStart = false;
       anchor = row.kind === "message" ? row.event.id : undefined;
-      if (row.kind !== "message" || row.event.text.trim()) rows.push(row);
+      if (row.kind !== "message" || hasMessageContent(row.event)) rows.push(row);
       if (row.kind === "message" && row.event.kind === "assistant") appendCards(row.event);
     }
   }
   flush(true);
+  attachTurnPlan();
   return rows;
 }
 
-/** Cache only settled history. A streaming assistant always closes the previous segment. */
+/** Artifact placement can put the streaming message in history instead of the projected tail. */
+export function findActiveStreamingAssistantId(events: readonly ChatEvent[], working: boolean): string | undefined {
+  const last = events.at(-1);
+  return working && last?.kind === "assistant" && last.text.trim() ? last.id : undefined;
+}
+
+/** Cache only settled history. Renderable assistant text closes the previous segment. */
 export function projectChatRows(events: readonly ChatEvent[], options: ProjectionOptions = {}): { history: readonly ChatRow[]; tail?: Exclude<ChatRow, ArtifactChatRow> } {
   const last = events.at(-1);
   const { status, activeTurn } = options;
-  if (!last || (last.kind === "user" && last.text.trim())) {
-    const active = status === "working" || status === "waiting";
-    if (active && (last ? !activeTurn?.userEventId || activeTurn.userEventId === last.id : status === "working" && activeTurn)) {
+  if (status === "working" || status === "waiting") {
+    // Empty initial deltas must leave the user placeholder or live process in place.
+    let index = events.length - 1;
+    let preceding = last;
+    while (preceding?.kind === "assistant" && !preceding.text.trim()) preceding = events[--index];
+    let placeholderId: string | undefined;
+    if (!preceding && status === "working") {
+      placeholderId = activeTurn?.id;
+    } else if (preceding?.kind === "user" && hasMessageContent(preceding)
+      && (!activeTurn?.userEventId || activeTurn.userEventId === preceding.id)) {
+      placeholderId = preceding.id;
+    }
+    if (placeholderId !== undefined) {
       return {
         history: pairedRows(events, {}),
-        tail: projectTurnProcess(`process:${last?.id ?? activeTurn!.id}`, [], options),
+        tail: projectTurnProcess(`process:${placeholderId}`, [], options),
       };
     }
+    if (preceding !== last) return { history: pairedRows(events, options) };
   }
   // An artifact-bearing tail may replace a card anywhere in settled history.
   if (last?.kind === "assistant" && last.artifacts?.length) {
@@ -446,7 +627,7 @@ export function projectChatRows(events: readonly ChatEvent[], options: Projectio
     historyRows.set(events, history);
   }
   const tail = last.kind === "notice" ? { kind: "notice" as const, event: last }
-    : last.text.trim() ? { kind: "message" as const, event: last } : undefined;
+    : hasMessageContent(last) ? { kind: "message" as const, event: last } : undefined;
   return { history, tail };
 }
 
@@ -573,10 +754,31 @@ function patchFiles(text: string, cwd?: string): string {
   return [...new Set(files)].join(", ");
 }
 
+const CASE_INSENSITIVE_ANTIGRAVITY_TOOLS = new Set([
+  "update_steps",
+  "invoke_subagent",
+  "manage_task",
+  "schedule",
+  "ask_question",
+  "send_message",
+]);
+
+/** Normalizes ACP/Antigravity "Run <tool>" names into their bare tool identifier when applicable. */
+function normalizedToolKey(name: string | undefined): string {
+  const trimmed = (name ?? "").trim();
+  const prefixed = /^run\s+([a-z][a-z0-9_]*)$/iu.exec(trimmed);
+  if (prefixed) return prefixed[1]!.toLowerCase();
+  const lower = trimmed.toLowerCase();
+  if (CASE_INSENSITIVE_ANTIGRAVITY_TOOLS.has(lower)) return lower;
+  return trimmed;
+}
+
 export function toolCategory(name: string | undefined): ToolVerb {
-  switch (name ?? "") {
+  const key = normalizedToolKey(name);
+  switch (key) {
     case "Bash": case "BashOutput": case "shell": case "exec_command": case "local_shell":
     case "终端": case "commandExecution": case "execute": case "run_command": case "write_stdin":
+    case "manage_task":
       return "ran";
     case "Read": case "read": case "read_file": case "view_file":
       return "read";
@@ -593,18 +795,27 @@ export function toolCategory(name: string | undefined): ToolVerb {
       return "fetched";
     case "WebSearch": case "web_search": case "webSearch": case "search_web":
       return "searchedWeb";
-    case "Task": case "Agent":
+    case "Task": case "Agent": case "invoke_subagent": case "send_message":
       return "subagent";
     case "TodoWrite":
       return "todos";
-    case "ExitPlanMode": case "update_plan":
+    case "ExitPlanMode": case "update_plan": case "update_steps":
       return "plan";
-    case "AskUserQuestion":
+    case "AskUserQuestion": case "ask_question":
       return "asked";
+    case "schedule":
+      return "called";
     case "imageView": case "view_image":
       return "viewed";
-    default:
+    default: {
+      const lower = key.toLowerCase();
+      if (lower === "update_steps") return "plan";
+      if (lower === "invoke_subagent" || lower === "send_message") return "subagent";
+      if (lower === "manage_task") return "ran";
+      if (lower === "ask_question") return "asked";
+      if (lower === "schedule") return "called";
       return "called";
+    }
   }
 }
 
@@ -648,13 +859,14 @@ export function toolSummary(
 ): { verb: string; target: string } {
   const say = verbs[language];
   const tool = name ?? "";
+  const canonical = normalizedToolKey(name);
   const args = parse(input);
   const cwd = options.cwd;
   const pick = (verb: ToolVerb, target: string) => ({ verb: say[verb], target: clip(firstLine(target)) });
   const pickPath = (verb: ToolVerb, raw: string) => pick(verb, shortenPathForDisplay(raw, cwd));
   const pickCmd = (raw: string) => pick("ran", unwrapShellCommand(raw, cwd));
 
-  switch (tool) {
+  switch (canonical) {
     case "Bash": case "BashOutput": return pickCmd(field(args, "command", "description"));
     case "Read": return pickPath("read", field(args, "file_path", "path"));
     case "Edit": case "MultiEdit": return pickPath("edited", field(args, "file_path", "path"));
@@ -693,6 +905,43 @@ export function toolSummary(
       return pick("searchedWeb", field(args, "query", "Query") || firstLine(input));
     case "apply_patch": return pick("edited", patchFiles(args ? field(args, "input", "patch") : input, cwd) || firstLine(input));
     case "update_plan": return pick("plan", field(args, "explanation"));
+    case "update_steps": {
+      const steps = Array.isArray(args?.steps) ? args.steps : Array.isArray(args?.entries) ? args.entries : undefined;
+      const stepCount = steps ? (language === "zh-CN" ? `${steps.length} 步` : `${steps.length} ${steps.length === 1 ? "step" : "steps"}`) : "";
+      return pick("plan", field(args, "explanation", "summary") || stepCount);
+    }
+    case "invoke_subagent": {
+      const role = field(args, "Role", "role", "TypeName", "typeName", "type_name");
+      const prompt = firstLine(field(args, "Prompt", "prompt", "description"));
+      return pick("subagent", [role, prompt].filter(Boolean).join(" · ") || firstLine(input));
+    }
+    case "manage_task": {
+      const action = field(args, "Action", "action");
+      const taskId = field(args, "TaskId", "taskId", "task_id");
+      return pick("ran", [action, taskId].filter(Boolean).join(" ") || firstLine(input));
+    }
+    case "schedule": {
+      const cron = field(args, "CronExpression", "cronExpression", "cron");
+      const durationRaw = args?.DurationSeconds ?? args?.durationSeconds;
+      const duration = typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : undefined;
+      const prompt = firstLine(field(args, "Prompt", "prompt"));
+      const kindLabel = cron
+        ? (language === "zh-CN" ? `定时任务 (${cron})` : `Cron (${cron})`)
+        : duration !== undefined
+          ? (language === "zh-CN" ? `延时 ${duration}s` : `Timer (${duration}s)`)
+          : (language === "zh-CN" ? "定时任务" : "Schedule");
+      return pick("called", [kindLabel, prompt].filter(Boolean).join(" · "));
+    }
+    case "ask_question": {
+      const questions = Array.isArray(args?.questions) ? args.questions as Array<Record<string, unknown>> : [];
+      const firstQuestion = field(questions[0], "question", "Question", "header", "title");
+      return pick("asked", field(args, "question", "Question", "title", "Title", "prompt", "Prompt") || firstQuestion || firstLine(input));
+    }
+    case "send_message": {
+      const recipient = field(args, "Recipient", "recipient");
+      const message = firstLine(field(args, "Message", "message"));
+      return pick("subagent", [recipient, message].filter(Boolean).join(" · ") || firstLine(input));
+    }
     case "imageView": case "view_image": return pickPath("viewed", field(args, "path", "filePath") || firstLine(input));
     case "mcpToolCall": return pick("called", [field(args, "server"), field(args, "tool", "name")].filter(Boolean).join(" · ") || firstLine(input));
     case "write_stdin": return pick("ran", field(args, "chars", "session_id"));
@@ -790,6 +1039,13 @@ export function toolInlineDiff(name: string | undefined, input: string, cwd?: st
       path: filePath,
       oldText: typeof args.TargetContent === "string" ? args.TargetContent : "",
       newText: typeof args.ReplacementContent === "string" ? args.ReplacementContent : "",
+    };
+  }
+  if (typeof args.Target === "string" || typeof args.Replacement === "string") {
+    return {
+      path: filePath,
+      oldText: typeof args.Target === "string" ? args.Target : "",
+      newText: typeof args.Replacement === "string" ? args.Replacement : "",
     };
   }
   return undefined;

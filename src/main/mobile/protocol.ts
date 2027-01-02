@@ -1,4 +1,6 @@
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
+import type { StructuredChatSummary } from "../../shared/structured-chat";
+import { sessionAgent } from "../../shared/activity-session";
 import { posix } from "node:path";
 import { cloudChannels, type CloudProjectRecord } from "../../shared/cloud-sessions";
 import { dailyChatChannels } from "../../shared/daily-chat";
@@ -7,6 +9,7 @@ import { taskEditRevision } from "../tasks/TaskStore";
 import { isMobileProjectPath, parseMobileProjectId } from "./mobile-project-id";
 
 export const MOBILE_PROTOCOL = 1;
+const mobileChatReads = ["remote-chat:list", "remote-chat:models", "remote-chat:snapshot"];
 const mobileDailyChatReads = [
   dailyChatChannels.list, dailyChatChannels.models, dailyChatChannels.snapshot, dailyChatChannels.promotePreview,
 ];
@@ -30,6 +33,7 @@ const mobileTrackerReads = ["mobile:tracker-sources", "mobile:tracker-items"];
 const mobileRuntimeAndPrReads = ["mobile:runtime-controls-get", "mobile:pr-watch-list", "mobile:pr-mr-list"];
 /** Commands that only read: a retry just reads again, so their (often large) results are not kept for replay. */
 export const mobileReadCommands = new Set([
+  ...mobileChatReads,
   cloudChannels.projectsList,
   ...mobileDailyChatReads,
   "mobile:usage", "mobile:usage-stats", "mobile:inbox",
@@ -55,6 +59,10 @@ export const mobileReadCommands = new Set([
   "voice:list", "voice:config", "voice:codex-models",
 ]);
 export const mobileCommands = new Set([
+  ...mobileChatReads, "remote-chat:create", "remote-chat:send", "remote-chat:answer", "remote-chat:stop",
+  "remote-chat:options", "remote-chat:rename", "remote-chat:archive", "remote-chat:delete", "remote-chat:recover",
+  // Classify Core's maintenance writes too. Desktop exposes only registered handlers.
+  "remote-chat:runtime-settings", "remote-chat:import",
   cloudChannels.projectsList, cloudChannels.projectsSave, cloudChannels.projectsDelete,
   "mobile:usage", "mobile:usage-stats", "mobile:account-switch", "mobile:inbox", "mobile:inbox-action",
   ...mobileInboxAndSettingsReads,
@@ -70,8 +78,9 @@ export const mobileCommands = new Set([
   dailyChatChannels.recover, dailyChatChannels.answer, dailyChatChannels.rename, dailyChatChannels.pin,
   dailyChatChannels.markRead, dailyChatChannels.delete, dailyChatChannels.promoteExecute,
   "mobile:autopilot-summary", "mobile:autopilot-decision", "mobile:autopilot-approval", "mobile:autopilot-run-action",
-  "mobile:session-chat", "mobile:session-chat-send", "mobile:session-chat-prompt", "mobile:session-chat-answer", "mobile:session-approval", "mobile:session-approval-decide", "mobile:session-upload-directory",
+  "mobile:session-chat", "mobile:session-chat-send", "mobile:session-chat-interrupt", "mobile:session-chat-prompt", "mobile:session-chat-answer", "mobile:session-approval", "mobile:session-approval-decide", "mobile:session-upload-directory",
   "mobile:agent-history", "mobile:session-start", "mobile:session-resume", "mobile:session-fork",
+  "mobile:session-title-set",
   ...mobileThreadReads, "mobile:session-handoff", "mobile:issue-thread-launch",
   ...mobileArtifactAndEnvironmentReads, "mobile:notes-save", "mobile:notes-delete", "mobile:cli-update",
   "mobile:bot-snapshot", "mobile:bot-messages", "mobile:bot-model-options", "mobile:bot-options", "mobile:bot-create", "mobile:bot-send", "mobile:bot-image-save", "mobile:bot-image",
@@ -137,20 +146,39 @@ export function publicResult(value: unknown): unknown {
   ).map(([key, item]) => [key, publicResult(item)]));
 }
 
-interface MobileSnapshotOptions {
+export interface MobileSnapshotOptions {
   isLocal?: (host: HostRecord) => boolean;
   uplinkHostIdFor?: (hostId: string) => string | undefined;
   sessionTitleFor?: (sessionId: string) => string | undefined;
+  sessionConversationIdFor?: (sessionId: string) => string | undefined;
   cloudProjects?: CloudProjectRecord[];
+  structuredChats?: readonly StructuredChatSummary[];
+  chatTitleFor?: (chatId: string) => string | undefined;
+}
+
+function mobileChatSession(chat: StructuredChatSummary, chatTitleFor?: MobileSnapshotOptions["chatTitleFor"]) {
+  const id = "chat:" + chat.id;
+  const name = chat.title || posix.basename(chat.cwd);
+  const state = chat.status === "working" || chat.status === "starting" ? "running"
+    : chat.status === "waiting" || chat.status === "unavailable" ? chat.status
+    : chat.lastTurn?.status === "failed" ? "failed" : "done";
+  const row = {
+    id, chatID: chat.id, remoteSessionID: id, hostID: chat.hostId,
+    name, title: chatTitleFor?.(chat.id)?.trim() || name, kind: "structured_chat" as const,
+    directory: chat.cwd, state, agentType: chat.agent, agentSessionID: chat.agentSessionId,
+    attentionType: chat.prompt?.kind, pendingTool: chat.prompt?.title, lastActivityAt: chat.updatedAt ?? chat.createdAt,
+  };
+  return row as typeof row & { cloudProvider?: never; pane?: never };
 }
 
 export function mobileSnapshot(
-  snapshot: AppSnapshot,
+  snapshot: AppSnapshot & Pick<MobileSnapshotOptions, "structuredChats" | "chatTitleFor">,
   options?: MobileSnapshotOptions | MobileSnapshotOptions["isLocal"],
   legacyUplinkHostIdFor?: MobileSnapshotOptions["uplinkHostIdFor"],
   legacySessionTitleFor?: MobileSnapshotOptions["sessionTitleFor"],
 ) {
-  const { isLocal, uplinkHostIdFor, sessionTitleFor, cloudProjects }: MobileSnapshotOptions =
+  const { isLocal, uplinkHostIdFor, sessionTitleFor, sessionConversationIdFor, cloudProjects,
+    structuredChats = snapshot.structuredChats, chatTitleFor = snapshot.chatTitleFor }: MobileSnapshotOptions =
     typeof options === "function" || options === undefined
       ? { isLocal: options, uplinkHostIdFor: legacyUplinkHostIdFor, sessionTitleFor: legacySessionTitleFor }
       : options;
@@ -181,14 +209,17 @@ export function mobileSnapshot(
       completed: task.completed ?? false, priority: task.priority, checklist: task.checklist, repo: task.repo,
       editRevision: taskEditRevision(task),
     })),
-    sessions: sessions.map((session) => {
+    sessions: [...sessions.map((session) => {
       const title = sessionTitleFor?.(session.id)?.trim() || undefined;
+      const agentSessionID = sessionConversationIdFor?.(session.id)?.trim();
+      const agent = sessionAgent(session);
       const { cloud } = session;
       const project = cloud?.provider === "agy" ? cloud.confirmedProject ?? cloud.requestedProject : undefined;
       const knownCloud = cloud?.provider === "codex" || cloud?.provider === "agy" ? cloud : undefined;
       return {
         id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
         ...(title ? { title } : {}),
+        ...(agentSessionID ? { agentSessionID } : {}),
         // iOS reserves environmentKind for the host VM. Keep account and remote conversation IDs private.
         ...(cloud ? { cloudProvider: cloud.provider } : {}),
         ...(cloud?.provider === "codex" && cloud.envId ? { cloudEnvId: cloud.envId } : {}),
@@ -198,13 +229,15 @@ export function mobileSnapshot(
         ...(knownCloud?.repo ? { cloudRepo: knownCloud.repo } : {}),
         kind: session.provider === "shell" ? "shell" : "tmux", directory: session.cwd ?? "~",
         remoteSessionID: session.remoteSessionId, pane: session.tmuxPane, state: session.runtimeState,
-        agentType: session.agentType, attentionType: session.attentionType, pendingTool: session.pendingTool,
+        agentType: agentSessionID && agent !== "terminal" ? agent : session.agentType,
+        attentionType: session.attentionType, pendingTool: session.pendingTool,
         preview: session.preview?.trim().slice(0, 400) || undefined, lastActivityAt: session.lastActivityAt,
         subagentCount: session.subagents ? activeSubagentsOf(session).length : undefined,
         programStatusLabel: session.programStatus?.message, programStatusState: session.programStatus?.state,
         programStatusKind: session.programStatus?.kind, hookEvent: session.hookState?.event,
       };
-    }),
+    }), ...(structuredChats ?? []).filter((chat) => !("archived" in chat && chat.archived === true))
+      .map((chat) => mobileChatSession(chat, chatTitleFor))],
     bots: [], messages: [],
   };
 }

@@ -197,6 +197,19 @@ describe("daily chat feed", () => {
     expect(client.recover).toHaveBeenCalledTimes(2);
   });
 
+  it("forwards attachment-only messages and retries only the same attachment delivery", async () => {
+    const { feed, client } = setup();
+    const folder = { id: "dir", kind: "folder", category: "folder", hostPath: "/tmp/demo", name: "demo", sizeBytes: 10 } as const;
+    client.send.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(delivery);
+    await expect(feed.send("", [], { attachments: [folder] })).rejects.toThrow("offline");
+    await expect(feed.send("", undefined, { attachments: [{ ...folder }] })).rejects.toThrow("offline");
+    await feed.send("", [], { attachments: [{ ...folder, hostPath: "/tmp/other/demo" }] });
+    const [[first], [second], [changed]] = client.send.mock.calls;
+    expect(first).toEqual({ chatId: "chat", text: "", attachments: [folder], clientMessageId: expect.any(String) });
+    expect(second).toEqual(first);
+    expect(changed.clientMessageId).not.toBe(first.clientMessageId);
+  });
+
   it("reads the current binding on each send and omits it when the getter returns undefined", async () => {
     let binding: DailyChatTargetBinding | undefined;
     const { feed, client } = setup(undefined, () => binding);

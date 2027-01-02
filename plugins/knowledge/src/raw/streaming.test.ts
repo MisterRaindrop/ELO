@@ -152,7 +152,7 @@ async function rerunWithGc(resultFile: string, testName = memoryTest): Promise<v
   const require = createRequire(import.meta.url);
   const vitest = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
   // Vitest supplies separate execArgv to its pool, so enable GC in that worker too.
-  const child = fork(vitest, ["run", "--configLoader", "runner", fileURLToPath(import.meta.url), "-t", testName, "--pool=forks", "--execArgv=--expose-gc"], {
+  const child = fork(vitest, ["run", fileURLToPath(import.meta.url), "-t", testName, "--pool=forks", "--execArgv=--expose-gc"], {
     execPath: process.execPath,
     execArgv: ["--expose-gc"],
     env: { ...process.env, MOSHI_STREAMING_GC_RESULT: resultFile },

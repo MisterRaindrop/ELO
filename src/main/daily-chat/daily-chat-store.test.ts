@@ -379,7 +379,23 @@ describe("DailyChatStore", () => {
     await expect(lstat(transcript(a))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it.each(["gemini", "antigravity", "opencode", "api"] as const)("reopens %s records with local transcripts and no native scratch path", async (driver) => {
+  it("upgrades local Antigravity transcripts with native scratch and preserves attachments across restarts", async () => {
+    const chat = record({ driver: "antigravity", binding: { kind: "cli", provider: "antigravity", accountId: "system" } });
+    const legacy = first(chat);
+    await store.createRecord(chat, legacy);
+    const next = { ...first(chat, ""), attachments: [{
+      id: "dir", name: "demo", hostPath: "/tmp/demo", kind: "folder", category: "folder", sizeBytes: 9, sampleEntries: ["main.ts"],
+    }] } as const;
+    await store.appendTranscript(chat.id, [next, complete(next)]);
+    const scratch = await store.ensureScratch(chat.id);
+    await appendFile(transcript(chat), JSON.stringify({ ...next, attachments: "bad" }) + "\n");
+    const reopened = new DailyChatStore(userData);
+    expect((await reopened.getRecord(chat.id))?.scratchCwd).toBe(scratch);
+    expect((await reopened.readTranscript(chat.id)).entries).toEqual([legacy, next, complete(next)]);
+    expect(await reopened.findTurn(chat.id, { turnId: next.turnId })).toEqual([next, complete(next)]);
+  });
+
+  it.each(["gemini", "opencode", "api"] as const)("reopens %s records with local transcripts and no native scratch path", async (driver) => {
     const chat = record({
       driver,
       binding: driver === "api"

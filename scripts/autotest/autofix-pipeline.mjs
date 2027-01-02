@@ -195,7 +195,8 @@ function repositorySource(head, failure, sourceFile) {
 }
 
 const vitestConfigFor = (file) => (file.startsWith("src/") ? "vitest.config.ts" : "vitest.nightly.config.ts");
-const vitestFor = (file) => ["node", "/deps/vitest/vitest.mjs", "run", "--configLoader", "runner", "-c", vitestConfigFor(file)];
+// The verifier mounts node_modules read-only, so avoid writing a bundled config there.
+const vitestFor = (file) => ["node", "/deps/vitest/vitest.mjs", "run", "--configLoader", "native", "-c", vitestConfigFor(file)];
 const vitest = vitestFor("tests/nightly/");
 const reportMarker = "\nNIGHTLY_VITEST_JSON\n";
 

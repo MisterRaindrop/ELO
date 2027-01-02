@@ -15,7 +15,8 @@ import {
 } from "../shared/autopilot-contracts";
 import { hookChannels, hookEventChannels, type HostHookStatus } from "../shared/hook-contracts";
 import { executionChannels } from "../shared/execution-contracts";
-import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
+import { agentCatalogEventChannels, type AgentDetection } from "../shared/agent-launch-defaults";
+import { botChangedChannel, botChannels, botFocusChannel, botModelOptionsUpdatedChannel, type BrainModelOption, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
 import { updaterChangedChannel, updaterChannels, type UpdateState } from "../shared/updater-contracts";
 import {
   agentCliUpdateEventChannels,
@@ -68,7 +69,7 @@ import {
 import { customAgentsAndDiagnosticsInvokeChannels } from "../shared/custom-agents";
 import type { StructuredChatPatch } from "../shared/structured-chat";
 import { attachmentChannels, attachmentInvokeChannels, type AttachmentProgressEvent } from "../shared/attachments";
-import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatAnswerRequest, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
+import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, frameDailyChatAnswer, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
 import {
   ipcChannels,
   structuredChatInvokeChannels,
@@ -146,15 +147,23 @@ const invokeChannels = new Set<string>([
   uplinkChannels.hostStatus,
   uplinkChannels.hostEnable,
   uplinkChannels.hostSetPolicy,
+  uplinkChannels.hostSetSummarySync,
+  uplinkChannels.hostSummarySyncStatus,
   uplinkChannels.hostRevokeThisDevice,
   uplinkChannels.hostDecommission,
   uplinkChannels.hostUpgrade,
+  uplinkChannels.hostDeployCore,
   uplinkChannels.upCreateCommand,
   uplinkChannels.upListTickets,
   uplinkChannels.upPollTicket,
   uplinkChannels.upCancelTicket,
   uplinkChannels.rosterGetStatus,
   uplinkChannels.rosterInitOwner,
+  uplinkChannels.rosterExportRecoveryKit,
+  uplinkChannels.rosterAppleKeychainStatus,
+  uplinkChannels.rosterSaveRecoveryKitToAppleKeychain,
+  uplinkChannels.rosterRecoverOwnerFromAppleKeychain,
+  uplinkChannels.rosterDeleteRecoveryKitFromAppleKeychain,
   uplinkChannels.rosterAckRecoveryKit,
   uplinkChannels.rosterSync,
   uplinkChannels.rosterRevokeDevice,
@@ -468,6 +477,16 @@ const bridge = {
     }
     return () => { if (browserConsumer === listener) browserConsumer = undefined; };
   },
+  onModelOptionsUpdated: (listener: (options: BrainModelOption[]) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, options: BrainModelOption[]): void => listener(options);
+    ipcRenderer.on(botModelOptionsUpdatedChannel, handler);
+    return () => ipcRenderer.removeListener(botModelOptionsUpdatedChannel, handler);
+  },
+  onAgentDetectionUpdated: (listener: (detection: AgentDetection) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, detection: AgentDetection): void => listener(detection);
+    ipcRenderer.on(agentCatalogEventChannels.detectionUpdated, handler);
+    return () => ipcRenderer.removeListener(agentCatalogEventChannels.detectionUpdated, handler);
+  },
   onBotChanged: (listener: (event: BotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: BotChangedEvent): void => listener(payload);
     ipcRenderer.on(botChangedChannel, handler);
@@ -543,17 +562,7 @@ const bridge = {
       }
       return ipcRenderer.invoke("elo-core:invoke", { method, params: args ?? {} });
     }
-    // The Daily v1 IPC parser projects answers onto optionIds and text. Frame V2
-    // only on this channel so free-form answers are never interpreted as JSON.
-    if (channel === dailyChatChannels.answer) {
-      const request = payload as DailyChatAnswerRequest;
-      if (request?.answer?.structured) {
-        payload = {
-          ...request,
-          answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify(request.answer) },
-        };
-      }
-    }
+    if (channel === dailyChatChannels.answer) payload = frameDailyChatAnswer(payload);
     const method = coreInvokeRoutes.get(channel);
     return method
       ? ipcRenderer.invoke("elo-core:invoke", { method, params: payload ?? {} })
@@ -591,6 +600,11 @@ const bridge = {
     const handler = (_event: Electron.IpcRendererEvent, job: WorktreeCleanupJob): void => listener(job);
     ipcRenderer.on(worktreeCleanupJobChanged, handler);
     return () => ipcRenderer.removeListener(worktreeCleanupJobChanged, handler);
+  },
+  onDailyChatModelsInvalidated: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on(dailyChatEventChannels.modelsInvalidated, handler);
+    return () => ipcRenderer.removeListener(dailyChatEventChannels.modelsInvalidated, handler);
   },
   onDailyChatSummaryPatch: (listener: (patch: DailyChatSummaryPatch) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, patch: DailyChatSummaryPatch): void => listener(patch);

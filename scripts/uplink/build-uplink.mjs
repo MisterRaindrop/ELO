@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -109,7 +109,7 @@ function tarEntriesSync(bytes) {
   return entries;
 }
 
-function binaryHash(archive, file, spec, executable) {
+function binaryHash(archive, file, spec, executable, verifyDarwin) {
   // Never extract an archive into the workspace. Hash the exact executable that will be installed.
   const maxOutputLength = (executable === "elo-core" ? 128 : 32) * 1024 * 1024;
   const bytes = gunzipSync(archive, { maxOutputLength });
@@ -124,6 +124,7 @@ function binaryHash(archive, file, spec, executable) {
       const { assertMachO64, assertRustElfPaths } = darwinTools();
       assertMachO64(binary, spec.arch, file);
       assertRustElfPaths(binary, homedir());
+      verifyDarwin?.(binary, spec.arch);
     } else if (binary.length < 64 || binary.readUInt32BE(0) !== 0x7f454c46 ||
         binary[4] !== 2 || binary[5] !== 1 || binary.readUInt16LE(18) !== spec.machine) {
       throw new Error(`Wrong ELF architecture in ${file}`);
@@ -134,22 +135,22 @@ function binaryHash(archive, file, spec, executable) {
   return digest;
 }
 
-export function describeArtifact(dir, executable, spec, read) {
+export function describeArtifact(dir, executable, spec, read, verifyDarwin) {
   const { platform, arch, target } = spec;
   const file = `${executable}-${platform}-${arch}.tar.gz`;
   const bytes = read(dir, file);
   return {
     platform, arch, target, file,
-    binarySha256: binaryHash(bytes, file, spec, executable),
+    binarySha256: binaryHash(bytes, file, spec, executable, verifyDarwin),
     archiveSha256: sha256(bytes),
   };
 }
 
-export function createManifest(dir, { includeOptionalDarwin = true, darwinOnly = false } = {}) {
+export function createManifest(dir, { includeOptionalDarwin = true, darwinOnly = false, verifyDarwin } = {}) {
   const targets = darwinOnly ? [] : [...linuxTargets];
   if (includeOptionalDarwin) targets.push(...darwinTargets(dir, "elo-uplink"));
   if (!targets.length) throw new Error("Missing Darwin elo-uplink archives");
-  const artifacts = targets.map((spec) => describeArtifact(dir, "elo-uplink", spec, readOutput));
+  const artifacts = targets.map((spec) => describeArtifact(dir, "elo-uplink", spec, readOutput, verifyDarwin));
   const { version: appVersion } = JSON.parse(readFileSync(join(project, "package.json"), "utf8"));
   // Keep provenance with the archives, even for mixed builds that bypass the Docker cache.
   return { version: uplinkVersion(), appVersion, protocolVersion: 2, sourceHash: computeUplinkSourceHash(project), artifacts };
@@ -189,6 +190,21 @@ export function computeUplinkSourceHash(projectDir) {
   return computeMuslSourceHash(projectDir, "uplink");
 }
 
+// The release manifest includes the desktop version and the entire workspace.
+// Only the Cargo closure of elo-uplink contributes executable bytes.
+export function computeUplinkBinaryHash(projectDir) {
+  const { daemonCargoInputs } = require("../remote-daemon/cargo-inputs.mjs");
+  const read = (path) => readFileSync(join(projectDir, path), "utf8");
+  const { directories } = daemonCargoInputs(read, "elo-uplink");
+  const paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+  for (const dir of ["scripts/uplink", ...directories]) {
+    for (const entry of readdirSync(join(projectDir, dir), { recursive: true, withFileTypes: true })) {
+      if (!entry.isDirectory()) paths.push(relative(projectDir, join(entry.parentPath, entry.name)));
+    }
+  }
+  return sha256(JSON.stringify(paths.sort().map((path) => [path, sha256(readFileSync(join(projectDir, path)))])));
+}
+
 export function cargoMounts(name, env = process.env, arches = ["x64", "arm64"]) {
   const root = resolve(env.ELO_DOCKER_CARGO_CACHE_DIR || join(homedir(), ".cache", "elo-docker-cargo"));
   return [
@@ -201,12 +217,12 @@ export function cargoMounts(name, env = process.env, arches = ["x64", "arm64"]) 
   });
 }
 
-function verifiedArchives(dir, stamp, hash, { manifestName, readOutput, createManifest, checksums }) {
+function verifiedArchives(dir, stamp, hash, cacheKey, { manifestName, readOutput, createManifest, checksums }) {
   try {
     if (readFileSync(stamp, "utf8").trim() !== hash) return;
     const json = readOutput(dir, manifestName);
     // A shared cache can describe another worktree's release of the same version.
-    if (readFileSync(stamp + ".manifest", "utf8") !== sha256(hash + sha256(json))) return;
+    if (readFileSync(stamp + ".manifest", "utf8") !== sha256(cacheKey + sha256(json))) return;
     const manifest = createManifest(dir);
     const names = [manifestName, "SHA256SUMS", ...manifest.artifacts.map(({ file }) => file)];
     if (!isDeepStrictEqual(JSON.parse(json), manifest)
@@ -219,13 +235,18 @@ function verifiedArchives(dir, stamp, hash, { manifestName, readOutput, createMa
   }
 }
 
+function cacheRoot() {
+  return process.env.ELO_BUILD_CACHE_DIR || join(homedir(), ".cache", "elo-build-cache");
+}
+
 export function publishArchives(config) {
   const { name, dir, build, force, cacheable, sourceHash, manifestName, writeManifest } = config;
-  const cache = process.env.ELO_BUILD_CACHE_DIR || join(homedir(), ".cache", "elo-build-cache");
+  const cache = cacheRoot();
   const stamp = join(cache, `${name}-input-hash.txt`);
   const hash = sourceHash();
+  const cacheKey = config.cacheKey ? sha256(JSON.stringify([hash, config.cacheKey])) : hash;
   if (cacheable && !force) {
-    const verified = verifiedArchives(dir, stamp, hash, config);
+    const verified = verifiedArchives(dir, stamp, hash, cacheKey, config);
     if (verified) {
       console.log(`[elo-${name}] up-to-date, reusing verified archives in ${dir}`);
       return verified;
@@ -253,6 +274,7 @@ export function publishArchives(config) {
       }
     }
     if (hash !== manifest.sourceHash) throw new Error(`elo-${name} inputs changed during the build`);
+    config.saveCache?.();
     const digest = cacheable && sha256(readFileSync(join(stage, manifestName)));
     mkdirSync(dir, { recursive: true });
     // Commit the manifest last, then retire files left over from a wider target set.
@@ -266,7 +288,7 @@ export function publishArchives(config) {
     if (cacheable) {
       mkdirSync(cache, { recursive: true });
       // Bind the pair even if simultaneous publishers interleave their stamp writes.
-      writeFileSync(stamp + ".manifest", sha256(hash + digest));
+      writeFileSync(stamp + ".manifest", sha256(cacheKey + digest));
       writeFileSync(stamp, hash + "\n");
     }
     return manifest;
@@ -290,12 +312,12 @@ function buildLinuxArchives(stage) {
   ], { stdio: "inherit" });
 }
 
-export function buildDarwinArchives(stage, name, arches) {
+export function buildDarwinArchives(stage, name, arches, native) {
   const { buildSignedDarwinBinary, packDeterministicTarGz } = darwinTools();
   for (const arch of arches) {
     const targetDir = resolve(project, process.env.CARGO_TARGET_DIR ||
       join(homedir(), ".cargo", `${name}-target`, `darwin-${arch}`));
-    const bytes = buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch: 0 });
+    const bytes = buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch: 0, native: native?.get(arch) });
     writeFileSync(join(stage, `${name}-darwin-${arch}.tar.gz`), packDeterministicTarGz(name, bytes, 0));
   }
 }
@@ -309,35 +331,77 @@ export function stageOptionalDarwin(dir, stage, name, carry) {
   }
 }
 
-function buildArchives(stage, { darwinOnly, darwinArches }) {
-  if (darwinArches.length && process.platform !== "darwin") throw new Error("Darwin builds require macOS");
+function buildArchives(stage, { darwinOnly, darwinArches, native }) {
   if (!darwinOnly) buildLinuxArchives(stage);
-  if (darwinArches.length) buildDarwinArchives(stage, "elo-uplink", darwinArches);
+  if (darwinArches.length) buildDarwinArchives(stage, "elo-uplink", darwinArches, native);
 }
 
 export function buildUplink(dir = outputDir, build = buildArchives, options = {}) {
   const { force = false, darwinOnly = false } = options;
   const requested = options.darwinArches?.length ? options.darwinArches : darwinOnly ? [hostArch] : [];
   const keepLinux = darwinOnly && linuxTargets.some(({ arch }) => hasArchive(dir, "elo-uplink", "linux", arch));
+  const manifestOptions = { includeOptionalDarwin: requested.length > 0, darwinOnly: darwinOnly && !keepLinux };
+  const cacheable = build === buildArchives;
+  // Minimal Linux-only build contexts may not include the workspace dependency reader.
+  const inputHash = cacheable && existsSync(join(project, "scripts/remote-daemon/cargo-inputs.mjs"))
+    ? computeUplinkBinaryHash(project) : undefined;
+  const native = new Map();
+  if (cacheable) {
+    for (const arch of requested) native.set(arch, darwinTools().darwinBuildInputs("elo-uplink", arch, inputHash));
+  }
+  const nativeHash = native.size && sha256(readFileSync(join(project, "scripts/remote-daemon/build-remote-daemon.mjs")));
+  const darwinKey = (arch) => [arch, nativeHash, native.get(arch).fingerprint, native.get(arch).prebuilt?.sha256,
+    process.env.CARGO_ENCODED_RUSTFLAGS ?? process.env.RUSTFLAGS];
+  const verifyDarwin = (bytes, arch) => darwinTools().verifyDarwinBinary(bytes, native.get(arch).fingerprint);
+  const pendingWrites = [];
+  function cached(stage, platform, arches, key) {
+    const { artifactCache } = require("../build-artifact-cache.mjs");
+    const cache = artifactCache(cacheRoot(), ["elo-uplink", inputHash, platform, key]);
+    const files = arches.map((arch) => `elo-uplink-${platform}-${arch}.tar.gz`);
+    if (!force && cache.restore(stage, files, () => {
+      const specs = platform === "linux" ? linuxTargets : darwinTargets().filter(({ arch }) => arches.includes(arch));
+      for (const spec of specs) describeArtifact(stage, "elo-uplink", spec, readOutput, verifyDarwin);
+      return true;
+    })) {
+      console.log(`[elo-uplink] reusing verified ${platform} ${arches.join(",")} archives`);
+      return;
+    }
+    if (platform === "linux") buildLinuxArchives(stage);
+    else buildDarwinArchives(stage, "elo-uplink", arches, native);
+    pendingWrites.push(() => cache.save(stage, files));
+  }
   return publishArchives({
-    name: "uplink", dir, force, cacheable: build === buildArchives && !requested.length,
+    name: "uplink", dir, force, cacheable,
+    cacheKey: cacheable && [inputHash, manifestOptions, requested.map(darwinKey)],
     build(stage, carry) {
       // Require a complete pair whenever a previous Linux build is present.
       if (keepLinux) {
         for (const { arch } of linuxTargets) carry(`elo-uplink-linux-${arch}.tar.gz`);
       }
-      build(stage, { darwinOnly, darwinArches: requested });
+      if (inputHash) {
+        if (!darwinOnly) cached(stage, "linux", linuxTargets.map(({ arch }) => arch), "musl-pair");
+        for (const arch of requested) cached(stage, "darwin", [arch], darwinKey(arch));
+      } else {
+        build(stage, { darwinOnly, darwinArches: requested, native });
+      }
       for (const arch of requested) {
         if (!hasArchive(stage, "elo-uplink", "darwin", arch)) {
           throw new Error(`Missing requested archive: elo-uplink-darwin-${arch}.tar.gz`);
         }
       }
     },
+    saveCache() {
+      if (inputHash && inputHash !== computeUplinkBinaryHash(project)) throw new Error("Uplink build inputs changed");
+      for (const save of pendingWrites) save();
+    },
     sourceHash: () => computeUplinkSourceHash(project), manifestName, checksums, readOutput,
-    createManifest: (targetDir) => createManifest(targetDir, { includeOptionalDarwin: false }),
-    writeManifest: (stage) => writeManifest(stage, {
-      includeOptionalDarwin: requested.length > 0, darwinOnly: darwinOnly && !keepLinux,
-    }),
+    createManifest(targetDir) {
+      const manifest = createManifest(targetDir, { ...manifestOptions, verifyDarwin });
+      const arches = manifest.artifacts.filter(({ platform }) => platform === "darwin").map(({ arch }) => arch);
+      if (!isDeepStrictEqual(new Set(arches), new Set(requested))) throw new Error("Cached Darwin target mismatch");
+      return manifest;
+    },
+    writeManifest: (stage) => writeManifest(stage, manifestOptions),
   });
 }
 

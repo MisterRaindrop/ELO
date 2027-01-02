@@ -26,6 +26,11 @@ import type { RemoteCommandRunner } from "../remote";
 import { isTmuxPaneId, requireTmuxPaneId, tmuxStateKey } from "./tmux-ids";
 
 const SHELLS = "bash|zsh|sh|fish|dash|ksh|tcsh|-bash|-zsh|-sh";
+const IN_COPY_MODE = "#{==:#{pane_in_mode},1}";
+
+function blockedKeyResponse(target: string): string {
+  return `if-shell -F -t ${target} '${IN_COPY_MODE}' 'display-message -p MOSHI_COPY_MODE' 'display-message -p MOSHI_BUSY'`;
+}
 
 /**
  * The Agent-terminal operations on tmux panes: each one a short script run on the host through
@@ -55,6 +60,25 @@ export class TmuxAgentTerminal implements AgentTerminal {
     if (options.escapes) args.splice(3, 0, "-e");
     const result = await this.runner.run(host, ["sh", "-c", `${remotePathPreamble}; exec "$@"`, "sh", ...args]);
     return result.stdout;
+  }
+
+  async captureNormalScreen(host: HostRecord, paneId: string, _options?: { lines?: number }): Promise<string | null | undefined> {
+    // tmux -a omits scrollback. A blank viewport after clear cannot anchor the history
+    // that capture() will include once Codex leaves the alternate screen.
+    const script = `${remotePathPreamble};`
+      + ` s=$(tmux display-message -p -t "$1" '#{alternate_on}|#{history_size}') || exit 1;`
+      + ` [ "\${s%%|*}" = 0 ] && { printf 'MOSHI_INLINE\\n'; exit 0; };`
+      + ` [ "\${s%%|*}" = 1 ] || exit 1;`
+      // Protect trailing newlines from shell command substitution.
+      + ` out=$(tmux capture-pane -p -J -a -q -t "$1" && printf .) || exit 1; out=\${out%.};`
+      + ` if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then`
+      + ` [ "\${s#*|}" = 0 ] || { printf 'MOSHI_UNAVAILABLE\\n'; exit 0; }; out=''; fi;`
+      + ` printf 'MOSHI_ALT\\n%s' "$out"`;
+    const { stdout, exitCode } = await this.runner.run(host, ["sh", "-c", script, "sh", pane(paneId)]);
+    if (exitCode !== 0) return null;
+    if (stdout === "MOSHI_INLINE\n") return undefined;
+    const marker = "MOSHI_ALT\n";
+    return stdout.startsWith(marker) ? stdout.slice(marker.length) : null;
   }
 
   async sendText(host: HostRecord, paneId: string, text: string, expectSeq: number, options: { mark?: boolean } = {}): Promise<SendResult> {
@@ -148,16 +172,17 @@ export class TmuxAgentTerminal implements AgentTerminal {
 
   /**
    * Pastes one command line into a pane that sits at a shell and presses Enter, for a new
-   * session's first command. Checked on the host right before: a pane running anything else, or
-   * scrolled back, gets nothing. The paste is bracketed when the shell asked for it, so its line
+   * session's first command or a reconnect. Check the foreground, copy mode and pane synchronization
+   * together on the host before writing. The paste is bracketed when the shell asked for it, so its line
    * editor takes quoted newlines as text and only the Enter after the paste runs the line. Nothing
    * is cancelled first: a new shell may still be reading its startup files, which Ctrl-C would cut short.
    */
   async typeCommand(host: HostRecord, paneId: string, command: string): Promise<TypeCommandResult> {
     if (!command.trim()) throw new Error("没有要运行的命令");
     const script = `${remotePathPreamble};`
-      + ` s=$(tmux display-message -p -t "$1" '#{pane_in_mode}|#{pane_current_command}') || exit 1;`
-      + ` [ "\${s%%|*}" = 1 ] && { echo MOSHI_COPY_MODE; exit 0; }; cmd=\${s#*|};`
+      + ` s=$(tmux display-message -p -t "$1" '#{pane_in_mode}|#{pane_synchronized}|#{pane_current_command}') || exit 1;`
+      + ` [ "\${s%%|*}" = 1 ] && { echo MOSHI_COPY_MODE; exit 0; }; s=\${s#*|};`
+      + ` [ "\${s%%|*}" = 0 ] || { echo MOSHI_BUSY; exit 0; }; cmd=\${s#*|};`
       + ` case "$cmd" in ${SHELLS}) ;; *) echo MOSHI_BUSY; exit 0;; esac;`
       + ` b="moshi-$$"; tmux load-buffer -b "$b" - && tmux paste-buffer -p -d -b "$b" -t "$1"`
       + ` && { sleep 0.2 2>/dev/null || sleep 1; } && tmux send-keys -t "$1" Enter && echo MOSHI_SENT`;
@@ -166,6 +191,47 @@ export class TmuxAgentTerminal implements AgentTerminal {
     if (result.stdout.includes("MOSHI_COPY_MODE")) return "copy_mode";
     if (result.stdout.includes("MOSHI_BUSY")) return "busy";
     throw new Error("在终端里运行命令失败");
+  }
+
+  async sendEof(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult> {
+    if (!expectedCommand.trim() || /\p{Cc}/u.test(expectedCommand)) throw new Error("Invalid expected tmux command");
+    const target = pane(paneId);
+    // The expected command is a literal format operand. Only the validated pane ID enters tmux commands.
+    const expected = expectedCommand.replace(/[#},]/gu, "#$&");
+    const condition = `#{==:#{pane_in_mode}|#{pane_synchronized}|#{pane_active}|#{window_active}|#{pane_current_command},0|0|1|1|${expected}}`;
+    // Keep the foreground check and C-d in the same server operation so a second client can't race a shell return.
+    const { stdout, exitCode } = await this.runner.run(host, [
+      "sh", "-c", `${remotePathPreamble}; exec "$@"`, "sh",
+      "tmux", "if-shell", "-F", "-t", target, condition,
+      `send-keys -t ${target} C-d ; display-message -p MOSHI_SENT`,
+      blockedKeyResponse(target),
+    ]);
+    if (exitCode !== 0) throw new Error("Failed to send tmux EOF");
+    switch (stdout.trim()) {
+      case "MOSHI_SENT": return "sent";
+      case "MOSHI_COPY_MODE": return "copy_mode";
+      case "MOSHI_BUSY": return "busy";
+      default: throw new Error("Missing tmux EOF acknowledgment");
+    }
+  }
+
+  async sendCancel(host: HostRecord, paneId: string): Promise<"sent" | "copy_mode"> {
+    const target = pane(paneId);
+    // Recheck mode and synchronization after leaving copy mode, before sending C-c.
+    const { stdout, exitCode } = await this.runner.run(host, [
+      "sh", "-c", `${remotePathPreamble}; exec "$@"`, "sh",
+      "tmux", "if-shell", "-F", "-t", target, IN_COPY_MODE, `send-keys -t ${target} -X cancel`,
+      ";",
+      "if-shell", "-F", "-t", target, "#{==:#{pane_in_mode}|#{pane_synchronized},0|0}",
+      `send-keys -t ${target} C-c ; display-message -p MOSHI_SENT`,
+      blockedKeyResponse(target),
+    ]);
+    if (exitCode !== 0) throw new Error("Failed to cancel tmux input");
+    switch (stdout.trim()) {
+      case "MOSHI_SENT": return "sent";
+      case "MOSHI_COPY_MODE": return "copy_mode";
+      default: throw new Error("Failed to cancel tmux input");
+    }
   }
 
   async sendApprovalKey(host: HostRecord, paneId: string, key: string, permissionSeq: string, workingSeq?: number): Promise<"sent" | "stale" | "copy_mode"> {

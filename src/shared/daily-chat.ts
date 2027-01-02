@@ -1,11 +1,12 @@
 import { findModelOption } from "./agent-launch-selection";
 import type { StructuredChatAgentId, TerminalAgentId } from "./agent-catalog";
+import type { ChatAttachmentPayload } from "./attachments";
 import type { ReasoningEffort } from "./bot-contracts";
 import type { NewSessionPermission } from "./contracts";
 import type { ChatEvent, ChatImage, ChatInteractionAnswer, ChatPrompt, ChatSnapshot } from "./structured-chat";
 
-export type DailyChatNativeDriver = "codex" | "claude";
-export type DailyChatHeadlessCliDriver = "gemini" | "antigravity" | "opencode";
+export type DailyChatNativeDriver = "codex" | "claude" | "antigravity";
+export type DailyChatHeadlessCliDriver = "gemini" | "opencode";
 export type DailyChatCliProvider = DailyChatNativeDriver | DailyChatHeadlessCliDriver;
 export type DailyChatApiProvider = "deepseek" | "openai" | "gemini" | "custom";
 export type DailyChatDriver = "api" | DailyChatCliProvider;
@@ -17,7 +18,7 @@ export function isDailyChatPermission(value: unknown): value is DailyChatPermiss
 }
 
 export function isNativeDailyChatDriver(driver: DailyChatDriver): driver is DailyChatNativeDriver {
-  return driver === "codex" || driver === "claude";
+  return driver === "codex" || driver === "claude" || driver === "antigravity";
 }
 
 export type DailyChatTargetBinding =
@@ -131,6 +132,7 @@ export const dailyChatChannels = {
 export const dailyChatInvokeChannels: readonly (typeof dailyChatChannels)[keyof typeof dailyChatChannels][] = Object.values(dailyChatChannels);
 
 export const dailyChatEventChannels = {
+  modelsInvalidated: "daily-chat:models-invalidated",
   summaryPatch: "daily-chat:summary-patch",
   snapshotPatch: "daily-chat:snapshot-patch",
 } as const;
@@ -144,6 +146,8 @@ export interface DailyChatListResponse {
 export type DailyChatModelsRequest = { refresh?: boolean } | undefined;
 export interface DailyChatModelsResponse {
   models: DailyChatModelOption[];
+  /** Mobile can re-read the snapshot while main is still discovering models. */
+  discoveryPending?: true;
 }
 
 export interface DailyChatSnapshotRequest {
@@ -178,6 +182,15 @@ export interface DailyChatUnchangedSnapshotResponse {
   lastReplySeq: number;
 }
 
+/** A regenerated thumbnail or a refreshed folder sample does not change the delivery. */
+export function sameDailyChatAttachments(a: readonly ChatAttachmentPayload[] = [], b: readonly ChatAttachmentPayload[] = []): boolean {
+  return a.length === b.length && a.every((item, index) => {
+    const other = b[index];
+    return item.id === other.id && item.kind === other.kind && item.name === other.name
+      && item.sizeBytes === other.sizeBytes && item.hostPath === other.hostPath;
+  });
+}
+
 export interface DailyChatCreateAndSendRequest {
   draftId: string;
   clientMessageId: string;
@@ -185,6 +198,7 @@ export interface DailyChatCreateAndSendRequest {
   permission?: DailyChatPermission;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
 }
 
 export interface DailyChatCreateAndSendResponse {
@@ -198,6 +212,7 @@ export interface DailyChatSendRequest {
   clientMessageId: string;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
   binding?: DailyChatTargetBinding;
   permission?: DailyChatPermission;
 }
@@ -216,6 +231,18 @@ export type DailyChatRecoverResponse = DailyChatCreateAndSendResponse;
 export interface DailyChatPromptAnswer { optionIds?: readonly string[]; text?: string; structured?: ChatInteractionAnswer }
 export interface DailyChatAnswerRequest { chatId: string; promptId: string; answer: DailyChatPromptAnswer }
 export type DailyChatAnswerResponse = void;
+
+// The shared V1 command parser projects answers onto optionIds and text.
+// Only parse explicitly framed V2 answers, never a user's free-form text.
+export const DAILY_CHAT_INTERACTION_FRAME = "elo:interaction:v2";
+export function frameDailyChatAnswer(value: unknown): unknown {
+  const request = value as DailyChatAnswerRequest;
+  if (request?.answer?.structured === undefined) return value;
+  return {
+    ...request,
+    answer: { optionIds: [DAILY_CHAT_INTERACTION_FRAME], text: JSON.stringify(request.answer) },
+  };
+}
 
 export interface DailyChatRenameRequest { chatId: string; title: string }
 export interface DailyChatPinRequest { chatId: string; pinned: boolean }
@@ -317,6 +344,7 @@ export type DailyChatTranscriptUserEntry = DailyChatTranscriptTurn & {
   draftId?: string;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
 };
 
 /** Turns and their final event snapshots are appended in order. Repeated rows merge by event id. */
@@ -361,13 +389,14 @@ export interface DailyChatAdapterTurn {
   attempt: number;
   text: string;
   images?: readonly ChatImage[];
+  attachments?: readonly ChatAttachmentPayload[];
   /** Prior persisted turns, oldest first. The current user entry is passed above. */
   history: readonly DailyChatTranscriptEntry[];
 }
 
 export type DailyChatAdapterUpdate =
-  | { kind: "events"; upsert: readonly ChatEvent[]; remove?: readonly string[] }
-  | { kind: "prompt"; prompt?: ChatPrompt }
+  | { kind: "events"; upsert: readonly ChatEvent[]; remove?: readonly string[]; plan?: ChatSnapshot["plan"]; turnDiff?: ChatSnapshot["turnDiff"] }
+  | { kind: "prompt"; prompt?: ChatPrompt; pendingPromptCount?: number }
   | { kind: "native-session"; nativeSessionId: string }
   | { kind: "model"; model: string };
 

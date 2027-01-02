@@ -6,14 +6,16 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { providerAccountSpec } from "../../shared/provider-accounts";
 import { killTree } from "../executions/BotBrain";
-import { applyNativeCliSpawnEnv, resolveIsolatedNativeCliLaunch, type NativeProvider, type ResolvedDailyCliLaunch } from "./adapters/native-cli-env";
+import { applyNativeCliSpawnEnv, resolveIsolatedNativeCliLaunch, type ResolvedDailyCliLaunch } from "./adapters/native-cli-env";
 import {
   buildAutoTitleMessages, prepareAutoTitleInput, sanitizeGeneratedTitle, type DailyChatAutoTitleGenerator,
   type DailyChatAutoTitleCliTarget,
 } from "./daily-chat-title";
 
+type TitleProvider = DailyChatAutoTitleCliTarget["provider"];
+
 export interface CliDailyChatTitleOptions {
-  resolveCliLaunch(provider: NativeProvider, accountId: string):
+  resolveCliLaunch(provider: TitleProvider, accountId: string):
     ResolvedDailyCliLaunch | undefined | Promise<ResolvedDailyCliLaunch | undefined>;
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -32,7 +34,7 @@ const defaultManagedClaudeSettingsPaths: readonly string[] = process.platform ==
   ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
   : process.platform === "linux" ? ["/etc/claude-code/managed-settings.json"] : [];
 
-const authEnvKeys: Record<NativeProvider, readonly string[]> = {
+const authEnvKeys: Record<TitleProvider, readonly string[]> = {
   codex: ["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
   claude: [
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
@@ -40,7 +42,7 @@ const authEnvKeys: Record<NativeProvider, readonly string[]> = {
   ],
 };
 
-function cliProfileDir(provider: NativeProvider, env: NodeJS.ProcessEnv): string {
+function cliProfileDir(provider: TitleProvider, env: NodeJS.ProcessEnv): string {
   const profileKey = providerAccountSpec(provider).profileEnvVar;
   return (profileKey && env[profileKey]) || join(env.HOME || homedir(), `.${provider}`);
 }
@@ -192,7 +194,7 @@ export async function readIsolatedCliOutput(path: string, maxBytes: number, sign
 
 /** Check local settings before launching with user hooks, rules, and MCP disabled. */
 export async function readIsolatedCliConfig(
-  provider: NativeProvider, launch: ResolvedDailyCliLaunch, signal: AbortSignal,
+  provider: TitleProvider, launch: ResolvedDailyCliLaunch, signal: AbortSignal,
   managedClaudeSettingsPaths = defaultManagedClaudeSettingsPaths,
 ): Promise<string | undefined> {
   if (provider === "codex") {
@@ -203,7 +205,7 @@ export async function readIsolatedCliConfig(
   if (!await allowsClaudeTitle(managedClaudeSettingsPaths, launch.env, signal)) throw new Error("Unsupported Claude configuration");
 }
 
-export function isolatedCliArgs(provider: NativeProvider, outputPath: string, model?: string): string[] {
+export function isolatedCliArgs(provider: TitleProvider, outputPath: string, model?: string): string[] {
   return provider === "codex"
     ? [
       "exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
@@ -216,7 +218,7 @@ export function isolatedCliArgs(provider: NativeProvider, outputPath: string, mo
 }
 
 export function spawnIsolatedCli(
-  spawnImpl: typeof spawn, provider: NativeProvider, launch: ResolvedDailyCliLaunch, args: string[], cwd: string,
+  spawnImpl: typeof spawn, provider: TitleProvider, launch: ResolvedDailyCliLaunch, args: string[], cwd: string,
 ): ChildProcessWithoutNullStreams {
   return spawnImpl(launch.executable, args, {
     cwd, env: applyNativeCliSpawnEnv(provider, launch), detached: true, stdio: ["pipe", "pipe", "pipe"],
@@ -224,7 +226,7 @@ export function spawnIsolatedCli(
 }
 
 function runTitleProcess(
-  spawnImpl: typeof spawn, provider: NativeProvider, launch: ResolvedDailyCliLaunch, args: string[],
+  spawnImpl: typeof spawn, provider: TitleProvider, launch: ResolvedDailyCliLaunch, args: string[],
   cwd: string, prompt: string, maxBytes: number, signal: AbortSignal,
 ): Promise<string | undefined> {
   return new Promise((resolve) => {

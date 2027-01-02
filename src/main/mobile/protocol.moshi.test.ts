@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AppSnapshot, CreateSessionInput } from "../../shared/contracts";
+import type { StructuredChatSummary } from "../../shared/structured-chat";
 import { coreHostId } from "../../shared/execution-contracts";
 import { BotRepository } from "../bots/BotRepository";
 import { CoreDatabase } from "../core/database";
@@ -21,9 +22,43 @@ import { createMobileKnowledgeHandlers } from "./mobile-knowledge";
 import { knowledgePluginKey, mobileKnowledgeDependencies } from "./mobile-knowledge-runtime";
 import { MobileServer, mobileGuestLinkSecretsCommand, type MobileServerOptions } from "./mobile-server";
 import { mobileHostServices } from "./mobile-session-chat";
-import { mobileCommands, mobileProjectScope, mobileReadCommands, mobileSnapshot } from "./protocol";
+import { MOBILE_PROTOCOL, mobileCommands, mobileProjectScope, mobileReadCommands, mobileSnapshot } from "./protocol";
+
+it("keeps session metadata on protocol v1 reads and compaction on the existing authorized send route", () => {
+  expect(MOBILE_PROTOCOL).toBe(1);
+  expect(mobileReadCommands.has("mobile:session-chat")).toBe(true);
+  expect(mobileCommands.has("mobile:session-chat-send")).toBe(true);
+  expect(mobileReadCommands.has("mobile:session-chat-send")).toBe(false);
+  expect(mobileCommands.has("mobile:session-chat-compact")).toBe(false);
+});
 
 describe("the phone's snapshot of daemon sessions", () => {
+  it("projects only visible structured chats with stable IDs, display titles, prompts and state precedence", () => {
+    const base: AppSnapshot = { hosts: [], tasks: [], stages: [], language: "zh-CN" };
+    const chat: StructuredChatSummary = {
+      id: "a", hostId: "linux", agent: "codex", agentSessionId: "thread-123", accountId: "private",
+      title: "raw", cwd: "/home/project", status: "waiting", prompt: { id: "p", kind: "permission", title: "Run" },
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-12-31T00:00:00Z",
+      lastTurn: { status: "failed", endedAt: "2026-01-02T00:00:00Z" },
+    };
+    const archived = { ...chat, id: "hidden", archived: true };
+    const { sessions } = mobileSnapshot(base, {
+      structuredChats: [
+        chat, archived, ...(["working", "starting", "unavailable", "idle"] as const).map((status) => ({ ...chat, id: status, status })),
+        { ...chat, id: "new", title: "", status: "stopped", lastTurn: undefined, updatedAt: undefined, prompt: undefined },
+      ],
+      chatTitleFor: (id) => id === "a" ? "  终端字体渲染交互实现交接梳理 " : undefined,
+    });
+    expect(sessions.map((row) => row.state)).toEqual(["waiting", "running", "running", "unavailable", "failed", "done"]);
+    expect(sessions[0]).toEqual({
+      id: "chat:a", chatID: "a", remoteSessionID: "chat:a", hostID: "linux", name: "raw", title: "终端字体渲染交互实现交接梳理",
+      kind: "structured_chat", directory: chat.cwd, state: "waiting", agentType: "codex", agentSessionID: "thread-123",
+      attentionType: "permission", pendingTool: "Run", lastActivityAt: chat.updatedAt,
+    });
+    expect(sessions.at(-1)).toMatchObject({ title: "project", name: "project", lastActivityAt: chat.createdAt });
+    expect(mobileSnapshot(base)).toEqual(mobileSnapshot(base, { structuredChats: [] }));
+  });
+
   it("exposes cloud provider and environment or project separately from the Cloud VM and private IDs", () => {
     const session = { provider: "moshi", hostId: "mac", remoteSessionId: "work", runtimeState: "idle" } as const;
     const project = { projectId: "cp_elo", projectName: "ELO", repo: "owner/ELO" };
@@ -116,6 +151,13 @@ describe("the phone's snapshot of daemon sessions", () => {
     expect(sessions[0]).toMatchObject({ id: "m", name: "ELO-c092361f", title: "修复 iOS 侧边栏会话标题" });
     expect(sessions[1]).toMatchObject({ id: "s", name: "shell:1" });
     expect(sessions[1]).not.toHaveProperty("title");
+    snapshot.hosts[0].sessions[0].agentType = "agy";
+    const projected = mobileSnapshot(snapshot, {
+      sessionTitleFor: (id) => titles.get(id),
+      sessionConversationIdFor: (id) => id === "m" ? " native-1 " : " ",
+    });
+    expect(projected.sessions[0]).toMatchObject({ agentType: "antigravity", agentSessionID: "native-1", title: sessions[0].title });
+    expect(projected.sessions[1]).not.toHaveProperty("agentSessionID");
   });
 });
 
@@ -198,6 +240,7 @@ it.each([
   ["mobile:plugin-restart-worker", false],
   ["mobile:plugin-toggle", false],
   ["mobile:account-failover-set", false],
+  ["mobile:session-title-set", false],
   ["mobile:hibernation-policy-save", false],
   ["mobile:cloud-vm-action", false],
   ["cloud-projects:list", true],
@@ -206,6 +249,7 @@ it.each([
   ["mobile:pr-watch-upsert", false],
   ["mobile:pr-watch-remove", false],
   ["mobile:pr-distill", false],
+  ["mobile:session-chat-interrupt", false],
 ] as const)("allows %s with read-only access set to %s", (command, readOnly) => {
   expect(mobileCommands.has(command)).toBe(true);
   expect(mobileReadCommands.has(command)).toBe(readOnly);
@@ -221,7 +265,12 @@ it("keeps the Rust mobile firewall and TypeScript read/write classifications in 
 it("keeps Swift and TypeScript mobile read commands in sync", async () => {
   const macClient = await readFile(new URL("../../../ios/Packages/MoshiCore/Sources/MoshiCore/MacClient.swift", import.meta.url), "utf8");
   const swiftReads = macClient.split("private static let readCommands: Set<String> = [")[1]?.split("\n    ]")[0] ?? "";
-  expect([...swiftReads.matchAll(/"([^"\n]+)"/gu)].map(([, name]) => name).sort()).toEqual([...mobileReadCommands].sort());
+  // iOS also asks a direct Core for its chat-host health. This read is
+  // registered by the Rust gateway, outside the shared command firewall.
+  const gateway = await readFile(new URL("../../../crates/elo-mobile/src/server.rs", import.meta.url), "utf8");
+  expect(gateway).toMatch(/\("mobile:server-info",\s*Domain::Environment,\s*true\)/u);
+  expect([...swiftReads.matchAll(/"([^"\n]+)"/gu)].map(([, name]) => name).sort())
+    .toEqual([...mobileReadCommands, "mobile:server-info"].sort());
 });
 
 it("pauses live Bot transitions and resumes only executions paused by the global control", async () => {

@@ -24,6 +24,8 @@ export function ChatPermissionCard({
   interaction, head, zh, busy, error, submit,
 }: InteractionCardProps<ChatPermissionInteraction>): React.JSX.Element {
   const [feedback, setFeedback] = useState("");
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const activePendingId = busy ? pendingId : null;
   const { command, diffs, decisions, permissionsSummary, mcpServer, mcpTool, detail, title } = interaction;
   const scope = zh ? { once: "仅此次", session: "本次会话", persistent: "持久规则" }
     : { once: "Once", session: "This session", persistent: "Persistent rule" };
@@ -41,7 +43,10 @@ export function ChatPermissionCard({
     ...(permissionsSummary ?? []).map(({ scope: name, entries }) => ({ name: group(name), values: entries })),
   ];
   const paths = (diffs ?? []).flatMap(diff => diff.newPath ? [diff.path, diff.newPath] : [diff.path]);
-  const more = unshown(detail, [title, command?.display, command?.reason, command?.cwd && `目录：${command.cwd}`,
+  const cwdLines = command?.cwd
+    ? [`目录：${command.cwd}`, `目录: ${command.cwd}`, `Directory: ${command.cwd}`, `Directory:${command.cwd}`]
+    : [];
+  const more = unshown(detail, [title, command?.display, command?.reason, ...cwdLines,
     ...(command?.extraPermissions ?? []), paths.join("\n"), ...paths]);
 
   // One button leads, at the far end: the Agent's own default, else the narrowest approval.
@@ -55,6 +60,7 @@ export function ChatPermissionCard({
 
   function decide(decision: ChatDecision) {
     const comment = decision.comment === "none" || !feedback.trim() ? undefined : feedback;
+    setPendingId(decision.id);
     submit([decision.id], comment, { kind: "permission", decisionId: decision.id, comment });
   }
 
@@ -104,15 +110,27 @@ export function ChatPermissionCard({
           {ordered.map(d => {
             const guard = approves(d) && (hasDefault || d.requiresConfirmation || !interaction.allowApproveShortcut || d.scope === "persistent");
             const scoped = d.scope && !(d.scope === "once" && !approves(d)) && !labelAlreadyShowsScope(d.label, d.scope);
+            const isPending = activePendingId === d.id;
+            const isDimmed = Boolean(activePendingId && !isPending);
             return <button type="button" key={d.id} title={d.description}
               data-default-focus={d.defaultFocus || undefined}
               data-noted={d.comment !== "none" && !!feedback.trim() || undefined}
+              data-pending={isPending || undefined}
+              data-dimmed={isDimmed || undefined}
+              aria-busy={isPending || undefined}
               className={d === lead && !hasDefault ? "ci-primary" : undefined}
+              style={isPending ? { opacity: 1 } : isDimmed ? { opacity: 0.35 } : undefined}
               disabled={busy || (d.comment === "required" && !feedback.trim())}
               onKeyDown={event => {
                 if (event.key === "Enter" && (guard || event.nativeEvent.isComposing || event.repeat)) event.preventDefault();
               }}
               onClick={() => decide(d)}>
+              {isPending && (
+                <svg className="ci-pending-spinner" aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <circle cx="8" cy="8" r="5.5" opacity="0.28" />
+                  <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" />
+                </svg>
+              )}
               {d.label}{scoped && <> <small>{scope[d.scope!]}</small></>}
             </button>;
           })}

@@ -1,5 +1,6 @@
 import { isTerminalAgentId, terminalAgents, type TerminalAgentId } from "../../shared/agent-catalog";
 import { isAgentModelId, type AgentLaunchDefault } from "../../shared/agent-launch-defaults";
+import { catalogText } from "../../shared/model-catalog-cache";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import { resolveWorktreeLaunchMode } from "../../shared/worktrees";
 import type { AgentLaunchDefaultsStore } from "../agent-catalog/AgentLaunchDefaultsStore";
@@ -8,7 +9,8 @@ import type { WorktreeSettingsStore } from "../worktrees/worktree-settings-store
 export interface MobileAgentDefaultsDeps {
   agentLaunchDefaults: Pick<AgentLaunchDefaultsStore, "getMasked" | "updateMasked">;
   worktreeSettings: Pick<WorktreeSettingsStore, "get" | "save">;
-  detectInstalledAgents: () => Promise<readonly TerminalAgentId[]>;
+  /** A stale list remains usable while the Mac checks for new installations. */
+  detectInstalledAgents: () => Promise<{ installed: readonly TerminalAgentId[]; pending?: boolean }>;
 }
 
 export interface MobileAgentDefaultsSnapshot {
@@ -18,6 +20,7 @@ export interface MobileAgentDefaultsSnapshot {
     id: string;
     label: string;
     installed: boolean;
+    installationPending?: true;
     model: string;
     reasoningEffort: string;
     permissionMode: string;
@@ -61,7 +64,7 @@ function parseSave(input: unknown) {
   const agentId = optionalString(value.agentId, "agentId", 64);
   if (agentId !== undefined && !isTerminalAgentId(agentId)) throw new Error("Invalid agentId");
   const model = optionalString(value.model, "model", 160);
-  if (model && !isAgentModelId(model)) throw new Error("Invalid model");
+  if (model && (!isAgentModelId(model) || !catalogText.safeParse(model).success)) throw new Error("Invalid model");
   const reasoningEffort = optionalString(value.reasoningEffort, "reasoningEffort", 16);
   const effort = EFFORTS.find((option) => option === reasoningEffort);
   if (reasoningEffort && !effort) throw new Error("Invalid reasoningEffort");
@@ -93,12 +96,12 @@ export function createMobileAgentDefaultsHandlers({ agentLaunchDefaults, worktre
   }
 
   async function readSnapshot(): Promise<MobileAgentDefaultsSnapshot> {
-    const [defaults, worktree, installedIds] = await Promise.all([
+    const [defaults, worktree, detection] = await Promise.all([
       agentLaunchDefaults.getMasked(),
       worktreeSettings.get(WORKTREE_DEFAULT_HOST, WORKTREE_DEFAULT_REPO),
       detectInstalledAgents(),
     ]);
-    const installed = new Set(installedIds);
+    const installed = new Set(detection.installed);
     return {
       defaultAgent: defaults.defaultAgent ?? "",
       defaultWorktreeMode: resolveWorktreeLaunchMode(false, worktree.launchMode),
@@ -106,7 +109,8 @@ export function createMobileAgentDefaultsHandlers({ agentLaunchDefaults, worktre
         id,
         label,
         installed: installed.has(id),
-        model: defaults.agents[id]?.model ?? "",
+        ...(detection.pending ? { installationPending: true as const } : {}),
+        model: catalogText.safeParse(defaults.agents[id]?.model).data ?? "",
         reasoningEffort: defaults.agents[id]?.effort ?? "",
         permissionMode: defaults.agents[id]?.permission ?? "",
       })),

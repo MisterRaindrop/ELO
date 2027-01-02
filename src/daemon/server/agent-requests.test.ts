@@ -50,6 +50,45 @@ it("rechecks liveness after an asynchronous ownership probe", async () => {
   expect(session.setOptions).not.toHaveBeenCalled();
 });
 
+describe("guardedWrite foregroundCommand", () => {
+  it.each([
+    ["codex", "codex", "codex", "sent"],
+    ["codex", "/opt/bin/codex", "/opt/bin/codex", "sent"],
+    ["codex", "claude", "claude", "busy"],
+    ["codex", "codex", "claude", "busy"],
+    ["codex-custom", "/opt/bin/codex-custom", "codex-custom", "sent"],
+    ["team-cli", "team-cli", "team-cli", "sent"],
+    ["codex-custom", "codex-custom", "claude", "busy"],
+    ["codex-custom", "codex-custom", "zsh", "busy"],
+    ["zsh", "zsh", "zsh", "shell"],
+  ])("requires %s at probe (%s) and write (%s) before sending EOF", async (expected, initial, current, result) => {
+    const foreground = vi.fn(() => current).mockReturnValueOnce(initial);
+    const session = {
+      isAlive: true,
+      get foregroundName() { return foreground(); },
+      getOption: () => undefined,
+      getOptions: () => ({}),
+      serializeGuardedWrite: (run: () => unknown) => run(),
+      write: vi.fn(() => true),
+    };
+    const context = { find: () => session, broadcastOptions: vi.fn(), homeDir: "/unused" };
+    const reply = await guardedWrite(context as never, {
+      id: "dterminal",
+      expect: { foreground: "agent", foregroundCommand: expected },
+      steps: [{ literal: "\x04" }],
+    });
+    expect(reply.result).toBe(result);
+    if (result === "sent") expect(session.write).toHaveBeenCalledExactlyOnceWith("\x04");
+    else expect(session.write).not.toHaveBeenCalled();
+  });
+
+  it.each(["", "   ", "codex\n", "co\x00dex", "co\u0085dex", 42, null])("rejects an invalid command %j", (value) => {
+    expect(() => guardedWrite({} as never, {
+      id: "dterminal", expect: { foregroundCommand: value as string }, steps: [{ literal: "\x04" }],
+    })).toThrow("expect.foregroundCommand");
+  });
+});
+
 it("refuses an approval from an earlier daemon generation even when its hook sequence is reused", async () => {
   const writes: string[] = [];
   const session = {
@@ -164,4 +203,17 @@ it.each(["agy", "antigravity", "sh /custom-launcher.sh"])("accepts an owning hoo
   expect(options.get("@moshi_agent")).toBe("antigravity");
   expect(options.get("@moshi_ts")).toBe("10.375");
   expect(context.broadcastOptions).toHaveBeenCalledOnce();
+});
+
+it.each(["SessionStart", "SessionEnd"])("clears orphaned native children at parent %s, never on a parent Stop", async event => {
+  const session = { id: "d1", isAlive: true, hookPayloads: new Map(), getOption: () => "1",
+    clearSubagents: vi.fn(), setOptions: vi.fn(), applySubagentHook: vi.fn(() => true) };
+  const context = { broadcastOptions: vi.fn(), broadcastSubagents: vi.fn() };
+  const request = { id: "d1", agent: "antigravity" as const, event, detail: "", nowSec: 11 };
+  await hookEvent(context as never, session as never, { ...request, event: "Stop" });
+  await hookEvent(context as never, session as never, { ...request, payload: JSON.stringify({ conversationId: "c", rootConversationId: "r" }) });
+  expect(session.clearSubagents).not.toHaveBeenCalled();
+  expect(session.applySubagentHook).toHaveBeenCalledOnce();
+  await hookEvent(context as never, session as never, request);
+  expect(session.clearSubagents).toHaveBeenCalledOnce();
 });

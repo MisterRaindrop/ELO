@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { build as viteBuild, type Plugin } from "vite";
-import { defineConfig, externalizeDepsPlugin } from "electron-vite";
+import { defineConfig } from "electron-vite";
 import { bundledPluginsBuild } from "./vite.plugins.config";
 
 /** Build the terminal daemon's own bundle (vite.daemon.config.ts) whenever the main process builds. */
@@ -15,14 +15,16 @@ function daemonEntryBuild(): Plugin {
   };
 }
 
-const REACT_VENDOR_PACKAGES = new Set(["react", "react-dom", "scheduler"]);
-
-const XTERM_CORE_VENDOR_PACKAGES = new Set([
-  "@xterm/xterm",
-  "@xterm/addon-webgl",
-  "@xterm/addon-fit",
-  "@xterm/addon-search",
-]);
+/** Ship the standalone Node chat host alongside the terminal daemon. */
+function chatHostEntryBuild(): Plugin {
+  return {
+    name: "elo-chat-host-entry",
+    apply: "build",
+    async closeBundle() {
+      await viteBuild({ configFile: resolve("vite.chat-host.config.ts") });
+    },
+  };
+}
 
 const MARKDOWN_VENDOR_PACKAGES = new Set([
   "react-markdown",
@@ -54,50 +56,20 @@ const MARKDOWN_VENDOR_PACKAGES = new Set([
   "@ungap/structured-clone",
 ]);
 
-function extractNodeModulePackage(id: string): string | null {
+function isMarkdownModule(id: string): boolean {
   const normalized = id.replaceAll("\\", "/");
   const idx = normalized.lastIndexOf("/node_modules/");
-  if (idx === -1) return null;
+  if (idx === -1) return false;
   const rest = normalized.slice(idx + "/node_modules/".length);
-  const parts = rest.split("/");
-  if (parts.length === 0) return null;
-  return parts[0].startsWith("@") && parts.length > 1 ? `${parts[0]}/${parts[1]}` : parts[0];
-}
-
-function rendererManualChunks(id: string): string | undefined {
-  // Keep language grammars, language services and workers on Monaco's own lazy edges.
-  if (/\/node_modules\/monaco-editor\/esm\/vs\/(?:base|editor|platform)\//u.test(id) && !id.includes("?worker")) {
-    return "monaco-core";
-  }
-  const pkg = extractNodeModulePackage(id);
-  if (!pkg) return undefined;
-
-  if (REACT_VENDOR_PACKAGES.has(pkg)) return "react-runtime";
-  if (XTERM_CORE_VENDOR_PACKAGES.has(pkg)) return "vendor-xterm";
-  if (pkg === "livekit-client") return "livekit";
-  if (pkg === "cytoscape") return "cytoscape";
-  if (pkg === "katex") return "katex";
-  if (pkg === "zod") return "vendor-zod";
-  if (
-    MARKDOWN_VENDOR_PACKAGES.has(pkg) ||
-    pkg.startsWith("micromark") ||
-    pkg.startsWith("mdast-util-") ||
-    pkg.startsWith("hast-util-") ||
-    pkg.startsWith("unist-util-") ||
-    pkg.startsWith("remark-") ||
-    pkg.startsWith("rehype-")
-  ) {
-    return "markdown";
-  }
-
-  return undefined;
+  const pkg = rest.split("/", rest.startsWith("@") ? 2 : 1).join("/");
+  return MARKDOWN_VENDOR_PACKAGES.has(pkg) || /^(?:micromark|(?:mdast|hast|unist)-util-|remark-|rehype-)/u.test(pkg);
 }
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin(), daemonEntryBuild(), bundledPluginsBuild()],
+    plugins: [daemonEntryBuild(), chatHostEntryBuild(), bundledPluginsBuild()],
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           index: resolve("src/main/index.ts"),
           "moshi-cli": resolve("src/cli/moshi-cli.ts"),
@@ -106,12 +78,12 @@ export default defineConfig({
     },
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         // The guest preload of plugin panels is its own sandboxed file; it imports nothing shared.
         input: {
           index: resolve("src/preload/index.ts"),
+          "markdown-popout": resolve("src/preload/markdown-popout.ts"),
           "plugin-frame-guest": resolve("src/preload/plugin-frame-guest.ts"),
         },
         output: {
@@ -132,11 +104,30 @@ export default defineConfig({
       },
     },
     build: {
-      minify: "esbuild",
-      rollupOptions: {
+      // electron-vite disables minification by default. Use Vite's default minifier.
+      minify: true,
+      rolldownOptions: {
         output: {
-          onlyExplicitManualChunks: true,
-          manualChunks: rendererManualChunks,
+          strictExecutionOrder: true,
+          codeSplitting: {
+            includeDependenciesRecursively: false,
+            groups: [
+              // Keep language grammars, language services and workers on Monaco's own lazy edges.
+              {
+                name: "monaco-core",
+                test: (id) => !id.includes("?worker") &&
+                  /\/node_modules\/monaco-editor\/esm\/vs\/(?:base|editor|platform)\//u.test(id.replaceAll("\\", "/")),
+              },
+              { name: "react-runtime", test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
+              { name: "vendor-xterm", test: /[\\/]node_modules[\\/]@xterm[\\/](?:xterm|addon-webgl|addon-fit|addon-search)[\\/]/ },
+              { name: "livekit", test: /[\\/]node_modules[\\/]livekit-client[\\/]/ },
+              { name: "cytoscape", test: /[\\/]node_modules[\\/]cytoscape[\\/]/ },
+              { name: "katex", test: /[\\/]node_modules[\\/]katex[\\/]/ },
+              { name: "vendor-zod", test: /[\\/]node_modules[\\/]zod[\\/]/ },
+              { name: "codemirror-markdown", test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|lowlight|highlight\.js)[\\/]/ },
+              { name: "markdown", test: isMarkdownModule },
+            ],
+          },
         },
       },
     },

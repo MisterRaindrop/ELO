@@ -110,6 +110,14 @@ export class DaemonViewSizing {
 
   constructor(private readonly client: Pick<DaemonPtyClient, "notify" | "request">) {}
 
+  /** All views of a terminal share the same queue, including a detaching view draining a paste. */
+  hasPendingInput(terminalId: string): boolean {
+    for (const view of this.views) {
+      if (view.terminalId === terminalId) return Boolean(view.input.tail || view.input.interrupted);
+    }
+    return false;
+  }
+
   /** A new view at its size; resolves once the terminal has the size that now applies. */
   open(terminalId: string, size: Size): { view: SizedView; settled: Promise<void> } {
     const input = [...this.views].find((view) => view.terminalId === terminalId)?.input ??

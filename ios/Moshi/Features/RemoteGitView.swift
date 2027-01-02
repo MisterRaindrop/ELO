@@ -56,7 +56,7 @@ struct RemoteGitView: View {
                         if status?.detached == true {
                             Label("分离 HEAD", systemImage: "arrow.triangle.branch").font(.caption).foregroundStyle(.secondary)
                         } else if let branch = status?.branch {
-                            if RemoteGitActionsClient.canManageBranches(store: store) {
+                            if RemoteGitActionsClient.canManageBranches(store: store, hostID: hostID) {
                                 Button {
                                     activeActionSheet = .branches
                                 } label: {
@@ -79,10 +79,10 @@ struct RemoteGitView: View {
                     Picker("Git", selection: $section) {
                         Text("更改 (\(changes.count))").tag(GitSection.changes)
                         Text("提交历史").tag(GitSection.history)
-                        if RemoteGitActionsClient.canListPRs(store: store) {
+                        if RemoteGitActionsClient.canListPRs(store: store, hostID: hostID) {
                             Text("PR").tag(GitSection.pullRequests)
                         }
-                        if store.capabilities.contains("remote-git:issues") {
+                        if store.supports(command: "remote-git:issues", forHostID: hostID) {
                             Text("Issues").tag(GitSection.issues)
                         }
                     }.pickerStyle(.segmented)
@@ -144,9 +144,9 @@ struct RemoteGitView: View {
                         }
                         .accessibilityLabel("多平台 Issue / PR / MR")
                     }
-                    if RemoteGitActionsClient.canCommit(store: store)
-                        || RemoteGitActionsClient.canPush(store: store)
-                        || RemoteGitActionsClient.canCreatePR(store: store) {
+                    if RemoteGitActionsClient.canCommit(store: store, hostID: hostID)
+                        || RemoteGitActionsClient.canPush(store: store, hostID: hostID)
+                        || RemoteGitActionsClient.canCreatePR(store: store, hostID: hostID) {
                         Menu {
                             if store.capabilities.contains("mobile:pr-watch-list") || store.capabilities.contains("mobile:pr-distill") {
                                 Button("PR 盯梢与知识沉淀…", systemImage: "eye") {
@@ -159,16 +159,16 @@ struct RemoteGitView: View {
                                 }
                                 Divider()
                             }
-                            if RemoteGitActionsClient.canCommit(store: store) {
+                            if RemoteGitActionsClient.canCommit(store: store, hostID: hostID) {
                                 Button("提交变更 (Commit)") { activeActionSheet = .commit }
                             }
-                            if RemoteGitActionsClient.canPush(store: store) {
+                            if RemoteGitActionsClient.canPush(store: store, hostID: hostID) {
                                 Button("推送分支 (Push)") { Task { await pushBranch(repository: repository) } }
                             }
-                            if RemoteGitActionsClient.canCreatePR(store: store) {
+                            if RemoteGitActionsClient.canCreatePR(store: store, hostID: hostID) {
                                 Button("创建 PR") { activeActionSheet = .pullRequest }
                             }
-                            if store.capabilities.contains("remote-git:worktrees") {
+                            if store.supports(command: "remote-git:worktrees", forHostID: hostID) {
                                 Divider()
                                 Button("Worktree 管理", systemImage: "folder.badge.plus") {
                                     activeActionSheet = .worktrees
@@ -364,7 +364,7 @@ struct RemoteGitView: View {
                                 Text(pr.author).font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if store.capabilities.contains("remote-git:pr-comments") {
+                            if store.supports(command: "remote-git:pr-comments", forHostID: hostID) {
                                 Button("评论") { commentsPR = pr }
                                     .font(.caption.weight(.medium))
                                     .buttonStyle(.borderless)
@@ -372,7 +372,7 @@ struct RemoteGitView: View {
                             if let url = pr.url {
                                 Link("打开", destination: url).font(.caption.weight(.medium))
                             }
-                            if RemoteGitActionsClient.canMergePR(store: store), pr.state.uppercased() == "OPEN" {
+                            if RemoteGitActionsClient.canMergePR(store: store, hostID: hostID), pr.state.uppercased() == "OPEN" {
                                 Menu("合并") {
                                     Button("Squash & Merge") { Task { await mergePullRequest(repository: repository, number: pr.number, method: "squash") } }
                                     Button("Merge Commit") { Task { await mergePullRequest(repository: repository, number: pr.number, method: "merge") } }
@@ -424,7 +424,7 @@ struct RemoteGitView: View {
                     }
                     .accessibilityIdentifier("gitChange.\(item.gitPath)")
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if RemoteGitActionsClient.canStageOrDiscard(store: store) {
+                        if RemoteGitActionsClient.canStageOrDiscard(store: store, hostID: hostID) {
                             if scope == "staged" {
                                 Button("取消暂存") {
                                     Task { await setFileStaged(repository: repository, filePath: item.gitPath, staged: false) }
@@ -511,8 +511,9 @@ struct RemoteGitView: View {
         Task {
             if let sessionID = DiffReviewBridge.shared.activeSessionID,
                let activeHostID = DiffReviewBridge.shared.activeHostID,
-               store.capabilities.contains("mobile:session-chat"),
-               store.capabilities.contains("mobile:session-chat-send"),
+               !store.isFederated || activeHostID == hostID,
+               store.supports(command: "mobile:session-chat", forSessionID: sessionID),
+               store.supports(command: "mobile:session-chat-send", forSessionID: sessionID),
                let transcript = try? await store.command("mobile:session-chat", input: [
                    "hostId": .string(activeHostID),
                    "sessionId": .string(sessionID),

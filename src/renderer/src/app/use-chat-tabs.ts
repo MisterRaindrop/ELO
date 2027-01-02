@@ -15,7 +15,7 @@ export function useMountedChats(tabs: readonly string[], front?: string): readon
 }
 
 export interface ChatActions {
-  openFile(hostId: string, path: string): void;
+  openFile(hostId: string, path: string, line?: number): void;
   fork(id: string, options: Parameters<NonNullable<ChatViewProps["onForkSideChat"]>>[0]): Promise<void>;
   sideAsk: NonNullable<ChatViewProps["onSideAsk"]>;
   handoff(chat: StructuredChatSummary, mode: "terminal" | "chat"): Promise<void>;

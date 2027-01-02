@@ -53,9 +53,36 @@ export interface HostBinding {
   fingerprint?: string;
   sshLoopbackPort: number;
   routePolicy: HostRoutePolicy;
+  /** Only an explicit opt-in on this verified binding may export a provider credential. */
+  summarySyncEnabled?: boolean;
   enrolledAt: string;
   lastSeenAt?: string;
   capabilities?: UplinkCapabilityReport;
+}
+
+export type HostSummarySyncStatus = "off" | "waiting" | "pending" | "synced" | "removed" | "unconfigured" | "failed";
+
+export interface HostSessionMetaEntryV1 {
+  title?: string;
+  titleSource?: "custom" | "native" | "llm" | "rule";
+  titleLocked?: boolean;
+  summary?: string;
+  progress?: string;
+  summarySource?: "llm" | "rule";
+  summaryLanguage?: "zh" | "en";
+  contentHash?: string;
+  archived?: boolean;
+  archivedAt?: string | null;
+  readEventId?: string | null;
+  readAt?: string | null;
+  updatedAt: string;
+}
+
+export interface HostSessionMetaV1 {
+  v: 1;
+  hostId: string;
+  updatedAt: string;
+  entries: Record<string, HostSessionMetaEntryV1>;
 }
 
 export interface ResourceHandle {
@@ -139,6 +166,25 @@ export interface UplinkSpaceConfig {
   customCaCertPath?: string;
   enabled: boolean;
   enrolledAt?: string;
+}
+
+export interface UplinkDeployCoreOptions {
+  enableHooks?: boolean;
+  /** When specified, use only these remote directories, without automatic defaults. */
+  roots?: string[];
+}
+
+export interface UplinkDeployCoreInput extends UplinkDeployCoreOptions {
+  hostId: string;
+}
+
+export interface UplinkDeployCoreResult {
+  ok: boolean;
+  coreVersion: string;
+  socketReady: boolean;
+  roots: string[];
+  hooksInstalled: boolean;
+  error?: string;
 }
 
 export interface HostUplinkRuntimeState {
@@ -291,6 +337,25 @@ export interface UplinkOwnerStatus {
   devices: UplinkRosterDevice[];
   hosts: UplinkRosterHost[];
   relayCapabilities: string[];
+}
+
+export type UplinkSavedRecoveryKitSummary = Pick<UplinkRecoveryKitBundle,
+  "spaceId" | "relayUrl" | "rootEpoch" | "ownerPubDigest" | "fingerprint" | "createdAt">;
+
+export interface UplinkAppleKeychainStatus {
+  available: boolean;
+  reason?: "unsupported-platform" | "addon-unavailable" | "missing-entitlement" | "keychain-error";
+  savedKits: UplinkSavedRecoveryKitSummary[];
+}
+
+export interface UplinkSaveRecoveryKitResult {
+  ownerStatus: UplinkOwnerStatus;
+  keychainStatus: UplinkAppleKeychainStatus;
+}
+
+export interface UplinkRecoverOwnerFromAppleKeychainInput {
+  spaceId: string;
+  spaceKey?: string;
 }
 
 export interface UplinkInitOwnerResult {

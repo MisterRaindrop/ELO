@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { HostRecord } from "../../shared/contracts";
@@ -9,6 +9,10 @@ import type { ChatConnection, ChatSink, ConnectionLaunch } from "./connection";
 import { ClaudeChat } from "./claude-chat";
 import { CodexChat } from "./codex-chat";
 import { STOPPED_REASON, StructuredChatService, type StructuredChatServiceOptions } from "./structured-chat-service";
+import { AntigravitySideband } from "./antigravity-sideband";
+import { AcpTranscriptStore } from "./acp-transcript-store";
+import { StructuredChatLedger } from "./structured-chat-ledger";
+import { LineAttributionService } from "../pr-review/LineAttributionService";
 import { StructuredChatStore } from "./structured-chat-store";
 import { FakeClaude, FakeCodex, until } from "./structured-chat-test-support";
 import { setNetworkProxySettings } from "../login-environment";
@@ -56,6 +60,7 @@ async function service(options: {
   now?: () => Date;
   history?: (argv: readonly string[]) => unknown;
   runtimeSettings?: StructuredChatServiceOptions["runtimeSettings"];
+  overrides?: Partial<StructuredChatServiceOptions>;
 } = {}) {
   const dataDirectory = await mkdtemp(join(tmpdir(), "moshi-structured-chats-"));
   directories.push(dataDirectory);
@@ -90,6 +95,7 @@ async function service(options: {
       return connection;
     },
     patchIntervalMs: 1,
+    ...options.overrides,
   });
   return { store, patches, connections, reads, make, chats: make(), dataDirectory, starts };
 }
@@ -147,6 +153,155 @@ describe("structured chats", () => {
     await connecting;
     expect(held).toEqual([]);
     await chats.closeAll(50);
+  });
+
+  it("publishes compacting until native completion, rejects busy chats and resets on errors", async () => {
+    const { chats, connections, patches } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex" });
+    const live = connections[0]!;
+    const input = { chatId: chat.id, instructions: "  keep tests " };
+    let finish!: (handled: boolean) => void;
+    const compact = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    Object.assign(live, { compact });
+    try {
+      live.sink.activity("working");
+      await expect(chats.compactContext(input)).rejects.toThrow("当前回合");
+      live.sink.activity("idle");
+      live.sink.contextUsage?.({ usedTokens: 110000, maxTokens: 258400 });
+      const pending = chats.compactContext(input);
+      await until(() => compact.mock.calls.length === 1);
+      expect(compact).toHaveBeenCalledWith("keep tests");
+      expect(patches.at(-1)?.head.compacting).toBe(true);
+      expect(chats.activeBusyChatCount()).toBe(1);
+      live.sink.contextUsage?.({ usedTokens: 3000 });
+      finish(true);
+      await pending;
+      expect(patches.at(-1)?.head.compacting).toBeFalsy();
+      expect(chats.activeBusyChatCount()).toBe(0);
+      expect(patches.at(-1)?.head.contextUsage).toEqual({ usedTokens: 3000, maxTokens: 258400 });
+      compact.mockRejectedValueOnce(new Error("transport failed"));
+      await expect(chats.compactContext(input)).rejects.toThrow("transport failed");
+      expect(patches.at(-1)?.head.compacting).toBeFalsy();
+      expect(live.closes).toHaveLength(0);
+      expect(live.sent).toEqual([]);
+      expect((await chats.snapshot(input)).snapshot.events).toEqual([]);
+    } finally {
+      await chats.closeAll(50);
+    }
+  });
+
+  it.each(["stopped", "unsupported"])("compacts only the current epoch and restores its hidden handoff after restart (%s)", async (mode) => {
+    const { chats, connections, dataDirectory, make, store } = await service();
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "antigravity", model: "gemini-neon" });
+    const input = { chatId: chat.id };
+    const live = connections[0]!;
+    const compact = vi.fn(async () => false);
+    Object.assign(live, { compact });
+    await expect(chats.compactContext(input)).rejects.toThrow("没有可压缩");
+    live.sink.session("old-session");
+    live.sink.timeline.upsert({ id: "u1", kind: "user", text: "archived before clear" });
+    live.sink.timeline.upsert({ id: "clear:old", kind: "notice", text: "cleared" });
+    live.sink.timeline.upsert({ id: "u2", kind: "user", text: "preserve parser" });
+    live.sink.timeline.upsert({ id: "a2", kind: "assistant", text: "parser fixed" });
+    live.sink.contextUsage?.({ usedTokens: 742000, maxTokens: 1000000 });
+    if (mode === "stopped") live.die(undefined);
+    await chats.compactContext({ ...input, instructions: "retain failures" });
+    expect(live.ended).toBe(true);
+    expect(compact).toHaveBeenCalledTimes(mode === "stopped" ? 1 : 2);
+    expect((await store.get(chat.id))?.agentSessionId).toBeUndefined();
+    expect((await chats.snapshot(input)).snapshot.contextUsage).toEqual({ usedTokens: 500, maxTokens: 1000000 });
+    await chats.closeAll(50);
+
+    const restarted = make();
+    try {
+      const { snapshot } = await restarted.snapshot(input, { waitForHistory: true });
+      expect(snapshot.events.at(-1)).toMatchObject({ id: expect.stringMatching(/^compact:/), kind: "notice", text: expect.stringContaining("742k → 500 tokens") });
+      expect(snapshot.contextUsage?.usedTokens).toBe(500);
+      await expect(restarted.compactContext(input)).rejects.toThrow("没有可压缩");
+      await restarted.send({ ...input, text: "next question" });
+      const next = connections.at(-1)!;
+      expect(next.launch.resume).toBeUndefined();
+      const wire = next.sent[0]!.text;
+      expect(wire).toContain("preserve parser");
+      expect(wire).toContain("parser fixed");
+      expect(wire).toContain("retain failures");
+      expect(wire).not.toContain("archived before clear");
+      expect(wire.endsWith("next question")).toBe(true);
+      expect((await restarted.snapshot(input)).snapshot.events.at(-1)?.text).toBe("next question");
+      if (mode === "unsupported") {
+        // Transport enqueue succeeded, but the agent subsequently refused the first turn.
+        next.sink.turnEnded?.({ kind: "failed", message: "refused" });
+        next.sink.activity("idle");
+        await restarted.send({ ...input, text: "retry" });
+        expect(next.sent[1]?.text).toContain("retain failures");
+        expect(next.sent[1]?.text.endsWith("retry")).toBe(true);
+      }
+      next.sink.turnEnded?.({ kind: "completed" });
+      next.sink.activity("idle");
+      await restarted.send({ ...input, text: "again" });
+      expect(next.sent.at(-1)?.text).toBe("again");
+    } finally {
+      await restarted.closeAll(50);
+    }
+  });
+
+  it("keeps a local compact divider and hides its summary in a native transcript after restart", async () => {
+    const sid = "0f0e0d0c-1111-4222-8333-444455556666";
+    let wire = "";
+    const { chats, make, connections, dataDirectory } = await service({ history: () => ({
+      available: true, agent: "claude", agentSessionID: sid, identity: "current", start: 0,
+      records: [{ offset: 1, value: { type: "user", message: { content: wire } } }],
+    }) });
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "claude" });
+    const input = { chatId: chat.id };
+    connections[0]!.sink.timeline.upsert({ id: "old", kind: "user", text: "remember the parser" });
+    await chats.compactContext(input);
+    await chats.send({ ...input, text: "continue" });
+    const next = connections.at(-1)!;
+    wire = next.sent[0]!.text;
+    expect(wire).toContain("remember the parser");
+    next.sink.session(sid);
+    next.sink.turnEnded?.({ kind: "completed" });
+    next.sink.activity("idle");
+    await chats.closeAll(50);
+    const restarted = make();
+    try {
+      const { snapshot } = await restarted.snapshot(input, { waitForHistory: true });
+      expect(snapshot.events).toMatchObject([
+        { id: expect.stringMatching(/^compact:/u), kind: "notice" },
+        { kind: "user", text: "continue" },
+      ]);
+    } finally {
+      await restarted.closeAll(50);
+    }
+  });
+
+  it("replaces Antigravity defaults with live commands and persists model window changes", async () => {
+    const { chats, connections, make, dataDirectory } = await service();
+    const { chat } = await chats.create({ hostId: "mac", directory: dataDirectory, agent: "antigravity", model: "gemini-neon" });
+    const input = { chatId: chat.id };
+    expect((await chats.snapshot(input)).snapshot.availableCommands?.map((cmd) => cmd.name)).toEqual([
+      "plan", "grill-me", "goal", "compact", "boost", "swarm", "browser", "schedule", "teamwork", "learn", "run-workflow", "usage",
+    ]);
+    const commands = [{ name: "custom", description: "live skill" }];
+    connections[0]!.sink.commands?.(commands);
+    connections[0]!.sink.contextUsage?.({ usedTokens: 55000, maxTokens: 1000000 });
+    await chats.setOptions({ ...input, model: "claude-opus-5-5" });
+    expect((await chats.snapshot(input)).snapshot).toMatchObject({
+      availableCommands: commands, contextUsage: { usedTokens: 55000, maxTokens: 200000 },
+    });
+    await chats.closeAll(50);
+    const restarted = make();
+    try {
+      expect((await restarted.snapshot(input, { waitForHistory: true })).snapshot).toMatchObject({
+        availableCommands: commands, contextUsage: { usedTokens: 55000, maxTokens: 200000 },
+      });
+      await restarted.reconnect(input);
+      connections.at(-1)!.sink.commands?.([]);
+      expect((await restarted.snapshot(input)).snapshot.availableCommands).toEqual([]);
+    } finally {
+      await restarted.closeAll(50);
+    }
   });
 
   it("keeps observed defaults out of reconnect and restart after explicit clears", async () => {
@@ -407,6 +562,26 @@ describe("structured chats", () => {
     expect(finished).toMatchObject({ id: chat.id, status: "idle", lastTurn: { status: "done", endedAt: expect.any(String) } });
     connection.die(undefined);
     expect(await chats.list()).toMatchObject([{ id: chat.id, status: "stopped", lastTurn: finished.lastTurn }]);
+  });
+
+  it.each(["completed", "crashed"] as const)("dates a chat by the end of a long turn that %s, not by when it was sent", async (how) => {
+    let now = new Date("2027-01-01T03:28:22.000Z");
+    const { chats, connections, patches, store } = await service({ now: () => now });
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "Run everything" });
+    expect((await chats.list())[0].updatedAt).toBe("2027-01-01T03:28:22.000Z");
+    now = new Date("2027-01-01T04:44:28.000Z");
+    if (how === "completed") {
+      connections[0].sink.turnEnded?.({ kind: "completed" });
+      connections[0].sink.activity("idle");
+    } else {
+      connections[0].die("exit code 1");
+    }
+    await until(() => patches.some((patch) => patch.record?.updatedAt === "2027-01-01T04:44:28.000Z"));
+    const [ended] = await chats.list();
+    expect(ended).toMatchObject({ id: chat.id, updatedAt: "2027-01-01T04:44:28.000Z" });
+    expect(ended.lastTurn?.endedAt).toBe(ended.updatedAt);
+    await vi.waitFor(async () => expect((await store.list())[0]).toMatchObject({ updatedAt: "2027-01-01T04:44:28.000Z" }));
+    expect((await store.list())[0]).not.toHaveProperty("turn");
   });
 
   it("creates a chat on a host, starts its Agent there with the chosen options and sends the first message", async () => {
@@ -1753,6 +1928,432 @@ describe("a Codex chat through the service, with a fake app-server", () => {
     const snap = await chats.snapshot({ chatId: created.chat.id });
     expect(snap.snapshot.status).toBe("working");
   });
+});
+
+describe("local ACP journal and live inspection", () => {
+  const plan = [{ title: "finish the work", status: "in_progress" as const }];
+  const msg: ChatEvent = { kind: "assistant", text: "partial", id: "message" };
+  const tool: ChatEvent = { kind: "tool", name: "write", id: "tool", text: "input", toolStatus: "running" };
+  const complete: ChatEvent = { ...tool, toolStatus: "completed" };
+  const answer: ChatEvent = { ...msg, text: "final answer" };
+
+  it("keeps live versions out of JSONL, recovers a crash and persists final rows plus a late artifact", async () => {
+    const { chats, make, dataDirectory, connections } = await service();
+    const journal = new AcpTranscriptStore(join(dataDirectory, "chat-transcripts"));
+    const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+    const chatId = chat.id;
+    await chats.send({ chatId, text: "start" });
+    const { sink } = connections[0];
+    sink.plan?.(plan);
+    sink.timeline.upsert(msg);
+    sink.timeline.upsert({ id: "thinking", kind: "thinking", text: "thinking" });
+    sink.timeline.upsert(tool);
+    sink.changed();
+    await vi.waitFor(async () => {
+      expect((await journal.readActiveTurnSnapshot(chatId, 1))?.events.map(e => e.id)).toContain(tool.id);
+    }, { timeout: 3000 });
+    expect((await journal.readPage(chatId, 1)).events.map(e => e.kind)).toEqual(["user"]);
+    const recovery = make();
+    const restored = (await recovery.snapshot({ chatId }, { waitForHistory: true })).snapshot;
+    expect(restored.events.find(e => e.id === msg.id)?.text).toBe("partial");
+    expect(restored.events.find(e => e.id === tool.id)?.toolStatus).toBe("running");
+    expect(restored.plan).toEqual(plan);
+    expect(restored.pendingSubmission?.status).toBe("sent_unknown");
+    expect(connections).toHaveLength(1);
+    sink.turnAccepted?.(1);
+    sink.timeline.upsert(answer);
+    sink.timeline.upsert({ id: "thinking", kind: "thinking", text: "thought" });
+    sink.timeline.upsert(complete);
+    sink.activity("idle");
+    sink.turnEnded?.({ kind: "completed" }, 1);
+    await vi.waitFor(async () => expect(await journal.readActiveTurnSnapshot(chatId, 1)).toBeUndefined());
+    const artifact = { id: "late", title: "late", kind: "markdown" as const, mimeType: "text/markdown", revision: "r1", inlineContent: "report" };
+    sink.timeline.upsert({ ...complete, artifacts: [artifact] });
+    sink.changed();
+    await vi.waitFor(async () => {
+      expect((await journal.readPage(chatId, 1)).events.find(e => e.id === tool.id)?.artifacts).toEqual([artifact]);
+    });
+    const raw = await readFile(journal.segmentFile(chatId, 1), "utf8");
+    expect(raw).not.toContain('"text":"partial"');
+    expect(raw).not.toContain('"toolStatus":"running"');
+    expect(raw).toContain('"text":"thought"');
+    await chats.closeAll();
+    const restarted = make();
+    const after = (await restarted.snapshot({ chatId }, { waitForHistory: true })).snapshot;
+    expect(after.events.filter(e => e.id === msg.id)).toEqual([answer]);
+    expect(after.events.filter(e => e.id === tool.id)).toEqual([{ ...complete, artifacts: [artifact] }]);
+    expect(after.plan).toEqual(plan);
+    await restarted.clearContext({ chatId });
+    await restarted.closeAll();
+    const cleared = make();
+    expect((await cleared.snapshot({ chatId }, { waitForHistory: true })).snapshot.plan).toBeUndefined();
+    await cleared.closeAll();
+    await recovery.closeAll();
+  });
+
+  it("selects the latest version at the original position across oversized pages, never revives a stale snapshot", async () => {
+    const { chats, dataDirectory, make } = await service();
+    const journal = new AcpTranscriptStore(join(dataDirectory, "chat-transcripts"));
+    const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+    await chats.closeAll();
+    const chatId = chat.id;
+    await journal.append(chatId, 1, [msg, complete, { id: "large", kind: "notice", text: "X".repeat(300000) }]);
+    await journal.writeActiveTurnSnapshot(chatId, 1, { generation: 1, turnSeq: 1, events: [msg], plan });
+    await journal.append(chatId, 1, [answer], []);
+    const service2 = make();
+    const first = (await service2.snapshot({ chatId }, { waitForHistory: true })).snapshot;
+    expect(first.events).toEqual([answer]);
+    expect(first.plan).toBeUndefined();
+    expect(first.hasEarlier).toBe(true);
+    await service2.loadEarlier({ chatId });
+    await service2.loadEarlier({ chatId });
+    const all = (await service2.snapshot({ chatId })).snapshot;
+    expect(all.hasEarlier).toBe(false);
+    expect(all.events.map(e => e.id)).toEqual(["message", "tool", "large"]);
+    expect(all.events[0].text).toBe("final answer");
+    await service2.closeAll();
+  });
+
+  it("retains recovery on failed append and retries the exact final version before shutdown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-retry-"));
+    directories.push(dir);
+    const journal = new AcpTranscriptStore(dir);
+    const { chats, dataDirectory, connections } = await service({ overrides: { acpTranscripts: journal } });
+    const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+    await chats.send({ chatId: chat.id, text: "start" });
+    await vi.waitFor(async () => expect((await journal.readPage(chat.id, 1)).events.length).toBe(1));
+    const sink = connections[0].sink;
+    await journal.writeActiveTurnSnapshot(chat.id, 1, { generation: 1, turnSeq: 1, events: [msg] });
+    vi.spyOn(journal, "append").mockRejectedValueOnce(new Error("disk full"));
+    sink.timeline.upsert(answer);
+    sink.activity("idle");
+    sink.turnEnded?.({ kind: "completed" });
+    await vi.waitFor(() => expect(sink.timeline.has("acp-persistence-warning")).toBe(true));
+    expect(await journal.readActiveTurnSnapshot(chat.id, 1)).toBeDefined();
+    await chats.closeAll();
+    expect((await journal.readPage(chat.id, 1)).events.at(-1)).toEqual(answer);
+    expect(await journal.readActiveTurnSnapshot(chat.id, 1)).toBeUndefined();
+  });
+
+  it.each(["sent_unknown", "not_sent"] as const)("never auto-sends a recovered %s turn", async status => {
+    const { chats, dataDirectory, connections, make, store } = await service({ overrides: {
+      recovery: () => ({ resumeWorkOnRestart: true, autoContinueAfterUsageLimit: false }),
+    } });
+    const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+    await chats.closeAll();
+    await store.update(chat.id, record => ({ ...record, turn: { startedAt: new Date().toISOString() } }));
+    const ledger = new StructuredChatLedger(join(dataDirectory, "structured-chat-ledger.sqlite"));
+    ledger.createSubmission({
+      chatId: chat.id, clientMessageId: "pending", displayText: "verify first", status,
+      segmentSeq: 1, handoffPending: false, now: new Date().toISOString(),
+    });
+    ledger.close();
+    const before = connections.length;
+    const restarted = make();
+    await restarted.resumeAfterRestart();
+    const snapshot = (await restarted.snapshot({ chatId: chat.id }, { waitForHistory: true })).snapshot;
+    expect(snapshot.pendingSubmission?.status).toBe(status);
+    expect(connections).toHaveLength(before);
+    await restarted.closeAll();
+  });
+
+  it("delivers only newly collected edits to attribution while preserving full snapshots and native title gates", async () => {
+    const onTurnActivity = vi.fn();
+    const { chats, dataDirectory, connections } = await service({ overrides: { onTurnActivity } });
+    const titles = vi.fn();
+    chats.observeNativeTitles(titles);
+    const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+    await chats.send({ chatId: chat.id, text: "go" });
+    const { sink } = connections[0];
+    sink.session("first-session");
+    sink.sessionTitle?.("disabled");
+    expect(titles).not.toHaveBeenCalled();
+    chats.configureRuntime({ autoName: true });
+    sink.sessionTitle?.("native");
+    expect(titles.mock.calls[0][1]).toBe("native");
+    expect(titles.mock.calls[0][2]()).toBe(true);
+    sink.session("changed-session");
+    expect(titles.mock.calls[0][2]()).toBe(false);
+    expect((await chats.getRecord(chat.id))?.title).toBe(chat.title);
+    const edit = { path: "a", patch: "@@ -0,0 +1,1 @@\n+new", added: 1, removed: 0 };
+    for (const edits of [[edit], [edit, edit], [edit, edit]]) {
+      sink.turnActivity?.("anchor", { edits, checks: [], pullRequests: [] });
+    }
+    expect(sink.timeline.get("turn-activity:anchor")?.turnActivity?.edits).toHaveLength(2);
+    expect(onTurnActivity.mock.calls.map(call => call[1].edits.length)).toEqual([1, 1]);
+    const attribution = new LineAttributionService({ dataDirectory });
+    for (const [_record, activity] of onTurnActivity.mock.calls) await attribution.recordAiPatch("mac", dataDirectory, activity.edits);
+    expect(attribution.getFileAttribution("mac", dataDirectory, "a").aiLines).toBe(2);
+    await chats.closeAll();
+  });
+});
+
+it("binds Brain observation to live local Antigravity, broadcasts counts only, and revokes on cancel and close", async () => {
+  const sideband = new AntigravitySideband();
+  const start = vi.spyOn(sideband, "start");
+  const home = await mkdtemp(join(tmpdir(), "agy-test-home-"));
+  directories.push(home);
+  const { chats, dataDirectory, connections, patches } = await service({ overrides: {
+    sideband,
+    localEnvironment: async () => ({ ANTIGRAVITY_HOME: home, PATH: "/usr/bin" }),
+  } });
+  const sid = "2cd57db1-89ac-4d9a-a512-19dc193daa61";
+  const logs = join(home, "brain", sid, ".system_generated", "logs");
+  await mkdir(logs, { recursive: true });
+  try {
+    for (const [hostId, agent] of [["box", "antigravity"], ["mac", "gemini"], ["mac", "claude"], ["mac", "codex"]] as const) {
+      const result = await chats.create({ hostId, agent, directory: hostId === "box" ? "/srv/app" : dataDirectory });
+      await chats.send({ chatId: result.chat.id, text: "go" });
+      connections.at(-1)!.sink.session(sid);
+    }
+    expect(start).not.toHaveBeenCalled();
+    const { chat } = await chats.create({ hostId: MAC.id, agent: "antigravity", directory: dataDirectory });
+    await chats.send({ chatId: chat.id, text: "start" });
+    const { sink } = connections.at(-1)!;
+    sink.session(sid);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0][1]).toBe(join(home, "brain"));
+    const created_at = new Date().toISOString();
+    await writeFile(join(logs, "transcript.jsonl"), [
+      { step_index: 7, source: "MODEL", type: "PLANNER_RESPONSE", created_at, tool_calls: [{ name: "run_command" }] },
+      { step_index: 8, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at,
+        content: "Tool is running as a background task with task id: " + sid + "/task-8" },
+    ].map(row => JSON.stringify(row) + "\n").join(""));
+    await vi.waitFor(() => expect(patches.at(-1)?.record?.agentSessionId).toBe(sid));
+    const inbox = vi.fn();
+    chats.subscribeActivity(inbox);
+    await sideband.poll();
+    const list = chats.listRunningItems(chat.id);
+    expect(list.items).toHaveLength(1);
+    await vi.waitFor(() => expect(patches.at(-1)?.head.runningSummary).toEqual({
+      revision: list.revision, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1,
+    }));
+    expect(JSON.stringify(patches)).not.toContain(list.items[0].inspectId);
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ chatId: chat.id, type: "activity-changed" });
+    await chats.interrupt({ chatId: chat.id });
+    expect(chats.listRunningItems(chat.id).items[0].status).toBe("unknown");
+    await expect(chats.inspectRunningItem(chat.id, list.items[0].inspectId)).rejects.toThrow();
+    await chats.close({ chatId: chat.id });
+    expect(chats.listRunningItems(chat.id).items).toEqual([]);
+  } finally { await chats.closeAll(); }
+});
+
+async function backgroundTurn() {
+  const sideband = new AntigravitySideband({ now: () => Date.now() });
+  const catchup = vi.spyOn(sideband, "onTurnEnded");
+  const home = await mkdtemp(join(tmpdir(), "agy-wait-"));
+  directories.push(home);
+  const { chats, dataDirectory, connections, patches } = await service({ overrides: {
+    sideband, localEnvironment: async () => ({ ANTIGRAVITY_HOME: home, PATH: "/usr/bin" }),
+  } });
+  const sid = "2cd57db1-89ac-4d9a-a512-19dc193daa61";
+  const dir = join(home, "brain", sid, ".system_generated");
+  const transcript = join(dir, "logs", "transcript.jsonl");
+  await mkdir(join(dir, "logs"), { recursive: true });
+  await mkdir(join(dir, "tasks"), { recursive: true });
+  const { chat } = await chats.create({ hostId: MAC.id, agent: "antigravity", directory: dataDirectory });
+  const chatId = chat.id;
+  await chats.send({ chatId, text: "start" });
+  const [connection] = connections;
+  const { sink } = connection;
+  sink.session(sid);
+  const created_at = new Date().toISOString();
+  const row = (step_index: number, fields: object) => JSON.stringify({ source: "MODEL", created_at, step_index, ...fields }) + "\n";
+  const task = (index: number) =>
+    row(index - 1, { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] })
+    + row(index, { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: " + sid + "/task-" + index });
+  const finish = (index: number) => row(index + 1, { type: "SYSTEM_MESSAGE", source: "SYSTEM",
+    content: "[Message] timestamp=" + created_at + " sender=" + sid + "/task-" + index
+      + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + sid + "/task-" + index + '" finished with result:' });
+  await writeFile(transcript, task(8));
+  await writeFile(join(dir, "tasks", "task-8.log"), "progress\n");
+  const inbox = vi.fn();
+  chats.subscribeActivity(inbox);
+  const end = async () => {
+    sink.activity("idle");
+    sink.turnEnded?.({ kind: "completed" });
+    await catchup.mock.results[0].value;
+  };
+  return { chats, chatId, sideband, connection, inbox, patches, end, task, finish, transcript, row, sid, home };
+}
+
+it("defers completion for tasks first seen at turn end and only wakes the inbox on working transitions", async () => {
+  const { chats, chatId, sideband, inbox, patches, end, task, finish, transcript } = await backgroundTurn();
+  try {
+    await end();
+    const [item] = chats.listRunningItems(chatId).items;
+    expect((await chats.inspectRunningItem(chatId, item.inspectId)).logTail).toBe("progress");
+    expect((await chats.list())[0]).toMatchObject({
+      status: "idle", lastTurn: { status: "done" }, runningSummary: { backgroundTaskCount: 1 },
+    });
+    expect(chats.activeBusyChatCount()).toBe(1);
+    await expect(chats.compactContext({ chatId })).rejects.toThrow("当前回合");
+    await expect(chats.clearContext({ chatId })).rejects.toThrow("仍在执行中");
+    await expect(chats.rewind({ chatId, upToEventId: "user" })).rejects.toThrow("仍在执行中");
+    expect(inbox).not.toHaveBeenCalledWith({ chatId, type: "completed" });
+    expect(inbox).toHaveBeenLastCalledWith({ chatId, type: "activity-changed" });
+    inbox.mockClear();
+    await appendFile(transcript, task(10));
+    await sideband.poll();
+    await chats.snapshot({ chatId });
+    expect(patches.at(-1)?.head.runningSummary?.backgroundTaskCount).toBe(2);
+    expect(inbox).not.toHaveBeenCalled();
+    const endedAt = Date.parse((await chats.list())[0].lastTurn!.endedAt);
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(endedAt));
+    await appendFile(transcript, finish(8) + finish(10));
+    await sideband.poll();
+    expect(patches.at(-1)?.head.runningSummary?.backgroundTaskCount).toBe(0);
+    expect(Date.parse(patches.at(-1)!.record!.updatedAt!)).toBeGreaterThan(endedAt);
+    expect(chats.activeBusyChatCount()).toBe(0);
+    expect((await chats.list())[0].runningSummary).toMatchObject({ totalCount: 2, backgroundTaskCount: 0 });
+    await chats.snapshot({ chatId });
+    expect(inbox).toHaveBeenCalledExactlyOnceWith({ chatId, type: "completed" });
+  } finally { await chats.closeAll(); }
+});
+
+it("suspends idle stop until background work has finished, then waits a full idle interval", async () => {
+  vi.useFakeTimers();
+  try {
+    const { chats, sideband, connection, inbox, end, finish, transcript } = await backgroundTurn();
+    try {
+      chats.configureRuntime({ idleStopMinutes: 1 });
+      await sideband.poll();
+      await end();
+      await vi.advanceTimersByTimeAsync(61_000);
+      await sideband.poll();
+      expect(connection.ended).toBe(false);
+      expect(inbox).not.toHaveBeenCalledWith(expect.objectContaining({ type: "completed" }));
+      await appendFile(transcript, finish(8));
+      await sideband.poll();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(connection.ended).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connection.ended).toBe(true);
+    } finally { await chats.closeAll(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it("revokes background log access on interrupt before the connection acknowledges cancellation", async () => {
+  const { chats, chatId, connection, end } = await backgroundTurn();
+  try {
+    await end();
+    const [item] = chats.listRunningItems(chatId).items;
+    connection.interrupt = vi.fn(async () => {
+      expect(chats.listRunningItems(chatId).items[0].status).toBe("unknown");
+      await expect(chats.inspectRunningItem(chatId, item.inspectId)).rejects.toThrow();
+    });
+    await chats.interrupt({ chatId });
+    expect(connection.interrupt).toHaveBeenCalledOnce();
+    expect(chats.activeBusyChatCount()).toBe(0);
+  } finally { await chats.closeAll(); }
+});
+
+it("publishes one completion for a normal turn without background work", async () => {
+  const { chats, chatId, inbox, end, transcript } = await backgroundTurn();
+  try {
+    await writeFile(transcript, "");
+    await end();
+    expect(inbox.mock.calls.filter(([event]) => event.type === "completed")).toEqual([[{ chatId, type: "completed" }]]);
+    expect(chats.activeBusyChatCount()).toBe(0);
+  } finally { await chats.closeAll(); }
+});
+
+it("waits for a late child transcript without sending two completions or exposing unverified work", async () => {
+  const { chats, chatId, sideband, inbox, end, transcript, row, sid, home } = await backgroundTurn();
+  const child = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const message = (sender: string) => ({
+    source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=" + sender + " priority=HIGH content=private",
+  });
+  try {
+    await writeFile(transcript, row(1, { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent" }] })
+      + row(2, { type: "GENERIC", status: "DONE", content: "Created the following subagent:\n" + JSON.stringify({ conversationId: child }) }));
+    await end();
+    expect(inbox).not.toHaveBeenCalledWith({ chatId, type: "completed" });
+    expect(chats.listRunningItems(chatId).items).toEqual([]);
+    const dir = join(home, "brain", child, ".system_generated", "logs");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "transcript.jsonl"), row(0, message(sid)));
+    await sideband.poll();
+    expect((await chats.list())[0].runningSummary?.subagentCount).toBe(1);
+    await appendFile(transcript, row(3, message(child)));
+    await sideband.poll();
+    expect((await chats.list())[0].runningSummary?.subagentCount).toBe(0);
+    expect(inbox.mock.calls.filter(([event]) => event.type === "completed")).toEqual([[{ chatId, type: "completed" }]]);
+  } finally { await chats.closeAll(); }
+});
+
+it.each(["failed", "interrupted", "usage_limit"] as const)("immediately finishes running items on %s", async kind => {
+  const { chats, chatId, connection, sideband } = await backgroundTurn();
+  try {
+    await sideband.poll();
+    const { sink } = connection;
+    sink.activity("idle");
+    sink.turnEnded?.(kind === "interrupted" ? { kind } : { kind, message: "stopped" });
+    expect(sideband.onTurnEnded).not.toHaveBeenCalled();
+    expect(sideband.isActive(chatId)).toBe(false);
+    expect(chats.listRunningItems(chatId).items[0].status).toBe("unknown");
+  } finally { await chats.closeAll(); }
+});
+
+it("serializes a pending active snapshot with finalization and rewind, and ignores old sink callbacks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "acp-rewind-race-"));
+  directories.push(dir);
+  const store = new AcpTranscriptStore(dir);
+  const { chats, dataDirectory, connections, make } = await service({ overrides: { acpTranscripts: store } });
+  const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+  const chatId = chat.id;
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  const original = store.writeActiveTurnSnapshot.bind(store);
+  const write = vi.spyOn(store, "writeActiveTurnSnapshot").mockImplementationOnce(async (...args) => {
+    await ready;
+    await original(...args);
+  });
+  try {
+    await chats.send({ chatId, text: "discard" });
+    const sink = connections[0].sink;
+    sink.timeline.upsert({ id: "reply", kind: "assistant", text: "partial" });
+    sink.changed();
+    await vi.waitFor(() => expect(write).toHaveBeenCalled(), { timeout: 3000 });
+    sink.timeline.upsert({ id: "reply", kind: "assistant", text: "final" });
+    sink.activity("idle");
+    sink.turnEnded?.({ kind: "completed" });
+    const user = sink.timeline.events.find(e => e.kind === "user")!;
+    const rewind = chats.rewind({ chatId, upToEventId: user.id });
+    release();
+    await rewind;
+    sink.timeline.upsert({ id: "stale", kind: "assistant", text: "stale" });
+    sink.plan?.([{ title: "stale", status: "completed" }]);
+    sink.changed();
+    expect((await store.readPage(chatId, 1)).events.at(-1)?.text).toBe("final");
+    expect((await store.readPage(chatId, 2)).events.map(e => e.kind)).toEqual(["notice"]);
+    expect(await store.readActiveTurnSnapshot(chatId, 2)).toBeUndefined();
+    expect((await chats.snapshot({ chatId })).snapshot.plan).toBeUndefined();
+    await store.append(chatId, 2, [{ id: "large", kind: "notice", text: "X".repeat(310_000) }]);
+    const restored = make();
+    const snapshot = (await restored.snapshot({ chatId }, { waitForHistory: true })).snapshot;
+    expect(snapshot.events.map(e => e.id)).toEqual(["large"]);
+    await restored.loadEarlier({ chatId });
+    expect((await restored.snapshot({ chatId })).snapshot.events.map(e => e.kind)).toEqual(["notice", "notice"]);
+    await restored.closeAll();
+  } finally { release(); await chats.closeAll(); }
+});
+
+it("preserves provisional streams on connection loss and read-only history shutdown without promoting them", async () => {
+  const { chats, dataDirectory, connections, make } = await service();
+  const store = new AcpTranscriptStore(join(dataDirectory, "chat-transcripts"));
+  const { chat } = await chats.create({ hostId: MAC.id, directory: dataDirectory, agent: "antigravity" });
+  const chatId = chat.id;
+  await chats.send({ chatId, text: "prompt" });
+  const connection = connections[0];
+  connection.sink.timeline.upsert({ kind: "assistant", text: "unfinished", id: "partial" });
+  connection.die("crash");
+  await chats.closeAll();
+  const reader = make();
+  expect((await reader.snapshot({ chatId }, { waitForHistory: true })).snapshot.events.at(-1)?.text).toBe("unfinished");
+  await reader.closeAll();
+  expect((await store.readPage(chatId, 1)).events.map(e => e.kind)).toEqual(["user"]);
+  expect((await store.readActiveTurnSnapshot(chatId, 1))?.events.at(-1)?.text).toBe("unfinished");
 });
 
 describe("structured chat attachment delivery", () => {

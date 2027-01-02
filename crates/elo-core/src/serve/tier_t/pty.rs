@@ -73,10 +73,24 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
+/// Keep the gateway's private sidecar configuration out of shells and tmux.
+pub(in crate::serve) fn terminal_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    for key in [
+        "ELO_CHAT_HOST_SOCKET",
+        "ELO_CHAT_HOST_SCRIPT",
+        "ELO_CHAT_HOST_NODE",
+        "ELO_CHAT_HOST_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 impl Pty {
-    pub fn open(tmux: Option<&str>, (cols, rows): (u16, u16)) -> io::Result<Self> {
+    fn command(tmux: Option<&str>) -> Command {
         let mut command = if let Some(name) = tmux {
-            let mut cmd = Command::new("tmux");
+            let mut cmd = terminal_command("tmux");
             cmd.env_remove("TMUX")
                 .args(["attach-session", "-t", &format!("={name}")]);
             cmd
@@ -84,13 +98,18 @@ impl Pty {
             let shell = std::env::var_os("SHELL")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "/bin/sh".into());
-            let mut cmd = Command::new(shell);
+            let mut cmd = terminal_command(shell);
             cmd.args(["-il"]);
             cmd
         };
         if let Some(home) = std::env::home_dir() {
             command.current_dir(home);
         }
+        command
+    }
+
+    pub fn open(tmux: Option<&str>, (cols, rows): (u16, u16)) -> io::Result<Self> {
+        let mut command = Self::command(tmux);
         let mut master = -1;
         let mut slave = -1;
         let size = libc::Winsize(rows, cols, 0, 0);
@@ -163,6 +182,27 @@ impl Pty {
         tokio::select! {
             result = read => result,
             result = process_input(&self.master, input, output) => result,
+        }
+    }
+}
+
+#[test]
+fn shell_and_tmux_remove_private_chat_host_overrides() {
+    for target in [None, Some("test")] {
+        let command = Pty::command(target);
+        for key in [
+            "ELO_CHAT_HOST_SOCKET",
+            "ELO_CHAT_HOST_SCRIPT",
+            "ELO_CHAT_HOST_NODE",
+            "ELO_CHAT_HOST_DIR",
+        ] {
+            assert!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{target:?} must remove {key}"
+            );
         }
     }
 }

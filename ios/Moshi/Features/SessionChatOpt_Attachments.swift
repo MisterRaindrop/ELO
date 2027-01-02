@@ -15,14 +15,12 @@ struct SessionUserBubbleView: View {
         let preview = userMessagePreview(for: bodyText)
         let isCollapsed = preview.shouldCollapse && !expanded
         let renderedText = isCollapsed ? preview.preview : bodyText
-        let leadingSpacer: CGFloat = preview.shouldCollapse ? 24 : 44
 
-        HStack(spacing: 0) {
-            Spacer(minLength: leadingSpacer)
+        UserBubbleLayout {
             VStack(alignment: .leading, spacing: 6) {
                 SessionAttachmentChips(attachments: parsed.attachments, hostID: hostID, onOpen: onOpenAttachment)
                 if !renderedText.isEmpty {
-                    Text(ChatMarkdownCache.shared.linkified(for: renderedText))
+                    ChatInlineText(text: ChatMarkdownCache.shared.linkified(for: renderedText), style: .userBubble)
                         .frame(maxWidth: preview.shouldCollapse ? .infinity : nil, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -44,9 +42,9 @@ struct SessionUserBubbleView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
-            .background(palette.bubble, in: .rect(cornerRadius: 16))
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
+            .chatGlassBubble()
         }
     }
 }

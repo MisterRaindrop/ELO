@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use elo_protocol::rpc::{CoreHandshakeRequest, CoreHandshakeResponse, WindowCapability};
-use rand::{TryRngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
@@ -113,7 +113,9 @@ impl BearerToken {
 
     fn random() -> io::Result<Self> {
         let mut bytes = [0u8; 32];
-        OsRng.try_fill_bytes(&mut bytes).map_err(io::Error::other)?;
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(io::Error::other)?;
         Ok(Self(bytes))
     }
 

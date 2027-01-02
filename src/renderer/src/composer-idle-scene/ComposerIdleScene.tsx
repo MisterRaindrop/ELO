@@ -31,6 +31,29 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+function readEffectsSuppressed(): boolean {
+  if (typeof document === "undefined") return false;
+  const { reduceEffects, performanceMode } = document.documentElement.dataset;
+  return reduceEffects === "true" || performanceMode === "true";
+}
+
+function useEffectsSuppressed(): boolean {
+  const [suppressed, setSuppressed] = useState(readEffectsSuppressed);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const sync = (): void => setSuppressed(readEffectsSuppressed());
+    sync();
+    if (typeof MutationObserver !== "function") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-reduce-effects", "data-performance-mode"],
+    });
+    return () => observer.disconnect();
+  }, []);
+  return suppressed;
+}
+
 function getContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
   try {
     return canvas.getContext("2d");
@@ -54,13 +77,14 @@ export function IdleSceneCanvas({ theme, playing }: { theme: IdleSceneTheme; pla
   const skyRef = useRef<HTMLCanvasElement>(null);
   const headroom = theme.skyHeadroom ?? 0;
   const reducedMotion = useReducedMotion();
+  const effectsSuppressed = useEffectsSuppressed();
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const host = canvas?.parentElement;
     // Retain the last painted frame through the CSS fade-out. Recreating
     // the renderer here would also consume the next random activity.
-    if (!playing || !canvas || !host) return;
+    if (!playing || effectsSuppressed || !canvas || !host) return;
 
     let ctx: CanvasRenderingContext2D | null = null;
     let sky: IdleSceneSky | undefined;
@@ -76,7 +100,7 @@ export function IdleSceneCanvas({ theme, playing }: { theme: IdleSceneTheme; pla
     let renderer: IdleSceneRenderer | null = null;
 
     const canAnimate = (): boolean =>
-      !stopped && !reducedMotion && visible && !document.hidden && width > 0 && height > 0 && ctx !== null;
+      !stopped && !reducedMotion && !effectsSuppressed && visible && !document.hidden && width > 0 && height > 0 && ctx !== null;
 
     const ensureSize = (): void => {
       if (stopped) return;
@@ -202,7 +226,7 @@ export function IdleSceneCanvas({ theme, playing }: { theme: IdleSceneTheme; pla
       renderer?.dispose?.();
       renderer = null;
     };
-  }, [theme, playing, reducedMotion, headroom]);
+  }, [theme, playing, reducedMotion, effectsSuppressed, headroom]);
 
   return (
     <>
@@ -236,11 +260,12 @@ export interface ComposerIdleSceneProps {
 export function ComposerIdleScene({ eligible, idleDelayMs }: ComposerIdleSceneProps): React.JSX.Element | null {
   const preferences = useIdleScenePreferences();
   const reducedMotion = useReducedMotion();
+  const effectsSuppressed = useEffectsSuppressed();
   const rootRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(false);
   const [canvasMounted, setCanvasMounted] = useState(false);
 
-  const enabled = preferences.enabled && !reducedMotion;
+  const enabled = preferences.enabled && !reducedMotion && !effectsSuppressed;
   const delayMs = idleDelayMs ?? preferences.idleDelayMs;
   const theme = resolveIdleSceneTheme(preferences.themeId);
 

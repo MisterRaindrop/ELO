@@ -5,31 +5,85 @@ import Observation
 enum MinimalComposerModelCatalog {
     static func options(from dailyModels: [DailyChatModelOption]) -> [MinimalAgentOption] {
         guard !dailyModels.isEmpty else { return MinimalAgentOption.defaults }
+        return dailyModels.map(option(from:))
+    }
 
-        return dailyModels.map { option in
-            let boundProvider = option.binding["provider"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let brand = brandKey(for: boundProvider.isEmpty ? option.driver : boundProvider)
-            let preset = MinimalAgentOption.defaults.first { $0.brand == brand }
-            let provider = option.driver == "api" ? option.providerLabel : preset?.provider ?? option.providerLabel
-            let model = modelName(for: option, provider: provider)
+    private static func option(from option: DailyChatModelOption) -> MinimalAgentOption {
+        let boundProvider = option.binding["provider"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let brand = brandKey(for: boundProvider.isEmpty ? option.driver : boundProvider)
+        let preset = MinimalAgentOption.defaults.first { $0.brand == brand }
+        let provider = option.driver == "api" ? option.providerLabel : preset?.provider ?? option.providerLabel
+        let model = formattedModelName(rawLabel: option.label, modelID: option.launchModelID, provider: provider)
 
-            return MinimalAgentOption(
-                id: option.id,
-                brand: brand,
-                provider: provider,
-                model: model,
-                shortLabel: shortLabel(provider: brand, modelLabel: model),
-                isClaude: brand == "claude",
-                agentCLI: preset?.agentCLI ?? brand,
-                dailyChatModelID: option.id,
-                launchModelID: option.launchModelID,
-                supportedEfforts: option.capabilities.supportsEffort
-                    ? MinimalEffortLevel.allCases.filter { level in
-                        level != .auto && option.capabilities.supportedEfforts.contains { MinimalEffortLevel(apiValue: $0) == level }
-                    } : [],
-                variants: option.variants ?? [:]
-            )
+        return MinimalAgentOption(
+            id: option.id,
+            brand: brand,
+            provider: provider,
+            model: model,
+            shortLabel: shortLabel(provider: option.driver == "api" ? brand : provider, modelLabel: model),
+            isClaude: brand == "claude",
+            agentCLI: preset?.agentCLI ?? brand,
+            dailyChatModelID: option.id,
+            launchModelID: option.launchModelID,
+            supportedEfforts: option.capabilities.supportsEffort
+                ? MinimalEffortLevel.allCases.filter { level in
+                    level != .auto && option.capabilities.supportedEfforts.contains { MinimalEffortLevel(apiValue: $0) == level }
+                } : [],
+            variants: option.variants ?? [:]
+        )
+    }
+
+    static func workCLIOptions(
+        from dailyModels: [DailyChatModelOption], defaults: MobileAgentDefaultsSnapshot? = nil
+    ) -> [MinimalAgentOption] {
+        struct Key: Hashable {
+            let brand: String
+            let model: String
         }
+        var result: [MinimalAgentOption] = []
+        var winners: [Key: (index: Int, rank: Int)] = [:]
+
+        // The host chooses the launch account. Keep each model's first position even
+        // when a later account supplies a better entry.
+        for daily in dailyModels where daily.binding["kind"].string == "cli" && daily.isSelectable {
+            let option = option(from: daily)
+            let key = Key(brand: option.brand, model: option.cliModel.lowercased())
+            let account = daily.binding["accountId"].string ?? ""
+            let accountRank = account == "system" ? 2 : (account == "default" || account.isEmpty ? 1 : 0)
+            let rank = (daily.status == "ready" ? 3 : 0) + accountRank
+            if let winner = winners[key] {
+                guard rank > winner.rank else { continue }
+                result[winner.index] = option
+                winners[key] = (winner.index, rank)
+            } else {
+                winners[key] = (result.count, rank)
+                result.append(option)
+            }
+        }
+
+        for agent in defaults?.agents ?? [] where agent.installed {
+            let brand = brandKey(for: agent.id)
+            let existing = result.filter { $0.brand == brand }
+            if !existing.isEmpty && (agent.model.isEmpty || configuredOption(for: agent.model, in: existing) != nil) {
+                continue
+            }
+            let preset = MinimalAgentOption.defaults.first { $0.brand == brand }
+            let provider = preset?.provider ?? agent.label
+            let model = formattedModelName(rawLabel: agent.model, modelID: agent.model, provider: provider)
+            result.append(MinimalAgentOption(
+                id: "installed:\(agent.id):\(agent.model)", brand: brand, provider: provider,
+                model: model, shortLabel: shortLabel(provider: provider, modelLabel: model),
+                isClaude: brand == "claude", agentCLI: agent.id, dailyChatModelID: nil,
+                launchModelID: agent.model, supportedEfforts: preset?.supportedEfforts ?? []
+            ))
+        }
+        return result.isEmpty ? MinimalAgentOption.defaults : result
+    }
+
+    /// Match a Mac default within one provider, including saved AGY effort variants.
+    static func configuredOption(for model: String, in options: [MinimalAgentOption]) -> MinimalAgentOption? {
+        options.first { $0.cliModel.caseInsensitiveCompare(model) == .orderedSame }
+            ?? options.first { $0.variants.values.contains(model) }
     }
 
     static func brandKey(for rawProvider: String) -> String {
@@ -49,25 +103,28 @@ enum MinimalComposerModelCatalog {
 
     static func shortLabel(provider: String, modelLabel: String) -> String {
         let brand = brandKey(for: provider)
-        if brand == "gemini" { return "Gemini" }
-
         let label = modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = label.lowercased()
-        if let family = lower.firstMatch(of: /\b(opus|sonnet|haiku|neon)\b/) {
+        if label.isEmpty || label == "默认" || lower == "default" {
+            return MinimalAgentOption.defaults.first { $0.brand == brand }?.provider ?? provider
+        }
+        if let gpt = lower.firstMatch(of: /\bgpt[- ]?(\d+(?:\.\d+)?[a-z]?)(?:[- ](astra|sol|terra)\b)?/) {
+            return "GPT-\(gpt.1)" + (gpt.2.map { " \($0.capitalized)" } ?? "")
+        }
+        if let family = lower.firstMatch(of: /\b(opus|sonnet|haiku|neon|helium|carbon|hydrogen|fable|astra|sol|terra)\b/) {
             return family.1.capitalized
         }
-        if let gpt = lower.firstMatch(of: /\bgpt[- ]?(\d+(?:\.\d+)?[a-z]?)/) {
-            return "GPT-\(gpt.1)"
-        }
+        if brand == "gemini" { return "Gemini" }
 
         let token = label.prefix { !$0.isWhitespace && $0 != "（" && $0 != "(" }
         if !token.isEmpty { return String(token.prefix(10)) }
         return MinimalAgentOption.defaults.first { $0.brand == brand }?.provider ?? provider
     }
 
-    private static func modelName(for option: DailyChatModelOption, provider: String) -> String {
-        let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw = label.isEmpty ? option.binding["model"].string ?? "" : label
+    static func formattedModelName(rawLabel: String, modelID: String, provider: String) -> String {
+        if modelID.isEmpty { return "默认" }
+        let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = label.isEmpty ? modelID : label
         let name = AgentTranscript.shortModelName(raw)
         // The transcript formatter drops GPT, but the model picker displays it after Codex.
         if raw.lowercased().hasPrefix("gpt-") { return "GPT-\(name)" }

@@ -7,7 +7,7 @@ import { afterEach, expect, it } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import { readHistoryPage } from "./history";
 import { StructuredChatStore } from "./structured-chat-store";
-import { claudeFileEdits, codexFileEdits, TurnActivityCollector } from "./turn-activity";
+import { acpFileEdits, claudeFileEdits, codexFileEdits, TurnActivityCollector } from "./turn-activity";
 const exec = promisify(execFile);
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))); });
@@ -103,4 +103,18 @@ it("recognizes successful forge MCP results without promoting arbitrary tool tex
   activity.forge("github", "create_pull_request", result);
   activity.forge("github", "list_workflow_jobs", { structuredContent: { jobs: [{ name: "unit", conclusion: "success" }] } });
   expect(activity.snapshot()).toEqual({ edits: [], pullRequests: [pr], checks: [{ name: "unit", state: "success" }] });
+});
+
+it("normalizes Antigravity replacement hunks, nested edits and complete file writes", () => {
+  const Path = "/repo/a.ts";
+  expect(acpFileEdits("/repo", "edit", { Path, Replacement: "b", Target: "a" }, {}))
+    .toMatchObject([{ path: "a.ts", added: 1, removed: 1, patch: "@@ -1,1 +1,1 @@\n-a\n+b" }]);
+  const [change] = acpFileEdits("/repo", "edit", JSON.stringify({ Path, Edits: [
+    { StartLine: 2, Target: "a", Replacement: "a\nb\n" },
+    { StartLine: 9, TargetContent: "c", ReplacementContent: "d" },
+  ] }), {});
+  expect(change).toMatchObject({ added: 3, removed: 2 });
+  expect(change.patch).toContain("@@ -9,1 +10,1 @@");
+  expect(acpFileEdits("/repo", "write_to_file", { Path, Content: "foo\nbar\n" }, {})[0]).toMatchObject({ added: 2 });
+  expect(acpFileEdits("/repo", "write_file", { Path: "/outside", Content: "foo" }, {})).toEqual([]);
 });

@@ -25,9 +25,6 @@ struct HomeNavigationShell: View {
                       let topology = await store.topology(for: store.topologyRevision) else { return }
                 await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
             }
-            .onChange(of: WorkInboxStore.shared.revision) { _, _ in
-                SessionTitleStore.shared.ingestInbox(WorkInboxStore.shared.activeSnapshot(for: store), store: store)
-            }
             .background {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 WaitingBadge(coordinator: coordinator, count: $waitingCount)
@@ -72,7 +69,8 @@ struct HomeNavigationShell: View {
 
         return MinimalSidebarDrawerView(
             coordinator: coordinator, dailyChats: dailyChats, quotaModel: quotaModel,
-            cache: workCache, canOpenFromEdge: isCompactRootScreen
+            cache: workCache, canOpenFromEdge: canOpenDrawerFromEdge,
+            protectsListRowSwipes: isWorkHomeRootScreen
         ) {
             Group {
                 switch coordinator.world {
@@ -110,6 +108,12 @@ struct HomeNavigationShell: View {
             MinimalNewWorkView(
                 prefill: coordinator.newWorkPrefill,
                 onCreated: { session in
+                    if let targetColumnID = coordinator.newWorkTargetBoardColumnID {
+                        let board = WorkBoardStore.shared
+                        board.syncScopeIfNeeded(store)
+                        board.addSessions([session.id], toColumn: targetColumnID)
+                        coordinator.newWorkTargetBoardColumnID = nil
+                    }
                     coordinator.showNewWork = false
                     coordinator.newWorkPrefill = nil
                     let siblings = store.topology.siblings(for: session.id).map(\.id)
@@ -118,6 +122,7 @@ struct HomeNavigationShell: View {
                 onDismiss: {
                     coordinator.showNewWork = false
                     coordinator.newWorkPrefill = nil
+                    coordinator.newWorkTargetBoardColumnID = nil
                 }
             )
             .environment(\.moshiPalette, palette)
@@ -142,6 +147,11 @@ struct HomeNavigationShell: View {
         }
     }
 
+    private var canOpenDrawerFromEdge: Bool {
+        if coordinator.world == .work && coordinator.workRootPage == .board { return false }
+        return isCompactRootScreen
+    }
+
     private var isCompactRootScreen: Bool {
         switch coordinator.world {
         case .work:
@@ -152,6 +162,10 @@ struct HomeNavigationShell: View {
         case .chat:
             coordinator.chatPath.isEmpty
         }
+    }
+
+    private var isWorkHomeRootScreen: Bool {
+        coordinator.world == .work && coordinator.workRootPage == .home && coordinator.feedPath.isEmpty
     }
 
     @ViewBuilder
@@ -170,6 +184,7 @@ struct HomeNavigationShell: View {
                     switch coordinator.workRootPage {
                     case .board:
                         MinimalWorkBoardView(coordinator: coordinator)
+                            .id(store.connectionGeneration)
                             .environment(workCache)
                     case .home, .bots:
                         MinimalWorkHomeView(coordinator: coordinator, cache: workCache)
@@ -223,10 +238,14 @@ struct HomeNavigationShell: View {
         case .createWorkspace(let kind, let session):
             WorkspaceCreateView(initialKind: kind, coordinator: coordinator, sessionPrefill: session)
         case .sessionDetail(let sessionID):
-            SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            }
         case .terminal(let sessionID, let siblingIDs, let messageID, let openChat):
-            SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
-                             messageID: messageID, openChat: openChat)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
+                                 messageID: messageID, openChat: openChat)
+            }
         case .chat(let id):
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
@@ -385,10 +404,14 @@ private struct HomeTabContent: View, Equatable {
         case .createWorkspace(let kind, let session):
             WorkspaceCreateView(initialKind: kind, coordinator: coordinator, sessionPrefill: session)
         case .sessionDetail(let sessionID):
-            SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+            }
         case .terminal(let sessionID, let siblingIDs, let messageID, let openChat):
-            SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
-                             messageID: messageID, openChat: openChat)
+            WorkSessionDestination(sessionID: sessionID) {
+                SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
+                                 messageID: messageID, openChat: openChat)
+            }
         case .chat(let id):
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
@@ -417,6 +440,22 @@ private struct HomeTabContent: View, Equatable {
         case .web: HostPreviewView()
         case .simulator: SimulatorPreviewView()
         case .mcp: WorkbenchMCPView()
+        }
+    }
+}
+
+/// Work can route an unlinked or failed session to details instead of the
+/// pager. Neither path should construct a terminal for a structured chat.
+private struct WorkSessionDestination<Fallback: View>: View {
+    let sessionID: String
+    @ViewBuilder let fallback: () -> Fallback
+    @Environment(WorkspaceStore.self) private var store
+
+    var body: some View {
+        if store.session(sessionID)?.isStructuredChat == true || sessionID.hasPrefix("chat:") {
+            RemoteStructuredChatView(sessionID: sessionID)
+        } else {
+            fallback()
         }
     }
 }

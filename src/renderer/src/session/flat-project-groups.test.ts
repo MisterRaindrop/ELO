@@ -275,4 +275,22 @@ describe("buildFlatProjectGroups", () => {
       "Working now",
     ]);
   });
+
+  it("keeps sidebar row status working while an idle chat still has active background tasks or subagents", () => {
+    const bgChat: StructuredChatSummary = {
+      ...chat("bg", "idle"),
+      agent: "antigravity",
+      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+    };
+    const doneChat: StructuredChatSummary = {
+      ...chat("done", "idle"),
+      agent: "antigravity",
+      runningSummary: { revision: 2, backgroundTaskCount: 0, subagentCount: 0, totalCount: 1 },
+    };
+    const [group] = project([directory(repo, { chats: [bgChat, doneChat] })]);
+    expect(group.items.map((item) => [item.id, item.status])).toEqual([
+      ["bg", "working"],
+      ["done", "idle"],
+    ]);
+  });
 });

@@ -19,6 +19,7 @@ struct MinimalSidebarDrawerView<Content: View>: View {
     let quotaModel: DualQuotaRingModel
     let cache: WorkProjectionCache
     let canOpenFromEdge: Bool
+    var protectsListRowSwipes: Bool = false
     @ViewBuilder let content: Content
 
     @Environment(WorkspaceStore.self) private var store
@@ -79,7 +80,7 @@ struct MinimalSidebarDrawerView<Content: View>: View {
                 .accessibilityHidden(!open)
             }
             .animation(transition, value: open)
-            .gesture(DrawerPan(open: open, canOpen: canOpenFromEdge, width: width) { progress in
+            .gesture(DrawerPan(open: open, canOpen: canOpenFromEdge, protectsListRowSwipes: protectsListRowSwipes, width: width) { progress in
                 interactiveProgress = progress
             } finish: { target in
                 withAnimation(transition) {
@@ -116,8 +117,17 @@ struct MinimalSidebarDrawerView<Content: View>: View {
 }
 
 enum DrawerInteraction {
-    static func accepts(open: Bool, root: Bool, startX: CGFloat, velocity: CGPoint) -> Bool {
-        guard open || (root && startX >= 0 && startX < 32) else { return false }
+    static let openingEdgeWidth: CGFloat = 32
+
+    static func accepts(
+        open: Bool,
+        root: Bool,
+        startX: CGFloat,
+        velocity: CGPoint,
+        startsInProtectedRow: Bool = false
+    ) -> Bool {
+        if !open && startsInProtectedRow { return false }
+        guard open || (root && startX >= 0 && startX < openingEdgeWidth) else { return false }
         let towardTarget = open ? -velocity.x : velocity.x
         return towardTarget > abs(velocity.y) * 1.4
     }
@@ -132,11 +142,12 @@ enum DrawerInteraction {
     }
 }
 
-/// Negotiate with UIKit before recognition so horizontal code, tables and
-/// interactive back navigation keep their own pan gestures.
+/// Negotiate with UIKit before recognition so horizontal code, tables,
+/// swipeable list rows, and interactive back navigation keep their own pan gestures.
 private struct DrawerPan: UIGestureRecognizerRepresentable {
     let open: Bool
     let canOpen: Bool
+    let protectsListRowSwipes: Bool
     let width: CGFloat
     let update: (CGFloat) -> Void
     let finish: (Bool?) -> Void
@@ -144,13 +155,32 @@ private struct DrawerPan: UIGestureRecognizerRepresentable {
     @MainActor final class Delegate: NSObject, UIGestureRecognizerDelegate {
         var open = false
         var canOpen = false
+        var protectsListRowSwipes = false
         private var startX: CGFloat = 0
+        private var startedInProtectedRow = false
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             startX = touch.location(in: gestureRecognizer.view).x
-            guard open || (canOpen && startX < 32) else { return false }
+            startedInProtectedRow = false
+            guard open || (canOpen && startX >= 0 && startX < DrawerInteraction.openingEdgeWidth) else { return false }
             var view = touch.view
             while let candidate = view {
+                if !open && protectsListRowSwipes {
+                    if candidate is UICollectionViewCell || candidate is UITableViewCell {
+                        startedInProtectedRow = true
+                        return false
+                    }
+                    if let collectionView = candidate as? UICollectionView,
+                       collectionView.indexPathForItem(at: touch.location(in: collectionView)) != nil {
+                        startedInProtectedRow = true
+                        return false
+                    }
+                    if let tableView = candidate as? UITableView,
+                       tableView.indexPathForRow(at: touch.location(in: tableView)) != nil {
+                        startedInProtectedRow = true
+                        return false
+                    }
+                }
                 if let scroll = candidate as? UIScrollView, scroll.isScrollEnabled,
                    scroll.alwaysBounceHorizontal || scroll.contentSize.width > scroll.bounds.width + 1 {
                     return false
@@ -163,8 +193,13 @@ private struct DrawerPan: UIGestureRecognizerRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-            return DrawerInteraction.accepts(open: open, root: canOpen, startX: startX,
-                                             velocity: pan.velocity(in: pan.view))
+            return DrawerInteraction.accepts(
+                open: open,
+                root: canOpen,
+                startX: startX,
+                velocity: pan.velocity(in: pan.view),
+                startsInProtectedRow: startedInProtectedRow
+            )
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -191,6 +226,7 @@ private struct DrawerPan: UIGestureRecognizerRepresentable {
     func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
         context.coordinator.open = open
         context.coordinator.canOpen = canOpen
+        context.coordinator.protectsListRowSwipes = protectsListRowSwipes
         pan.isEnabled = open || canOpen
     }
 
@@ -511,7 +547,7 @@ private struct MinimalSidebarDrawerPanel: View {
                         .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isCollapsed)
 
-                    EloLineIcon(kind: isCollapsed ? .folderClosed : .folderOpen, size: 14, lineWidth: 1.8)
+                    EloLineIcon(kind: prefs.groupBy == .host && group.hostKind == .ssh ? .server : isCollapsed ? .folderClosed : .folderOpen, size: 14, lineWidth: 1.8)
                         .foregroundStyle(palette.secondary)
 
                     Text(group.title)

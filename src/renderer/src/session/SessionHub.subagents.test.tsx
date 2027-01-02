@@ -180,8 +180,9 @@ describe("SessionHub subagent status in flat projects", () => {
     const row = parentRow();
     expect(row.parentElement).toHaveClass("flat-project-group__items");
     expect(container.querySelector(".sidebar-worktree, [data-subagent-id]")).toBeNull();
-    const branch = within(row).getByText("⎇ child-work");
+    const branch = within(row).getByText("child-work", { selector: ".flat-project-row__branch-text" }).closest<HTMLElement>(".flat-project-row__branch")!;
     expect(branch).toHaveClass("flat-project-row__branch");
+    expect(branch.querySelector("svg")).not.toBeNull();
     const dot = within(row).getByRole("img", { name: "等待处理" });
     expect(dot).toHaveClass("elo-status-dot--waiting");
     expect(branch.nextElementSibling).toBe(dot);

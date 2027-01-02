@@ -23,6 +23,8 @@ import {
 } from './agent-requests'
 import type { AgentResumeStore } from './agent-resume-store'
 import { checkedLaunchRecipe, isLaunchId } from '../agent/agent-resume'
+import { AGENT, STATE } from '../agent/agent-state'
+import { antigravityBrainRoot } from '../terminal/antigravity-tasks'
 import {
   agentInProcessTree,
   foregroundProcessGroup,
@@ -97,6 +99,7 @@ export { pasteBytes }
 
 export function createRequestRouter(context: RouterContext) {
   const { host } = context
+  const brainRoot = antigravityBrainRoot({ ...process.env, HOME: context.homeDir })
   const agent: AgentRequestContext = {
     find: (id) => host.find(id),
     broadcastOptions: context.broadcastOptions,
@@ -221,10 +224,13 @@ export function createRequestRouter(context: RouterContext) {
       const session = host.get(text(record(payload, 'processInfo').id, 'id'))
       const rootPid = session.pid
       const foregroundPid = await foregroundProcessGroup(rootPid)
+      const brain = brainRoot && session.getOption(AGENT) === 'antigravity' && session.getOption(STATE) === 'idle'
+        ? { homeDir: context.homeDir, terminalId: session.id, createdAtMs: session.createdAtMs, brainRoot }
+        : undefined
       const [cwd, agentInTree, nestedAgents] = await Promise.all([
         processCwd(foregroundPid ?? rootPid),
         agentInProcessTree(rootPid),
-        nestedAgentsInProcessTree(rootPid)
+        nestedAgentsInProcessTree(rootPid, brain)
       ])
       return {
         foreground: normaliseCommandName(session.foregroundName),

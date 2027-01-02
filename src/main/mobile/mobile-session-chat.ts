@@ -1,17 +1,24 @@
 import { createHash } from "node:crypto";
+import type { ChatApprovalReceipt, ChatArtifact, ChatContextUsage, ChatInteraction, ChatSlashCommand, ChatToolStatus } from "../../shared/structured-chat";
+import { formatCompactionNotice } from "../../shared/model-context-window";
+import { hostConnectionKey } from "../../shared/session-keeper";
+import { SessionCommandCatalog, type SessionSkillOptions } from "./agent-transcript-commands";
+import { belongsToTranscript, TranscriptContextCache } from "./agent-transcript-context";
 import { sessionCapabilities, type SessionCapabilities } from "../../shared/cloud-sessions";
 import type { AppSnapshot, CreateSessionInput, HostRecord, SessionRecord } from "../../shared/contracts";
 import {
   agentLooksIdle, agentLooksWorking, agentQuestions, approvalKeys, approveKeyFor, keysForChoice, parseAntigravityQuestions, parseChoiceMenu, permissionOptions,
   questionKeys, screenApprovalDescription, showsAnyPrompt, showsApprovalPrompt, showsChoiceMenu, submitAnswersKey, terminalAgent,
-  type AgentChoiceMenu, type AgentQuestion, type AgentTerminal,
+  type AgentChoiceMenu, type AgentQuestion, type AgentTerminal, type PasteResult,
 } from "../executions/AgentTerminal";
 import type { RemoteCommandRunner } from "../remote";
 import type { CloudExecutionPolicyStore } from "../sandbox/CloudExecutionPolicyStore";
 import type { CloudProjectStore } from "../sessions/CloudProjectStore";
+import type { GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import type { NewSessionDependencies } from "../sessions/new-session";
 import { SessionBackends } from "../sessions/SessionBackends";
 import { sessionBackendId, sessionTarget, type SessionBackendId } from "../sessions/session-backend";
+import { mobileInteraction, terminalAnswer } from "./mobile-chat-interaction";
 import { readAgentTranscript } from "./agent-transcript-reader";
 
 /** In-process request from MobileRuntime for the dependencies already wired to this bridge. */
@@ -35,8 +42,10 @@ export interface MobileHostServices extends MobileLaunchServices {
 type CheckpointCapture = (input: { hostId: string; sessionId: string; directory: string; label: string }) => Promise<unknown>;
 
 export interface AgentChatEvent {
-  id: string; kind: "user" | "assistant" | "tool" | "result" | "notice" | "metadata";
+  id: string; kind: "user" | "assistant" | "tool" | "result" | "notice" | "metadata" | "thinking";
   text: string; name?: string; callID?: string; model?: string; failed?: boolean;
+  at?: string; startedAt?: number; endedAt?: number; turnId?: string;
+  toolKind?: string; toolStatus?: ChatToolStatus; artifacts?: ChatArtifact[]; approvalReceipt?: ChatApprovalReceipt;
 }
 /** How much of the end of an Agent's record one Bot lookup reads. */
 export const AGENT_CHAT_TAIL_BYTES = 512 * 1024;
@@ -46,7 +55,7 @@ const PHONE_TAIL_BYTES = 128 * 1024;
 /** A page of an Agent's record read backwards; `start` is where the page begins, for the page before it. */
 export type AgentChatTail =
   | { available: false; reason: string }
-  | { available: true; agent: string; identity: string; start: number; byProcess?: boolean; container?: string; restarted?: boolean; events: Array<AgentChatEvent & { offset: number; at?: string }> };
+  | { available: true; agent: string; identity: string; start: number; byProcess?: boolean; container?: string; restarted?: boolean; events: Array<AgentChatEvent & { offset: number }> };
 
 /**
  * The desktop chat view's read of a session: the pane's hook state, and the rows of the Agent's
@@ -67,6 +76,8 @@ export type TerminalChatRead =
             available: true; agent: string; identity: string; mode: "tail" | "forward";
             /** A tail read: where its page begins, for the page before it (`agent:history`). */
             start?: number;
+            model?: string;
+            contextUsage?: ChatContextUsage;
             /** The record was replaced since the cursor (a /clear, a new session): these rows replace the old ones. */
             reset?: boolean;
             /** Where the next read goes on. */
@@ -74,7 +85,7 @@ export type TerminalChatRead =
             /** More rows are already written after this page. */
             hasMore: boolean;
             byProcess?: boolean; container?: string;
-            events: Array<AgentChatEvent & { offset: number; at?: string }>;
+            events: Array<AgentChatEvent & { offset: number }>;
           };
     };
 
@@ -113,10 +124,14 @@ export type MobileSessionPrompt =
       multiple?: boolean;
       options?: Array<{ id: string; label: string; deny?: boolean; selected?: boolean }>;
       questions?: AgentQuestion[];
+      interaction?: ChatInteraction;
     };
 const PENDING_QUESTION_TOOLS = new Set(["ask_question", "AskUserQuestion", "request_user_input"]);
 const object = (v: unknown): RecordValue => v && typeof v === "object" && !Array.isArray(v) ? v as RecordValue : {};
 const string = (v: unknown): string => typeof v === "string" ? v : "";
+function cursorFields(value: unknown): RecordValue {
+  try { return object(JSON.parse(string(value))); } catch { return {}; }
+}
 const canonicalAgent = (v: unknown): string => v === "agy" ? "antigravity" : string(v);
 /** How the host found a hookless Agent: by its processes, and in which container. */
 const foundBy = (page: RecordValue) => page.byProcess !== true ? {}
@@ -125,6 +140,30 @@ const display = (v: unknown): string => (typeof v === "string" ? v : JSON.string
 const contentText = (v: unknown): string => typeof v === "string" ? v : Array.isArray(v)
   ? v.map(object).filter((c) => ["text", "input_text", "output_text"].includes(string(c.type))).map((c) => string(c.text)).join("\n") : "";
 
+function readArtifact(raw: unknown): ChatArtifact[] {
+  const value = object(raw);
+  const { id, revision, title, mimeType, kind, reviewState } = value;
+  if (typeof id !== "string" || typeof revision !== "string" || typeof title !== "string" || typeof mimeType !== "string"
+    || (kind !== "markdown" && kind !== "text" && kind !== "diff" && kind !== "html" && kind !== "image")) return [];
+  const artifact: ChatArtifact = { id, revision, title, mimeType, kind };
+  for (const key of ["fileName", "path", "contentRef", "inlineContent", "summary", "toolCallId"] as const) {
+    if (typeof value[key] === "string") artifact[key] = display(value[key]);
+  }
+  for (const key of ["userFacing", "requestFeedback", "truncated"] as const) {
+    if (typeof value[key] === "boolean") artifact[key] = value[key];
+  }
+  if (string(value.inlineContent).length > 24_000) artifact.truncated = true;
+  if (reviewState === "pending" || reviewState === "approved" || reviewState === "revision_requested" || reviewState === "superseded") {
+    artifact.reviewState = reviewState;
+  }
+  return [artifact];
+}
+
+function readableThought(value: unknown): string {
+  const text = string(value).trim();
+  return /^\[redacted\]$/iu.test(text) ? "" : text;
+}
+
 /** Keep tool input/output as data. Do not manufacture a completed answer from a
  * terminal screen, usage count, tool completion, or an agent's private reasoning. */
 export function normalizeAgentRecord(agent: string, record: RecordValue, id: string): AgentChatEvent[] {
@@ -132,6 +171,59 @@ export function normalizeAgentRecord(agent: string, record: RecordValue, id: str
     return [{ id, kind: "notice", text: "此条记录无法完整显示，请查看终端原始输出。" }];
   }
   const result: AgentChatEvent[] = [];
+  // A record can contain several blocks. Attach each top-level artifact
+  // once, preferring the call named by the provider over the first block.
+  const finish = () => {
+    if (!Array.isArray(record.artifacts)) return result;
+    const first = result.find((event) => event.kind === "assistant" || event.kind === "tool");
+    if (!first) return result;
+    const calls = new Map(result.filter((event) => event.kind === "tool").map((event) => [event.callID, event]));
+    for (const artifact of record.artifacts.flatMap(readArtifact)) {
+      const owner = (artifact.toolCallId && calls.get(artifact.toolCallId)) || first;
+      (owner.artifacts ??= []).push(artifact);
+    }
+    return result;
+  };
+  const parentReceipt = object(record.approvalReceipt);
+  const push = (event: AgentChatEvent, source: RecordValue = record) => {
+    // Keep record data separate from tool input. In particular, arguments
+    // cannot declare a completion, an approval or an artifact.
+    const at = string(source.at) || string(record.at) || string(record.timestamp) || string(record.created_at);
+    const turnId = string(source.turnId ?? source.turn_id) || string(record.turnId ?? record.turn_id);
+    if (at) event.at = at;
+    if (turnId) event.turnId = turnId;
+    for (const key of ["startedAt", "endedAt"] as const) {
+      const time = source[key] ?? record[key];
+      if (typeof time === "number" && Number.isFinite(time)) event[key] = time;
+    }
+    if (event.kind === "tool" || event.kind === "result") {
+      const status = source.toolStatus ?? record.toolStatus;
+      if (status === "running" || status === "completed" || status === "failed") event.toolStatus = status;
+      const kind = string(source.toolKind ?? record.toolKind);
+      if (kind) event.toolKind = kind;
+    }
+    if (source !== record && (event.kind === "assistant" || event.kind === "tool") && Array.isArray(source.artifacts)) {
+      event.artifacts = source.artifacts.flatMap(readArtifact);
+    }
+    const receipt = object(source.approvalReceipt ?? (event.callID && parentReceipt.toolCallId === event.callID ? parentReceipt : undefined));
+    if ((event.kind === "notice" || event.kind === "tool") && typeof receipt.title === "string" && typeof receipt.answer === "string") {
+      const { effect, scope } = receipt;
+      event.approvalReceipt = {
+        title: display(receipt.title), answer: receipt.isSecret === true ? "" : display(receipt.answer),
+        ...(typeof receipt.toolCallId === "string" ? { toolCallId: receipt.toolCallId } : {}),
+        ...(typeof receipt.denied === "boolean" ? { denied: receipt.denied } : {}),
+        ...(typeof receipt.isSecret === "boolean" ? { isSecret: receipt.isSecret } : {}),
+        ...(effect === "allow" || effect === "deny" || effect === "revise" || effect === "continue" || effect === "cancel" ? { effect } : {}),
+        ...(scope === "once" || scope === "session" || scope === "persistent" ? { scope } : {}),
+      };
+    }
+    result.push(event);
+  };
+  if (record.type === "notice" && record.approvalReceipt && record.isSidechain !== true) {
+    const text = object(record.approvalReceipt).isSecret === true ? "" : display(record.text);
+    push({ id, kind: "notice", text, ...(string(record.callID) ? { callID: string(record.callID) } : {}) });
+    return result;
+  }
   if (agent === "codex" && record.type === "turn_context") {
     const model = string(object(record.payload).model);
     return model ? [{ id, kind: "metadata", text: "", model }] : [];
@@ -141,48 +233,63 @@ export function normalizeAgentRecord(agent: string, record: RecordValue, id: str
       const content = string(record.content);
       const request = /<USER_REQUEST>(.*?)<\/USER_REQUEST>/su.exec(content)?.[1];
       const text = (request ?? content).replace(/<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?<\/\1>/gsu, "").trim();
-      if (text) result.push({ id, kind: "user", text: text.slice(0, 24_000) });
+      if (text) push({ id, kind: "user", text: text.slice(0, 24_000) });
     } else if (record.type === "PLANNER_RESPONSE") {
       const model = string(record.model) || undefined;
+      const thought = readableThought(record.thought) || readableThought(record.thinking);
+      if (thought && record.redacted !== true) push({ id: id + ":thinking", kind: "thinking", text: display(thought) });
       const hasText = Boolean(string(record.content).trim());
-      if (hasText) result.push({ id: `${id}:text`, kind: "assistant", text: display(record.content), ...(model ? { model } : {}) });
+      if (hasText) push({ id: `${id}:text`, kind: "assistant", text: display(record.content), ...(model ? { model } : {}) });
       if (Array.isArray(record.tool_calls)) record.tool_calls.forEach((value, index) => {
         if (!value || typeof value !== "object" || Array.isArray(value)) return;
         const call = object(value), eventID = `${id}:tool:${index}`;
-        result.push({ id: eventID, kind: "tool", name: string(call.name) || "工具",
-          text: display(call.args ?? call.arguments ?? ""), callID: string(call.id) || eventID });
+        push({ id: eventID, kind: "tool", name: string(call.name) || "工具",
+          text: display(call.args ?? call.arguments ?? ""), callID: string(call.id) || eventID }, call);
       });
-      if (model && !hasText) result.push({ id: `${id}:meta`, kind: "metadata", text: "", model });
+      if (model && !hasText) push({ id: `${id}:meta`, kind: "metadata", text: "", model });
     } else if (record.type === "GENERIC" && record.status !== "RUNNING") {
       const callID = string(record.call_id) || string(record.tool_call_id);
-      if (callID) result.push({ id, kind: "result", text: display(record.content), callID,
+      if (callID) push({ id, kind: "result", text: display(record.content), callID,
         ...(record.status === "ERROR" ? { failed: true } : {}) });
     }
-    return result;
+    return finish();
   }
   if (agent === "claude") {
-    if (!["user", "assistant"].includes(string(record.type)) || record.isSidechain === true) return [];
+    if (!belongsToTranscript(agent, undefined, record)) return [];
+    if (record.type === "system" && record.subtype === "compact_boundary") {
+      const meta = object(record.compactMetadata ?? record.compact_metadata);
+      return [{ id, kind: "notice", text: formatCompactionNotice(meta.preTokens ?? meta.pre_tokens, meta.postTokens ?? meta.post_tokens) }];
+    }
+    if (record.isCompactSummary === true || record.isMeta === true || !["user", "assistant"].includes(string(record.type))) return [];
     const message = object(record.message), content = message.content;
+    if (record.type === "user" && /^(?:\/compact(?:\s|$)|<command-name>\/compact<\/command-name>)/u.test(contentText(content).trimStart())) return [];
     const model = string(message.model) || undefined;
-    if (typeof content === "string") result.push({ id, kind: record.type as "user" | "assistant", text: content.slice(0, 24_000), model });
+    if (typeof content === "string") push({ id, kind: record.type as "user" | "assistant", text: content.slice(0, 24_000), model });
     if (Array.isArray(content)) content.forEach((item, index) => {
       const c = object(item), eventID = `${id}:${index}`;
-      if (c.type === "text" && string(c.text).trim()) result.push({ id: eventID, kind: record.type as "user" | "assistant", text: display(c.text), model });
-      if (c.type === "tool_use") result.push({ id: eventID, kind: "tool", text: display(c.input), name: string(c.name), callID: string(c.id) });
-      if (c.type === "tool_result") result.push({ id: eventID, kind: "result", text: contentText(c.content).slice(0, 24_000), callID: string(c.tool_use_id), failed: c.is_error === true });
+      if (record.type === "assistant" && c.type === "thinking" && c.redacted !== true && readableThought(c.thinking)) {
+        push({ id: eventID, kind: "thinking", text: display(c.thinking) }, c);
+      }
+      if (c.type === "text" && string(c.text).trim()) push({ id: eventID, kind: record.type as "user" | "assistant", text: display(c.text), model }, c);
+      if (c.type === "tool_use") push({ id: eventID, kind: "tool", text: display(c.input), name: string(c.name), callID: string(c.id) }, c);
+      if (c.type === "tool_result") push({ id: eventID, kind: "result", text: contentText(c.content).slice(0, 24_000), callID: string(c.tool_use_id), failed: c.is_error === true }, c);
     });
   } else if (agent === "codex" && record.type === "response_item") {
     const p = object(record.payload);
-    if (p.type === "message" && ["user", "assistant"].includes(string(p.role))) {
+    if (p.type === "reasoning" && p.redacted !== true && Array.isArray(p.summary)) {
+      const text = p.summary.map(object).filter((item) => (item.type === "summary_text" || item.type === "text")
+        && item.redacted !== true && readableThought(item.text)).map((item) => item.text).join("\n");
+      if (text) push({ id, kind: "thinking", text: display(text) }, p);
+    } else if (p.type === "message" && ["user", "assistant"].includes(string(p.role))) {
       const text = contentText(p.content).slice(0, 24_000);
-      if (text) result.push({ id, kind: p.role as "user" | "assistant", text });
+      if (text) push({ id, kind: p.role as "user" | "assistant", text }, p);
     } else if (["function_call", "custom_tool_call", "local_shell_call"].includes(string(p.type))) {
-      result.push({ id, kind: "tool", text: display(p.arguments ?? p.input ?? p.action), name: string(p.name) || "终端", callID: string(p.call_id ?? p.id) });
+      push({ id, kind: "tool", text: display(p.arguments ?? p.input ?? p.action), name: string(p.name) || "终端", callID: string(p.call_id ?? p.id) }, p);
     } else if (["function_call_output", "custom_tool_call_output"].includes(string(p.type))) {
-      result.push({ id, kind: "result", text: display(p.output), callID: string(p.call_id) });
+      push({ id, kind: "result", text: display(p.output), callID: string(p.call_id) }, p);
     }
   }
-  return result;
+  return finish();
 }
 
 const clip = (text: string, max: number): string => text.length > max ? `${text.slice(0, max)}…` : text;
@@ -219,6 +326,8 @@ export function canWriteMobileTerminal(capabilities: SessionCapabilities, text: 
 }
 
 export class MobileSessionChat {
+  private readonly contexts = new TranscriptContextCache();
+  private readonly commandCatalog = new SessionCommandCatalog();
   private deciding = new Set<string>();
   private captureCheckpoint?: CheckpointCapture;
   private readonly pendingPaneReads = new WeakMap<AppSnapshot["hosts"][number]["host"],
@@ -237,7 +346,12 @@ export class MobileSessionChat {
   /** host:pane → the turn the chat view last pressed Esc in, and when: a second Esc in Claude Code opens its rewind menu. */
   private interrupted = new Map<string, { seq: number; at: number }>();
   constructor(private snapshot: () => AppSnapshot, private terminal: AgentTerminal, private runner: RemoteCommandRunner,
-    private options: MobileLaunchServices & { promptGoneConfirmMs?: number; keyGapMs?: number } = {}) {}
+    private options: MobileLaunchServices & {
+      promptGoneConfirmMs?: number;
+      keyGapMs?: number;
+      skills?: SessionSkillOptions;
+      guardTerminalAction?: GuardTerminalAction;
+    } = {}) {}
   /**
    * The session's pane, for a pane whose Agent Moshi Hooks recognized. Reading a record (`read`)
    * also accepts a pane without hook state that is not at a shell: the host then finds the Agent
@@ -325,8 +439,8 @@ export class MobileSessionChat {
     return this.readTranscript(value);
   }
 
-  private async readTranscript(value: unknown) {
-    const input = object(value), { host, pane } = await this.target(value, { read: true });
+  private async readTranscript(value: unknown, verifyOnly = false) {
+    const input = object(value), { host, pane, session } = await this.target(value, { read: true });
     if (input.cursor !== undefined && (typeof input.cursor !== "string" || input.cursor.length > 8_192)) throw new Error("记录游标无效");
     let cursor = string(input.cursor);
     // Older clients (including callers passing raw Bot tail cursors) keep the
@@ -345,7 +459,7 @@ export class MobileSessionChat {
     // Large private reasoning / metadata records may occupy the entire phone
     // window. Try the existing desktop-sized tail once, never a forward walk.
     if (page.mode === "tail" && typeof page.start === "number" && page.start > 0
-        && normalized.every((event) => event.kind === "metadata")) {
+        && normalized.every((event) => event.kind === "metadata" || event.kind === "thinking")) {
       page = await this.probe(host, pane, JSON.stringify({ mobileTail: PHONE_TAIL_BYTES, tail: AGENT_CHAT_TAIL_BYTES }));
       normalized = this.pageEvents(page);
     }
@@ -354,13 +468,33 @@ export class MobileSessionChat {
     const identity = string(page.identity);
     // Record offsets let the phone trim its live window at a whole-record
     // boundary, then fetch the evicted rows again on demand.
-    const events = normalized.map(({ offset, at: _at, ...event }) =>
+    const events = normalized.map(({ offset, ...event }) =>
       page.mobileTail === true ? { ...event, offset } : event);
     const headEvents = Array.isArray(page.headRecords)
-      ? this.pageEvents(page, page.headRecords, false).map(({ offset: _offset, at: _at, ...event }) => event)
+      ? this.pageEvents(page, page.headRecords, false).map(({ offset: _offset, ...event }) => event)
       : undefined;
     const nativeTitle = string(page.nativeTitle).trim().slice(0, 200) || undefined;
-    return { available: true, agent: canonicalAgent(page.agent), agentSessionID: page.agentSessionID, identity, cursor: page.cursor,
+    const agent = canonicalAgent(page.agent);
+    const context = verifyOnly ? undefined : this.contexts.read(JSON.stringify([hostConnectionKey(host), pane.paneId]), identity, agent, page);
+    let next = string(page.cursor);
+    let availableCommands: readonly ChatSlashCommand[] | undefined;
+    if (!verifyOnly && (page.mode !== "older" || !input.cursor)) {
+      const { commands, revision } = await this.commandCatalog.read(this.runner, host, session.cwd ?? "", agent, this.options.skills);
+      // The opaque live cursor carries each reader's own revision, so two phones
+      // polling the same pane cannot consume one another's command updates.
+      const previous = cursorFields(input.cursor);
+      if (page.mode !== "older" && (page.reset || page.mode === "tail" || previous.identity !== identity || previous.commandRevision !== revision)) {
+        availableCommands = commands;
+      }
+      const fields = cursorFields(next);
+      if (fields.identity === identity) {
+        const extended = JSON.stringify({ ...fields, commandRevision: revision });
+        if (extended.length <= 8_192) next = extended;
+      }
+    }
+    return { available: true, agent, agentSessionID: page.agentSessionID, identity, cursor: next,
+      ...context,
+      ...(availableCommands && { availableCommands }),
       reset: page.reset, hasMore: page.hasMore, state: pane.state ?? "unknown", sequence: pane.seq,
       ...(page.mode === "tail" || page.mode === "older"
         ? { mode: page.mode, beforeOffset: page.start, hasOlder: typeof page.start === "number" && page.start > 0 } : {}),
@@ -428,23 +562,26 @@ export class MobileSessionChat {
    * Fills a Bot review or a voice conclusion into the session's Agent input, without pressing
    * Enter. The host re-checks right before pasting that the pane runs Claude Code or Codex.
    */
-  async paste(value: unknown): Promise<"sent" | "not_agent" | "copy_mode"> {
-    const input = object(value);
-    if (typeof input.text !== "string" || !input.text.trim()) throw new Error("没有要填入的内容");
-    if (input.text.length > 200_000) throw new Error("要填入的内容太长");
-    const host = this.snapshot().hosts.find((h) => h.host.id === input.hostId);
-    const session = host?.sessions.find((s) => s.id === input.sessionId);
+  async paste(value: unknown): Promise<PasteResult> {
+    const { hostId, sessionId, text } = object(value);
+    if (typeof text !== "string" || !text.trim()) throw new Error("没有要填入的内容");
+    if (text.length > 200_000) throw new Error("要填入的内容太长");
+    const host = this.snapshot().hosts.find((h) => h.host.id === hostId);
+    const session = host?.sessions.find((s) => s.id === sessionId);
     const capabilities = sessionCapabilities(session);
-    if (!canWriteMobileTerminal(capabilities, input.text)) {
+    if (!canWriteMobileTerminal(capabilities, text)) {
       throw new Error(mobileCloudReadOnlyMessage(capabilities));
     }
     // ccmux sessions run in tmux panes too: their Agent can be filled the same way.
     const backend = session && sessionBackendId(session, { includeCcmux: true });
     if (!host || !session || !backend) return "not_agent";
-    if (!this.terminal.pasteText) throw new Error("填入会话不可用");
-    const pane = this.terminal.resolveTarget(await this.terminal.panes(host.host), sessionTarget(session), backend);
-    if (!pane) return "not_agent";
-    return this.terminal.pasteText(host.host, pane.paneId, input.text);
+    const paste = async (): Promise<PasteResult> => {
+      if (!this.terminal.pasteText) throw new Error("填入会话不可用");
+      const pane = this.terminal.resolveTarget(await this.terminal.panes(host.host), sessionTarget(session), backend);
+      if (!pane) return "not_agent";
+      return this.terminal.pasteText(host.host, pane.paneId, text);
+    };
+    return this.options.guardTerminalAction ? this.options.guardTerminalAction(session.id, paste) : paste();
   }
   /**
    * Presses the verified approve key, or Esc, only while the same request is still open.
@@ -557,7 +694,7 @@ export class MobileSessionChat {
   async send(value: unknown) {
     const input = object(value), text = string(input.text);
     if (!text.trim() || Buffer.byteLength(text) > 32_768 || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text)) throw new Error("请输入 32 KB 以内的普通文本");
-    const page = await this.read({ ...input, cursor: "" });
+    const page = await this.readTranscript({ ...input, cursor: "" }, true);
     if (!page.available || !("identity" in page) || input.identity !== page.identity) throw new Error("Agent 会话已变化，请刷新后再发送");
     const { host, session, pane } = await this.target(input);
     if (pane.seq !== input.sequence || pane.state !== "idle") throw new Error("Agent 状态已变化或正在工作，请刷新后再发送");
@@ -574,7 +711,7 @@ export class MobileSessionChat {
   // checked keys as above, for a view that keeps its rows and polls for what is new.
 
   /** The page's rows as chat events, with their record offset and time; ids as `tail` and `read` make them. */
-  private pageEvents(page: RecordValue, records: unknown = page.records, updateAssociations = true): Array<AgentChatEvent & { offset: number; at?: string }> {
+  private pageEvents(page: RecordValue, records: unknown = page.records, updateAssociations = true): Array<AgentChatEvent & { offset: number }> {
     const identity = string(page.identity), agent = canonicalAgent(page.agent);
     const session = string(page.agentSessionID);
     const associationKey = `${identity}:${session}`;
@@ -587,13 +724,7 @@ export class MobileSessionChat {
       })()) : undefined;
     return (Array.isArray(records) ? records : []).flatMap((row) => {
       const r = object(row), record = object(r.value);
-      const recordSession = agent === "antigravity"
-        ? record.conversationId ?? record.conversation_id ?? record.sessionId ?? record.session_id
-        : record.sessionId ?? (record.type === "session_meta" ? object(record.payload).id : undefined);
-      // Resumed or forked Claude Code transcripts legitimately contain records carrying both the
-      // original and resumed sessionId inside the same conversation file; sidechains are already
-      // excluded in normalizeAgentRecord via isSidechain.
-      if (agent !== "claude" && recordSession !== undefined && recordSession !== page.agentSessionID) return [];
+      if (!belongsToTranscript(agent, page.agentSessionID, record)) return [];
       const offset = typeof r.offset === "number" ? r.offset : 0;
       const stableID = createHash("sha256").update(`${identity}:${offset}`).digest("hex").slice(0, 24);
       const at = string(record.timestamp) || string(record.created_at) || undefined;
@@ -636,7 +767,7 @@ export class MobileSessionChat {
           association.pending = [];
         }
       }
-      return events.map((event) => ({ ...event, offset, ...(at ? { at } : {}) }));
+      return events.map((event) => ({ ...(at ? { at } : {}), ...event, offset }));
     });
   }
 
@@ -652,6 +783,7 @@ export class MobileSessionChat {
       return { pane: false, reason: error instanceof Error ? error.message : String(error) };
     }
     const { host, pane } = found;
+    const contextKey = JSON.stringify([hostConnectionKey(host), pane.paneId]);
     const hookedPane = Boolean(pane.agent && pane.state && pane.state !== "ended");
     const chatAgent = hookedPane ? (canonicalAgent(pane.agent) === "antigravity" ? "antigravity" as const : terminalAgent(pane.agent)) : undefined;
     const state = !chatAgent ? "unknown" : pane.state === "working" || pane.state === "waiting_permission" ? pane.state : "idle";
@@ -665,6 +797,7 @@ export class MobileSessionChat {
         if (hookedPane && pane.agent && canonicalAgent(page.agent) !== canonicalAgent(pane.agent)) return unavailable("Agent 已切换，等待新的会话记录。");
         if (page.reset !== true) {
           return { ...head, record: { available: true, agent: canonicalAgent(page.agent), identity: string(page.identity), mode: "forward",
+            ...this.contexts.read(contextKey, string(page.identity), canonicalAgent(page.agent), page),
             cursor: string(page.cursor), hasMore: page.hasMore === true, ...foundBy(page), events: this.pageEvents(page) } };
         }
         reset = true;
@@ -675,6 +808,7 @@ export class MobileSessionChat {
       const identity = string(page.identity);
       const end = typeof page.end === "number" ? page.end : typeof page.size === "number" ? page.size : 0;
       return { ...head, record: { available: true, agent: canonicalAgent(page.agent), identity, mode: "tail",
+        ...this.contexts.read(contextKey, identity, canonicalAgent(page.agent), page, reset),
         start: typeof page.start === "number" ? page.start : 0, ...(reset ? { reset: true } : {}),
         // A tail page reads to the end of the record (a half-written last line waits for the next read).
         cursor: JSON.stringify({ identity, offset: end, ...(Array.isArray(page.sampleOffsets) ? { sampleOffsets: page.sampleOffsets } : {}) }), hasMore: false,
@@ -733,6 +867,11 @@ export class MobileSessionChat {
    * a pending question tool is open without verified screen keys.
    */
   async mobilePrompt(value: unknown): Promise<MobileSessionPrompt> {
+    const prompt = await this.discoverMobilePrompt(value);
+    return prompt.open ? { ...prompt, interaction: mobileInteraction(prompt) } : prompt;
+  }
+
+  private async discoverMobilePrompt(value: unknown): Promise<MobileSessionPrompt> {
     const { host, pane } = await this.target(value);
     const rawAgent = canonicalAgent(pane.agent);
     const promptAgent = terminalAgent(pane.agent);
@@ -816,7 +955,18 @@ export class MobileSessionChat {
 
   /** Answers a prompt returned by `mobilePrompt`, preserving guarded writes across all prompt kinds. */
   async mobileAnswer(value: unknown): Promise<{ sent: true }> {
-    const input = object(value), promptId = string(input.promptId);
+    let input = object(value);
+    const promptId = string(input.promptId);
+    if (input.structured !== undefined || input.text !== undefined) {
+      const prompt = await this.mobilePrompt(input);
+      if (!prompt.open || prompt.id !== promptId || !prompt.canAnswer || !prompt.interaction) {
+        throw new Error("提示已经变化或需要在终端回答，未发送按键。");
+      }
+      // Keep the target and prompt identity outside the answer. Reuse the same
+      // screen, sequence, label and duplicate guards as the legacy key paths.
+      input = { hostId: input.hostId, sessionId: input.sessionId, promptId,
+        ...terminalAnswer(prompt, prompt.interaction, input) };
+    }
     const permission = /^permission:(\d+)$/u.exec(promptId);
     if (permission && (input.answers !== undefined || input.option !== undefined)) {
       await this.decide({
@@ -826,7 +976,7 @@ export class MobileSessionChat {
       });
       return { sent: true };
     }
-    return this.chatAnswer(value);
+    return this.chatAnswer(input);
   }
 
   private async pendingToolQuestions(
@@ -842,8 +992,25 @@ export class MobileSessionChat {
         e.kind === "tool" && e.name && PENDING_QUESTION_TOOLS.has(e.name) && (!e.callID || !resolved.has(e.callID)),
       );
       if (!pending?.text) return undefined;
-      const parsed = JSON.parse(pending.text);
-      return parseAntigravityQuestions(parsed) ?? agentQuestions(parsed);
+      const parsed = object(JSON.parse(pending.text));
+      // A pending tool is display-only. Keep free-text questions visible
+      // without relaxing the terminal's guarded choice parsers.
+      const questions = parsed.questions;
+      if (!Array.isArray(questions) || questions.length < 1 || questions.length > 6) return undefined;
+      const result: AgentQuestion[] = [];
+      for (const item of questions) {
+        const q = object(item);
+        if (q.options === undefined || (Array.isArray(q.options) && !q.options.length)) {
+          const question = string(q.question).trim().slice(0, 500);
+          if (!question) return undefined;
+          result.push({ question, header: string(q.header).slice(0, 60), multiSelect: false, options: [] });
+        } else {
+          const choice = parseAntigravityQuestions({ questions: [q] })?.[0];
+          if (!choice) return undefined;
+          result.push(choice);
+        }
+      }
+      return result;
     } catch {
       return undefined;
     }

@@ -50,12 +50,11 @@ enum WorkHomeEngine {
             case .unavailable: .unavailable
             }
             let host = item.host?.name ?? session.hostID
-            let isLocal = ["mac", "local", "localhost"].contains(session.hostID.lowercased())
-                || (!macName.isEmpty && host.caseInsensitiveCompare(macName) == .orderedSame)
+            let isLocal = SidebarGroupingEngine.hostKind(for: item.host, hostID: session.hostID, macName: macName) == .local
             let date = session.activityDate ?? item.task?.updatedAt
             append(MinimalWorkHomeItem(
                 id: "session:\(item.id)", target: .session(id: item.id), hostID: session.hostID, isBot: false,
-                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
+                title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
                 projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
                 status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
             ))
@@ -177,6 +176,14 @@ enum WorkHomePhase: Equatable {
         let isRemote: Bool
         let botRevision: UInt64?
     }
+    struct BoardRowsKey: Equatable, Sendable {
+        let workspace: WorkspaceKey
+        let inboxRevision: UInt64
+    }
+    private struct BoardKey: Equatable, Sendable {
+        let rows: BoardRowsKey
+        let boardRevision: UInt64
+    }
     struct DrawerKey: Equatable, Sendable {
         let workspace: WorkspaceKey
         let groupBy: SidebarGroupBy
@@ -193,12 +200,15 @@ enum WorkHomePhase: Equatable {
     @ObservationIgnored private var archivedIDs: Set<String>
     private(set) var archiveRevision: UInt64 = 0
     private(set) var home: (key: HomeKey, value: WorkHomeProjection)?
-    private(set) var board: (key: WorkspaceKey, value: WorkBoardProjection)?
+    let boardStore: WorkBoardStore
+    private var boardRows: (key: BoardRowsKey, rows: [WorkInboxRowItem])?
+    @ObservationIgnored private var board: (key: BoardKey, value: WorkBoardProjection)?
     private var botCount: (connection: UUID, value: Int)?
     private(set) var drawer: (key: DrawerKey, groups: [SidebarGroupModel], waitingCount: Int)?
     private(set) var chats: (key: ChatsKey, pinned: [DailyChatSummary], recent: [DailyChatSummary])?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, boardStore: WorkBoardStore = .shared) {
+        self.boardStore = boardStore
         preferences = SidebarPreferencesStore(defaults: defaults)
         archivedIDs = SessionArchiveStore.archivedIDs(defaults: defaults)
     }
@@ -277,15 +287,34 @@ enum WorkHomePhase: Equatable {
         }
     }
 
-    func prepareBoard(_ key: WorkspaceKey, store: WorkspaceStore) async {
-        guard board?.key != key, key == workspaceKey(store),
-              let topology = await store.topology(for: key.topologyRevision),
-              key == workspaceKey(store) else { return }
-        let result = await Self.prepare { [archivedIDs] in
-            WorkBoardProjection(sessions: topology.sessions, archivedIDs: archivedIDs)
+    func boardRowsKey(_ store: WorkspaceStore) -> BoardRowsKey {
+        BoardRowsKey(workspace: workspaceKey(store), inboxRevision: WorkInboxStore.shared.revision)
+    }
+
+    // Joining inbox events and sorting runs off the main actor. Local edits only
+    // repartition the prepared rows, so a swipe or picker tap takes effect immediately.
+    func prepareBoard(_ key: BoardRowsKey, store: WorkspaceStore) async {
+        guard boardRows?.key != key, key == boardRowsKey(store),
+              let topology = await store.topology(for: key.workspace.topologyRevision),
+              key == boardRowsKey(store) else { return }
+        let snapshot = WorkInboxStore.shared.activeSnapshot(for: store)
+        let titles = SessionTitleStore.shared.titlesBySessionID
+        let rows = await Self.prepare {
+            WorkHomeEngine.buildBoardRows(topology: topology, inboxSnapshot: snapshot,
+                                          macName: key.workspace.macName, titleOverrides: titles)
         }
-        guard !Task.isCancelled, key == workspaceKey(store) else { return }
-        board = (key, result)
+        guard !Task.isCancelled, key == boardRowsKey(store) else { return }
+        boardRows = (key, rows)
+    }
+
+    func visibleBoard(_ store: WorkspaceStore) -> WorkBoardProjection? {
+        guard let boardRows, boardRows.key.workspace.connection == store.connectionGeneration,
+              boardStore.matchesScope(store) else { return nil }
+        let key = BoardKey(rows: boardRows.key, boardRevision: boardStore.revision)
+        if let board, board.key == key { return board.value }
+        let value = WorkBoardProjection(rows: boardRows.rows, state: boardStore.state)
+        board = (key, value)
+        return value
     }
 
     func prepareDrawer(_ key: DrawerKey, store: WorkspaceStore) async {
@@ -352,9 +381,37 @@ struct WorkInboxRowItem: Identifiable, Equatable, Sendable {
     let sessionID: String?
     let inboxItem: MobileInboxItem?
     var hostID: String? = nil
+    var summaryText: String? = nil
+    var summaryProgress: String? = nil
+
+    var readAction: InboxActionKind? {
+        let action: InboxActionKind = unread ? .markRead : .markUnread
+        return inboxItem?.actions.contains(action) == true ? action : nil
+    }
 
     var metaMonoText: String {
         "\(projectLabel) · \(hostLabel)"
+    }
+}
+
+struct WorkBoardProjection: Sendable {
+    let rowsByColumn: [String: [WorkInboxRowItem]]
+    let addableRows: [WorkInboxRowItem]
+
+    init(rows: [WorkInboxRowItem], state: WorkBoardState) {
+        let members = Set(state.boardSessionIDs)
+        var grouped: [String: [WorkInboxRowItem]] = [:]
+        var addable: [WorkInboxRowItem] = []
+        for row in rows {
+            guard let id = row.sessionID else { continue }
+            if members.contains(id) {
+                grouped[state.resolvedColumnID(for: id), default: []].append(row)
+            } else {
+                addable.append(row)
+            }
+        }
+        rowsByColumn = grouped
+        addableRows = addable
     }
 }
 
@@ -456,39 +513,14 @@ extension WorkHomeEngine {
                     if item.bucket == .working { return .working }
                     if isOptimisticallyArchived { return .settled }
                     if isOptimisticallyUnarchived { return .inbox }
-                    if item.bucket == .settled || isLocallyArchived { return .settled }
+                    if item.archived || item.bucket == .settled || isLocallyArchived { return .settled }
                     return .inbox
                 }()
 
-                let resolvedSession = item.sessionId.flatMap { topology.sessionsByID[$0] }
-                let date = item.timestamp > 0 ? Date(timeIntervalSince1970: item.timestamp / 1_000) : nil
-                let (tone, statusLabel, priorityRank) = presentation(
-                    for: item,
-                    isArchivedBucket: resolvedBucket == .settled
-                )
-
-                let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }]
-                    .lazy
-                    .compactMap(SessionTitleStore.cleanTitle)
-                    .first ?? item.title
-
-                let row = WorkInboxRowItem(
-                    id: item.threadKey,
-                    target: target,
-                    title: resolvedTitle,
-                    projectLabel: projectLabel(for: item, resolved: resolvedSession),
-                    hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName),
-                    tone: tone,
-                    statusLabel: statusLabel,
-                    timeText: relativeTimeLabel(from: date, now: now),
-                    sortDate: date ?? .distantPast,
-                    unread: item.unread,
-                    priorityRank: priorityRank,
-                    canArchive: resolvedBucket == .inbox,
-                    canUnarchive: resolvedBucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
-                    sessionID: item.sessionId,
-                    inboxItem: item,
-                    hostID: item.hostId ?? resolvedSession?.session.hostID
+                let row = makeInboxRow(
+                    item, target: target, topology: topology,
+                    macName: macName, titleOverrides: titleOverrides, now: now,
+                    bucket: resolvedBucket, isLocallyArchived: isLocallyArchived
                 )
 
                 switch resolvedBucket {
@@ -509,32 +541,6 @@ extension WorkHomeEngine {
             let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
             let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
 
-            let hostText = hostLabel(hostID: session.hostID, hostName: item.host?.name, resolved: item, macName: macName)
-            let projectText = projectLabel(for: item)
-            let time = relativeTimeLabel(from: date, now: now)
-
-            if item.column == .running {
-                working.append(WorkInboxRowItem(
-                    id: key,
-                    target: .session(id: item.id),
-                    title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
-                    projectLabel: projectText,
-                    hostLabel: hostText,
-                    tone: .running,
-                    statusLabel: "工作中",
-                    timeText: time,
-                    sortDate: date ?? .distantPast,
-                    unread: false,
-                    priorityRank: 0,
-                    canArchive: false,
-                    canUnarchive: false,
-                    sessionID: item.id,
-                    inboxItem: nil,
-                    hostID: session.hostID
-                ))
-                continue
-            }
-
             // When live Mac inbox is active, uncovered sessions are typically plain idle terminals
             // or already-settled sessions, except active waiting/failed states.
             let defaultInInbox: Bool = switch item.column {
@@ -543,53 +549,25 @@ extension WorkHomeEngine {
             case .paused, .running: false
             }
 
-            let inInbox: Bool = {
-                if isOptimisticallyArchived { return false }
-                if isOptimisticallyUnarchived { return true }
-                return defaultInInbox && !isLocallyArchived
-            }()
-
-            let (tone, statusLabel, priorityRank): (WorkInboxItemTone, String, Int) = {
-                switch item.column {
-                case .waiting:
-                    let label: String = switch session.attentionType ?? session.programStatusKind {
-                    case "permission": "等批准"
-                    case "plan": "等确认"
-                    case "question": "等回答"
-                    case "choice": "等你选择"
-                    default: "待处理"
-                    }
-                    return (.waiting, inInbox ? label : "已归档", label == "等批准" ? 0 : 1)
-                case .failed:
-                    return (.failed, inInbox ? "失败" : "已归档", 2)
-                case .done:
-                    return (.completed, inInbox ? "已完成" : "已归档", 4)
-                case .unavailable:
-                    return (.failed, inInbox ? "不可用" : "已归档", 2)
-                case .paused, .running:
-                    return (.idle, isLocallyArchived ? "已归档" : "空闲", 6)
-                }
-            }()
-
-            let row = WorkInboxRowItem(
-                id: key,
-                target: .session(id: item.id),
-                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
-                projectLabel: projectText,
-                hostLabel: hostText,
-                tone: tone,
-                statusLabel: statusLabel,
-                timeText: time,
-                sortDate: date ?? .distantPast,
-                unread: inInbox && (item.column == .waiting || item.column == .failed),
-                priorityRank: priorityRank,
-                canArchive: inInbox,
-                canUnarchive: !inInbox && (isLocallyArchived || defaultInInbox),
-                sessionID: item.id,
-                inboxItem: nil,
-                hostID: session.hostID
+            let bucket: InboxBucket
+            if item.column == .running {
+                bucket = .working
+            } else if !isOptimisticallyArchived && (isOptimisticallyUnarchived || (defaultInInbox && !isLocallyArchived)) {
+                bucket = .inbox
+            } else {
+                bucket = .settled
+            }
+            let row = makeRuntimeRow(
+                item, macName: macName, titleOverrides: titleOverrides, now: now,
+                isArchivedBucket: item.column == .paused ? isLocallyArchived : bucket == .settled,
+                canArchive: bucket == .inbox,
+                canUnarchive: bucket == .settled && (isLocallyArchived || defaultInInbox)
             )
-            if inInbox { inbox.append(row) } else { archived.append(row) }
+            switch bucket {
+            case .inbox: inbox.append(row)
+            case .working: working.append(row)
+            case .settled: archived.append(row)
+            }
         }
 
         // Supplement running/waiting Bots not already present in the live inbox snapshot.
@@ -664,17 +642,120 @@ extension WorkHomeEngine {
 
         inbox.sort { left, right in
             if left.priorityRank != right.priorityRank { return left.priorityRank < right.priorityRank }
-            if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
-            return left.title < right.title
+            return inboxRecentFirst(left, right)
         }
         working.sort(by: inboxRecentFirst)
         archived.sort(by: inboxRecentFirst)
         return WorkInboxProjection(inbox: inbox, working: working, archived: archived)
     }
 
+    /// The board and its picker have one row per live session. Inbox-only threads
+    /// and archive decisions never determine membership or hide a runtime status.
+    static func buildBoardRows(
+        topology: WorkspaceTopology, inboxSnapshot: MobileInboxSnapshot?, macName: String,
+        titleOverrides: [String: String] = [:], now: Date = .now
+    ) -> [WorkInboxRowItem] {
+        var events: [String: MobileInboxItem] = [:]
+        if let snapshot = inboxSnapshot, !snapshot.isFallback {
+            for event in snapshot.items {
+                guard case .session(let id) = target(for: event) else { continue }
+                if let previous = events[id], previous.timestamp >= event.timestamp { continue }
+                events[id] = event
+            }
+        }
+        return topology.sessions.map { session in
+            if let event = events[session.id] {
+                return makeInboxRow(event, target: .session(id: session.id), topology: topology,
+                                    macName: macName, titleOverrides: titleOverrides, now: now)
+            }
+            return makeRuntimeRow(session, macName: macName, titleOverrides: titleOverrides, now: now)
+        }.sorted(by: inboxRecentFirst)
+    }
+
+    private static func makeInboxRow(
+        _ item: MobileInboxItem, target: WorkInboxTarget, topology: WorkspaceTopology,
+        macName: String, titleOverrides: [String: String], now: Date,
+        bucket: InboxBucket? = nil, isLocallyArchived: Bool = false
+    ) -> WorkInboxRowItem {
+        let resolvedSession = item.sessionId.flatMap { topology.sessionsByID[$0] }
+        let date = item.timestamp > 0 ? Date(timeIntervalSince1970: item.timestamp / 1_000) : nil
+        let (tone, statusLabel, priorityRank) = presentation(for: item, bucket: bucket)
+
+        let resolvedTitle = [resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }, item.summaryTitle]
+            .lazy
+            .compactMap { SessionTitleStore.cleanTitle($0, agentSessionID: resolvedSession?.session.agentSessionID) }
+            .first ?? item.title
+        var displayed = Set([resolvedTitle])
+        func detail(_ raw: String?) -> String? {
+            guard let text = raw?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                  !text.isEmpty, displayed.insert(text).inserted else { return nil }
+            return text
+        }
+
+        return WorkInboxRowItem(
+            id: item.threadKey,
+            target: target,
+            title: resolvedTitle,
+            projectLabel: projectLabel(for: item, resolved: resolvedSession),
+            hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName,
+                                 host: topology.hosts.first { $0.id == item.hostId }),
+            tone: tone,
+            statusLabel: statusLabel,
+            timeText: relativeTimeLabel(from: date, now: now),
+            sortDate: date ?? .distantPast,
+            unread: item.unread,
+            priorityRank: priorityRank,
+            canArchive: bucket == .inbox,
+            canUnarchive: bucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
+            sessionID: item.sessionId,
+            inboxItem: item,
+            hostID: item.hostId ?? resolvedSession?.session.hostID,
+            summaryText: detail(item.summaryText),
+            summaryProgress: detail(item.summaryProgress)
+        )
+    }
+
+    private static func makeRuntimeRow(
+        _ item: ResolvedSession, macName: String, titleOverrides: [String: String], now: Date,
+        isArchivedBucket: Bool = false, canArchive: Bool = false, canUnarchive: Bool = false
+    ) -> WorkInboxRowItem {
+        let session = item.session
+        let date = session.activityDate ?? item.task?.updatedAt
+        let (tone, label, rank): (WorkInboxItemTone, String, Int)
+        switch item.column {
+        case .waiting:
+            let waiting: String = switch session.attentionType ?? session.programStatusKind {
+            case "permission": "等批准"
+            case "plan": "等确认"
+            case "question": "等回答"
+            case "choice": "等你选择"
+            default: "待处理"
+            }
+            (tone, label, rank) = (.waiting, waiting, waiting == "等批准" ? 0 : 1)
+        case .running: (tone, label, rank) = (.running, "工作中", 0)
+        case .failed: (tone, label, rank) = (.failed, "失败", 2)
+        case .done: (tone, label, rank) = (.completed, "已完成", 4)
+        case .unavailable: (tone, label, rank) = (.failed, "不可用", 2)
+        case .paused: (tone, label, rank) = (.idle, "空闲", 6)
+        }
+        return WorkInboxRowItem(
+            id: "session:\(item.id)", target: .session(id: item.id),
+            title: SessionTitleStore.resolveTitle(session: session, cachedTitle: titleOverrides[session.id]),
+            projectLabel: projectLabel(for: item),
+            hostLabel: hostLabel(hostID: session.hostID, hostName: item.host?.name, resolved: item, macName: macName),
+            tone: tone, statusLabel: isArchivedBucket ? "已归档" : label,
+            timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast,
+            unread: !isArchivedBucket && (item.column == .waiting || item.column == .failed),
+            priorityRank: rank, canArchive: canArchive, canUnarchive: canUnarchive,
+            sessionID: item.id, inboxItem: nil, hostID: session.hostID
+        )
+    }
+
     private static func inboxRecentFirst(_ left: WorkInboxRowItem, _ right: WorkInboxRowItem) -> Bool {
         if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
-        return left.title < right.title
+        if left.title != right.title { return left.title < right.title }
+        if left.id != right.id { return left.id < right.id }
+        return false
     }
 
     private static func isItemLocallyArchived(
@@ -712,8 +793,9 @@ extension WorkHomeEngine {
 
     private static func presentation(
         for item: MobileInboxItem,
-        isArchivedBucket: Bool
+        bucket: InboxBucket?
     ) -> (tone: WorkInboxItemTone, label: String, rank: Int) {
+        let isArchivedBucket = bucket == .settled
         switch item.state {
         case .waiting:
             let label: String = if item.source == .connectorAccess || item.waitingKind == .permission {
@@ -738,7 +820,9 @@ extension WorkHomeEngine {
         case .running:
             return (.running, "工作中", 0)
         case .idle, .unknown:
-            return (.idle, (item.archived || isArchivedBucket) ? "已归档" : "空闲", 6)
+            // Only Home has inbox buckets. Board rows always show the live state.
+            let archived = isArchivedBucket || (bucket != nil && item.archived)
+            return (.idle, archived ? "已归档" : "空闲", 6)
         }
     }
 
@@ -756,10 +840,13 @@ extension WorkHomeEngine {
         hostID: String?,
         hostName: String?,
         resolved: ResolvedSession?,
-        macName: String
+        macName: String, host: MoshiCore.Host? = nil
     ) -> String {
         let rawHostID = (hostID ?? resolved?.session.hostID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawName = (hostName ?? resolved?.host?.name ?? rawHostID).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let owner = host ?? resolved?.host, let local = owner.isLocal {
+            return local ? "本机" : owner.name
+        }
         let isLocal = ["mac", "local", "localhost"].contains(rawHostID.lowercased())
             || (!macName.isEmpty && rawName.caseInsensitiveCompare(macName) == .orderedSame)
         if isLocal { return "本机" }
@@ -776,14 +863,24 @@ final class WorkInboxStore {
     // Timestamp-only polls do not invalidate the shared inbox and archive projection.
     private(set) var revision: UInt64 = 0
     private var connection: UUID?
+    private(set) var hasLiveSnapshot = false
     private(set) var inboxSnapshot: MobileInboxSnapshot? {
         didSet {
+            let live = inboxSnapshot?.isFallback == false
+            if live != hasLiveSnapshot { hasLiveSnapshot = live }
             if oldValue?.isFallback != inboxSnapshot?.isFallback || oldValue?.items != inboxSnapshot?.items {
                 revision &+= 1
             }
         }
     }
     private(set) var inboxClient: MacClient?
+    private var direct = false
+
+    func ingestFederated(_ snapshot: MobileInboxSnapshot, store: WorkspaceStore) {
+        guard store.isFederated else { return }
+        inboxSnapshot = snapshot
+        SessionTitleStore.shared.ingestInbox(snapshot, store: store)
+    }
     private(set) var archivedSessionIDs: Set<String> = SessionArchiveStore.archivedIDs() {
         didSet { if oldValue != archivedSessionIDs { revision &+= 1 } }
     }
@@ -800,15 +897,27 @@ final class WorkInboxStore {
     private(set) var errorMessage: String?
 
     func activeSnapshot(for store: WorkspaceStore) -> MobileInboxSnapshot? {
-        guard store.isRemote, connection == store.connectionGeneration, inboxClient === store.macClient else { return nil }
+        if store.isFederated { return store.federatedInbox }
+        guard !direct, store.isRemote, connection == store.connectionGeneration, inboxClient === store.macClient else { return nil }
         return inboxSnapshot
     }
 
+    func isLiveSnapshotReady(for store: WorkspaceStore) -> Bool {
+        store.isRemote && connection == store.connectionGeneration && inboxClient === store.macClient && hasLiveSnapshot
+    }
+
+    func activeErrorMessage(for store: WorkspaceStore) -> String? {
+        direct == store.isFederated && store.isRemote && connection == store.connectionGeneration &&
+            inboxClient === store.macClient ? errorMessage : nil
+    }
+
     func syncClientIfNeeded(_ store: WorkspaceStore) {
-        if connection != store.connectionGeneration || inboxClient !== store.macClient {
+        if direct != store.isFederated || connection != store.connectionGeneration || inboxClient !== store.macClient {
+            direct = store.isFederated
             connection = store.connectionGeneration
             loading = false
             inboxClient = store.macClient
+            if hasLiveSnapshot { hasLiveSnapshot = false }
             inboxSnapshot = nil
             errorMessage = nil
             optimisticallyArchivedIDs.removeAll()
@@ -824,66 +933,75 @@ final class WorkInboxStore {
 
     func refresh(store: WorkspaceStore, silent: Bool) async {
         syncClientIfNeeded(store)
+        if store.isFederated, let next = store.federatedInbox { ingestFederated(next, store: store); return }
         guard store.isRemote, let client = store.macClient else { return }
         let generation = store.connectionGeneration
         if !silent { loading = true }
         defer { if !silent, connection == generation { loading = false } }
         do {
             let next = try await store.mobileInbox()
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
-            inboxClient = client
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !store.isFederated, !Task.isCancelled else { return }
+            if inboxClient !== client { inboxClient = client }
             inboxSnapshot = next
-            errorMessage = nil
+            if errorMessage != nil { errorMessage = nil }
             SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !store.isFederated, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    func markReadIfNeeded(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+    func toggleRead(_ item: WorkInboxRowItem, store: WorkspaceStore, silent: Bool = false) async {
+        guard let action = item.readAction else { return }
+        await syncAction(action, item: item, store: store, silent: silent)
+    }
+
+    @discardableResult
+    private func syncAction(_ action: InboxActionKind, item: WorkInboxRowItem, store: WorkspaceStore, silent: Bool = false) async -> Bool {
         let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        guard let inboxItem = item.inboxItem,
-              inboxSnapshot?.isFallback == false,
-              inboxItem.unread,
-              inboxItem.actions.contains(.markRead),
-              let client = store.macClient else { return }
+        let federated = store.isFederated
+        guard connection == generation, direct == federated, store.isRemote,
+              let inboxItem = item.inboxItem, inboxItem.actions.contains(action),
+              activeSnapshot(for: store)?.isFallback == false,
+              supportsActions(for: item, store: store) else { return false }
+        let client = store.macClient
+        func isCurrent() -> Bool {
+            store.connectionGeneration == generation && connection == generation && direct == federated
+                && store.macClient === client && store.isFederated == federated
+        }
         do {
-            let next = try await store.performInboxAction(.markRead, event: inboxItem.event)
-            guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
+            let next = try await store.performInboxAction(action, event: inboxItem.event)
+            guard isCurrent() else { return false }
             inboxClient = client
             inboxSnapshot = next
+            errorMessage = nil
             SessionTitleStore.shared.ingestInbox(next, store: store)
+            return true
         } catch {
-            // Non-fatal: keep navigation smooth even if markRead transiently fails.
+            if !silent, isCurrent(), !Task.isCancelled { errorMessage = error.localizedDescription }
+            return false
         }
     }
 
-    func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
-        let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        optimisticallyUnarchivedIDs.remove(item.id)
-        optimisticallyArchivedIDs.insert(item.id)
-        defer { if connection == generation { optimisticallyArchivedIDs.remove(item.id) } }
+    func supportsActions(for item: WorkInboxRowItem, store: WorkspaceStore) -> Bool {
+        if let id = item.hostID { return store.supports(command: "mobile:inbox-action", forHostID: id) }
+        return !store.isFederated && store.capabilities.contains("mobile:inbox-action")
+    }
 
-        if let inboxItem = item.inboxItem,
-           inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.archive),
-           let client = store.macClient {
-            do {
-                let next = try await store.performInboxAction(.archive, event: inboxItem.event)
-                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
-                inboxClient = client
-                inboxSnapshot = next
-                errorMessage = nil
-                SessionTitleStore.shared.ingestInbox(next, store: store)
-                return
-            } catch {
-                guard store.connectionGeneration == generation, connection == generation else { return }
-                errorMessage = error.localizedDescription
-            }
+    func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        guard item.canArchive else { return }
+        let generation = store.connectionGeneration
+        let federated = store.isFederated
+        guard connection == generation, direct == federated else { return }
+        // Direct hosts already publish optimistic changes scoped to a single event.
+        if !federated {
+            optimisticallyUnarchivedIDs.remove(item.id)
+            optimisticallyArchivedIDs.insert(item.id)
         }
+        defer { if !federated, connection == generation { optimisticallyArchivedIDs.remove(item.id) } }
+        if await syncAction(.archive, item: item, store: store) { return }
+        guard store.connectionGeneration == generation, connection == generation,
+              store.isFederated == federated, !Task.isCancelled else { return }
 
         // Local archive fallback (offline / non-settleable thread / legacy host).
         if let inboxItem = item.inboxItem {
@@ -903,11 +1021,15 @@ final class WorkInboxStore {
     }
 
     func unarchive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        guard item.canUnarchive else { return }
         let generation = store.connectionGeneration
-        guard connection == generation else { return }
-        optimisticallyArchivedIDs.remove(item.id)
-        optimisticallyUnarchivedIDs.insert(item.id)
-        defer { if connection == generation { optimisticallyUnarchivedIDs.remove(item.id) } }
+        let federated = store.isFederated
+        guard connection == generation, direct == federated else { return }
+        if !federated {
+            optimisticallyArchivedIDs.remove(item.id)
+            optimisticallyUnarchivedIDs.insert(item.id)
+        }
+        defer { if !federated, connection == generation { optimisticallyUnarchivedIDs.remove(item.id) } }
 
         // Always clear any local archive marks first.
         if let sid = item.sessionID, !sid.isEmpty, archivedSessionIDs.contains(sid) {
@@ -917,21 +1039,6 @@ final class WorkInboxStore {
             localArchivedEvents = WorkInboxLocalArchiveStore.setArchived(false, threadKey: item.id, eventID: "")
         }
 
-        if let inboxItem = item.inboxItem,
-           inboxSnapshot?.isFallback == false,
-           inboxItem.actions.contains(.unarchive),
-           let client = store.macClient {
-            do {
-                let next = try await store.performInboxAction(.unarchive, event: inboxItem.event)
-                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
-                inboxClient = client
-                inboxSnapshot = next
-                errorMessage = nil
-                SessionTitleStore.shared.ingestInbox(next, store: store)
-            } catch {
-                guard store.connectionGeneration == generation, connection == generation else { return }
-                errorMessage = error.localizedDescription
-            }
-        }
+        await syncAction(.unarchive, item: item, store: store)
     }
 }

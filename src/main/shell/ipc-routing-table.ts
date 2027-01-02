@@ -850,7 +850,8 @@ const AGENTS_ROUTES: readonly IpcDomainRoute[] = [
     method: "agents.catalog.remove",
     buildParams: (args) => remapIdPayload(args, ["id"], "agentId"),
   },
-  { channel: agentCatalogChannels.detect, domain: "agents", method: "agents.catalog.list" },
+  // The Rust method lists catalog definitions, not the installed CLIs on a particular host.
+  { channel: agentCatalogChannels.detect, domain: "agents", method: "agents.catalog.list", legacyOnly: true },
 ];
 
 /** 11. terminal-delivery: terminal session open, lifecycle, resize, snapshot, stats -> `routes::TERMINAL`. */

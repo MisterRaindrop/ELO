@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { formatAttachmentsContextBlock } from "../../shared/attachments";
 import { DAILY_CHAT_STORE_MAX_RECORDS, isNativeDailyChatDriver } from "../../shared/daily-chat";
 import type {
   DailyChatAdapterContract, DailyChatAdapterOutcome, DailyChatAdapterTurn, DailyChatAdapterUpdate,
@@ -18,9 +19,9 @@ const api: DailyChatTargetBinding = {
 };
 const codex: DailyChatTargetBinding = { kind: "cli", provider: "codex", accountId: "system", model: "codex-model" };
 const claude: DailyChatTargetBinding = { kind: "cli", provider: "claude", accountId: "system", model: "claude-model" };
+const antigravity = { kind: "cli", provider: "antigravity", accountId: "system", model: "agy-model" } as const;
 const localBindings = [
   { kind: "cli", provider: "gemini", accountId: "team", model: "gemini-cli" },
-  { kind: "cli", provider: "antigravity", accountId: "system", model: "agy-model" },
   { kind: "cli", provider: "opencode", accountId: "personal", model: "endpoint/model" },
   { kind: "api", provider: "gemini", model: "gemini-api", endpointFingerprint: "original", endpointHost: "example.com" },
 ] as const satisfies readonly DailyChatTargetBinding[];
@@ -101,15 +102,15 @@ function testAdapter() {
 function fixture(options: Partial<DailyChatServiceDependencies> = {}) {
   const store = new TestStore();
   const adapters = new Map<string, ReturnType<typeof testAdapter>>();
-  const choices: DailyChatModelOption[] = [api, codex, claude, ...localBindings].map((binding) => {
+  const choices: DailyChatModelOption[] = [api, codex, claude, antigravity, ...localBindings].map((binding) => {
     const driver = binding.kind === "api" ? "api" : binding.provider;
     const native = isNativeDailyChatDriver(driver);
     return {
       id: `${binding.kind}:${binding.provider}`, driver, model: binding.model!,
       label: binding.model!, providerLabel: binding.provider, providerLabelEn: binding.provider, provider: binding.provider,
       status: "ready", binding, capabilities: {
-        supportsImages: driver === "api" || driver === "codex", supportsTools: native,
-        supportsEffort: native || driver === "antigravity",
+        supportsImages: driver === "api" || driver === "codex" || driver === "antigravity", supportsTools: native,
+        supportsEffort: native,
         supportedEfforts: ["auto", "high"], resumeMode: native ? "native" : "local-jsonl",
       },
     };
@@ -182,6 +183,125 @@ async function settleAutoTitle(service: DailyChatService) {
 }
 
 describe("DailyChatService", () => {
+  const folder = {
+    id: "dir", name: "Tree", hostPath: "/private/path/Tree", kind: "folder", category: "folder",
+    sizeBytes: 25, entryCount: 1, sampleEntries: ["private.ts"],
+  } as const;
+  const photo = {
+    id: "photo", name: "pic.png", hostPath: "/private/pic.png", kind: "image", category: "image",
+    mimeType: "image/png", sizeBytes: 1, thumbnailDataUrl: "data:image/png;base64,AA==",
+  } as const;
+  const images = [{ name: photo.name, mimeType: photo.mimeType, data: "AA==" }];
+
+  it("persists, deduplicates and retries attachment-only turns with compact events and clean title and promote text", async () => {
+    const f = autoTitleFixture();
+    const req = { ...f.request(api, ""), attachments: [folder, photo], images };
+    const { chat, turnId } = await f.service.createAndSend(req);
+    const adapter = await f.adapterFor(chat.id);
+    expect(chat.title).toBe("Tree +1");
+    expect(adapter.sendTurn.mock.calls[0][0]).toMatchObject({ text: "", images, attachments: [folder, photo] });
+    expect(f.store.transcripts.get(chat.id)?.[0]).toMatchObject({ text: "", images, attachments: [folder, photo] });
+    const { sampleEntries: _samples, ...summary } = folder;
+    expect((await f.service.snapshot({ chatId: chat.id })).snapshot.events[0]).toMatchObject({
+      id: `user:${turnId}`, text: "", attachments: [summary, photo],
+    });
+    expect((await f.service.createAndSend({ ...req, attachments: [summary, photo] })).turnId).toBe(turnId);
+    for (const changed of [{ id: "other" }, { kind: "file" as const }, { name: "X" }, { sizeBytes: 10 }, { hostPath: "/other" }]) {
+      await expect(f.service.createAndSend({ ...req, attachments: [{ ...folder, ...changed }, photo] })).rejects.toThrow("草稿内容已修改");
+    }
+    await completeReply(f, chat.id);
+    await vi.waitFor(() => expect(f.generateTitle).toHaveBeenCalledWith(
+      expect.objectContaining({ userText: "Tree +1", userImageCount: 1 }), api, expect.any(AbortSignal),
+    ));
+    f.titleResults[0].resolve(undefined);
+    const send = { chatId: chat.id, clientMessageId: "second", text: "", attachments: [folder] };
+    await expect(f.service.send({ ...send, attachments: [{ ...folder, hostPath: "relative" }] })).rejects.toThrow("路径");
+    const second = await f.service.send(send);
+    await f.adapterFor(chat.id, 2);
+    adapter.resolve({ state: "failed", error: "Retry" });
+    await status(f.service, chat.id, "error");
+    await f.service.recover({ chatId: chat.id, turnId: second.turnId, action: "retry" });
+    await f.adapterFor(chat.id, 3);
+    expect(adapter.sendTurn.mock.calls[2][0]).toMatchObject({ text: "", attachments: [folder], attempt: 2 });
+    await completeReply(f, chat.id, 3);
+    const preview = await f.service.promotePreview({
+      chatId: chat.id, hostId: "host", directory: "/project", createWorktree: false, targetMode: "workspace-chat", targetAgent: "codex",
+    });
+    expect(preview.handoffText).toContain("Tree +1");
+    expect(preview.handoffText).not.toMatch(/private|AA==|附图|elo_attachments/u);
+    await f.service.closeAll();
+  });
+
+  it("strips wire context from titles and handoff text", async () => {
+    const f = autoTitleFixture();
+    const text = "Explain this folder\n\n" + formatAttachmentsContextBlock([folder]);
+    const { chat } = await f.service.createAndSend(f.request(api, text));
+    await completeReply(f, chat.id);
+    await vi.waitFor(() => expect(f.generateTitle).toHaveBeenCalledOnce());
+    expect(f.generateTitle.mock.calls[0][0].userText).toBe("Explain this folder");
+    f.titleResults[0].resolve(undefined);
+    const { handoffText } = await f.service.promotePreview({
+      chatId: chat.id, hostId: "host", directory: "/project", createWorktree: false, targetMode: "workspace-chat", targetAgent: "codex",
+    });
+    expect(handoffText).toContain("Explain this folder");
+    expect(handoffText).not.toMatch(/private|elo_attachments/u);
+    await f.service.closeAll();
+  });
+
+  it.each([codex, claude])("restores $provider native attachments on earlier pages and removes unknown context blocks", async (binding) => {
+    const block = formatAttachmentsContextBlock([folder]);
+    const f = fixture({ readNativeHistory: async (_record, { beforeCursor }) => beforeCursor ? {
+      events: [
+        { id: "native-user", kind: "user", text: "Read\n\n" + block + "\n（图片）" },
+        { id: "native-missing", kind: "user", text: "Other\n\n" + block },
+        { id: "native-truncated", kind: "user", text: "Long\n\n" + block.slice(0, -4) },
+      ],
+    } : { events: [{ id: "newest", kind: "user", text: block }], earlierCursor: "next" } });
+    const { chat } = await f.service.createAndSend({ ...f.request(binding, "Read"), attachments: [folder] });
+    const adapter = await f.adapterFor(chat.id);
+    adapter.update({ kind: "native-session", nativeSessionId: "saved" });
+    await completeReply(f, chat.id);
+    await f.service.send({ chatId: chat.id, clientMessageId: "more", text: "", attachments: [folder] });
+    await completeReply(f, chat.id, 2);
+    await f.service.closeAll();
+    const restart = new DailyChatService(f.deps);
+    const { snapshot, earlierCursor } = await restart.snapshot({ chatId: chat.id });
+    const { sampleEntries: _samples, ...summary } = folder;
+    expect(snapshot.events).toEqual([{ id: "newest", kind: "user", text: "", attachments: [summary] }]);
+    const earlier = await restart.snapshot({ chatId: chat.id, beforeCursor: earlierCursor });
+    expect(earlier.snapshot.events).toEqual([
+      { id: "native-user", kind: "user", text: "Read", attachments: [summary] },
+      { id: "native-missing", kind: "user", text: "Other" },
+      { id: "native-truncated", kind: "user", text: "Long" },
+    ]);
+    await restart.closeAll();
+  });
+
+  it("uses native scratch and permissions for Antigravity, local history on restart and no CLI title job", async () => {
+    const readNativeHistory = vi.fn();
+    const f = autoTitleFixture({ readNativeHistory });
+    const { chat } = await f.service.createAndSend({ ...f.request(antigravity, "Read"), images, attachments: [photo] });
+    await completeReply(f, chat.id);
+    expect(f.createAdapter).toHaveBeenCalledWith("antigravity", expect.objectContaining({ permission: "read-only", scratchCwd: `/scratch/${chat.id}` }));
+    expect(f.generateTitle).not.toHaveBeenCalled();
+    await f.service.closeAll();
+    const restart = new DailyChatService(f.deps);
+    await restart.send({ chatId: chat.id, clientMessageId: "legacy", text: "Continue", permission: "approve-each" });
+    await vi.waitFor(() => expect(f.createAdapter).toHaveBeenCalledTimes(2));
+    const adapter = await f.adapterFor(chat.id);
+    expect(adapter.sendTurn.mock.calls[0][0].history[0]).toMatchObject({ text: "Read", attachments: [photo] });
+    adapter.update({ kind: "native-session", nativeSessionId: "agy-thread" });
+    adapter.resolve();
+    await status(restart, chat.id, "idle");
+    await restart.closeAll();
+    expect(f.store.records.get(chat.id)).toMatchObject({ nativeSessionId: "agy-thread", permission: "approve-each" });
+    const resumed = new DailyChatService(f.deps);
+    const events = (await resumed.snapshot({ chatId: chat.id })).snapshot.events;
+    expect(events[0]).toMatchObject({ text: "Read", attachments: [photo] });
+    expect(readNativeHistory).not.toHaveBeenCalled();
+    await resumed.closeAll();
+  });
+
   it("deduplicates native sends from the index, including a committed append followed by a failed metadata write", async () => {
     const directory = await mkdtemp(join(tmpdir(), "daily-chat-send-"));
     const store = new DailyChatStore(directory);
@@ -543,6 +663,47 @@ describe("DailyChatService", () => {
     }
   });
 
+  it("publishes the active clock, V2 prompt, plan, diff and rich rows and clears live fields on completion", async () => {
+    let now = 10_000;
+    const f = fixture({ now: () => new Date(now) });
+    try {
+      const { chat, turnId } = await f.service.createAndSend(f.request(codex));
+      const adapter = await f.adapterFor(chat.id);
+      const at = new Date(now).toISOString();
+      const plan = [{ title: "Test", status: "in_progress" as const }];
+      const turnDiff = { turnId: "native", revision: 1, unifiedDiff: "+x", updatedAt: at };
+      const event: ChatEvent = {
+        id: "tool", kind: "tool", text: "{}", at, startedAt: 1, endedAt: 2, turnId: "native",
+        toolKind: "edit", toolStatus: "completed", approvalReceipt: { title: "Write", answer: "Yes" },
+        artifacts: [{ id: "a", revision: "2", title: "Report", kind: "text", mimeType: "text/plain" }],
+      };
+      adapter.update({ kind: "events", upsert: [event], plan, turnDiff });
+      const interaction = { id: "p", title: "Proceed?", revision: 1, kind: "permission" as const,
+        source: { agent: "codex", transport: "codex" as const }, decisions: [] };
+      const prompt = { id: "p", title: "Proceed?", kind: "permission" as const, options: [], interaction };
+      now += 200;
+      adapter.update({ kind: "prompt", prompt });
+      const read = async () => (await f.service.snapshot({ chatId: chat.id, includeImages: true })).snapshot;
+      expect(await read()).toMatchObject({
+        status: "waiting", pendingPromptCount: 1, plan, prompt, turnDiff, events: expect.arrayContaining([event]),
+        activeTurn: { id: "native", userEventId: `user:${turnId}`, startedAt: 10_000, waitingSince: now },
+      });
+      adapter.update({ kind: "events", upsert: [], plan: undefined });
+      expect((await read()).plan).toBeUndefined();
+      expect((await read()).turnDiff).toEqual(turnDiff);
+      now += 500;
+      adapter.update({ kind: "prompt" });
+      expect((await read()).activeTurn).toEqual({ id: "native", userEventId: `user:${turnId}`, startedAt: 10_000, waitedMs: 500 });
+      adapter.resolve();
+      await status(f.service, chat.id, "idle");
+      const settled = await read();
+      expect(settled.activeTurn).toBeUndefined();
+      expect(settled.turnDiff).toBeUndefined();
+      expect(settled.lastTurn).toEqual({ status: "done", endedAt: new Date(now).toISOString() });
+      expect(settled.events).toContainEqual(event);
+    } finally { await f.service.closeAll(); }
+  });
+
   it("returns live rows and prompts with a matching version and refreshes recovery after dismiss", async () => {
     const f = fixture({ patchIntervalMs: 60_000 });
     try {
@@ -634,6 +795,24 @@ describe("DailyChatService", () => {
     expect((await f.service.markRead({ chatId: chat.id, readReplySeq: 1 })).chat).toMatchObject({
       lastReplySeq: 2, readReplySeq: 1, unread: true,
     });
+    await f.service.closeAll();
+  });
+
+  it("validates a framed V2 answer before delivering it to the current Daily Chat prompt", async () => {
+    const f = fixture();
+    const { chat } = await f.service.createAndSend(f.request(codex));
+    const adapter = await f.adapterFor(chat.id);
+    const prompt = { id: "p", title: "Approve?", kind: "permission" as const, options: [{ id: "allow", label: "Allow" }] };
+    adapter.update({ kind: "prompt", prompt });
+    const answer = (structured: unknown) => f.service.answer({
+      chatId: chat.id, promptId: prompt.id,
+      answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify({ structured }) },
+    });
+    await expect(answer({ kind: "permission" })).rejects.toThrow("无效");
+    expect(adapter.answerPrompt).not.toHaveBeenCalled();
+    const structured = { kind: "permission", decisionId: "allow" };
+    await answer(structured);
+    expect(adapter.answerPrompt).toHaveBeenCalledExactlyOnceWith(prompt.id, { structured });
     await f.service.closeAll();
   });
 

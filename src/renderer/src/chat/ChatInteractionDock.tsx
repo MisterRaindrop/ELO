@@ -3,6 +3,7 @@ import type { Language } from "../../../shared/contracts";
 import { normalizeLegacyPromptToInteraction, type ChatInteraction, type ChatInteractionAnswer } from "../../../shared/chat-interaction";
 import { ChevronIcon, HelpIcon, PlugIcon, TerminalIcon } from "../shell/icons";
 import type { ChatPrompt } from "./chat-feed";
+import type { DictationAdapter } from "./ChatDictationButton";
 import { ChatQuestionWizard, Glyph } from "./ChatQuestionWizard";
 import { ChatPermissionCard } from "./ChatPermissionCard";
 import { ChatArtifactReview } from "./ChatArtifactReview";
@@ -23,11 +24,15 @@ export interface ChatInteractionDockProps {
   ): Promise<void>;
   onOpenTerminal?(): void;
   onOpenFile?(filePath: string, line?: number): void;
+  /** Optional voice dictation adapter for non-secret free-text answers in ChatQuestionWizard. */
+  dictationAdapter?: DictationAdapter;
 }
 
 export interface InteractionCardProps<T extends ChatInteraction> {
   interaction: T;
   zh: boolean;
+  language?: Language;
+  dictationAdapter?: DictationAdapter;
   /** The card's first line: its icon and title, then the pager, the fold button and the close button. */
   head(title: React.ReactNode, pager?: React.ReactNode, close?: React.ReactNode): React.ReactNode;
   busy: boolean;
@@ -54,7 +59,7 @@ function interactionIcon(interaction: ChatInteraction): React.JSX.Element {
 }
 
 function DockContent({
-  prompt, interaction, language, focusRef, pendingCount = 0, compact, onAnswer, onOpenTerminal, onOpenFile,
+  prompt, interaction, language, focusRef, pendingCount = 0, compact, onAnswer, onOpenTerminal, onOpenFile, dictationAdapter,
 }: ChatInteractionDockProps & { interaction: ChatInteraction }): React.JSX.Element {
   const zh = language === "zh-CN";
   const [collapsed, setCollapsed] = useState(false);
@@ -62,7 +67,9 @@ function DockContent({
   const [error, setError] = useState("");
   const [answered, setAnswered] = useState(false);
   const body = useRef<HTMLDivElement>(null);
+  const summaryRef = useRef<HTMLButtonElement>(null);
   const reveal = useRef(false);
+  const focusSummary = useRef(false);
   const secret = interaction.kind === "question" && interaction.questions.some(q => q.isSecret);
 
   function focusControl() {
@@ -79,6 +86,9 @@ function DockContent({
     if (reveal.current && !collapsed) {
       reveal.current = false;
       focusControl();
+    } else if (focusSummary.current && collapsed) {
+      focusSummary.current = false;
+      summaryRef.current?.focus({ preventScroll: true });
     }
   }, [collapsed]);
 
@@ -120,7 +130,7 @@ function DockContent({
     {!collapsed && tools(pager, close)}
     <div className="ci-title">{name}</div>
   </div>;
-  const shared = { zh, head, busy, error, submit };
+  const shared = { zh, language, dictationAdapter, head, busy, error, submit };
   const title = interaction.kind === "review" ? interaction.artifact.title : interaction.title;
   return (
     <div className="chat-prompt chat-interaction-dock" ref={focusRef} role="region" aria-label={title}
@@ -135,12 +145,13 @@ function DockContent({
       onKeyDown={event => {
         if (!collapsed && event.key === "Escape" && !event.nativeEvent.isComposing && !event.defaultPrevented) {
           event.stopPropagation();
+          focusSummary.current = true;
           setCollapsed(true);
         }
       }}>
       {collapsed && <div className="ci-bar">
         {mark}
-        <button type="button" className="ci-summary" onClick={() => { reveal.current = true; setCollapsed(false); }}>{title}</button>
+        <button ref={summaryRef} type="button" className="ci-summary" onClick={() => { reveal.current = true; setCollapsed(false); }}>{title}</button>
         {tools()}
       </div>}
       <div ref={body} hidden={collapsed} aria-busy={busy}>

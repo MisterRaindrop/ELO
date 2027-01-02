@@ -16,6 +16,7 @@ use crate::session::{
     keys, process,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -78,9 +79,10 @@ impl Server {
         let lineage = session.identity.clone();
         let pid = session.pty.pid;
         let group = session.pty.foreground();
+        let brain = process::TerminalBrain::capture(&self.config.home, &session);
         drop(session);
 
-        let flight = self.process_cache.flight(pid, group);
+        let flight = self.process_cache.flight(pid, group, brain.as_ref());
         let server = Arc::downgrade(self);
         let writer = Arc::downgrade(writer);
         let id = id.to_owned();
@@ -93,11 +95,20 @@ impl Server {
                 let Some(server) = server.upgrade() else {
                     return;
                 };
-                let info = flight.get_or_init(|| server.process_cache.read(pid, group));
+                let mut info = flight
+                    .get_or_init(|| server.process_cache.read(pid, group, brain.as_ref()))
+                    .clone();
                 let current = {
                     let session = terminal.lock();
                     if !session.closed && session.identity == lineage {
-                        session.observe_process_info(info, probe_started);
+                        // A new hook can arrive while a worker reads the previous idle turn.
+                        if brain.is_some()
+                            && brain
+                                != process::TerminalBrain::capture(&server.config.home, &session)
+                        {
+                            info.as_object_mut().unwrap().remove("nestedAgents");
+                        }
+                        session.observe_process_info(&info, probe_started);
                         true
                     } else {
                         false
@@ -107,7 +118,7 @@ impl Server {
                     && let Some(writer) = writer.upgrade()
                 {
                     let result = if current {
-                        Ok(info.clone())
+                        Ok(info)
                     } else {
                         Err(Error::missing(&id))
                     };
@@ -925,7 +936,7 @@ impl Server {
         {
             return Ok(fail(&session, "stale", &foreground));
         }
-        let mut verdict = check_expectations(&session, expect, &foreground, None);
+        let mut verdict = check_expectations(&session.options, expect, &foreground, None);
         if let Some(failure) = verdict.filter(|v| *v != "needs_tree") {
             return Ok(fail(&session, failure, &foreground));
         }
@@ -954,7 +965,7 @@ impl Server {
                 return Ok(fail(&session, "stale", &current));
             }
             verdict = check_expectations(
-                &session,
+                &session.options,
                 expect,
                 &current,
                 Some(tree && current == foreground && group == original_group),
@@ -1109,6 +1120,14 @@ fn guard_steps<'a>(payload: &'a Value, expect: &Map<String, Value>) -> Result<Ve
             "guardedWrite: expect.foreground must be agent, shell or any",
         ));
     }
+    if expect.get("foregroundCommand").is_some_and(|v| {
+        v.as_str()
+            .is_none_or(|name| name.trim().is_empty() || name.chars().any(char::is_control))
+    }) {
+        return Err(Error::new(
+            "guardedWrite: expect.foregroundCommand must be a non-empty string without control characters",
+        ));
+    }
     if expect.get("command").is_some_and(|v| {
         !v["name"].as_str().is_some_and(|name| {
             (1..=64).contains(&name.len())
@@ -1155,19 +1174,19 @@ fn guard_steps<'a>(payload: &'a Value, expect: &Map<String, Value>) -> Result<Ve
 }
 
 fn check_expectations(
-    session: &Session,
+    options: &BTreeMap<String, String>,
     expect: &Map<String, Value>,
     name: &str,
     tree: Option<bool>,
 ) -> Option<&'static str> {
     let value = |key: &str| expect.get(key).unwrap_or(&Value::Null);
-    let option = |key: &str| {
-        session
-            .options
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or_default()
-    };
+    let option = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
+    if expect
+        .get("foregroundCommand")
+        .is_some_and(|expected| expected.as_str() != Some(name))
+    {
+        return Some("busy");
+    }
     let shell = process::is_shell(name);
     match (value("foreground").as_str(), shell) {
         (Some("agent"), true) => return Some("shell"),
@@ -1256,6 +1275,41 @@ fn gone() -> Value {
 mod tests {
     use super::*;
     use crate::emulation::{AlacrittyEmulator, FeedSource, TerminalEmulator};
+
+    #[test]
+    fn guarded_eof_requires_the_exact_foreground_command() {
+        let payload = json!({
+            "expect": {"foreground": "agent", "agentInTree": true, "foregroundCommand": "codex"},
+            "steps": [{"literal": "\x04"}]
+        });
+        let expect = payload["expect"].as_object().unwrap();
+        assert!(guard_steps(&payload, expect).is_ok());
+        let options = BTreeMap::new();
+        assert_eq!(check_expectations(&options, expect, "codex", None), None);
+        assert_eq!(
+            check_expectations(&options, expect, "claude", None),
+            Some("busy")
+        );
+    }
+
+    #[test]
+    fn guarded_write_rejects_invalid_foreground_commands() {
+        for invalid in [
+            json!(""),
+            json!("   "),
+            json!("codex\n"),
+            json!("co\x00dex"),
+            json!("co\u{85}dex"),
+            json!(42),
+            Value::Null,
+        ] {
+            let payload = json!({
+                "expect": {"foregroundCommand": invalid},
+                "steps": [{"literal": "\x04"}]
+            });
+            assert!(guard_steps(&payload, payload["expect"].as_object().unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn plain_snapshot_keeps_frame_restore_when_rendition_exceeds_the_budget() {

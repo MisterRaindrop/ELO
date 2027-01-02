@@ -85,6 +85,35 @@ describe("moshi-pane parsing", () => {
     expect(hookDetail("PostToolUse", `{"command":"${"a".repeat(400)}"}`)).toHaveLength(300);
   });
 
+  it.each([["npx -y antigravity-cli", "agy", "antigravity"], ["npm exec -- codex", "codex", "codex"]])
+    ("keeps an intermediate shell under %s in one logical invocation", (launcher, binary, agent) => {
+      const rows = new Map([
+        [20, { ppid: 10, command: launcher }], [30, { ppid: 20, command: "sh -c tool" }],
+        [40, { ppid: 30, command: binary }], [50, { ppid: 40, command: "sh -c hook" }],
+      ]);
+      expect(walkToRoot(rows, 50, 10, agent)).toEqual({ inside: true, served: false, agent: 40, top: 20 });
+    });
+
+  it("attributes a dedicated Codex stdio server to the nested agent and excludes shared servers", () => {
+    const rows = new Map([
+      [10, { ppid: 1, command: "zsh" }],
+      [20, { ppid: 10, command: "agy" }],
+      [30, { ppid: 20, command: "node /opt/homebrew/bin/agent-router run codex --session abc" }],
+      [40, { ppid: 30, command: "codex -c model=x app-server --stdio" }],
+      [50, { ppid: 40, command: "sh -c hook" }],
+    ]);
+    expect(walkToRoot(rows, 50, 10, "codex")).toEqual({ inside: true, served: false, nested: true, top: 20, agent: 40 });
+    expect(walkToRoot(rows, 50, 40, "codex")).toMatchObject({ inside: true, served: false, agent: 40 });
+    rows.set(20, { ppid: 10, command: "node /pkg/antigravity-cli/dist/index.js" });
+    rows.set(40, { ppid: 30, command: "codex exec app-server" });
+    expect(walkToRoot(rows, 50, 10, "codex")).toMatchObject({ inside: true, served: false, nested: true, agent: 40 });
+    for (const command of ["codex app-server", "codex app-server --listen ws://localhost:8000", "codex app-server --stdio-extra"]) {
+      rows.set(40, { ppid: 30, command });
+      expect(walkToRoot(rows, 50, 10, "codex")).toEqual({ inside: false, served: true });
+      expect(walkToRoot(rows, 50, 40, "codex")).toEqual({ inside: false, served: true });
+    }
+  });
+
   it("walks from the hook's parent to the terminal root, stopping at an app-server", () => {
     const rows = new Map([
       [30, { ppid: 20, command: "sh -c hook" }],

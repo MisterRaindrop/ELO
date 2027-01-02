@@ -457,6 +457,7 @@ describe("ProviderAccountService", () => {
     const dir = await makeTempDir("moshi-pa-service-");
     const store = new ProviderAccountStore({ dataDirectory: dir });
     const changed: string[] = [];
+    const onProfilesChanged = vi.fn();
     const deletedKeychains: string[] = [];
     let clockMs = Date.parse("2026-11-26T09:00:00.000Z");
     const probeAuth = vi.fn(async (provider: string, options: { profilePath?: string }) => ({
@@ -467,6 +468,7 @@ describe("ProviderAccountService", () => {
     const service = new ProviderAccountService({
       store,
       dataDirectory: dir,
+      onProfilesChanged,
       onChanged: (provider) => { changed.push(provider); },
       probeAuth,
       deleteClaudeKeychain: async (svc) => { deletedKeychains.push(svc); },
@@ -494,6 +496,7 @@ describe("ProviderAccountService", () => {
 
     // Add managed Claude account
     const added = await service.addAccount("claude", "Work Team");
+    expect(onProfilesChanged).toHaveBeenCalledOnce();
     expect(added.account.label).toBe("Work Team");
     expect(added.account.id).toMatch(/^work-team-[0-9a-f]{8}$/u);
     const expectedProfileDir = path.join(dir, "provider-accounts", "claude", added.account.profileDirName);
@@ -526,6 +529,7 @@ describe("ProviderAccountService", () => {
 
     // Rename account
     const renamed = await service.renameAccount("claude", added.account.id, "Personal Pro");
+    expect(onProfilesChanged).toHaveBeenCalledTimes(2);
     expect(renamed.providers.claude.accounts[0]?.label).toBe("Personal Pro");
 
     // Update preferences -> invokes onChanged("claude") only when changed

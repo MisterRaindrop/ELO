@@ -45,9 +45,28 @@ export function GroupAvatar({ members, size }: { members: readonly BotContact[];
   );
 }
 
-function SymbolIcon({ children, size = 16 }: { children: ReactNode; size?: number }): React.JSX.Element {
+function SymbolIcon({
+  children,
+  size = 16,
+  strokeWidth = 1.7,
+}: {
+  children: ReactNode;
+  size?: number;
+  strokeWidth?: number | string;
+}): React.JSX.Element {
   return (
-    <svg className="bot-symbol" aria-hidden="true" viewBox="0 0 24 24" width={size} height={size}>
+    <svg
+      className="bot-symbol"
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       {children}
     </svg>
   );
@@ -139,10 +158,10 @@ export function PlusIcon(): React.JSX.Element {
   );
 }
 
-export function SendIcon(): React.JSX.Element {
+export function SendIcon({ strokeWidth = 2.2 }: { strokeWidth?: number } = {}): React.JSX.Element {
   return (
-    <SymbolIcon size={15}>
-      <path d="M12 19V5M6 11l6-6 6 6" />
+    <SymbolIcon size={15} strokeWidth={strokeWidth}>
+      <path d="M12 18.7V5.4M6.5 10.8 11.4 5.8Q12 5.2 12.6 5.8L17.5 10.8" />
     </SymbolIcon>
   );
 }
@@ -150,7 +169,7 @@ export function SendIcon(): React.JSX.Element {
 export function StopIcon({ size = 18 }: { size?: number }): React.JSX.Element {
   return (
     <SymbolIcon size={size}>
-      <rect x="4" y="4" width="16" height="16" rx="2" fill="currentColor" stroke="none" />
+      <rect x="4.5" y="4.5" width="15" height="15" rx="3.3" fill="currentColor" stroke="none" />
     </SymbolIcon>
   );
 }
@@ -158,16 +177,15 @@ export function StopIcon({ size = 18 }: { size?: number }): React.JSX.Element {
 export function ApprovalIcon(): React.JSX.Element {
   return (
     <SymbolIcon size={15}>
-      <path d="M12 3.5 19 6v5.2c0 4.2-2.7 7.5-7 9.3-4.3-1.8-7-5.1-7-9.3V6l7-2.5Z" />
-      <path d="m8.8 12 2.1 2.1 4.5-4.5" />
+      <path d="M12 3.4C13.8 4.5 16 5 18 5.75Q19 6.1 19 7.1V11C19 15.45 16.15 18.7 12 20.5C7.85 18.7 5 15.45 5 11V7.1Q5 6.1 6 5.75C8 5 10.2 4.5 12 3.4ZM8.9 11.8l2 2 4.2-4.2" />
     </SymbolIcon>
   );
 }
 
-export function ChevronDownIcon(): React.JSX.Element {
+export function ChevronDownIcon({ strokeWidth = 1.95 }: { strokeWidth?: number } = {}): React.JSX.Element {
   return (
-    <SymbolIcon size={12}>
-      <path d="m7 9.5 5 5 5-5" />
+    <SymbolIcon size={12} strokeWidth={strokeWidth}>
+      <path d="M6.8 9.65 11.35 14.15Q12 14.8 12.65 14.15L17.2 9.65" strokeWidth={strokeWidth} />
     </SymbolIcon>
   );
 }

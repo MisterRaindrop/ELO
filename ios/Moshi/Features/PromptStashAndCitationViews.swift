@@ -238,6 +238,7 @@ struct CitationChipsBar: View {
 
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         if !citations.isEmpty {
@@ -276,7 +277,8 @@ struct CitationChipsBar: View {
                     .lineLimit(1)
 
                 Text(citation.excerpt)
-                    .font(.caption2)
+                    .font(ChatTypography.railSummary.font(for: typeSize))
+                    .tracking(ChatTypography.quote.tracking)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)

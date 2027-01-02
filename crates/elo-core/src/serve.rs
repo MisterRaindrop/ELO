@@ -62,6 +62,9 @@ pub struct ServeArgs {
     /// Node identity from the uplink host registration.
     #[arg(long, value_name = "ID", requires = "uplink_uds")]
     pub host_id: Option<String>,
+    /// Friendly name shown on paired devices (defaults to the OS hostname).
+    #[arg(long, value_name = "NAME", requires = "uplink_uds")]
+    pub display_name: Option<String>,
     /// Advertise a persistent host (defaults to true in UDS mode).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", requires = "uplink_uds")]
     pub always_on: Option<bool>,
@@ -136,6 +139,7 @@ async fn run_with_pairing(
         return tier_t::serve(
             path,
             args.host_id,
+            args.display_name,
             args.always_on.unwrap_or(true),
             args.roots,
             shutdown,

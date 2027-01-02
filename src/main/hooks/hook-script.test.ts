@@ -16,6 +16,8 @@ import {
   HOOK_SUBAGENT_FILTER,
   HOOK_NESTED_AGENT_FILTER,
   HOOK_ROOT_AGENT_FILTER,
+  HOOK_SHARED_CODEX_FILTER,
+  TMUX_CHILD_UPDATE,
   MOSHI_PANE_BRANCH,
 } from "./hook-script";
 import { createHash } from "node:crypto";
@@ -92,7 +94,10 @@ describe.skipIf(!hasTmux)("moshi-hook script with tmux", () => {
     fire("claude", "PermissionRequest", { tool_name: "Bash", tool_input: { command: "parent command" } });
     const before = paneForTarget(panes(), "hooktest");
     fire("claude", event, { agent_id: "reviewer", agent_type: "Explore" });
-    expect(paneForTarget(panes(), "hooktest")).toEqual(before);
+    const after = paneForTarget(panes(), "hooktest")!;
+    expect({ ...after, subagents: undefined }).toEqual({ ...before, subagents: undefined });
+    if (event === "SubagentStart") expect(after.subagents).toMatchObject([{ agent: "claude", state: "working" }]);
+    else expect(after.subagents).toBeUndefined();
   });
 
   it("keeps the tmux path in a pane even when daemon terminal variables leak into it", () => {
@@ -200,7 +205,7 @@ describe("moshi-hook script for tmux panes", () => {
         ...process.env, HOME: home, PATH: `${home}:${process.env.PATH}`, TMUX_PANE: "%1",
       } })).toBe("");
       expect(existsSync(join(home, "tmux-called"))).toBe(false);
-      expect(existsSync(join(home, ".moshi/state"))).toBe(false);
+      expect(existsSync(join(home, ".moshi/state/pane-1.transcript.json"))).toBe(false);
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
@@ -224,14 +229,61 @@ describe("moshi-hook script for tmux panes", () => {
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
-  it("recognizes a shared Codex daemon even when it is the pane root", () => {
-    const output = execFileSync("sh", ["-c", `
-      ps() { printf 'codex app-server'; }
-      panepid=100; p=100; served=0; tmp=unused
-      ${HOOK_ROOT_AGENT_FILTER}
-      printf '%s:%s' "$served" "$p"
-    `], { encoding: "utf8" });
-    expect(output).toBe("1:");
+  const rootFilter = (command: string) => execFileSync("sh", ["-c", `
+    ps() { printf '%s' "$command"; }
+    command=$1; panepid=100; p=100; served=0; tmp=unused
+    ${HOOK_ROOT_AGENT_FILTER}
+    printf '%s:%s' "$served" "$p"
+  `, "sh", command], { encoding: "utf8" });
+
+  it.each([
+    "codex app-server", "codex -c model=x app-server --listen stdio://", "node /opt/codex.js app-server",
+    "sh /tmp/server-wrapper.sh app-server", "/bin/sh /tmp/daemon-server.sh UserPromptSubmit app-server",
+    "sh /tmp/codex Stop app-server", "sh /tmp/codex -c model=x app-server --listen stdio://",
+  ])("recognizes a shared Codex server at the pane root for %s", command => {
+    expect(rootFilter(command)).toBe("1:");
+  });
+
+  it.each([
+    "codex app-server --stdio", "codex -c model=x app-server --stdio", "codex exec app-server", "echo app-server",
+    "codex exec review app-server", "sh /tmp/codex Stop app-server --stdio", "sh /tmp/codex exec app-server",
+    "sh /tmp/server.sh exec review app-server", "sh -c echo app-server", "sh /tmp/codex -c model=x exec review app-server",
+  ])("keeps %s in its original pane", command => {
+    expect(rootFilter(command)).toBe("0:100");
+  });
+
+  it("tracks concurrent native children separately from parent options and transcript", () => {
+    const home = mkdtempSync(join(tmpdir(), "moshi-tmux-roster-"));
+    try {
+      const script = join(home, "moshi-hook");
+      writeFileSync(script, HOOK_SCRIPT);
+      writeFileSync(join(home, "tmux"), `#!/bin/sh
+case "$1:$5" in
+  display-message:*moshi_children*) cat "$HOME/roster" ;;
+  display-message:*) printf '111' ;;
+  set-option:@moshi_children) printf '%s' "$6" > "$HOME/roster" ;;
+  *) echo changed >> "$HOME/parent" ;;
+esac
+`, { mode: 0o700 });
+      const fire = (agent: string, event: string, input: object) => execFileSync("sh", [script, agent, event], {
+        input: JSON.stringify(input), env: { ...process.env, PATH: home + ":" + process.env.PATH, HOME: home, TMUX_PANE: "%1", MOSHI_HOOK_ANY_PROCESS: "1" },
+      });
+      const children = () => parsePaneStates("__MOSHI_PANES_BEGIN_V4__\n%1\ts\t0\t0\t1\t1\tagy\t/tmp\tidle\tantigravity\tStop\t7\t100\t\t111\t0\t"
+        + readFileSync(join(home, "roster"), "utf8") + "\t\n__MOSHI_PANES_END_V4__")[0].subagents;
+      const child = { conversationId: "child", rootConversationId: "parent", lastUserInput: "token=secret" };
+      fire("antigravity", "PreInvocation", child);
+      fire("claude", "SubagentStart", { agent_id: "reviewer" });
+      fire("codex", "PermissionRequest", { subagent_id: "helper" });
+      expect(children()?.map(c => [c.agent, c.state])).toEqual([["codex", "waiting"], ["claude", "working"], ["antigravity", "working"]]);
+      expect(readFileSync(join(home, "roster"), "utf8")).not.toContain("secret");
+      fire("codex", "Interrupt", { subagent_id: "helper" });
+      fire("antigravity", "Stop", child);
+      expect(children()?.map(c => c.agent)).toEqual(["claude"]);
+      fire("claude", "SubagentStop", { agent_id: "reviewer" });
+      expect(children()).toBeUndefined();
+      expect(existsSync(join(home, "parent"))).toBe(false);
+      expect(existsSync(join(home, ".moshi/state/pane-1.transcript.json"))).toBe(false);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it("binds remote Codex hooks through a four-line Rust registry", () => {
@@ -285,6 +337,10 @@ esac
     [{ prompt: 'literal "agent_id": "child"', subagent: false }, "applied"],
     [{ agent_id: "   " }, "applied"],
     [{ agent_id: " child " }, ""],
+    [{ subagent_id: "child" }, ""],
+    [{ conversationId: "child", rootConversationId: "root" }, ""],
+    [{ conversationId: "root", rootConversationId: "root" }, "applied"],
+    [{ conversationId: "root", tool_input: { rootConversationId: "other" } }, "applied"],
     [{ tool_input: { safe: true }, subagent: true }, ""],
   ])("filters only top-level child conversation facts: %j", (payload, expected) => {
     const root = mkdtempSync(join(tmpdir(), "moshi-child-filter-"));
@@ -321,17 +377,25 @@ esac
     expect(output).toBe("");
   });
 
-  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v17) and this hash together", () => {
-    expect(HOOK_SCRIPT).toContain("agent hook v17.");
-    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("f00bd9af819d7157ff31dfba61d6a8924c3fd4476495c1e9aca692a80970eeed");
+  it("is pinned: any change bumps HOOK_SCRIPT_VERSION (v19) and this hash together", () => {
+    expect(HOOK_SCRIPT).toContain("agent hook v19.");
+    expect(createHash("sha256").update(HOOK_SCRIPT).digest("hex")).toBe("1743e843a64e96e749548aa8333a67c875b0f997c5ddc8845bf9b9875033768f");
   });
 
   it("is the v11 tmux script plus only its Moshi daemon and Antigravity parts", () => {
     // v12 added the MOSHI_PANE hand-off; v13 the session binding across tmux panes and daemon
-    // terminals; v15 Antigravity stdout/events/toolCall detail; v17 its transcript events.
+    // terminals; v15 Antigravity stdout/events/toolCall detail; v17 its transcript events, v18 the tmux child roster,
+    // v19 shared app-server shell wrappers.
     // Strip those parts and restore the old version line to get the v11 script byte for byte.
-    let v11 = HOOK_SCRIPT.replace("agent hook v17. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
-    v11 = v11.replace(HOOK_ROOT_AGENT_FILTER, "");
+    let v11 = HOOK_SCRIPT.replace("agent hook v19. Usage: moshi-hook <codex|claude|antigravity>", "agent hook v11. Usage: moshi-hook <codex|claude>");
+    v11 = v11.replace(HOOK_ROOT_AGENT_FILTER, "")
+      .replace(HOOK_NESTED_AGENT_FILTER + HOOK_SHARED_CODEX_FILTER + '    [ "$served" = 1 ] && break\n',
+        '    case "$(ps -o command= -p "$p" 2>/dev/null)" in *" app-server"*) served=1; p=""; break ;; esac\n' + HOOK_NESTED_AGENT_FILTER)
+      .replace('    [ -z "$moshi_child" ] || { rm -f "$tmp"; exit 0; }\n', "")
+      .replace("  SubagentStart|SubagentStop) state=child ;;\n", "")
+      .replace('if [ -z "$moshi_child" ]; then\n', "")
+      .replace('else\n  rm -f "$tmp"\nfi\nnow=$(date +%s)', 'now=$(date +%s)')
+      .replace(TMUX_CHILD_UPDATE, "");
     for (const part of [
       HOOK_SUBAGENT_FILTER,
       HOOK_NESTED_AGENT_FILTER,

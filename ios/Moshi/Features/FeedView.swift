@@ -148,11 +148,11 @@ struct AttentionCard: View {
     }
 
     private var approvalContext: ApprovalSource? {
-        guard let deviceID = store.macClient?.credentials.deviceID,
-              let session = store.session(task.sessionID), AgentActivity(session.state) == .waiting,
+        guard let session = store.session(task.sessionID), AgentActivity(session.state) == .waiting,
+              let deviceID = store.client(forSessionID: session.id)?.credentials.deviceID,
               store.host(session.hostID)?.online == true,
-              store.capabilities.contains("mobile:session-approval"),
-              store.capabilities.contains("mobile:session-approval-decide") else { return nil }
+              store.supports(command: "mobile:session-approval", forSessionID: session.id),
+              store.supports(command: "mobile:session-approval-decide", forSessionID: session.id) else { return nil }
         return ApprovalSource(deviceID: deviceID, hostID: session.hostID, sessionID: session.id)
     }
 

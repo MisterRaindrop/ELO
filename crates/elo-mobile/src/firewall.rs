@@ -41,7 +41,13 @@ impl Command {
     pub fn host_agent(self) -> bool {
         matches!(
             self.name,
-            "mobile:session-chat"
+            "mobile:inbox"
+                | "mobile:agent-history"
+                | "mobile:inbox-action"
+                | "mobile:session-title-set"
+                | "mobile:session-start"
+                | "mobile:session-resume"
+                | "mobile:session-chat"
                 | "mobile:session-chat-send"
                 | "mobile:session-chat-prompt"
                 | "mobile:session-chat-answer"
@@ -49,6 +55,20 @@ impl Command {
                 | "mobile:approval-resolve"
                 | "mobile:session-approval"
                 | "mobile:session-approval-decide"
+                | "remote-chat:list"
+                | "remote-chat:models"
+                | "remote-chat:snapshot"
+                | "remote-chat:create"
+                | "remote-chat:send"
+                | "remote-chat:answer"
+                | "remote-chat:stop"
+                | "remote-chat:options"
+                | "remote-chat:rename"
+                | "remote-chat:archive"
+                | "remote-chat:delete"
+                | "remote-chat:recover"
+                | "remote-chat:runtime-settings"
+                | "remote-chat:import"
         )
     }
 
@@ -326,11 +346,27 @@ mobile_commands! {
         "mobile:agent-history" => true,
         "mobile:session-chat" => true,
         "mobile:session-chat-send" => false,
+        "mobile:session-chat-interrupt" => false,
         "mobile:session-fork" => false,
         "mobile:session-image-thumb" => true,
         "mobile:session-resume" => false,
         "mobile:session-start" => false,
+        "mobile:session-title-set" => false,
         "mobile:session-upload-directory" => false,
+        "remote-chat:list" => true,
+        "remote-chat:models" => true,
+        "remote-chat:snapshot" => true,
+        "remote-chat:create" => false,
+        "remote-chat:send" => false,
+        "remote-chat:answer" => false,
+        "remote-chat:stop" => false,
+        "remote-chat:options" => false,
+        "remote-chat:rename" => false,
+        "remote-chat:archive" => false,
+        "remote-chat:delete" => false,
+        "remote-chat:recover" => false,
+        "remote-chat:runtime-settings" => false,
+        "remote-chat:import" => false,
         "session:create" => false,
         "session:delete" => false,
         "session:move" => false,
@@ -464,6 +500,53 @@ mod tests {
     use super::{PermissionScope, authorize, lookup};
 
     #[test]
+    fn remote_chat_is_explicit_and_desktop_chat_stays_private() {
+        let methods = [
+            "list",
+            "models",
+            "snapshot",
+            "create",
+            "send",
+            "answer",
+            "stop",
+            "options",
+            "rename",
+            "archive",
+            "delete",
+            "recover",
+            "runtime-settings",
+            "import",
+        ];
+        assert_eq!(
+            super::commands()
+                .filter(|cmd| cmd.name().starts_with("remote-chat:"))
+                .count(),
+            methods.len()
+        );
+        for method in methods {
+            let cmd = lookup(&format!("remote-chat:{method}")).unwrap();
+            let read = matches!(method, "list" | "models" | "snapshot");
+            assert!(cmd.host_agent());
+            assert_eq!(cmd.is_read(), read);
+            assert_eq!(authorize(&PermissionScope::ReadOnly, cmd).is_ok(), read);
+            authorize(&PermissionScope::FullControl, cmd).unwrap();
+            assert_eq!(
+                lookup(&format!("structured-chat:{method}"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Forbidden
+            );
+        }
+        for name in [
+            "remote-chat:host",
+            "remote-chat:subscribe",
+            "remote-chat:ping",
+        ] {
+            assert_eq!(lookup(name).unwrap_err().code, ErrorCode::NotFound);
+        }
+    }
+
+    #[test]
     fn secret_and_parity_reads_allow_read_only_devices() {
         for name in [
             "mobile:secret-requests",
@@ -481,6 +564,8 @@ mod tests {
     fn secret_and_parity_writes_require_full_control() {
         for name in [
             "mobile:session-start",
+            "mobile:session-title-set",
+            "mobile:inbox-action",
             "mobile:secret-submit",
             "mobile:secret-cancel",
             "mobile:account-failover-set",

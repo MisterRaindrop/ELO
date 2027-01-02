@@ -67,6 +67,8 @@ export type AuthProbeFn = (
 export interface ProviderAccountServiceOptions {
   store: ProviderAccountStore;
   dataDirectory: string;
+  /** Adding or renaming a profile affects model menus without switching the running account. */
+  onProfilesChanged?: () => void;
   onChanged?: (provider: AccountProviderId) => void | Promise<void>;
   onPollingChanged?: (provider: BackgroundUsagePollingProvider, enabled: boolean) => void | Promise<void>;
   probeAuth?: AuthProbeFn;
@@ -242,6 +244,7 @@ function sanitizeAuthProbe(result: AuthProbeResult): AuthProbeResult {
 export class ProviderAccountService {
   private readonly store: ProviderAccountStore;
   private readonly dataDirectory: string;
+  private readonly onProfilesChanged?: () => void;
   private readonly onChanged?: (provider: AccountProviderId) => void | Promise<void>;
   private readonly onPollingChanged?: (provider: BackgroundUsagePollingProvider, enabled: boolean) => void | Promise<void>;
   private readonly customProbeAuth?: AuthProbeFn;
@@ -256,6 +259,7 @@ export class ProviderAccountService {
   constructor(options: ProviderAccountServiceOptions) {
     this.store = options.store;
     this.dataDirectory = path.resolve(options.dataDirectory);
+    this.onProfilesChanged = options.onProfilesChanged;
     this.onChanged = options.onChanged;
     this.onPollingChanged = options.onPollingChanged;
     this.customProbeAuth = options.probeAuth;
@@ -389,6 +393,7 @@ export class ProviderAccountService {
     }
 
     this.invalidateProbeCache(provider, createdAccount.id);
+    this.onProfilesChanged?.();
     const snapshot = await this.getSnapshot();
     const account = snapshot.providers[provider].accounts.find((item) => item.id === createdAccount.id);
     if (!account) throw new Error("新建账户保存失败");
@@ -447,6 +452,7 @@ export class ProviderAccountService {
       };
     });
 
+    this.onProfilesChanged?.();
     return this.getSnapshot();
   }
 

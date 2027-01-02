@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Security
 
 public struct SpaceAccount: Codable, Equatable, Sendable {
     public let relayURL: URL
@@ -25,8 +24,16 @@ enum UplinkHTTP {
         try await send(request, fingerprint: fingerprint, configuration: .ephemeral)
     }
 
-    static func send(_ request: URLRequest, fingerprint: String?, configuration config: URLSessionConfiguration) async throws -> (Data, Int) {
-        let delegate = try EnrollmentDelegate(fingerprint: fingerprint)
+    static func send(_ request: URLRequest, fingerprint: String?, configuration config: URLSessionConfiguration,
+                     makeConnection: PinnedConnectionFactory? = nil) async throws -> (Data, Int) {
+        if let fingerprint {
+            guard let url = request.url else { throw URLError(.badURL) }
+            // URLSession can reject a pinned, long-lived IP leaf even with a trust delegate.
+            var transport = PinnedHTTPTransport(origin: url, fingerprint: fingerprint.lowercased())
+            if let makeConnection { transport.makeConnection = makeConnection }
+            return try await transport.uplinkData(for: request)
+        }
+        let delegate = EnrollmentDelegate()
         config.tlsMinimumSupportedProtocolVersion = .TLSv13
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -121,25 +128,6 @@ public struct UplinkEnrollClient: Sendable {
 }
 
 final class EnrollmentDelegate: NSObject, URLSessionTaskDelegate {
-    private let pin: Data?
-
-    init(fingerprint: String?) throws {
-        pin = try fingerprint.map(RelayWebSocketClient.parseFingerprint)
-    }
-
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        guard let pin, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        guard let trust = challenge.protectionSpace.serverTrust, RelayWebSocketClient.matchesLeaf(trust, fingerprint: pin) else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        completionHandler(.useCredential, URLCredential(trust: trust))
-    }
-
     // Bearer credentials, enrollment proofs and APNs tokens must stay on the scanned origin.
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {

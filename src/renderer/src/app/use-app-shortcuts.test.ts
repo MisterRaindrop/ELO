@@ -55,6 +55,22 @@ describe("useAppShortcuts", () => {
     return { prevented: event.defaultPrevented, reachedTarget: received.mock.calls.length > 0 };
   }
 
+  it("leaves document and search field chords to Markdown", () => {
+    const app = mountShortcuts();
+    const root = document.createElement("div");
+    root.className = "md-document";
+    root.innerHTML = '<div class="cm-editor"><div class="cm-content" tabindex="0"></div><div class="cm-search"><input></div></div>';
+    document.body.append(root);
+    for (const field of root.querySelectorAll<HTMLElement>(".cm-content, input")) {
+      field.focus();
+      for (const key of ["1", "2", "s", "k", "f"]) expect(press({ metaKey: true, key }, field)).toEqual(ignored);
+      expect(press({ metaKey: true, shiftKey: true, key: "F", code: "KeyF" }, field)).toEqual(ignored);
+    }
+    expect(app.openSearchPage).not.toHaveBeenCalled();
+    expect(app.togglePalette).not.toHaveBeenCalled();
+    expect(app.onSwitchMode).not.toHaveBeenCalled();
+  });
+
   const handled = { prevented: true, reachedTarget: false };
   const ignored = { prevented: false, reachedTarget: true };
   it("opens settings on command-comma from the main view, with no other mode actions registered", () => {

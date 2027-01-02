@@ -6,6 +6,7 @@ import "./hover-tooltip.css";
 const CANDIDATE = '[data-tooltip], [title], button[aria-label], [role="button"][aria-label], [role="tab"][aria-label]';
 const RICH_HOVER = ".activity-hover, .needs-you-hover, .stats-heatmap__tooltip, .bot-item-row__card";
 const NATIVE_VIEW = "[data-surface-web-id], [data-floating-browser-surface]";
+const INTERACTIVE_OVERLAY = '[role="menu"]:not([inert]):not([hidden]), [role="dialog"][aria-modal="true"]:not([inert]):not([hidden]), [role="alertdialog"][aria-modal="true"]:not([inert]):not([hidden])';
 const MARGIN = 8;
 const GAP = 6;
 
@@ -34,9 +35,19 @@ function intersects(left: number, top: number, width: number, height: number, re
   return left < rect.right && left + width > rect.left && top < rect.bottom && top + height > rect.top;
 }
 
+function hasBlockingOverlay(anchor: Element): boolean {
+  for (const overlay of document.querySelectorAll(INTERACTIVE_OVERLAY)) {
+    if (overlay.closest("[inert], [hidden], [aria-hidden='true']")) continue;
+    if (overlay.matches('[role="dialog"], [role="alertdialog"]') && overlay.contains(anchor)) continue;
+    return true;
+  }
+  return false;
+}
+
 function blocked(element: Element): boolean {
   if (element.getAttribute("aria-expanded") === "true" ||
-    element.closest(`[data-no-tooltip="true"], ${RICH_HOVER}`)) return true;
+    element.closest(`[data-no-tooltip="true"], ${RICH_HOVER}`) ||
+    hasBlockingOverlay(element)) return true;
   // Rich hover cards can live in a portal, outside their trigger's ancestry.
   return (element.getAttribute("aria-describedby") ?? "").split(/\s+/u).some((id) =>
     id && document.getElementById(id)?.matches(RICH_HOVER));
@@ -144,7 +155,7 @@ export function HoverTooltip(): React.JSX.Element | null {
       if (next || titles.size > 0) {
         observer.observe(document.documentElement, {
           childList: true, subtree: true, attributes: true,
-          attributeFilter: ["title", "aria-expanded", "aria-describedby", "data-no-tooltip"],
+          attributeFilter: ["title", "aria-expanded", "aria-describedby", "data-no-tooltip", "inert", "hidden", "aria-hidden", "role", "aria-modal"],
         });
       }
       if (!next) return;
@@ -183,7 +194,7 @@ export function HoverTooltip(): React.JSX.Element | null {
       ["pointerover", over], ["mouseover", over], ["pointerout", out], ["mouseout", out],
       ["focusin", focus], ["focusout", leaveFocus],
     ];
-    const dismissEvents = ["pointerdown", "click", "keydown", "wheel"];
+    const dismissEvents = ["pointerdown", "click", "contextmenu", "keydown", "wheel"];
     // Capture also reaches disabled buttons and controls that stop propagation.
     for (const [type, listener] of listeners) document.addEventListener(type, listener, true);
     for (const type of dismissEvents) window.addEventListener(type, dismiss, true);

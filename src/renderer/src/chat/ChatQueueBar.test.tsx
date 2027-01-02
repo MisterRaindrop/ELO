@@ -82,4 +82,94 @@ describe("ChatQueueBar", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[1]!);
     await waitFor(() => expect(onRemove).toHaveBeenCalledWith("q2"));
   });
+
+  it("toggles collapsed header while preserving expansion during active editing", () => {
+    render(
+      <ChatQueueBar
+        queuedMessages={items}
+        language="zh-CN"
+        onEdit={vi.fn(async () => undefined)}
+      />,
+    );
+    const toggle = screen.getByTestId("queue-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("排队中 (2)");
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+
+    // Collapse hides the list.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+
+    // Re-expand and start editing: clicking header toggle while editing keeps list open!
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]!);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("textbox", { name: "编辑排队消息" })).toBeVisible();
+  });
+
+  it("renders a subtle grip handle when reorderable and runs WAAPI FLIP translateY animation on reorder while respecting reduced effects", () => {
+    const onReorder = vi.fn(async () => undefined);
+    const animateMock = vi.fn(() => ({ cancel: vi.fn(), onfinish: null, oncancel: null }));
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches("li.chat-queue__item") && this.parentElement) {
+        const index = Array.from(this.parentElement.children).indexOf(this);
+        return new DOMRect(0, index * 40, 300, 36);
+      }
+      return new DOMRect(0, 0, 300, 80);
+    });
+    const origAnimate = HTMLElement.prototype.animate;
+    Object.defineProperty(HTMLElement.prototype, "animate", { value: animateMock, configurable: true, writable: true });
+
+    try {
+      const { container, rerender } = render(
+        <ChatQueueBar queuedMessages={items} language="en" onReorder={onReorder} />,
+      );
+
+      const initialItems = Array.from(container.querySelectorAll<HTMLLIElement>("li.chat-queue__item"));
+      expect(initialItems).toHaveLength(2);
+      expect(initialItems[0]!.querySelector(".chat-queue__grip svg")).toBeTruthy();
+      expect(initialItems[1]!.querySelector(".chat-queue__grip svg")).toBeTruthy();
+      expect(animateMock).not.toHaveBeenCalled();
+
+      // Re-rendering with unchanged order does not animate.
+      rerender(<ChatQueueBar queuedMessages={[...items]} language="en" onReorder={onReorder} />);
+      expect(animateMock).not.toHaveBeenCalled();
+
+      // Swap order: q2 moves up from 40 -> 0 (deltaY = +40), q1 moves down from 0 -> 40 (deltaY = -40).
+      rerender(<ChatQueueBar queuedMessages={[items[1]!, items[0]!]} language="en" onReorder={onReorder} />);
+
+      expect(animateMock).toHaveBeenCalledTimes(2);
+      expect(animateMock).toHaveBeenCalledWith(
+        [{ transform: "translateY(40px)" }, { transform: "translateY(0)" }],
+        expect.objectContaining({ duration: 180 }),
+      );
+      expect(animateMock).toHaveBeenCalledWith(
+        [{ transform: "translateY(-40px)" }, { transform: "translateY(0)" }],
+        expect.objectContaining({ duration: 180 }),
+      );
+
+      // Under data-reduce-effects="true", subsequent reorder skips WAAPI animation.
+      animateMock.mockClear();
+      const root = document.documentElement;
+      const prev = root.dataset.reduceEffects;
+      root.dataset.reduceEffects = "true";
+      try {
+        rerender(<ChatQueueBar queuedMessages={[items[0]!, items[1]!]} language="en" onReorder={onReorder} />);
+        expect(animateMock).not.toHaveBeenCalled();
+      } finally {
+        if (prev === undefined) delete root.dataset.reduceEffects;
+        else root.dataset.reduceEffects = prev;
+      }
+
+      // Without onReorder, no grip handle is rendered.
+      rerender(<ChatQueueBar queuedMessages={items} language="en" />);
+      expect(container.querySelector(".chat-queue__grip")).toBeNull();
+    } finally {
+      rectSpy.mockRestore();
+      if (origAnimate === undefined) delete (HTMLElement.prototype as { animate?: unknown }).animate;
+      else Object.defineProperty(HTMLElement.prototype, "animate", { value: origAnimate, configurable: true, writable: true });
+    }
+  });
 });

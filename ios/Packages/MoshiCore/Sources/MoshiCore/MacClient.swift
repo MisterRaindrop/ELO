@@ -234,7 +234,7 @@ private func decodeMinimumProtocol(from decoder: any Decoder) throws -> Int? {
 }
 
 public struct MacSnapshotResponse: Decodable, Sendable {
-    public let workspace: WorkspaceSnapshot
+    public internal(set) var workspace: WorkspaceSnapshot
     public let name: String
     public let version: String
     public let `protocol`: Int
@@ -273,6 +273,10 @@ public struct MacSnapshotResponse: Decodable, Sendable {
         )
         minCompatibleVersion = try decodeMinimumProtocol(from: decoder)
     }
+}
+
+public struct ServerInfo: Decodable, Equatable, Sendable {
+    public let chatHost: RemoteChatHostHealth?
 }
 
 public struct MacPushEvent: Decodable, Equatable, Sendable {
@@ -407,6 +411,7 @@ public final class MacClient: Sendable {
     // keep their existing requestId receipt semantics.
     private static let readCommands: Set<String> = [
         "cloud-projects:list",
+        "mobile:server-info", "remote-chat:list", "remote-chat:models", "remote-chat:snapshot",
         "daily-chat:list", "daily-chat:models", "daily-chat:snapshot", "daily-chat:promote-preview",
         "mobile:usage", "mobile:usage-stats", "mobile:inbox", "mobile:autopilot-summary", "mobile:session-chat", "mobile:session-chat-prompt", "mobile:session-approval", "mobile:agent-history",
         "mobile:activity-preview", "mobile:ai-settings-get", "mobile:plugin-model-catalog",
@@ -610,6 +615,12 @@ public final class MacClient: Sendable {
     }
 
     public func openEventStream() async throws -> AsyncThrowingStream<MacPushEvent, any Error> {
+        try await openEventStream(observe: nil)
+    }
+
+    func openEventStream(
+        observe: (@Sendable (MacPushEvent) async -> Void)?
+    ) async throws -> AsyncThrowingStream<MacPushEvent, any Error> {
         guard isUplink || !credentials.token.isEmpty else { throw MacError.disconnected }
         var request = URLRequest(url: credentials.baseURL.appending(path: "/v1/events"), timeoutInterval: requestTimeout)
         authorizeMac(&request)
@@ -623,7 +634,11 @@ public final class MacClient: Sendable {
             throw MacError.invalidResponse
         }
         let reader = MacPushEventReader(stream: stream)
-        return AsyncThrowingStream(unfolding: { try await reader.next() })
+        return AsyncThrowingStream(unfolding: {
+            guard let event = try await reader.next() else { return nil }
+            await observe?(event)
+            return event
+        })
     }
 
     private func openStream(for request: URLRequest, readTimeout: TimeInterval? = nil) async throws -> PinnedHTTPStream {
@@ -645,6 +660,27 @@ public final class MacClient: Sendable {
         as type: Result.Type = Result.self
     ) async throws -> MacTypedCommandResponse<Result> {
         try await requestCommand(command, input: input, requestID: requestID)
+    }
+
+    private struct ReadResponse<Result: Decodable & Sendable>: Decodable, Sendable {
+        let result: Result
+    }
+
+    /// Avoid rebuilding the whole workspace for an unchanged chat poll. Both
+    /// transports accept an opt-in envelope and legacy full replies also decode.
+    func chatRead<Result: Decodable & Sendable>(
+        _ command: String, input: JSONValue, requestID: String, core: Bool, as type: Result.Type
+    ) async throws -> Result {
+        guard Self.readCommands.contains(command) else { throw MacError.invalidResponse }
+        var body: [String: JSONValue] = [
+            "command": .string(command), "input": input, "requestId": .string(requestID)
+        ]
+        if core { body["resultOnly"] = true }
+        else { body["responseMode"] = "result-only" }
+        let response: ReadResponse<Result> = try await request(
+            "/v1/command", body: .object(body), replaySafe: true, isIdempotentRead: true
+        )
+        return response.result
     }
 
     /// Sends a raw HTTP request (such as `/v1/guest/...` REST endpoints) through the
@@ -673,7 +709,7 @@ public final class MacClient: Sendable {
         let timeout: TimeInterval? = switch command {
         case "mobile:discussion-send", "voice:chat": 900
         case "mobile:session-handoff", "mobile:issue-thread-launch", "mobile:cli-update": 130
-        case "mobile:session-start", "remote-git:worktree-create": 130
+        case "mobile:session-start", "remote-git:worktree-create", "remote-chat:create": 130
         // Checks and deletes a whole checkout, after any deletion already running in that repository.
         case "remote-git:worktree-remove": 330
         case "mobile:knowledge-generate-report", "mobile:knowledge-review": 130
@@ -698,6 +734,8 @@ public final class MacClient: Sendable {
         lastCursor: Int? = nil,
         generation: String? = nil
     ) async throws -> TerminalOpened {
+        // A restored terminal shortcut can point at a projected chat row.
+        guard !sessionID.hasPrefix("chat:") else { throw WorkspaceError.invalidSession }
         var body: [String: JSONValue] = [
             "requestId": .string(requestID),
             "hostID": .string(hostID),
@@ -903,7 +941,13 @@ public final class MacClient: Sendable {
     }
     private static func decodeResponse<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
+        // Hub snapshots use epoch seconds, while a Core host-task projection uses RFC 3339.
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer()
+            if let seconds = try? value.decode(Double.self) { return Date(timeIntervalSince1970: seconds) }
+            if let date = mobileISODate(try value.decode(String.self)) { return date }
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid workspace timestamp")
+        }
         return try decoder.decode(type, from: data)
     }
     private func requestData(_ path: String, body: JSONValue?, timeout: TimeInterval? = nil,
@@ -925,7 +969,7 @@ public final class MacClient: Sendable {
         if acceptsNotModified, let response = response as? HTTPURLResponse, response.statusCode == 304 {
             return (data, response)
         }
-        let includeStatus = path == "/v1/terminal/open" || path == "/v1/terminal/poll" || path.hasPrefix("/v1/simulator/")
+        let includeStatus = isUplink || path == "/v1/terminal/open" || path == "/v1/terminal/poll" || path.hasPrefix("/v1/simulator/")
         return (data, try validate(response, data: data, includeStatus: includeStatus))
     }
 

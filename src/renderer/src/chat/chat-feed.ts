@@ -20,6 +20,11 @@ import type {
   ChatOptionState,
   ChatPendingSubmission,
   ChatPlanStep,
+  ChatRunningItem,
+  ChatRunningItemKind,
+  ChatRunningItemStatus,
+  ChatRunningItemStep,
+  ChatRunningSummary,
   ChatSlashCommand,
   ChatStopReason,
   ChatTargetSelection,
@@ -27,6 +32,8 @@ import type {
   ChatTurnDiff,
   QueuedChatMessage,
   SetStructuredChatOptionsResult,
+  StructuredChatRunningItemDetail,
+  StructuredChatRunningItemsResult,
   StructuredChatTurnResult,
 } from "../../../shared/structured-chat";
 
@@ -40,6 +47,11 @@ export type {
   ChatOptionState,
   ChatPendingSubmission,
   ChatPlanStep,
+  ChatRunningItem,
+  ChatRunningItemKind,
+  ChatRunningItemStatus,
+  ChatRunningItemStep,
+  ChatRunningSummary,
   ChatSlashCommand,
   ChatStopReason,
   ChatTargetSelection,
@@ -47,6 +59,8 @@ export type {
   ChatTurnDiff,
   QueuedChatMessage,
   SetStructuredChatOptionsResult,
+  StructuredChatRunningItemDetail,
+  StructuredChatRunningItemsResult,
   StructuredChatTurnResult,
 };
 
@@ -86,6 +100,8 @@ export interface ChatEvent {
   toolStatus?: ChatToolStatus;
   /** Native provider message / turn UUID for exact fork or rewind anchors when available. */
   providerMessageId?: string;
+  /** Marks meta/orchestration tool calls (e.g. Antigravity update_steps) for presentation-layer folding without dropping raw events. */
+  metaTool?: "plan";
   /** User-facing or reviewable artifacts produced by this event. */
   artifacts?: readonly ChatArtifact[];
   /** User-attached files/folders/media delivered with this user message. */
@@ -149,10 +165,13 @@ export interface ChatSnapshot {
   optionState?: ChatOptionState;
   /** Latest structured plan steps reported by the agent for the active turn. */
   plan?: readonly ChatPlanStep[];
+  /** Lightweight counts/revision for inspectable running background tasks & subagents (desktop only). */
+  runningSummary?: ChatRunningSummary;
   /** Slash commands advertised dynamically by the active agent (e.g. ACP available_commands_update). */
   availableCommands?: readonly ChatSlashCommand[];
   /** Latest context window usage reported by the agent. */
   contextUsage?: ChatContextUsage;
+  compacting?: boolean;
   /** Durable submission whose delivery outcome is unknown after a crash/disconnect. */
   pendingSubmission?: ChatPendingSubmission;
   /** Persisted reason why this chat stopped, when known. */
@@ -246,6 +265,7 @@ export interface ChatFeed {
   reconnect?(): Promise<void>;
   /** Resets the agent's context epoch while keeping visual history with a clear divider. */
   clearContext?(): Promise<void>;
+  compactContext?(instructions?: string): Promise<void>;
   /** Rewinds conversation history to strictly before `upToEventId` and resets provider context. */
   rewind?(upToEventId: string): Promise<void>;
   /** Picks up the snapshot's `recovery` now, or calls off its automatic continue (a structured chat). */
@@ -262,6 +282,10 @@ export interface ChatFeed {
   queueSendAll?(): Promise<void>;
   /** Resumes a paused follow-up queue and drains FIFO when idle. */
   queueResume?(): Promise<void>;
+  /** Lists redacted running/recent background tasks & subagents on demand (desktop structured chats only). */
+  listRunningItems?(): Promise<StructuredChatRunningItemsResult>;
+  /** Reads redacted tail logs or subagent steps for one registered running item on demand. */
+  inspectRunningItem?(inspectId: string, options?: { tailLines?: number }): Promise<StructuredChatRunningItemDetail>;
   /** Stops polling or listening; the feed is not used afterwards. */
   dispose(): void;
 }

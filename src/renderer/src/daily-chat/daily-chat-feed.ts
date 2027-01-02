@@ -1,4 +1,5 @@
-import type { DailyChatSnapshotPatch, DailyChatSnapshotResponse, DailyChatTargetBinding } from "../../../shared/daily-chat";
+import type { ChatAttachmentPayload } from "../../../shared/attachments";
+import { sameDailyChatAttachments, type DailyChatSnapshotPatch, type DailyChatSnapshotResponse, type DailyChatTargetBinding } from "../../../shared/daily-chat";
 import type { ChatFeed, ChatImage, ChatInteractionAnswer, ChatSnapshot } from "../chat/chat-feed";
 import { applyRows } from "../chat/chat-rows";
 import { fitStructuredChatImage } from "../chat/structured-chat-feed";
@@ -37,7 +38,9 @@ class DailyChatFeed implements ChatFeed {
   private earlierRequest?: Promise<void>;
   private generation = 0;
   private disposed = false;
-  private failedSend?: { text: string; images: readonly ChatImage[]; clientMessageId: string };
+  private failedSend?: {
+    text: string; images: readonly ChatImage[]; attachments?: readonly ChatAttachmentPayload[]; clientMessageId: string;
+  };
 
   constructor(
     private readonly chatId: string,
@@ -223,26 +226,28 @@ class DailyChatFeed implements ChatFeed {
     return request;
   }
 
-  async send(text: string, images?: readonly ChatImage[]): Promise<void> {
+  async send(text: string, images: readonly ChatImage[] = [], options?: Parameters<ChatFeed["send"]>[2]): Promise<void> {
     const failed = this.failedSend;
-    const attachments = images ?? [];
-    const isRetry = failed?.text === text && failed.images.length === attachments.length
-      && attachments.every(({ name, mimeType, data }, index) => {
+    const attachments = options?.attachments;
+    const isRetry = failed?.text === text && failed.images.length === images.length
+      && sameDailyChatAttachments(failed.attachments, attachments)
+      && images.every(({ name, mimeType, data }, index) => {
         const previous = failed.images[index];
         return name === previous.name && mimeType === previous.mimeType && data === previous.data;
       });
     const clientMessageId = isRetry ? failed.clientMessageId : crypto.randomUUID();
     try {
       const binding = this.getBinding?.();
-      const fitted = await Promise.all(attachments.map((image) => fitStructuredChatImage(image)));
+      const fitted = await Promise.all(images.map((image) => fitStructuredChatImage(image)));
       await this.client.send({
         chatId: this.chatId, clientMessageId, text,
         ...(fitted.length ? { images: fitted } : {}),
+        ...(attachments?.length ? { attachments } : {}),
         ...(binding ? { binding } : {}),
       });
       this.failedSend = undefined;
     } catch (error) {
-      this.failedSend = { text, images: attachments, clientMessageId };
+      this.failedSend = { text, images, attachments, clientMessageId };
       throw new Error(dailyChatError(error));
     }
   }

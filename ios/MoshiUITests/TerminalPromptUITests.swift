@@ -30,6 +30,9 @@ import XCTest
         // Next, a command the Mac can approve: its card floats, and can be put away.
         XCTAssertTrue(card.appears(within: 15), "An answerable prompt floats over the terminal")
         XCTAssertTrue(app.buttons["approval.allow"].exists)
+        app.buttons["approval.collapse"].tap()
+        waitUntil { !app.buttons["approval.allow"].exists }
+        XCTAssertTrue(card.exists)
         screenshot("prompt-answerable-card")
         app.buttons["approval.dismiss"].tap()
         XCTAssertTrue(card.waitForNonExistence(timeout: 5), "The card can be put away")

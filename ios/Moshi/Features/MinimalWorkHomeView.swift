@@ -2,7 +2,7 @@ import SwiftUI
 import MoshiCore
 
 /// Minimalist Work Home screen structured as a compact 3-bucket Inbox:
-/// 1. 收件箱 (Inbox): waiting approvals / failed / interrupted / newly completed items (swipe left -> red 归档)
+/// 1. 收件箱 (Inbox): waiting approvals / failed / interrupted / newly completed items (swipe left or right -> red 归档)
 /// 2. 工作中 (Working): currently running Agent & Bot workers
 /// 3. 已归档 (Archived): navigation entry pushing to the searchable `WorkArchivedListView` subpage
 struct MinimalWorkHomeView: View {
@@ -10,11 +10,9 @@ struct MinimalWorkHomeView: View {
     let cache: WorkProjectionCache
 
     @Environment(WorkspaceStore.self) private var store
-    @Environment(NodeDiscoveryCoordinator.self) private var injectedDiscovery: NodeDiscoveryCoordinator?
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
-    private var discovery: NodeDiscoveryCoordinator { injectedDiscovery ?? .shared }
     private var inboxStore: WorkInboxStore { .shared }
 
     @State private var selectedAccessItem: MobileInboxItem?
@@ -54,13 +52,6 @@ struct MinimalWorkHomeView: View {
             }
 
             List {
-                if let notice = discovery.autoSwitchedNotice {
-                    autoSwitchedBanner(notice)
-                        .listRowInsets(EdgeInsets(top: 10, leading: 22, bottom: 4, trailing: 22))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(palette.background)
-                }
-
                 if let connectionError = store.connectionError {
                     connectionWarningBanner(errorText: connectionError)
                         .listRowInsets(EdgeInsets(top: 10, leading: 22, bottom: 8, trailing: 22))
@@ -73,11 +64,7 @@ struct MinimalWorkHomeView: View {
                     buckets(projection, connection: state.connection, showEmpty: state.canShowEmpty)
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.hidden)
-            .environment(\.defaultMinListRowHeight, 10)
-            .background(palette.background)
+            .workInboxListStyle(background: palette.background)
             .modifier(WorkInboxLoader(cache: cache, key: state.key))
         }
         .background(palette.background.ignoresSafeArea())
@@ -132,34 +119,33 @@ struct MinimalWorkHomeView: View {
     private func rows(_ items: [WorkInboxRowItem], connection: UUID) -> some View {
         ForEach(items) { item in
             WorkInboxCompactRow(item: item, dimmed: false, showBottomDivider: item.id != items.last?.id) {
-                guard item.matches(connection: connection, store: store) else { return }
-                Haptics.select()
-                if item.unread {
-                    Task {
-                        guard item.matches(connection: connection, store: store) else { return }
-                        await inboxStore.markReadIfNeeded(item, store: store)
-                    }
+                item.activate(coordinator: coordinator, connection: connection, store: store) {
+                    selectedAccessItem = $0
                 }
-                if case .connectorAccess = item.target {
-                    selectedAccessItem = item.inboxItem
-                } else {
-                    item.open(coordinator: coordinator, connection: connection, store: store)
-                }
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                archiveSwipeButton(for: item, connection: connection)
+                WorkReadSwipeButton(item: item, connection: connection)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                if item.canArchive {
-                    Button {
-                        Task {
-                            guard item.matches(connection: connection, store: store) else { return }
-                            Haptics.select()
-                            await inboxStore.archive(item, store: store)
-                        }
-                    } label: {
-                        Label("归档", systemImage: "archivebox")
-                    }
-                    .tint(palette.bad)
-                }
+                archiveSwipeButton(for: item, connection: connection)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func archiveSwipeButton(for item: WorkInboxRowItem, connection: UUID) -> some View {
+        if item.canArchive {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await inboxStore.archive(item, store: store)
+                }
+            } label: {
+                Label("归档", systemImage: "archivebox")
+            }
+            .tint(palette.bad)
         }
     }
 
@@ -237,67 +223,11 @@ struct MinimalWorkHomeView: View {
 
     // MARK: - Banners
 
-    private func autoSwitchedBanner(_ notice: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 9) {
-                EloLineIcon(kind: .branch, size: 14, lineWidth: 1.8)
-                    .foregroundStyle(palette.ink)
-                    .padding(.top, 2)
-                Text(notice)
-                    .font(.footnote)
-                    .foregroundStyle(palette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    discovery.dismissAutoSwitchedNotice()
-                } label: {
-                    EloLineIcon(kind: .close, size: 12, lineWidth: 2.0)
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
-            }
-
-            if let macNode = discovery.catalog?.macNode, !discovery.isNodeActive(macNode, in: store) {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
-                        Task { _ = await discovery.switchToNode(macNode, store: store, verifyFirst: true) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if discovery.switchingNodeID == macNode.id {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(lang.t("Try Mac", zh: "切回 Mac"))
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(palette.ink)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 44)
-                        .background(palette.fill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(discovery.switchingNodeID != nil)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(palette.bgSoft, in: shape)
-        .overlay(shape.strokeBorder(palette.subtleLine, lineWidth: 0.5))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("workHome.autoSwitchedBanner")
-    }
-
     private func connectionWarningBanner(errorText: String) -> some View {
         let diagnosis = store.localizedConnectionDiagnosis(in: lang)
         let headline = diagnosis?.cause ?? "与 \(store.macName) 断开连接"
         let detail = diagnosis?.check ?? errorText
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let relayCandidate = !store.isUplink ? discovery.onlineCoreReadyUplinkNodes.first : nil
 
         return VStack(alignment: .leading, spacing: 9) {
             adaptiveLayout {
@@ -327,7 +257,7 @@ struct MinimalWorkHomeView: View {
                 Button {
                     retryWorkInbox(store: store, coordinator: coordinator)
                 } label: {
-                    Text(store.macClient == nil ? lang.t("Settings", zh: "连接设置") : lang.t("Retry", zh: "重试"))
+                    Text(!store.isRemote ? lang.t("Settings", zh: "连接设置") : lang.t("Retry", zh: "重试"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.ink)
                         .padding(.horizontal, 10)
@@ -336,43 +266,6 @@ struct MinimalWorkHomeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("workHome.connectionRetry")
-            }
-
-            if let onlineNode = relayCandidate {
-                adaptiveLayout {
-                    if !largeText { Spacer(minLength: 0) }
-                    Button {
-                        coordinator.openFullSettings(initialRoute: .connection)
-                    } label: {
-                        Text(lang.t("Settings", zh: "连接设置"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 44)
-                            .background(palette.fill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        Task { _ = await discovery.switchToNode(onlineNode, store: store, verifyFirst: true) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if discovery.switchingNodeID == onlineNode.id {
-                                ProgressView().controlSize(.mini).tint(palette.invertedFg)
-                            }
-                            Text(lang.t("Relay: \(onlineNode.name)", zh: "经中继直连：\(onlineNode.name)"))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(largeText ? nil : 1)
-                        }
-                        .foregroundStyle(palette.invertedFg)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 44)
-                        .background(palette.invertedBg, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(discovery.switchingNodeID != nil)
-                    .accessibilityIdentifier("workHome.connectRelay")
-                }
             }
         }
         .padding(.horizontal, 12)
@@ -402,12 +295,7 @@ struct WorkArchivedListView: View {
         let state = WorkInboxState(cache: cache, store: store)
         let archived = state.projection?.archived ?? []
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = needle.isEmpty ? archived : archived.filter { row in
-            row.title.localizedCaseInsensitiveContains(needle)
-                || row.projectLabel.localizedCaseInsensitiveContains(needle)
-                || row.hostLabel.localizedCaseInsensitiveContains(needle)
-                || row.statusLabel.localizedCaseInsensitiveContains(needle)
-        }
+        let rows = needle.isEmpty ? archived : archived.filter { $0.matches(search: needle) }
 
         List {
             WorkInboxNotice(state: state, coordinator: coordinator, showsConnectionError: true)
@@ -415,7 +303,7 @@ struct WorkArchivedListView: View {
                 ContentUnavailableView(
                     needle.isEmpty ? "暂无已归档任务" : "没有匹配的归档任务",
                     systemImage: "archivebox",
-                    description: Text(needle.isEmpty ? "在收件箱左滑任意条目并点「归档」，会收进这里。" : "换个名称、项目或主机名试试。")
+                    description: Text(needle.isEmpty ? "在收件箱左右滑动任意条目并点「归档」，会收进这里。" : "换个名称、项目或主机名试试。")
                 )
                 .listRowSeparator(.hidden)
                 .listRowBackground(palette.background)
@@ -426,19 +314,12 @@ struct WorkArchivedListView: View {
                         Haptics.select()
                         item.open(coordinator: coordinator, connection: state.connection, store: store)
                     }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        unarchiveSwipeButton(for: item, connection: state.connection)
+                        WorkReadSwipeButton(item: item, connection: state.connection)
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if item.canUnarchive {
-                            Button {
-                                Task {
-                                    guard item.matches(connection: state.connection, store: store) else { return }
-                                    Haptics.select()
-                                    await inboxStore.unarchive(item, store: store)
-                                }
-                            } label: {
-                                Label("移回收件箱", systemImage: "tray.and.arrow.up")
-                            }
-                            .tint(palette.dotRun)
-                        }
+                        unarchiveSwipeButton(for: item, connection: state.connection)
                     }
                 }
             }
@@ -453,9 +334,75 @@ struct WorkArchivedListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .modifier(WorkInboxLoader(cache: cache, key: state.key))
     }
+
+    @ViewBuilder
+    private func unarchiveSwipeButton(for item: WorkInboxRowItem, connection: UUID) -> some View {
+        if item.canUnarchive {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await inboxStore.unarchive(item, store: store)
+                }
+            } label: {
+                Label("移回收件箱", systemImage: "tray.and.arrow.up")
+            }
+            .tint(palette.dotRun)
+        }
+    }
 }
 
-private extension WorkInboxRowItem {
+private struct WorkReadSwipeButton: View {
+    let item: WorkInboxRowItem
+    let connection: UUID
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.eloLanguage) private var lang
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        if let action = item.readAction, WorkInboxStore.shared.supportsActions(for: item, store: store) {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await WorkInboxStore.shared.toggleRead(item, store: store)
+                }
+            } label: {
+                Label(action == .markRead ? lang.t("Mark as Read", zh: "标为已读") : lang.t("Mark as Unread", zh: "标为未读"),
+                      systemImage: action == .markRead ? "envelope.open" : "envelope.badge")
+            }
+            .tint(palette.link)
+        }
+    }
+}
+
+extension WorkInboxRowItem {
+    func matches(search: String) -> Bool {
+        title.localizedCaseInsensitiveContains(search)
+            || summaryText?.localizedCaseInsensitiveContains(search) == true
+            || summaryProgress?.localizedCaseInsensitiveContains(search) == true
+            || projectLabel.localizedCaseInsensitiveContains(search)
+            || hostLabel.localizedCaseInsensitiveContains(search)
+            || statusLabel.localizedCaseInsensitiveContains(search)
+    }
+
+    @MainActor func activate(coordinator: NavigationCoordinator, connection: UUID, store: WorkspaceStore,
+                             onAccess: (MobileInboxItem?) -> Void = { _ in }) {
+        guard matches(connection: connection, store: store) else { return }
+        Haptics.select()
+        if unread {
+            Task {
+                guard matches(connection: connection, store: store) else { return }
+                await WorkInboxStore.shared.toggleRead(self, store: store, silent: true)
+            }
+        }
+        if case .connectorAccess = target {
+            onAccess(inboxItem)
+        } else {
+            open(coordinator: coordinator, connection: connection, store: store)
+        }
+    }
+
     @MainActor func matches(connection: UUID, store: WorkspaceStore) -> Bool {
         guard connection == store.connectionGeneration else { return false }
         if case .session(let id) = target, let current = store.session(id) {
@@ -483,10 +430,21 @@ private extension WorkInboxRowItem {
 
 // MARK: - Shared Compact 2-Line Row
 
-private struct WorkInboxCompactRow: View {
+extension View {
+    func workInboxListStyle(background: Color) -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .scrollIndicators(.hidden)
+            .environment(\.defaultMinListRowHeight, 10)
+            .background(background)
+    }
+}
+
+struct WorkInboxCompactRow: View {
     let item: WorkInboxRowItem
     let dimmed: Bool
     let showBottomDivider: Bool
+    var accessibilityIDPrefix = "workHome.row"
     let onTap: () -> Void
 
     @Environment(\.moshiPalette) private var palette
@@ -497,7 +455,7 @@ private struct WorkInboxCompactRow: View {
         }
         .buttonStyle(WorkHomePressOpacityStyle())
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("workHome.row.\(item.id)")
+        .accessibilityIdentifier("\(accessibilityIDPrefix).\(item.id)")
         .overlay(alignment: .bottom) {
             if showBottomDivider {
                 Rectangle().fill(palette.subtleLine).frame(height: 0.5)
@@ -514,9 +472,19 @@ struct WorkHomeRowLabel: View, Equatable {
     let dimmed: Bool
     @Environment(\.moshiPalette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.eloLanguage) private var lang
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item && lhs.dimmed == rhs.dimmed
+        lhs.dimmed == rhs.dimmed
+            && lhs.item.id == rhs.item.id
+            && lhs.item.title == rhs.item.title
+            && lhs.item.unread == rhs.item.unread
+            && lhs.item.projectLabel == rhs.item.projectLabel
+            && lhs.item.hostLabel == rhs.item.hostLabel
+            && lhs.item.tone == rhs.item.tone
+            && lhs.item.statusLabel == rhs.item.statusLabel
+            && lhs.item.sortDate == rhs.item.sortDate
+            && lhs.item.timeText.isEmpty == rhs.item.timeText.isEmpty
     }
 
     private var dotTone: EloStatusDot.Tone {
@@ -546,7 +514,7 @@ struct WorkHomeRowLabel: View, Equatable {
         let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         HStack(alignment: .top, spacing: 12) {
-            EloStatusDot(tone: dotTone).padding(.top, 6)
+            EloStatusDot(tone: dotTone, canPulse: false).padding(.top, 6)
             VStack(alignment: .leading, spacing: 4) {
                 layout {
                     Text(item.title)
@@ -554,6 +522,7 @@ struct WorkHomeRowLabel: View, Equatable {
                         .foregroundStyle(palette.ink)
                         .lineLimit(stacked ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityValue(item.unread ? lang.t("Unread", zh: "未读") : "")
                     Text(item.statusLabel)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor)
@@ -566,10 +535,7 @@ struct WorkHomeRowLabel: View, Equatable {
                         .lineLimit(stacked ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if !item.timeText.isEmpty {
-                        TimelineView(.periodic(from: .now, by: 60)) { context in
-                            Text(WorkHomeEngine.relativeTimeLabel(from: item.sortDate, now: context.date))
-                                .font(.caption).foregroundStyle(palette.muted)
-                        }
+                        WorkHomeRelativeTimeLabel(sortDate: item.sortDate)
                     }
                 }
             }
@@ -581,7 +547,24 @@ struct WorkHomeRowLabel: View, Equatable {
     }
 }
 
-private struct WorkHomePressOpacityStyle: ButtonStyle {
+private struct WorkHomeRelativeTimeLabel: View, Equatable {
+    let sortDate: Date
+    @Environment(\.moshiPalette) private var palette
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sortDate == rhs.sortDate
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            Text(WorkHomeEngine.relativeTimeLabel(from: sortDate, now: context.date))
+                .font(.caption)
+                .foregroundStyle(palette.muted)
+        }
+    }
+}
+
+struct WorkHomePressOpacityStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.5 : 1.0)
@@ -603,16 +586,18 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
         }
     }
 
-    struct Entry: Sendable {
+    struct Entry: Equatable, Sendable {
         let key: Key
         let value: WorkInboxProjection
         let offlineHosts: [String]
     }
 
     private(set) var entry: Entry?
+    /// Tracks the last prepared key without invalidating SwiftUI when rebuilt content is equivalent.
+    @ObservationIgnored private(set) var preparedKey: Key?
 
     func prepare(_ key: Key, cache: WorkProjectionCache, store: WorkspaceStore) async {
-        guard entry?.key != key, key == Key(cache: cache, store: store),
+        guard preparedKey != key, key == Key(cache: cache, store: store),
               let topology = await store.topology(for: key.home.workspace.topologyRevision),
               key == Key(cache: cache, store: store) else { return }
         let inbox = WorkInboxStore.shared
@@ -639,6 +624,13 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
             return Entry(key: key, value: value, offlineHosts: topology.hosts.filter { !$0.online }.map(\.name))
         }
         guard !Task.isCancelled, key == Key(cache: cache, store: store) else { return }
+        preparedKey = key
+        if let existing = entry,
+           existing.key.home.workspace.connection == key.home.workspace.connection,
+           existing.value == result.value,
+           existing.offlineHosts == result.offlineHosts {
+            return
+        }
         entry = result
     }
 
@@ -660,18 +652,20 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
         let entry = cache.inbox.entry
         let visible = entry?.key.home.workspace.connection == key.home.workspace.connection ? entry : nil
         projection = visible?.value
-        offlineHosts = visible?.offlineHosts ?? []
+        offlineHosts = store.isFederated ? [] : visible?.offlineHosts ?? []
         let inbox = WorkInboxStore.shared
         let monitor = BotMonitor.shared
-        let needsBots = store.isRemote && store.capabilities.contains("mobile:bot-snapshot")
-        let botsReady = !needsBots || (monitor.matches(store) && monitor.lastSyncedAt != nil)
+        let needsBots = store.isRemote && !store.isFederated && store.capabilities.contains("mobile:bot-snapshot")
+        let botsReady = !needsBots || (monitor.matches(store) && monitor.hasSynced)
         let botError = needsBots && monitor.matches(store) ? monitor.error : nil
         let needsInbox = store.isRemote && store.capabilities.contains("mobile:inbox")
-        let inboxReady = !needsInbox || inbox.activeSnapshot(for: store)?.isFallback == false
-        let inboxError = needsInbox && inbox.inboxClient === store.macClient ? inbox.errorMessage : nil
+        let inboxReady = store.isFederated || !needsInbox || inbox.isLiveSnapshotReady(for: store)
+        let inboxError = needsInbox ? inbox.activeErrorMessage(for: store) : nil
         issue = store.connectionError ?? inboxError.map { "收件箱同步失败 · " + $0 } ?? botError.map { "Bot 同步失败 · " + $0 }
-        let synced = visible?.key == key && !store.isRestoringCache &&
-            (!store.isRemote || store.hasCompletedInitialSync) && botsReady && inboxReady
+        // Keep an already-loaded Work Inbox stable during same-connection background rebuilds
+        // instead of transiently dropping back to `.syncingCache` (which inserts/removes a top notice row and flashes the List).
+        let synced = visible != nil && !store.isRestoringCache &&
+            (!store.isRemote || store.hasCompletedInitialSync || store.isFederated) && botsReady && inboxReady
         let empty = projection?.inbox.isEmpty != false && projection?.working.isEmpty != false
         phase = WorkHomePhase.resolve(
             loaded: visible != nil, hasContent: !empty || projection?.archived.isEmpty == false || !offlineHosts.isEmpty,
@@ -681,21 +675,28 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
     }
 }
 
-private struct WorkInboxLoader: ViewModifier {
+struct WorkInboxLoader: ViewModifier {
     let cache: WorkProjectionCache
-    let key: WorkInboxProjectionCache.Key
+    // The board shares polling and pull-to-refresh, but prepares its own session rows.
+    var key: WorkInboxProjectionCache.Key?
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
 
     func body(content: Content) -> some View {
         content
             .refreshable { await refreshWorkInbox(store: store) }
-            .task(id: key) { await cache.inbox.prepare(key, cache: cache, store: store) }
+            .task(id: key) {
+                if let key { await cache.inbox.prepare(key, cache: cache, store: store) }
+            }
             .onChange(of: cache.archiveRevision) { _, _ in WorkInboxStore.shared.reloadLocalArchives() }
-            .task(id: "\(key.home.workspace.connection)-\(scenePhase == .active)") {
+            .onChange(of: store.federatedInbox, initial: true) { _, value in
+                WorkInboxStore.shared.syncClientIfNeeded(store)
+                if let value { WorkInboxStore.shared.ingestFederated(value, store: store) }
+            }
+            .task(id: "\(store.connectionGeneration)-\(scenePhase == .active)-\(store.isFederated)") {
                 let inbox = WorkInboxStore.shared
                 inbox.syncClientIfNeeded(store)
-                guard scenePhase == .active, store.isRemote else { return }
+                guard scenePhase == .active, store.isRemote, !store.isFederated else { return }
                 while !Task.isCancelled {
                     await inbox.refresh(store: store, silent: inbox.activeSnapshot(for: store) != nil)
                     try? await Task.sleep(for: .seconds(6))
@@ -711,7 +712,7 @@ private struct WorkInboxLoader: ViewModifier {
 }
 
 @MainActor private func retryWorkInbox(store: WorkspaceStore, coordinator: NavigationCoordinator) {
-    guard store.macClient != nil else {
+    guard store.isRemote else {
         coordinator.openFullSettings(initialRoute: .connection)
         return
     }
@@ -756,7 +757,7 @@ private struct WorkInboxNotice: View {
                 Button {
                     retryWorkInbox(store: store, coordinator: coordinator)
                 } label: {
-                    Text(store.macClient == nil ? lang.t("Settings", zh: "连接设置") : lang.t("Retry", zh: "重试"))
+                    Text(!store.isRemote ? lang.t("Settings", zh: "连接设置") : lang.t("Retry", zh: "重试"))
                         .controlHitTarget()
                 }
                 .buttonStyle(.borderless)

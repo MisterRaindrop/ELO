@@ -11,7 +11,9 @@ import type { PaneAgentState, PaneHookState } from "../../shared/hook-contracts"
 import { isLocalHost, type LocalHostFields } from "../../shared/session-keeper";
 import { mergeSessionSubagents } from "../../shared/subagent-roster";
 import { currentLocalUser } from "../local-user";
+import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
 import type { DaemonEvent, NotedLaunch, ProcessInfo, TerminalInfo } from "../../daemon/protocol/daemon-protocol";
+import { capturePane } from "../../daemon/terminal/capture-pane";
 import * as agentOps from "../daemon/daemon-agent-ops";
 import type { DaemonOpsClient } from "../daemon/daemon-agent-ops";
 import type { ManagedTerminal } from "../daemon/daemon-manager";
@@ -29,6 +31,13 @@ const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
 /** Spread background probes across terminals even when a host is polled in batches. */
 const PROCESS_INFO_TTL_MS = 15_000;
 const PROCESS_INFO_JITTER_MS = 3_000;
+const BACKGROUND_REFRESH_MS = 1_500;
+const BACKGROUND_RETRIES = 2;
+
+function idleAntigravity(terminal: TerminalInfo): boolean {
+  return terminal.options?.["@moshi_agent"] === "antigravity" && terminal.options["@moshi_state"] === "idle";
+}
+
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 
@@ -80,6 +89,7 @@ type ProcessFacts = {
   expiresAt: number;
   revision?: number;
   refresh?: NodeJS.Timeout;
+  retries?: number;
   pending?: Promise<ProcessInfo | undefined>;
 };
 
@@ -174,7 +184,11 @@ export class DaemonBackend implements SessionBackend {
       this.updateCachedPane(host.id, terminal, entry?.info);
       this.options.onChanged?.(host.id);
       // A hook often accompanies a foreground process change; refresh without delaying status.
-      if (entry) { entry.expiresAt = Number.NEGATIVE_INFINITY; entry.revision = (entry.revision ?? 0) + 1; }
+      if (entry) {
+        entry.expiresAt = Number.NEGATIVE_INFINITY;
+        entry.revision = (entry.revision ?? 0) + 1;
+        if (event.event !== "programStatus") entry.retries = idleAntigravity(terminal) ? BACKGROUND_RETRIES : 0;
+      }
       void this.facts(host.id, client, terminal.id);
     }) ?? (() => {});
     this.subscriptions.set(host.id, { client, dispose });
@@ -350,6 +364,16 @@ export class DaemonBackend implements SessionBackend {
         terminal.observedAtMs = push.event.observedAtMs ?? terminal.observedAtMs;
       }
     }
+    // A reconnect or a missed options push can deliver Stop only in the next list.
+    const previous = this.terminalsByHost.get(host.id);
+    for (const terminal of terminals) {
+      const old = previous?.get(terminal.id);
+      if (old && (old.pid !== terminal.pid || old.createdAtMs !== terminal.createdAtMs
+        || idleAntigravity(terminal) !== idleAntigravity(old)
+        || (idleAntigravity(terminal) && old.options?.["@moshi_seq"] !== terminal.options?.["@moshi_seq"]))) {
+        this.forgetProcess(`${host.id}\0${terminal.id}`);
+      }
+    }
     // Publish the identities before processInfo yields so first-list pushes have a target.
     this.terminalsByHost.set(host.id, byId);
     for (const [id, entry] of this.processFacts) if (entry.hostId === host.id && !live.has(id.slice(host.id.length + 1))) this.forgetProcess(id);
@@ -400,6 +424,25 @@ export class DaemonBackend implements SessionBackend {
       const active = this.processReads.get(key);
       const revision = active?.client === client ? active.revision : entry.revision ?? 0;
       const read = () => this.readProcess(hostId, client, id);
+      const schedule = (delay: number) => {
+        entry.expiresAt = this.now() + delay;
+        entry.refresh = setTimeout(() => {
+          entry.refresh = undefined;
+          if (this.processFacts.get(key) !== entry) return;
+          entry.expiresAt = Number.NEGATIVE_INFINITY;
+          void this.facts(hostId, client, id);
+        }, delay).unref();
+      };
+      // Stop can beat transcript flush, the 500ms native snapshot, or another
+      // terminal's bounded Brain reader. Retry twice, never poll empty panes forever.
+      const retry = (terminal: TerminalInfo | undefined) => {
+        if (!terminal || !idleAntigravity(terminal) || !entry.retries) return false;
+        schedule(BACKGROUND_REFRESH_MS * (BACKGROUND_RETRIES - entry.retries + 1));
+        entry.retries--;
+        return true;
+      };
+      const initial = this.terminalsByHost.get(hostId)?.get(id);
+      if (entry.retries === undefined && initial?.options?.["@moshi_event"] === "Stop" && idleAntigravity(initial)) entry.retries = BACKGROUND_RETRIES;
       entry.pending = read().catch((error: unknown) => {
         if (entry.info || this.processFacts.get(key) !== entry) throw error;
         return read();
@@ -408,7 +451,7 @@ export class DaemonBackend implements SessionBackend {
           if (this.processFacts.get(key) !== entry) return undefined;
           // A push invalidates probes started before it; only the queued fresh read may publish.
           if ((entry.revision ?? 0) !== revision) return entry.info;
-          const changed = entry.info ? (entry.info.foreground !== info.foreground || entry.info.cwd !== info.cwd
+          const changed = entry.info ? (entry.info.pid !== info.pid || entry.info.foreground !== info.foreground || entry.info.cwd !== info.cwd
             || JSON.stringify(entry.info.nestedAgents ?? []) !== JSON.stringify(info.nestedAgents ?? []))
             : this.cache.get(hostId)?.some((pane) => pane.paneId === id);
           entry.info = info;
@@ -417,12 +460,27 @@ export class DaemonBackend implements SessionBackend {
             this.updateCachedPane(hostId, terminal, info);
             this.options.onChanged?.(hostId);
           }
-          entry.expiresAt = (entry.revision ?? 0) === revision
-            ? this.now() + PROCESS_INFO_TTL_MS + Math.floor(Math.random() * PROCESS_INFO_JITTER_MS)
-            : Number.NEGATIVE_INFINITY;
+          if ((entry.revision ?? 0) !== revision || this.processFacts.get(key) !== entry) return info;
+          // A process-tree child may exit without any hook, including under Claude and Codex.
+          if (terminal && terminal.pid === info.pid && terminal.options?.["@moshi_state"] === "idle" && info.nestedAgents?.length) {
+            entry.retries = 0;
+            schedule(BACKGROUND_REFRESH_MS);
+          } else if (!retry(terminal)) {
+            entry.expiresAt = this.now() + PROCESS_INFO_TTL_MS + Math.floor(Math.random() * PROCESS_INFO_JITTER_MS);
+          }
           return info;
         },
-        () => entry.info,
+        () => {
+          const terminal = this.terminalsByHost.get(hostId)?.get(id);
+          if (this.processFacts.get(key) !== entry || (entry.revision ?? 0) !== revision) return entry.info;
+          retry(terminal);
+          if (terminal?.options?.["@moshi_state"] === "idle" && entry.info?.nestedAgents?.length) {
+            entry.info = { ...entry.info, nestedAgents: undefined };
+            this.updateCachedPane(hostId, terminal, entry.info);
+            this.options.onChanged?.(hostId);
+          }
+          return entry.info;
+        },
       ).finally(() => {
         entry.pending = undefined;
         if (this.processFacts.get(key) === entry && (entry.revision ?? 0) !== revision) void this.facts(hostId, client, id);
@@ -479,23 +537,57 @@ export class DaemonBackend implements SessionBackend {
     throw new Error("后台进程会话不经 ssh 连接");
   }
 
+  private viewSizing(host: HostRecord) {
+    // Attached views share the host's DaemonManager, which also handles resize notifications.
+    return daemonViewSizing(this.clientFor(host) as DaemonBackendClient & Pick<DaemonPtyClient, "notify">);
+  }
+
   /**
    * A desktop view (connection `clientKey`) claims or gives up sizing its daemon terminal, as a
    * tmux client does (TmuxClientSizing); DaemonViewSizing applies it. False while the view is not
    * open (yet).
    */
   async setClientSize(host: HostRecord, clientKey: string, claim: boolean): Promise<boolean> {
-    return daemonViewSizing(this.clientFor(host) as unknown as DaemonPtyClient).claim(clientKey, claim);
+    return this.viewSizing(host).claim(clientKey, claim);
   }
 
   async forgetClient(host: HostRecord, clientKey: string): Promise<void> {
-    daemonViewSizing(this.clientFor(host) as unknown as DaemonPtyClient).forget(clientKey);
+    this.viewSizing(host).forget(clientKey);
+  }
+
+  hasPendingInput(host: HostRecord, paneId: string): boolean {
+    return this.viewSizing(host).hasPendingInput(this.requireId(paneId));
   }
 
   // ------------------------------------------------------------------ screen and history
 
   async capture(host: HostRecord, paneId: string, options: { escapes?: boolean; lines?: number } = {}): Promise<string> {
     return this.captureText(host, this.requireId(paneId), options.lines ?? 60, options.escapes);
+  }
+
+  async captureNormalScreen(host: HostRecord, paneId: string, options: { lines?: number } = {}): Promise<string | null | undefined> {
+    const historyLines = options.lines ?? 40;
+    const snapshot = await this.clientFor(host).request("snapshot", {
+      id: this.requireId(paneId),
+      scrollbackRows: historyLines,
+    });
+    if (!snapshot.modes?.alternateScreen) return;
+    if (!snapshot.scrollbackAnsi) return "";
+
+    // Replay cursor movement and erases so the saved rows match the daemon's live capture after exit.
+    const cols = Number.isFinite(snapshot.cols) ? Math.trunc(snapshot.cols) : DEFAULT_COLUMNS;
+    const rows = Number.isFinite(snapshot.rows) ? Math.trunc(snapshot.rows) : DEFAULT_ROWS;
+    const emulator = new HeadlessEmulator({
+      cols: Math.max(1, Math.min(cols, 1_000)),
+      rows: Math.max(1, Math.min(rows, 500)),
+      scrollback: Math.max(historyLines, 100),
+    });
+    try {
+      await emulator.write(snapshot.scrollbackAnsi);
+      return capturePane(emulator.xterm, { historyLines });
+    } finally {
+      emulator.dispose();
+    }
   }
 
   async captureHistory(host: HostRecord, target: string): Promise<string> {
@@ -557,15 +649,33 @@ export class DaemonBackend implements SessionBackend {
     return agentOps.guardedPaste(this.clientFor(host), this.requireId(paneId), text);
   }
 
+  async sendEof(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult> {
+    const id = this.requireId(paneId);
+    const result = await agentOps.sendEof(this.clientFor(host), id, expectedCommand);
+    if (result === "sent") this.invalidateForeground(host, id);
+    return result;
+  }
+
+  async sendCancel(host: HostRecord, paneId: string): Promise<"sent" | "copy_mode"> {
+    const id = this.requireId(paneId);
+    const reply = await this.clientFor(host).request("write", { id, data: "\x03", waitForWrite: true });
+    if (reply?.written !== true || reply.accepted === false || reply.flushed === false) {
+      throw new Error("Terminal cancel was not confirmed");
+    }
+    return "sent";
+  }
+
   async typeCommand(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult> {
     const id = this.requireId(paneId);
     const result = await agentOps.typeCommand(this.clientFor(host), id, command, launch);
-    if (result === "sent") {
-      // A list or process probe already in flight may still report the pre-launch shell.
-      this.forgetProcess(`${host.id}\0${id}`);
-      this.paneReads.delete(host.id);
-    }
+    if (result === "sent") this.invalidateForeground(host, id);
     return result;
+  }
+
+  // A list or process probe already in flight may still report the foreground before EOF or launch.
+  private invalidateForeground(host: HostRecord, id: string): void {
+    this.forgetProcess(`${host.id}\0${id}`);
+    this.paneReads.delete(host.id);
   }
 
   async getForegroundCommand(terminalId: string, options?: { fresh?: boolean; host?: HostRecord }): Promise<string | undefined> {
@@ -649,7 +759,10 @@ export function paneState(terminal: TerminalInfo, info: ProcessInfo | undefined)
   const ts = Number(options["@moshi_ts"]);
   const permissionSeq = Number(options["@moshi_permseq"]);
   const detail = (options["@moshi_detail"] ?? "").replace(/\s+/gu, " ").trim();
-  const subagents = mergeSessionSubagents(terminal.subagents, terminal.programStatus, info?.nestedAgents, terminal.observedAtMs);
+  const nested = info?.pid === terminal.pid ? info?.nestedAgents : undefined;
+  const subagents = mergeSessionSubagents(terminal.subagents, terminal.programStatus,
+    idleAntigravity(terminal) ? nested : nested?.filter(item => item.agent !== "antigravity" || !/^task-\d+$/u.test(item.command ?? "")),
+    terminal.observedAtMs);
   return {
     paneId: terminal.id,
     ...(terminal.observedAtMs !== undefined ? { observedAtMs: terminal.observedAtMs } : {}),

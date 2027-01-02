@@ -18,6 +18,7 @@
   -webkit-backdrop-filter: blur(24px) saturate(1.25);
   color: var(--elo-fg);
   overflow: visible;
+  overscroll-behavior: contain;
   animation: elo-pop-in 150ms var(--ease-out);
 }
 
@@ -116,6 +117,7 @@
   min-height: 0;
   padding: 10px 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -231,13 +233,13 @@
 
 /* Dual-layer composer card */
 .floating-chat__composer-wrap {
-  padding: 6px 10px 10px;
+  padding: 6px 8px 8px;
   flex: 0 0 auto;
   position: relative;
 }
 
 .floating-chat__composer {
-  border-radius: 13px;
+  border-radius: 10px;
   background: var(--elo-elevated);
   border: 1px solid var(--elo-card-border);
   padding: 6px 10px;
@@ -272,7 +274,7 @@
 }
 
 .floating-chat__input::placeholder {
-  color: var(--elo-secondary);
+  color: var(--elo-muted);
 }
 
 .floating-chat__input:focus {
@@ -318,11 +320,16 @@
   color: var(--mac-danger-text);
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 90ms var(--ease-out);
 }
 
 .floating-chat__stop:hover:not(:disabled) {
   background: var(--mac-danger-fill);
   color: white;
+}
+
+.floating-chat__stop:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .floating-chat__stop:disabled { opacity: 0.65; cursor: default; }
@@ -343,12 +350,16 @@
   place-items: center;
   flex: 0 0 auto;
   cursor: pointer;
-  transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+  transition: opacity 130ms var(--ease-out), transform 90ms var(--ease-out);
 }
 
 .floating-chat__send:hover:not(:disabled) {
   opacity: 0.9;
   transform: translateY(-0.5px);
+}
+
+.floating-chat__send:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .floating-chat__send:disabled {
@@ -377,8 +388,8 @@
 
 .floating-chat__resize-se {
   position: absolute;
-  right: 2px;
-  bottom: 2px;
+  right: 5px;
+  bottom: 5px;
   width: 16px;
   height: 16px;
   cursor: nwse-resize;

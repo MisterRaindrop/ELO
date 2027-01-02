@@ -74,6 +74,11 @@ struct HistorySearchOperation: Sendable {
     private var publishedIdentity = ""
     private var publishedAgentSessionID: String?
     private var publishedTruncated = false
+    private(set) var contextUsage: AgentContextUsage?
+    private(set) var availableCommands: [AgentSlashCommand] = []
+    private(set) var isCompacting = false
+    @ObservationIgnored private var compaction: AgentCompaction?
+    @ObservationIgnored private var compactTimeout: Task<Void, Never>?
 
     var transcriptState: String { publishedState }
     var transcriptAgent: String { publishedAgent }
@@ -84,7 +89,7 @@ struct HistorySearchOperation: Sendable {
     var transcript: AgentTranscript {
         get {
             // Preserve the full snapshot while observing only what the chat can display.
-            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision)
+            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision, contextUsage, availableCommands)
             return rawTranscript
         }
         set {
@@ -104,11 +109,31 @@ struct HistorySearchOperation: Sendable {
     var showingHistoryWindow: Bool { historyWindow != nil }
     private(set) var canLocateMessage = false
 
+    var planSteps: [ChatPlanStepModel] { structuredPlan ?? projection.planSteps }
+    private var structuredPlan: [ChatPlanStepModel]?
+    private var structuredTurnDiff: ChatTurnDiffModel?
+    private var hasStructuredDiff = false
+    var turnDiff: ChatTurnDiffModel? { hasStructuredDiff ? structuredTurnDiff : projection.reportedTurnDiff }
+    private(set) var pendingPromptCount = 0
+    private(set) var artifactSubmissions = ChatArtifactSubmissions()
+    var artifactIndices: Set<Int> { visibleProjection.artifactIndices }
+    var chatTurns: [ChatTurnNode] { visibleProjection.turns }
+    var completedTurnEnds: Set<String> { visibleProjection.completedAssistantIDs }
+    var lastAssistantID: String? { visibleProjection.lastAssistantID }
+    var settledAssistantID: String? {
+        guard !showingCachedPreview, !showingHistoryWindow, !effectiveWaiting, !effectiveWorking else { return nil }
+        return lastAssistantID
+    }
+
+    func isTurnEnd(_ id: String) -> Bool {
+        completedTurnEnds.contains(id) || id == settledAssistantID
+    }
+
     var cachedBlocks: [ChatBlock] { visibleProjection.blocks }
     var appendedBlockStart: Int? { visibleProjection.appendedAt }
     var blockOverlap: ChatTranscriptPresentation.Overlap? { visibleProjection.overlap }
     var changedBlockIndices: Set<Int> { visibleProjection.changedIndices }
-    var toolBlockIndices: [Int] { visibleProjection.toolIndices }
+    var tailProcessIndex: Int? { visibleProjection.tailProcessIndex }
     var cachedBlockSignatures: [Int] { visibleProjection.signatures }
     var cachedJumpAnchors: [ChatJumpAnchor] { visibleProjection.anchors }
     var cachedAnchorIndexByID: [String: Int] { visibleProjection.anchorIndexByID }
@@ -132,7 +157,11 @@ struct HistorySearchOperation: Sendable {
     var error: String?
     private(set) var transcriptUnavailable = false
     var sending = false
-    var approval: JSONValue?
+    var approval: JSONValue? {
+        didSet {
+            if oldValue?["open"].bool != approval?["open"].bool { updateTurn() }
+        }
+    }
     var approvalError: String?
     var deciding = false
     /// Task restart identifier retained for callers that explicitly refresh.
@@ -159,8 +188,79 @@ struct HistorySearchOperation: Sendable {
         previewCatchUp = AgentTranscript()
     }
 
-    func toolGroupSummary(for blockID: String) -> ChatToolGroupSummary? {
-        visibleProjection.summaries[blockID]?.withSessionWorking(effectiveWorking)
+    private(set) var disclosures = ChatDisclosureStore()
+    private(set) var activeTurn: ChatActiveTurnModel?
+    var activeTurnStartedAt: Double? { activeTurn?.startedAt }
+    private(set) var lastTurn: ChatTurnResultModel?
+    private(set) var interrupting = false
+    @ObservationIgnored private var interruptedTurnID: String?
+
+    func tailProcess(cwd: String?) -> ChatProcessRow? {
+        guard !showingHistoryWindow, !showingCachedPreview, !transcriptUnavailable else { return nil }
+        let status = effectiveWaiting ? "waiting" : effectiveWorking ? "working" : "idle"
+        return projection.tail(status: status, activeTurn: activeTurn, lastTurn: lastTurn, cwd: cwd)
+    }
+
+    /// Pane sequence numbers also change for hooks within a turn. Use the
+    /// user event as the clock anchor and pause it across prompt redraws.
+    private func updateTurn(now: Date = .now) {
+        guard !showingCachedPreview, !transcriptUnavailable, !publishedIdentity.isEmpty else { return }
+        let ms = now.timeIntervalSince1970 * 1_000
+        guard publishedState == "working" || waiting || answerableApproval != nil else {
+            if let activeTurn {
+                let stopped = interruptedTurnID == activeTurn.id || ["stopped", "interrupted"].contains(publishedState)
+                let status = stopped ? "interrupted" : publishedState == "failed" ? "failed" : "done"
+                lastTurn = .init(status: status, endedAt: now.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+                self.activeTurn = nil
+                interruptedTurnID = nil
+            }
+            return
+        }
+        let user = rawTranscript.entries.last { $0.kind == "user" && $0.text.contains { !$0.isWhitespace } }
+        let prior = activeTurn.flatMap { $0.userEventId == user?.id ? $0 : nil }
+        let last = rawTranscript.entries.last
+        let id = last?.turnId ?? user?.turnId ?? prior?.id ?? user?.id ?? publishedIdentity
+        let first = user ?? rawTranscript.entries.first
+        let since = prior?.startedAt ?? first?.sessionStartMilliseconds ?? ms
+        var waited = prior?.waitedMs ?? 0
+        let paused = waiting || answerableApproval != nil || hasPendingQuestionTool
+        if !paused, let start = prior?.waitingSince { waited += max(0, ms - start) }
+        let turn = ChatActiveTurnModel(id: id, userEventId: user?.id, startedAt: since,
+                                       waitingSince: paused ? prior?.waitingSince ?? ms : nil, waitedMs: waited)
+        if activeTurn != turn { activeTurn = turn }
+        if lastTurn != nil { lastTurn = nil }
+    }
+
+    func didRequestInterrupt() {
+        interruptedTurnID = activeTurn?.id
+    }
+
+    func interrupt(store: WorkspaceStore, sessionID: String) async {
+        guard !interrupting, !showingCachedPreview, !transcriptUnavailable, effectiveWorking || effectiveWaiting,
+              let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
+              let turn = activeTurn, store.capabilities.contains("mobile:session-chat-interrupt") else { return }
+        let connection = store.connectionGeneration
+        let sequence = rawTranscript.sequence
+        func current() -> Bool {
+            connection == store.connectionGeneration && scope(store: store, sessionID: sessionID) == destination
+                && activeTurn?.id == turn.id && !Task.isCancelled
+        }
+        interrupting = true
+        defer { interrupting = false }
+        do {
+            let result = try await store.command("mobile:session-chat-interrupt", input: [
+                "hostId": .string(destination.hostID), "sessionId": .string(sessionID),
+                "identity": .string(rawTranscript.identity), "sequence": .number(Double(sequence))
+            ])
+            guard current() else { return }
+            guard result["sent"].bool else { throw MacError.invalidResponse }
+            didRequestInterrupt()
+            error = nil
+            wake()
+        } catch {
+            guard current() else { return }
+            self.error = error.localizedDescription
+        }
     }
 
     func closeHistoryWindow() {
@@ -257,10 +357,12 @@ struct HistorySearchOperation: Sendable {
         )
         try Task.checkCancellation()
         guard generation == transcriptGeneration, isCurrent() else { throw CancellationError() }
+        let previousUser = projection.anchors.last?.entryID
         if case let .forward(change, delta) = publication {
             try rawTranscript.applyForward(change)
             if let delta { projection.apply(delta) }
             publishState(rawTranscript, changed: delta != nil)
+            publishDock(page, previousUser: previousUser)
             if delta != nil { saveTranscriptPreview?(rawTranscript) }
             return
         }
@@ -283,13 +385,44 @@ struct HistorySearchOperation: Sendable {
             approvalGeneration += 1
         }
         publishTranscript(next, presentation: presentation)
+        if page["mode"].string != "older" { publishDock(page, previousUser: previousUser) }
         if page["mode"].string != "older", presentation != nil || replacingPreview || identityChanged {
             saveTranscriptPreview?(next)
         }
     }
 
+    // Session pages are deltas. An omitted field keeps the current turn's
+    // dock, whereas an explicit null clears it. History must never replace it.
+    private func publishDock(_ page: JSONValue, previousUser: String?) {
+        guard case .object(let fields) = page else { return }
+        func decode<T: Decodable>(_ value: JSONValue) -> T? {
+            guard let data = try? JSONEncoder().encode(value) else { return nil }
+            return try? JSONDecoder().decode(T.self, from: data)
+        }
+        if previousUser != projection.anchors.last?.entryID || page["mode"].string == "tail" || page["reset"].bool {
+            structuredPlan = nil
+            structuredTurnDiff = nil
+            hasStructuredDiff = false
+            pendingPromptCount = 0
+        }
+        if let value = fields["plan"] { structuredPlan = decode(value) }
+        if let value = fields["turnDiff"] {
+            hasStructuredDiff = true
+            structuredTurnDiff = decode(value)
+        }
+        if let value = fields["pendingPromptCount"] {
+            pendingPromptCount = value.number.flatMap(Int.init(exactly:)) ?? 0
+        }
+    }
+
     private func publishTranscript(_ next: AgentTranscript, presentation: ChatTranscriptPresentation?) {
         guard presentation != nil || rawTranscript != next else { return }
+        if let presentation, next.identity == rawTranscript.identity,
+           case .process(let previous) = projection.blocks.first, let first = previous.items.first,
+           let index = presentation.blockIndexByID[first.event.id],
+           case .process(let updated) = presentation.blocks[index] {
+            disclosures.moveProcess(from: previous.id, to: updated.id)
+        }
         rawTranscript = next
         if let presentation { projection = presentation }
         publishState(next, changed: presentation != nil)
@@ -299,7 +432,23 @@ struct HistorySearchOperation: Sendable {
         transcriptGeneration += 1
         let preview = !next.identity.isEmpty && next.cursor.isEmpty
         if showingCachedPreview != preview { showingCachedPreview = preview }
-        if publishedState != next.state { publishedState = next.state }
+        let stateChanged = publishedState != next.state
+        let rotated = publishedIdentity != next.identity || publishedAgentSessionID != next.agentSessionID
+        if rotated {
+            disclosures = ChatDisclosureStore()
+            artifactSubmissions = ChatArtifactSubmissions()
+            structuredPlan = nil
+            structuredTurnDiff = nil
+            hasStructuredDiff = false
+            pendingPromptCount = 0
+            activeTurn = nil
+            lastTurn = nil
+            interruptedTurnID = nil
+        }
+        if stateChanged { publishedState = next.state }
+        if contextUsage != next.contextUsage { contextUsage = next.contextUsage }
+        if availableCommands != next.availableCommands { availableCommands = next.availableCommands }
+        if compaction?.finished(in: next) == true { finishCompaction() }
         if publishedAgent != next.agent { publishedAgent = next.agent }
         if publishedModel != next.currentModel { publishedModel = next.currentModel }
         if publishedIdentity != next.identity { publishedIdentity = next.identity }
@@ -312,6 +461,9 @@ struct HistorySearchOperation: Sendable {
         if changed {
             transcriptEntriesRevision += 1
             lastTranscriptProgressAt = .now
+        }
+        if changed || stateChanged || rotated || activeTurn == nil && !preview && (waiting || publishedState == "working") {
+            updateTurn()
         }
         let visibleChoicePrompt = next.cursor.isEmpty ? nil : projection.choicePrompt
         if cachedChoicePrompt != visibleChoicePrompt { cachedChoicePrompt = visibleChoicePrompt }
@@ -341,6 +493,7 @@ struct HistorySearchOperation: Sendable {
             if entry.kind == "result", !entry.callID.isEmpty {
                 resolved.insert(entry.callID)
             } else if entry.kind == "tool", questionTools.contains(entry.name.lowercased()) {
+                if entry.result != nil || entry.toolStatus == "completed" || entry.toolStatus == "failed" { return nil }
                 if entry.callID.isEmpty || !resolved.contains(entry.callID) { return entry }
                 return nil
             } else if entry.kind == "user" {
@@ -377,6 +530,11 @@ struct HistorySearchOperation: Sendable {
     var displayPrompt: JSONValue? {
         answerableApproval ?? pendingQuestionFallbackPrompt
     }
+    func displayInteraction(agent: String) -> ChatInteractionModel? {
+        if let displayPrompt { return SessionInteraction.display(displayPrompt, agent: agent) }
+        return waiting ? SessionInteraction.handoff(agent: agent) : nil
+    }
+
     /// Effective waiting state: yields the working spinner whenever an approval or question prompt is open.
     var effectiveWaiting: Bool {
         waiting || displayPrompt != nil
@@ -386,7 +544,11 @@ struct HistorySearchOperation: Sendable {
     }
     /// Stable prompt identifier for UI state resets and floating terminal dismissal.
     static func promptIdentifier(_ approval: JSONValue) -> String? {
-        if let id = approval["id"].string, !id.isEmpty { return id }
+        if let id = approval["id"].string, !id.isEmpty {
+            let v2 = approval["interaction"]
+            guard let revision = v2["revision"].number else { return id }
+            return "\(id):\(revision):\(v2["artifact"]["revision"].string ?? "")"
+        }
         if let seq = approval["permissionSeq"].number { return "seq:\(Int(seq))" }
         return nil
     }
@@ -449,7 +611,7 @@ struct HistorySearchOperation: Sendable {
              catchUp: () -> Bool) async {
         let connection = store.connectionGeneration
         let hostID = store.session(sessionID)?.hostID
-        let run = beginPolling(pairingKey: store.macClient?.pairingCacheKey ?? "local",
+        let run = beginPolling(pairingKey: store.client(forSessionID: sessionID)?.pairingCacheKey ?? "local",
                                sessionID: sessionID, hostID: hostID ?? "")
         func current() -> Bool {
             !Task.isCancelled && isPolling(run) && connection == store.connectionGeneration && hostID == store.session(sessionID)?.hostID && isCurrent()
@@ -522,6 +684,7 @@ struct HistorySearchOperation: Sendable {
                     historyError = error.localizedDescription
                     loadingOlder = false
                 } else {
+                    finishCompaction()
                     self.error = error.localizedDescription
                 }
             }
@@ -535,25 +698,62 @@ struct HistorySearchOperation: Sendable {
         return scope
     }
 
+    var canCompact: Bool {
+        !sending && !isCompacting && !transcriptUnavailable && !showingCachedPreview &&
+            !effectiveWaiting && transcriptState == "idle" && !transcriptIdentity.isEmpty
+    }
+
+    func compact(focus: String = "", store: WorkspaceStore, sessionID: String, transcriptIdentity: String) async -> Bool {
+        guard canCompact else { return false }
+        let instructions = focus.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await send(instructions.isEmpty ? "/compact" : "/compact \(instructions)",
+                          store: store, sessionID: sessionID, transcriptIdentity: transcriptIdentity)
+    }
+
+    private func beginCompaction() {
+        compaction = AgentCompaction(startingAt: rawTranscript)
+        isCompacting = true
+        compactTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            self?.finishCompaction()
+        }
+    }
+
+    private func finishCompaction() {
+        compactTimeout?.cancel()
+        compactTimeout = nil
+        compaction = nil
+        if isCompacting { isCompacting = false }
+    }
+
     /// Capture before scheduling an async action. A late response must never
     /// acknowledge another pairing, host or incarnation of the same pane.
     func send(_ text: String, store: WorkspaceStore, sessionID: String, transcriptIdentity: String? = nil) async -> Bool {
         guard let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
               transcriptIdentity == nil || transcriptIdentity == destination.transcriptIdentity,
-              !sending, !transcriptUnavailable, !showingCachedPreview else { return false }
+              !sending, !isCompacting, !transcriptUnavailable, !showingCachedPreview else { return false }
+        if case .compact = SessionSlashAction(draft: text) {
+            guard canCompact else { return false }
+            beginCompaction()
+        }
         let connection = store.connectionGeneration
         let sequence = rawTranscript.sequence
         func current() -> Bool {
             connection == store.connectionGeneration && scope(store: store, sessionID: sessionID) == destination
         }
         sending = true
-        defer { sending = false }
+        var accepted = false
+        defer {
+            sending = false
+            if !accepted { finishCompaction() }
+        }
         do {
             let result = try await store.command("mobile:session-chat-send", input: ["hostId": .string(destination.hostID),
                 "sessionId": .string(sessionID), "identity": .string(rawTranscript.identity),
                 "sequence": .number(Double(sequence)), "text": .string(text)])
             guard current() else { return false }
             guard result["sent"].bool else { throw MacError.invalidResponse }
+            accepted = true
             error = nil
             if inFlightID == nil {
                 await updateQueue(store: store, sessionID: sessionID) {
@@ -565,12 +765,20 @@ struct HistorySearchOperation: Sendable {
             return true
         } catch {
             guard current() else { return false }
-            self.error = "发送结果未确认，文字已保留。请查看原会话后决定是否重发。\n\(error.localizedDescription)"
+            let detail = isCompacting ? "未能确认压缩结果，请检查原会话。" : "发送结果未确认，文字已保留。请查看原会话后决定是否重发。"
+            self.error = detail + "\n" + error.localizedDescription
             return false
         }
     }
 
     // MARK: Permission prompts
+
+    // The host Core's hook cards are answered with permissionSeq. Its shared command
+    // catalog can also list the Hub's screen-prompt commands.
+    private func usesCoreApproval(_ store: WorkspaceStore, _ sessionID: String) -> Bool {
+        store.client(forSessionID: sessionID)?.isUplink == true &&
+            store.supports(command: "mobile:session-approval", forSessionID: sessionID)
+    }
 
     func loadApproval(store: WorkspaceStore, sessionID: String, isCurrent: () -> Bool = { true }) async {
         guard let session = store.session(sessionID) else {
@@ -578,8 +786,9 @@ struct HistorySearchOperation: Sendable {
             if approvalError != nil { approvalError = nil }
             return
         }
-        let supportsRichPrompt = store.capabilities.contains("mobile:session-chat-prompt")
-        let supportsLegacy = store.capabilities.contains("mobile:session-approval")
+        let supportsRichPrompt = !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-prompt", forSessionID: sessionID)
+        let supportsLegacy = store.supports(command: "mobile:session-approval", forSessionID: sessionID)
         guard supportsRichPrompt || supportsLegacy else {
             if approval != nil { approval = nil }
             if approvalError != nil { approvalError = nil }
@@ -598,7 +807,7 @@ struct HistorySearchOperation: Sendable {
                 return
             }
             let now = ContinuousClock.now
-            let pollKey = "\(transcriptState):\(session.state):\(hasPendingQuestion):\(rawTranscript.sequence ?? -1)"
+            let pollKey = "\(transcriptState):\(session.state ?? ""):\(hasPendingQuestion):\(rawTranscript.sequence)"
             let keyChanged = pollKey != lastPromptPollKey
             let refreshDue = lastPromptReadAt.map { $0.duration(to: now) >= .seconds(4) } ?? true
             let quietWorking = lastTranscriptProgressAt.duration(to: now) >= .seconds(5)
@@ -634,15 +843,72 @@ struct HistorySearchOperation: Sendable {
 
     /// The Mac presses the key only while this same request is open; a changed
     /// prompt comes back as an error and nothing is pressed.
+    func submitInteraction(_ submission: ChatInteractionSubmission, store: WorkspaceStore, sessionID: String) async {
+        guard let destination = scope(store: store, sessionID: sessionID),
+              let session = store.session(sessionID) else { return }
+        let connection = store.connectionGeneration
+        let rich = approval?["id"].string != nil && store.capabilities.contains("mobile:session-chat-answer")
+        await submitInteraction(submission, hostID: session.hostID, sessionID: sessionID, rich: rich) {
+            connection == store.connectionGeneration && self.scope(store: store, sessionID: sessionID) == destination
+        } authenticate: {
+            await BiometricSecurityManager.shared.authenticateForApproval(
+                reason: EloL10n.t("Authenticate to approve this remote session action", zh: "验证身份以批准远程会话操作")
+            )
+        } send: { command, input in
+            try await store.command(command, input: input)
+        }
+    }
+
+    /// Choose the transport once. Retrying an unanswered command on a
+    /// different channel could apply the same grant to a subsequent prompt.
+    func submitInteraction(_ submission: ChatInteractionSubmission, hostID: String, sessionID: String, rich: Bool,
+                           isCurrent: () -> Bool, authenticate: () async -> Bool,
+                           send: (String, JSONValue) async throws -> JSONValue) async {
+        guard !Task.isCancelled, !deciding, let current = answerableApproval, isCurrent(),
+              displayInteraction(agent: submission.interaction.source.agent) == submission.interaction else { return }
+        guard let request = submission.request(prompt: current, hostID: hostID, sessionID: sessionID, rich: rich) else {
+            approvalError = EloL10n.t("This prompt requires the terminal.", zh: "请在终端中处理此请求。")
+            return
+        }
+        deciding = true
+        approvalError = nil
+        defer { deciding = false }
+        approvalGeneration &+= 1
+        let generation = approvalGeneration
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && generation == approvalGeneration && isCurrent() && current == approval
+        }
+        if request.needsApproval {
+            guard await authenticate() else { return }
+        }
+        guard stillCurrent() else { return }
+        do {
+            let result = try await send(request.command, request.input)
+            guard stillCurrent() else { return }
+            if result["sent"] == .bool(false) { throw MacError.invalidResponse }
+            approval = nil
+            approvalError = nil
+            lastPromptPollKey = nil
+            wake()
+        } catch {
+            guard stillCurrent() else { return }
+            approvalError = submission.interaction.containsSecret
+                ? EloL10n.t("Submission failed. Please try again.", zh: "提交失败，请重试。")
+                : error.localizedDescription
+        }
+    }
+
     func decide(_ allow: Bool, option: (id: String, label: String)? = nil, store: WorkspaceStore, sessionID: String) async {
         guard !deciding, let session = store.session(sessionID), let current = approval, current["open"].bool else { return }
         let promptID = current["id"].string
         let seq = current["permissionSeq"].number
-        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        let useRich = promptID != nil && !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID)
         guard useRich || seq != nil else { return }
         deciding = true
         defer { deciding = false }
         let connection = store.connectionGeneration
+        let originalClient = store.client(forSessionID: sessionID)
         if allow {
             let verified = await BiometricSecurityManager.shared.authenticateForApproval(
                 reason: EloL10n.t("Authenticate to approve this remote session action", zh: "验证身份以批准远程会话操作")
@@ -650,6 +916,7 @@ struct HistorySearchOperation: Sendable {
             guard verified else { return }
         }
         guard !Task.isCancelled, store.connectionGeneration == connection,
+              store.client(forSessionID: sessionID) === originalClient,
               Self.promptIdentifier(current) == approval.flatMap(Self.promptIdentifier) else { return }
         approvalGeneration += 1
         do {
@@ -689,7 +956,7 @@ struct HistorySearchOperation: Sendable {
               let session = store.session(sessionID),
               let current = approval, current["open"].bool,
               let promptID = current["id"].string,
-              store.capabilities.contains("mobile:session-chat-answer") else { return }
+              store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID) else { return }
         deciding = true
         defer { deciding = false }
         let connection = store.connectionGeneration
@@ -714,7 +981,8 @@ struct HistorySearchOperation: Sendable {
               let current = approval, current["open"].bool else { return }
         let promptID = current["id"].string
         let seq = current["permissionSeq"].number
-        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        let useRich = promptID != nil && !usesCoreApproval(store, sessionID) &&
+            store.supports(command: "mobile:session-chat-answer", forSessionID: sessionID)
         guard useRich || seq != nil else { return }
         deciding = true
         defer { deciding = false }
@@ -750,7 +1018,7 @@ struct HistorySearchOperation: Sendable {
     /// Keep the old transcript's paused messages accessible for explicit
     /// recovery. Eligibility is checked per message, never inferred from this key.
     func queue(store: WorkspaceStore, sessionID: String) -> AgentMessageQueue? {
-        guard let fingerprint = store.macClient?.credentials.fingerprint,
+        guard let fingerprint = store.client(forSessionID: sessionID)?.credentials.fingerprint,
               let key = scope(store: store, sessionID: sessionID)?.session.storageKey,
               let queues = store.agentMessageQueues,
               let queue = queues[key] ?? queues[sessionID], queue.macFingerprint == fingerprint else { return nil }
@@ -758,7 +1026,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func canQueue(store: WorkspaceStore) -> Bool {
-        store.macClient != nil && !transcriptUnavailable && !transcriptIdentity.isEmpty && !showingCachedPreview
+        store.isRemote && !transcriptUnavailable && !transcriptIdentity.isEmpty && !showingCachedPreview
             && ["working", "waiting", "waiting_permission", "idle"].contains(transcriptState)
     }
 
@@ -818,7 +1086,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func deliverQueued(store: WorkspaceStore, sessionID: String) async {
-        guard !Task.isCancelled, !sending, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
+        guard !Task.isCancelled, !sending, !isCompacting, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
               let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
               let queue = queue(store: store, sessionID: sessionID), let head = queue.messages.first,
               head.failure == nil else { return }

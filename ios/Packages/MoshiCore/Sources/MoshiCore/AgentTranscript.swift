@@ -11,10 +11,24 @@ public struct AgentTranscriptEntry: Identifiable, Codable, Hashable, Sendable {
     public var model: String
     public var result: String?
     public var failed: Bool
+    public var at: String?
+    public var startedAt: Double?
+    public var endedAt: Double?
+    public var toolKind: String?
+    public var toolStatus: String?
+    public var turnId: String?
+    public var artifacts: [ChatArtifactModel]?
+    public var approvalReceipt: ChatApprovalReceiptModel?
+    // Preserve row anchors when a result or receipt folds into its tool.
+    public var resultId: String?
+    public var resultAt: String?
+    public var receiptId: String?
     public private(set) var previewFilePath: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, text, name, callID, model, result, failed
+        case at, startedAt, endedAt, toolKind, toolStatus, turnId, artifacts, approvalReceipt
+        case resultId, resultAt, receiptId
     }
 
     public init(_ value: JSONValue) {
@@ -22,6 +36,22 @@ public struct AgentTranscriptEntry: Identifiable, Codable, Hashable, Sendable {
         text = value["text"].string ?? ""; name = value["name"].string ?? ""
         callID = value["callID"].string ?? ""; model = value["model"].string ?? ""
         failed = value["failed"].bool
+        result = value["result"].string
+        at = value["at"].string
+        startedAt = value["startedAt"].number
+        endedAt = value["endedAt"].number
+        toolKind = value["toolKind"].string
+        toolStatus = value["toolStatus"].string
+        turnId = value["turnId"].string
+        if value["artifacts"] != .null {
+            artifacts = try? decodeMobileResult([ChatArtifactModel].self, from: value["artifacts"])
+        }
+        if value["approvalReceipt"] != .null {
+            approvalReceipt = try? decodeMobileResult(ChatApprovalReceiptModel.self, from: value["approvalReceipt"])
+        }
+        resultId = value["resultId"].string
+        resultAt = value["resultAt"].string
+        receiptId = value["receiptId"].string
         previewFilePath = Self.findPreviewPath(name: name, text: text)
     }
 
@@ -30,28 +60,55 @@ public struct AgentTranscriptEntry: Identifiable, Codable, Hashable, Sendable {
         id = try values.decode(String.self, forKey: .id)
         kind = try values.decode(String.self, forKey: .kind)
         text = try values.decode(String.self, forKey: .text)
-        name = try values.decode(String.self, forKey: .name)
-        callID = try values.decode(String.self, forKey: .callID)
-        model = try values.decode(String.self, forKey: .model)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
+        callID = try values.decodeIfPresent(String.self, forKey: .callID) ?? ""
+        model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
         result = try values.decodeIfPresent(String.self, forKey: .result)
-        failed = try values.decode(Bool.self, forKey: .failed)
+        failed = try values.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+        at = try values.decodeIfPresent(String.self, forKey: .at)
+        startedAt = try values.decodeIfPresent(Double.self, forKey: .startedAt)
+        endedAt = try values.decodeIfPresent(Double.self, forKey: .endedAt)
+        toolKind = try values.decodeIfPresent(String.self, forKey: .toolKind)
+        toolStatus = try values.decodeIfPresent(String.self, forKey: .toolStatus)
+        turnId = try values.decodeIfPresent(String.self, forKey: .turnId)
+        artifacts = try values.decodeIfPresent([ChatArtifactModel].self, forKey: .artifacts)
+        approvalReceipt = try values.decodeIfPresent(ChatApprovalReceiptModel.self, forKey: .approvalReceipt)
+        resultId = try values.decodeIfPresent(String.self, forKey: .resultId)
+        resultAt = try values.decodeIfPresent(String.self, forKey: .resultAt)
+        receiptId = try values.decodeIfPresent(String.self, forKey: .receiptId)
         previewFilePath = Self.findPreviewPath(name: name, text: text)
     }
 
-    private static let filePreviewTools: Set<String> = [
-        "read", "read_file", "edit", "multiedit", "write", "write_file", "replace", "notebookedit",
-    ]
-
     private static func findPreviewPath(name: String, text: String) -> String? {
-        guard filePreviewTools.contains(name.lowercased()) else { return nil }
-        if let input = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) {
-            // Structured paths preserve Unicode and spaces in filenames.
-            if let file = input["file_path"].string ?? input["path"].string ?? input["notebook_path"].string {
-                return TerminalFilePathDetector.isSupportedTextFile(file) ? file : nil
+        AgentToolSummary.previewFilePath(tool: name.lowercased(), input: text)
+    }
+
+    fileprivate var startsTurn: Bool {
+        kind == "user" && text.contains(where: { !$0.isWhitespace })
+    }
+
+    fileprivate var pairedCallID: String? {
+        guard kind == "result" || (kind == "notice" && approvalReceipt != nil) else { return nil }
+        let key = approvalReceipt?.toolCallId ?? callID
+        return key.isEmpty ? nil : key
+    }
+
+    fileprivate mutating func attach(_ entry: AgentTranscriptEntry) -> Bool {
+        guard turnId == nil || entry.turnId == nil || turnId == entry.turnId else { return false }
+        if entry.kind == "result" {
+            result = entry.text
+            resultId = entry.id
+            resultAt = entry.at
+            toolStatus = entry.toolStatus ?? (entry.failed ? "failed" : "completed")
+            failed = toolStatus == "failed"
+            if toolStatus != "running" {
+                endedAt = entry.endedAt ?? entry.at.flatMap(mobileISODate).map { $0.timeIntervalSince1970 * 1000 } ?? endedAt
             }
-            return input.string.flatMap { TerminalFilePathDetector.extractPaths(from: $0, limit: 1).first }
+        } else {
+            receiptId = entry.id
+            approvalReceipt = entry.approvalReceipt
         }
-        return TerminalFilePathDetector.extractPaths(from: text, limit: 1).first
+        return true
     }
 }
 
@@ -83,6 +140,8 @@ public struct AgentTranscript: Equatable, Sendable {
     /// hard bound while an Agent keeps streaming new records.
     public static let maxPreservedHistoryRecords = 8_000
     public private(set) var currentModel = ""
+    public private(set) var contextUsage: AgentContextUsage?
+    public private(set) var availableCommands: [AgentSlashCommand] = []
     public init() {}
 
     public init(previewEntries: [AgentTranscriptEntry], identity: String, agentSessionID: String? = nil) {
@@ -163,8 +222,8 @@ public struct AgentTranscript: Equatable, Sendable {
         let continuing = !cursor.isEmpty
         let priorCount = entries.count
         identity = nextIdentity
-        updatePane(page, cursor: nextCursor)
         commit(prepareEvents(page["events"].array))
+        updatePane(page, cursor: nextCursor)
         guard entries.count > Self.liveLimit else { return }
         var cut = entries.count - Self.liveLimit
         if beforeOffset != nil {
@@ -281,23 +340,29 @@ public struct AgentTranscript: Equatable, Sendable {
         guard change.identity == identity, change.count == entries.count, change.cursor == cursor,
               let nextCursor = change.page["cursor"].string,
               change.updates.allSatisfy({ entries[$0.key].id == $0.value.id }) else { throw MacError.invalidResponse }
-        updatePane(change.page, cursor: nextCursor)
         commit(change)
+        updatePane(change.page, cursor: nextCursor)
     }
 
     private mutating func updatePane(_ page: JSONValue, cursor: String) {
         self.cursor = cursor
         if let id = page["agentSessionID"].string, !id.isEmpty { agentSessionID = id }
         state = page["state"].string ?? "unknown"
-        agent = page["agent"].string ?? ""
+        if let value = page["agent"].string { agent = value }
         sequence = page["sequence"].number.flatMap { Int(exactly: $0) } ?? 0
         hasMore = page["hasMore"].bool
+        if let model = page["model"].string, !model.isEmpty { currentModel = model }
+        if let usage = AgentContextUsage(page["contextUsage"]) { contextUsage = usage }
+        if case .array(let commands) = page["availableCommands"] {
+            availableCommands = commands.compactMap(AgentSlashCommand.init)
+        }
     }
 
     private func prepareEvents(_ events: [JSONValue]) -> ForwardPage {
         var change = ForwardPage(model: currentModel, count: entries.count, identity: identity, cursor: cursor)
         var newIDs = Set<String>()
         var newTools: [String: Int] = [:]
+        var canMatchPreviousPage = true
         for value in events {
             guard let id = value["id"].string, !id.isEmpty, !knownIDs.contains(id), !newIDs.contains(id) else { continue }
             var entry = AgentTranscriptEntry(value)
@@ -305,18 +370,21 @@ public struct AgentTranscript: Equatable, Sendable {
                 if !entry.model.isEmpty { change.model = entry.model }
                 continue
             }
-            if entry.kind == "result", !entry.callID.isEmpty {
-                if let index = newTools[entry.callID] {
-                    change.appended[index].result = entry.text
-                    change.appended[index].failed = entry.failed
-                    continue
-                }
-                if let index = latestToolByCallID[entry.callID] {
-                    var tool = entries[index]
-                    tool.result = entry.text
-                    tool.failed = entry.failed
-                    change.updates[index] = tool == entries[index] ? nil : tool
-                    continue
+            if entry.startsTurn {
+                newTools.removeAll(keepingCapacity: true)
+                canMatchPreviousPage = false
+            }
+            if let call = entry.pairedCallID {
+                if let index = newTools[call] {
+                    if change.appended[index].attach(entry) { continue }
+                } else if canMatchPreviousPage, let index = latestToolByCallID[call] {
+                    // Several updates in one poll (e.g. approval then output)
+                    // must build on one another.
+                    var tool = change.updates[index] ?? entries[index]
+                    if tool.attach(entry) {
+                        change.updates[index] = tool == entries[index] ? nil : tool
+                        continue
+                    }
                 }
             }
             newIDs.insert(id)
@@ -354,6 +422,7 @@ public struct AgentTranscript: Equatable, Sendable {
         for index in start..<entries.count {
             let entry = entries[index]
             knownIDs.insert(entry.id)
+            if entry.startsTurn { latestToolByCallID.removeAll(keepingCapacity: true) }
             if entry.kind == "tool", !entry.callID.isEmpty { latestToolByCallID[entry.callID] = index }
         }
     }
@@ -374,6 +443,7 @@ public struct AgentTranscript: Equatable, Sendable {
         merged.reserveCapacity(older.entries.count + entries.count)
         offsets.reserveCapacity(merged.capacity)
         for (index, entry) in older.entries.enumerated() where !knownIDs.contains(entry.id) {
+            if entry.startsTurn { calls.removeAll(keepingCapacity: true) }
             if entry.kind == "tool", !entry.callID.isEmpty { calls[entry.callID] = merged.count }
             merged.append(entry)
             offsets.append(older.recordOffsets[index])
@@ -381,11 +451,8 @@ public struct AgentTranscript: Equatable, Sendable {
         var inheritedModel = older.currentModel
         for (index, value) in entries.enumerated() {
             var entry = value
-            if entry.kind == "result", let tool = calls[entry.callID] {
-                merged[tool].result = entry.text
-                merged[tool].failed = entry.failed
-                continue
-            }
+            if entry.startsTurn { calls.removeAll(keepingCapacity: true) }
+            if let call = entry.pairedCallID, let tool = calls[call], merged[tool].attach(entry) { continue }
             if entry.kind == "tool" { calls.removeValue(forKey: entry.callID) }
             if entry.kind == "assistant" {
                 if entry.model.isEmpty { entry.model = inheritedModel }

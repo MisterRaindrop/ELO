@@ -40,6 +40,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import afterSign from "../after-sign.cjs";
+import { artifactCache } from "../build-artifact-cache.mjs";
 import {
   checkDaemonBundles, computeDaemonSourceHash, createBuildManifest, daemonBuildInputs,
   DARWIN_REMOTE_TARGETS, normalizeRemoteDaemonManifest, REMOTE_TARGETS,
@@ -272,32 +273,23 @@ async function toolchainImage(arch) {
   return tag;
 }
 
-function verifyCachedDarwinDaemons(out, manifest, run, inspect) {
+function verifyCachedDarwinDaemons(out, manifest, run, inspect, fingerprint) {
   // electron-builder ships every tarball, including other architectures left by a wider build.
   const archives = new Set();
   for (const target of DARWIN_REMOTE_TARGETS) {
     const files = manifest.targets[target]?.rust;
     if (!files) continue;
     archives.add(files.daemon.file);
-    const bytes = execFileSync("tar", ["-xOzf", join(out, files.daemon.file), "moshi-daemon"], {
-      maxBuffer: 64 * 1024 * 1024, stdio: "pipe",
-    });
-    if (createHash("sha256").update(bytes).digest("hex") !== files.executableSha256) return false;
-    const dir = mkdtempSync(join(tmpdir(), "elo-daemon-verify-"));
-    try {
-      const binary = join(dir, "moshi-daemon");
-      writeFileSync(binary, bytes, { mode: 0o700 });
-      const details = afterSign.verifyRustDaemonSignature(binary, run, inspect);
-      if (!afterSign.hasTimestampedDeveloperId(details)) return false;
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const bytes = archivedExecutable(join(out, files.daemon.file), "moshi-daemon", files.executableSha256);
+    assertMachO64(bytes, target.slice("darwin-".length), files.daemon.file);
+    assertRustElfPaths(bytes, homedir());
+    verifyDarwinBinary(bytes, fingerprint, run, inspect);
   }
   const darwinArchive = /^moshi-daemon-rust-.+-darwin-(arm64|x64)\.tar\.gz$/u;
   return readdirSync(out).every((file) => !darwinArchive.test(file) || archives.has(file));
 }
 
-export function canReuseReleaseBundles(checkout, options, { env = process.env, run, inspect } = {}) {
+export function canReuseReleaseBundles(checkout, options, { env = process.env, run, inspect, findIdentity } = {}) {
   if (options.force || !options.release) return false;
   if (!options.darwinOnly && (options.engine !== "all" || options.arches.length !== 2)) return false;
   const arches = options.darwinArches?.length ? options.darwinArches : options.darwinOnly ? [hostArch] : [];
@@ -307,8 +299,10 @@ export function canReuseReleaseBundles(checkout, options, { env = process.env, r
     const manifest = checkDaemonBundles(checkout, options.out, required);
     // Legacy releases only contain Node. An explicit version must still pass buildVersion.
     if (manifest.schema !== 2 || buildVersion(options, manifest.version) !== manifest.version) return false;
-    if (env.MOSHI_SIGNED === "1" && arches.length) {
-      return verifyCachedDarwinDaemons(options.out, manifest, run, inspect);
+    if (env.SOURCE_DATE_EPOCH && Object.values(manifest.targets).some((engines) =>
+      Object.values(engines).some((files) => files.sourceDateEpoch !== Number(env.SOURCE_DATE_EPOCH)))) return false;
+    if (env.MOSHI_SIGNED === "1" && DARWIN_REMOTE_TARGETS.some((target) => manifest.targets[target])) {
+      return verifyCachedDarwinDaemons(options.out, manifest, run, inspect, darwinSigningFingerprint(env, findIdentity));
     }
     return true;
   } catch {
@@ -318,13 +312,12 @@ export function canReuseReleaseBundles(checkout, options, { env = process.env, r
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  if (canReuseReleaseBundles(root, options)) {
+  if (!process.env.ELO_DARWIN_PREBUILT_DIR && canReuseReleaseBundles(root, options)) {
     log(`up-to-date, reusing verified release bundles in ${options.out}`);
     return;
   }
   if (options.darwinArches.length && process.platform !== "darwin") throw new Error("Darwin builds require macOS");
-  if (!options.darwinOnly) assertDockerAvailable();
-  const sums = await buildAndPublish(options, join(root, "out", "remote-daemon-cache"));
+  const sums = await buildAndPublish(options);
   log(`done: ${options.out}`);
   for (const line of sums) log(line);
 }
@@ -373,7 +366,8 @@ function publishBundles(publishDir, resolvedOut, cacheDir, rename) {
 }
 
 /** Keep build inputs and intermediates in the cache, and swap only on the output filesystem. */
-export async function buildAndPublish(options, cacheDir, build = buildBundles, rename = renameSync) {
+export async function buildAndPublish(options, cacheDir = process.env.ELO_REMOTE_DAEMON_CACHE_DIR ||
+  join(homedir(), ".cache", "elo-remote-daemon"), build = buildBundles, rename = renameSync) {
   const out = resolve(options.out);
   cacheDir = resolve(cacheDir);
   assertSafeOutDir(out, cacheDir);
@@ -485,7 +479,7 @@ async function buildNode({ options, arch, cacheDir, workDir, version, epoch, ima
   execFileSync("cp", ["-R", daemonDir, join(inDir, "daemon")]);
   copyFileSync(join(here, "build-in-container.sh"), join(inDir, "build-in-container.sh"));
 
-  const daemonFile = `moshi-daemon-${version}-linux-${arch}.tar.gz`;
+  const daemonFile = daemonFilename("node", "linux", arch, version);
   const nodeFile = `node-v${pin.version}-linux-${arch}.tar.gz`;
   log(`build linux-${arch} in ${image}`);
   const started = Date.now();
@@ -632,30 +626,84 @@ export function signDarwinBinary(staged, identity, run = execFileSync, inspect =
   }
 }
 
+// Renewals can keep the same display name. Pin the exact Keychain certificate
+// for signing and compare its fingerprint again on cache hits.
+export function darwinSigningFingerprint(env = process.env, findIdentity = listSigningIdentities) {
+  if (env.MOSHI_SIGNED !== "1") return "-";
+  const listed = findIdentity();
+  const name = resolveDarwinSigningIdentity(env, () => listed);
+  const found = [...listed.matchAll(/([0-9a-f]{40})\s+"(Developer ID Application: [^"\r\n]+)"/giu)]
+    .filter(([, hash, label]) => hash.toUpperCase() === name.toUpperCase() || label.includes(name));
+  const exact = found.filter(([, , label]) => label === name);
+  const matches = exact.length ? exact : found;
+  if (matches.length !== 1) throw new Error("Expected one Developer ID Application certificate. Set CSC_NAME to its fingerprint.");
+  return matches[0][1].toUpperCase();
+}
+
+export function verifyDarwinBinary(bytes, fingerprint, run = execFileSync, inspect = spawnSync) {
+  const dir = mkdtempSync(join(tmpdir(), "elo-signature-"));
+  try {
+    const binary = join(dir, "binary");
+    writeFileSync(binary, bytes, { mode: 0o700 });
+    if (fingerprint === "-") {
+      run("/usr/bin/codesign", ["--verify", "--strict", binary], { stdio: "pipe" });
+      return;
+    }
+    const details = afterSign.verifyRustDaemonSignature(binary, run, inspect);
+    if (!afterSign.hasTimestampedDeveloperId(details)) throw new Error("Missing timestamped Developer ID signature");
+    const prefix = join(dir, "certificate");
+    run("/usr/bin/codesign", ["--display", `--extract-certificates=${prefix}`, binary], { stdio: "pipe" });
+    const leaf = createHash("sha1").update(readFileSync(`${prefix}0`)).digest("hex").toUpperCase();
+    if (leaf !== fingerprint) throw new Error("Cached Developer ID certificate does not match the selected identity");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function darwinBuildInputs(name, arch, sourceHash) {
+  if (process.platform !== "darwin") throw new Error("Darwin builds require macOS");
+  const fingerprint = darwinSigningFingerprint();
+  const dir = process.env.ELO_DARWIN_PREBUILT_DIR;
+  if (!dir) return { fingerprint };
+  const path = join(dir, name);
+  if (!lstatSync(path).isFile()) throw new Error(`Invalid Darwin input for ${name}`);
+  const bytes = readFileSync(path);
+  assertMachO64(bytes, arch, name);
+  assertRustElfPaths(bytes, homedir());
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const expected = JSON.parse(readFileSync(`${path}.json`, "utf8"));
+  if (!sourceHash || expected.sourceHash !== sourceHash || expected.sha256 !== sha256) {
+    throw new Error(`Changed Darwin input for ${name}`);
+  }
+  return { fingerprint, prebuilt: { bytes, sha256 } };
+}
+
 // All native packages sign a private copy. Signing modifies the executable, so
 // validation, hashing and packaging must use the bytes after codesign.
-export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch }) {
+export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch, native = darwinBuildInputs(name, arch) }) {
   if (process.platform !== "darwin") throw new Error(`Building ${name} for Darwin requires macOS`);
   const spec = DARWIN_RUST_TARGETS.find((target) => target.arch === arch);
   if (!spec) throw new Error(`Unsupported Darwin architecture: ${arch}`);
-  const identity = resolveDarwinSigningIdentity();
   const home = process.env.HOME || homedir();
-  const cargo = process.env.CARGO ?? (existsSync(join(home, ".cargo/bin/cargo")) ? join(home, ".cargo/bin/cargo") : "cargo");
-  mkdirSync(targetDir, { recursive: true });
-  execFileSync(cargo, ["build", "--locked", "--release", "--package", name,
-    ...(name === "moshi-daemon" ? [] : ["--bin", name]), "--target", spec.target], {
-    cwd: root, stdio: "inherit",
-    env: {
-      ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_PROFILE_RELEASE_STRIP: "symbols",
-      CARGO_ENCODED_RUSTFLAGS: rustPathFlags({ env: process.env, home, checkout: root, targetDir }),
-      SOURCE_DATE_EPOCH: String(epoch),
-    },
-  });
+  if (!native.prebuilt) {
+    const cargo = process.env.CARGO ?? (existsSync(join(home, ".cargo/bin/cargo")) ? join(home, ".cargo/bin/cargo") : "cargo");
+    mkdirSync(targetDir, { recursive: true });
+    execFileSync(cargo, ["build", "--locked", "--release", "--package", name,
+      ...(name === "moshi-daemon" ? [] : ["--bin", name]), "--target", spec.target], {
+      cwd: root, stdio: "inherit",
+      env: {
+        ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_PROFILE_RELEASE_STRIP: "symbols",
+        CARGO_ENCODED_RUSTFLAGS: rustPathFlags({ env: process.env, home, checkout: root, targetDir }),
+        SOURCE_DATE_EPOCH: String(epoch),
+      },
+    });
+  }
   const temporary = mkdtempSync(join(stage, ".sign-"));
   try {
     const staged = join(temporary, name);
-    copyFileSync(join(targetDir, spec.target, "release", name), staged);
-    signDarwinBinary(staged, identity);
+    if (native.prebuilt) writeFileSync(staged, native.prebuilt.bytes, { mode: 0o755 });
+    else copyFileSync(join(targetDir, spec.target, "release", name), staged);
+    signDarwinBinary(staged, native.fingerprint);
     const bytes = readFileSync(staged);
     assertMachO64(bytes, arch, name);
     assertRustElfPaths(bytes, home);
@@ -666,10 +714,10 @@ export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch })
   }
 }
 
-async function buildDarwinRust({ options, arch, version, epoch, sourceHash }) {
-  const file = `moshi-daemon-rust-${version}-darwin-${arch}.tar.gz`;
+async function buildDarwinRust({ options, arch, version, epoch, sourceHash, native }) {
+  const file = daemonFilename("rust", "darwin", arch, version);
   const bytes = buildSignedDarwinBinary({
-    name: "moshi-daemon", arch, stage: options.out, targetDir: rustTargetDir(`darwin-${arch}`), epoch,
+    name: "moshi-daemon", arch, stage: options.out, targetDir: rustTargetDir(`darwin-${arch}`), epoch, native,
   });
   writeFileSync(join(options.out, file), packDeterministicTarGz("moshi-daemon", bytes, epoch));
   const daemon = await describeArchive(options.out, file);
@@ -712,7 +760,7 @@ async function buildRust({ options, arch, workDir, version, epoch, image, source
     "-v", `${binaryDir}:/in:ro`, "-v", `${packed}:/out`,
     "-e", `ELF_MACHINE=${arch === "x64" ? "Advanced Micro Devices X86-64" : "AArch64"}`,
     "-e", `SOURCE_DATE_EPOCH=${epoch}`, image, "sh", "-ec", PACK_RUST]);
-  const file = `moshi-daemon-rust-${version}-linux-${arch}.tar.gz`;
+  const file = daemonFilename("rust", "linux", arch, version);
   const archive = join(packed, "moshi-daemon.tar.gz");
   const packagedElf = execFileSync("tar", ["-xOzf", archive, "moshi-daemon"], { maxBuffer: 64 * 1024 * 1024 });
   assertRustElfPaths(packagedElf, home);
@@ -721,6 +769,65 @@ async function buildRust({ options, arch, workDir, version, epoch, image, source
   const executableSize = packagedElf.length;
   log(`linux-${arch} Rust stripped ELF ${executableSize} bytes, ${file} ${daemon.size} bytes`);
   return { daemon, sourceHash, executableSize, executableSha256: createHash("sha256").update(packagedElf).digest("hex") };
+}
+
+function daemonFilename(engine, platform, arch, version) {
+  return `moshi-daemon${engine === "rust" ? "-rust" : ""}-${version}-${platform}-${arch}.tar.gz`;
+}
+
+function archivedExecutable(path, member, expected) {
+  const bytes = execFileSync("tar", ["-xOzf", path, member], { maxBuffer: 64 * 1024 * 1024, stdio: "pipe" });
+  if (!bytes.length || createHash("sha256").update(bytes).digest("hex") !== expected) {
+    throw new Error(`Unexpected ${member} executable hash`);
+  }
+  return bytes;
+}
+
+// Keep versioned names and install IDs out of the cache. The clock belongs to
+// the tar headers, so an explicit SOURCE_DATE_EPOCH cannot reuse a different one.
+export function remoteArtifactCache({ cacheDir, engine, platform, arch, sourceHash, protocol, epoch, pin, native }) {
+  const runtime = engine === "node" ? pin.linux[arch] : undefined;
+  const cache = artifactCache(cacheDir, [
+    "remote-daemon", engine, platform, arch, sourceHash, protocol, String(epoch),
+    runtime ? pin : null, native?.fingerprint, native?.prebuilt?.sha256,
+    engine === "rust" ? process.env.CARGO_ENCODED_RUSTFLAGS ?? process.env.RUSTFLAGS : null,
+  ]);
+  return {
+    save(out, files) {
+      const names = [files.daemon.file];
+      if (runtime) names.push(files.runtime.file);
+      cache.save(out, names, files);
+    },
+    restore(out, version) {
+      const file = daemonFilename(engine, platform, arch, version);
+      const names = [file];
+      if (runtime) names.push(runtime.file);
+      return cache.restore(out, names, (files, [daemon, node]) => {
+        if (files.sourceHash !== sourceHash || files.daemon.sha256 !== daemon.sha256
+          || files.sourceDateEpoch !== Number(epoch)) throw new Error("Mismatched daemon inputs");
+        const result = { ...files, daemon: { file, ...daemon } };
+        const bytes = archivedExecutable(join(out, file), runtime ? "./daemon-entry.js" : "moshi-daemon", files.executableSha256);
+        if (runtime) {
+          const entry = files.runtime;
+          if (entry.sha256 !== node.sha256 || entry.officialArchive !== runtime.file
+            || entry.officialSha256 !== runtime.sha256 || entry.dirName !== `node-v${pin.version}-linux-${arch}`
+            || !/^[a-f0-9]{64}$/u.test(entry.executableSha256)) throw new Error("Mismatched Node runtime pin");
+          result.runtime = { ...entry, ...node, file: runtime.file };
+        } else {
+          assertRustElfPaths(bytes, homedir());
+          if (bytes.length !== files.executableSize) throw new Error("Mismatched Rust executable size");
+          if (platform === "darwin") {
+            assertMachO64(bytes, arch, file);
+            verifyDarwinBinary(bytes, native.fingerprint);
+          } else if (bytes.length < 64 || bytes.readUInt32BE(0) !== 0x7f454c46 || bytes[4] !== 2 || bytes[5] !== 1
+            || bytes.readUInt16LE(18) !== (arch === "x64" ? 62 : 183)) {
+            throw new Error("Mismatched Rust ELF architecture");
+          }
+        }
+        return result;
+      });
+    },
+  };
 }
 
 export async function buildBundles(options, cacheDir, workDir, buildDarwin = buildDarwinRust) {
@@ -739,21 +846,54 @@ export async function buildBundles(options, cacheDir, workDir, buildDarwin = bui
     return [engine, { sourceHash: files.sourceHash, epoch: sourceDateEpoch(root, files) }];
   }));
   const pin = engines.includes("node") ? JSON.parse(readFileSync(join(here, "node-runtime-pin.json"), "utf8")) : undefined;
-  const node = pin && await prepareNode(cacheDir, workDir, pin);
   // A merge extends the earlier build, including its development version and Node pin.
   const release = options.release || previous?.buildMode === "release";
+  let dockerReady = false;
+  function ensureDocker() {
+    if (!dockerReady) assertDockerAvailable();
+    dockerReady = true;
+  }
+  let nodeBuild;
+  function nodeInputs() {
+    ensureDocker();
+    return nodeBuild ??= prepareNode(cacheDir, workDir, pin);
+  }
+  const developmentNode = pin && !release && await nodeInputs();
   const version = buildVersion({ ...options, release, version: previous?.version ?? options.version }, pkg.version,
-    node ? statSync(join(node.daemonDir, "daemon-entry.js")).mtimeMs : Date.now());
+    developmentNode ? statSync(join(developmentNode.daemonDir, "daemon-entry.js")).mtimeMs : Date.now());
   log(`version ${version}`);
+
+  const pendingWrites = [];
+  async function cachedBuild(platform, arch, engine, build) {
+    const native = platform === "darwin" && buildDarwin === buildDarwinRust
+      ? darwinBuildInputs("moshi-daemon", arch, inputs.rust.sourceHash) : undefined;
+    const input = { options, platform, engine, arch, cacheDir, workDir, version, protocol, pin, native, ...inputs[engine] };
+    const cache = release && (platform === "linux" || native) ? remoteArtifactCache(input) : undefined;
+    if (cache && !options.force) {
+      const files = cache.restore(options.out, version);
+      if (files) {
+        log(`reusing verified ${platform}-${arch} ${engine} archives`);
+        return files;
+      }
+    }
+    const files = { ...await build(input), sourceDateEpoch: Number(input.epoch) };
+    if (cache) pendingWrites.push(() => cache.save(options.out, files));
+    return files;
+  }
+
   // Let every container finish before shared staging is removed on failure.
   const linuxArches = options.darwinOnly ? [] : options.arches;
   const results = await Promise.allSettled(linuxArches.map(async (arch) => {
-    const image = await toolchainImage(arch);
+    let image;
     const files = {};
     for (const engine of engines) {
-      const input = { options, arch, cacheDir, workDir, version, image, pin, node, ...inputs[engine] };
-      const built = await (engine === "node" ? buildNode(input) : buildRust(input));
-      files[engine] = { ...built, sourceDateEpoch: Number(input.epoch) };
+      files[engine] = await cachedBuild("linux", arch, engine, async (input) => {
+        ensureDocker();
+        image ??= await toolchainImage(arch);
+        return engine === "node"
+          ? buildNode({ ...input, image, node: await nodeInputs() })
+          : buildRust({ ...input, image });
+      });
     }
     return [`linux-${arch}`, files];
   }));
@@ -763,12 +903,15 @@ export async function buildBundles(options, cacheDir, workDir, buildDarwin = bui
   }
   const targets = { ...previous?.targets, ...Object.fromEntries(results.map((result) => result.value)) };
   for (const arch of darwinArches) {
-    targets[`darwin-${arch}`] = { rust: await buildDarwin({ options, arch, version, ...inputs.rust }) };
+    targets[`darwin-${arch}`] = { rust: await cachedBuild("darwin", arch, "rust", buildDarwin) };
   }
   for (const engine of inputEngines) {
     if (inputs[engine].sourceHash !== computeDaemonSourceHash(root, engine)) {
       throw new Error(`${engine} daemon build inputs changed during the build. Run npm run build:remote-daemon -- --release again.`);
     }
+  }
+  if (release && version !== JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version) {
+    throw new Error("Release version changed during the daemon build");
   }
   // Preserve the schema-2 summary field. The exact packing time lives on each engine.
   const epoch = Math.max(previous?.sourceDateEpoch ?? 0, ...Object.values(inputs).map((input) => Number(input.epoch)));
@@ -776,6 +919,7 @@ export async function buildBundles(options, cacheDir, workDir, buildDarwin = bui
   const manifest = createBuildManifest({ version, release, pin: pin ?? previousPin, epoch, targets,
     protocolVersion: protocol, nodePtyVersion: pin ? lockEntry("node-pty").version : previous?.nodePtyVersion,
   });
+  for (const save of pendingWrites) save();
   writeFileSync(join(options.out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   const sums = [];
   for (const target of Object.values(manifest.targets)) {

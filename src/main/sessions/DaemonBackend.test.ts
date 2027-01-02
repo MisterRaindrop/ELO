@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { HeadlessEmulator } from "../../daemon/emulation/headless-emulator";
+import { capturePane } from "../../daemon/terminal/capture-pane";
 import type { HostRecord, SessionRecord } from "../../shared/contracts";
 import type { DaemonEvent, ProcessInfo, TerminalInfo } from "../../daemon/protocol/daemon-protocol";
 import { DaemonConnectionError } from "../daemon/daemon-client";
@@ -16,6 +18,7 @@ import { SnapshotCoordinator, startHostPolling } from "../application/snapshot-c
 import { SessionBackends } from "./SessionBackends";
 import { sessionBackendId, SessionNameTakenError } from "./session-backend";
 import { TmuxBackend } from "./TmuxBackend";
+import * as processInfo from "../../daemon/terminal/process-info";
 import { createSplitSession } from "./terminal-split";
 
 // The operations themselves are tested in daemon-agent-ops.test.ts and, against a real daemon,
@@ -53,6 +56,7 @@ const nestedSubagent: SessionSubagent = {
 
 class FakeDaemon implements DaemonBackendClient {
   readonly listeners = new Set<(event: DaemonEvent) => void>();
+  notify = vi.fn(() => true);
   onEvent = (listener: (event: DaemonEvent) => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   emit(event: DaemonEvent): void { for (const listener of this.listeners) listener(event); }
   terminals: ManagedTerminal[] = [];
@@ -382,6 +386,84 @@ describe("DaemonBackend terminals", () => {
     expect(() => backend.stateKey("%1")).toThrow();
   });
 
+  it.each(["/opt/bin/codex", "codex-custom"])("guards EOF for %s and discards cached process facts and an in-flight pane read", async (expectedCommand) => {
+    const target = terminal();
+    daemon.terminals = [target];
+    daemon.processInfo.foreground = expectedCommand;
+    expect((await backend.panes(local))[0].currentCommand).toBe(expectedCommand);
+    let finish!: (terminals: ManagedTerminal[]) => void;
+    daemon.listTerminals.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const pending = backend.panes(local);
+    daemon.request = vi.fn().mockResolvedValueOnce({ result: "sent", options: {} }).mockImplementation(daemon.request);
+
+    await expect(backend.sendEof(local, target.id, expectedCommand)).resolves.toBe("sent");
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("guardedWrite", {
+      id: target.id,
+      expect: { foreground: "agent", foregroundCommand: expectedCommand },
+      steps: [{ literal: "\x04" }],
+    });
+    daemon.processInfo.foreground = "zsh";
+    const fresh = backend.panes(local);
+    finish([target]);
+    expect(fresh).not.toBe(pending);
+    expect((await fresh)[0].currentCommand).toBe("zsh");
+    await pending;
+  });
+
+  it("skips EOF when the owning daemon cannot check the exact foreground command", async () => {
+    const supportsGuardedForegroundCommand = vi.fn(() => false);
+    Object.assign(daemon, { supportsGuardedForegroundCommand });
+    const id = terminal().id;
+    await expect(backend.sendEof(local, id, "codex")).resolves.toBe("busy");
+    expect(supportsGuardedForegroundCommand).toHaveBeenCalledExactlyOnceWith(id);
+    expect(daemon.request).not.toHaveBeenCalled();
+  });
+
+  it.each(["shell", "not_agent", "busy", "gone"])("reports busy when the daemon refuses EOF with %s", async (result) => {
+    daemon.request = vi.fn().mockResolvedValue({ result });
+    await expect(backend.sendEof(local, terminal().id, "codex")).resolves.toBe("busy");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it("validates the target and command before EOF and rejects an unexpected acknowledgement", async () => {
+    daemon.request = vi.fn().mockResolvedValue({ result: "stale" });
+    await expect(backend.sendEof(local, "%1", "codex")).rejects.toThrow("Invalid daemon terminal id");
+    for (const command of ["", "  ", "codex\n", "co\x00dex"]) {
+      await expect(backend.sendEof(local, terminal().id, command)).rejects.toThrow("Invalid expected command");
+    }
+    expect(daemon.request).not.toHaveBeenCalled();
+    await expect(backend.sendEof(local, terminal().id, "codex")).rejects.toThrow("发送退出信号失败");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { written: true },
+    { written: true, accepted: true, flushed: true },
+  ])("requires an acknowledged Ctrl+C for the specified daemon terminal (%j)", async (reply) => {
+    daemon.request = vi.fn().mockResolvedValue(reply);
+    await expect(backend.sendCancel(local, "d0123456789")).resolves.toBe("sent");
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("write", { id: "d0123456789", data: "\x03", waitForWrite: true });
+  });
+
+  it.each([
+    { written: false },
+    { written: true, accepted: false },
+    { written: true, flushed: false },
+    undefined,
+  ])("rejects an unconfirmed daemon cancel (%j)", async (reply) => {
+    daemon.request = vi.fn().mockResolvedValue(reply);
+    await expect(backend.sendCancel(local, "d0123456789")).rejects.toThrow("Terminal cancel was not confirmed");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
+  it("validates the terminal ID before cancelling and propagates write failures without retrying", async () => {
+    daemon.request = vi.fn().mockRejectedValue(new Error("daemon disconnected"));
+    await expect(backend.sendCancel(local, "%1")).rejects.toThrow("Invalid daemon terminal id");
+    expect(daemon.request).not.toHaveBeenCalled();
+    await expect(backend.sendCancel(local, "d0123456789")).rejects.toThrow("daemon disconnected");
+    expect(daemon.request).toHaveBeenCalledOnce();
+  });
+
   it("captures like tmux capture-pane -J with the line counts each reader uses", async () => {
     daemon.terminals = [terminal()];
     expect(await backend.capture(local, "d0123456789", { escapes: true })).toBe("capture:d0123456789:60:true");
@@ -389,6 +471,43 @@ describe("DaemonBackend terminals", () => {
     expect(await backend.captureHistory(local, "work")).toBe("capture:d0123456789:20000:false");
     expect(await backend.captureRecent(local, "work", 5_000)).toBe("capture:d0123456789:2000:false");
     expect(await backend.captureContext(local, "work")).toBe("capture:d0123456789:200:false");
+  });
+
+  it.each([
+    ["first row\x1b[3;1Hthird row", "first row\n\nthird row\n"],
+    ["overwrite this text\rreplacement\x1b[K", "replacement\n\n\n"],
+    ["row1\x1b[2B\x1b[1Grow3", "row1\n\nrow3\n"],
+    ["\x1b[32m$ codex --cloud\x1b[0m\r\n", "$ codex --cloud\n\n\n"],
+    ["", ""],
+  ])("renders the saved normal screen as captured rows for %j", async (scrollbackAnsi, expected) => {
+    daemon.request = vi.fn().mockResolvedValue({
+      modes: { alternateScreen: true }, cols: 80, rows: 3, scrollbackAnsi, snapshotAnsi: "active screen",
+    });
+    expect(await backend.captureNormalScreen(local, "d0123456789")).toBe(expected);
+    expect(daemon.request).toHaveBeenCalledExactlyOnceWith("snapshot", { id: "d0123456789", scrollbackRows: 40 });
+  });
+
+  it("matches the live capture after restoring a serialized normal screen with limited history", async () => {
+    const source = new HeadlessEmulator({ cols: 20, rows: 3 });
+    try {
+      await source.write("old\r\nretained\r\nfirst row\r\n\r\n$ codex --cloud");
+      await source.write("\x1b[?1049h\x1b[Hactive screen");
+      const snapshot = source.getSnapshot({ scrollbackRows: 1 });
+      await source.write("\x1b[?1049l");
+      daemon.request = vi.fn().mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce({ text: capturePane(source.xterm, { historyLines: 1 }) });
+      const normal = await backend.captureNormalScreen(local, "d0123456789", { lines: 1 });
+      expect(normal).toBe("retained\nfirst row\n\n$ codex --cloud\n");
+      expect(normal).toBe(await backend.capture(local, "d0123456789", { lines: 1 }));
+      expect(daemon.request).toHaveBeenNthCalledWith(1, "snapshot", { id: "d0123456789", scrollbackRows: 1 });
+    } finally {
+      source.dispose();
+    }
+  });
+
+  it("returns no separate normal screen in inline mode", async () => {
+    daemon.request = vi.fn().mockResolvedValue({ modes: { alternateScreen: false }, scrollbackAnsi: "inline history" });
+    expect(await backend.captureNormalScreen(local, "d0123456789")).toBeUndefined();
   });
 
   it("knows Codex's full-screen transcript and the project directory", async () => {
@@ -412,6 +531,13 @@ describe("DaemonBackend terminals", () => {
     await expect(backend.restoreBorder()).resolves.toBeUndefined();
     expect(await backend.setClientSize(local, "no-such-view", true)).toBe(false);
     expect(() => backend.attachCommand()).toThrow("不经 ssh");
+  });
+
+  it("checks pending input only for valid daemon pane IDs without a daemon round trip", () => {
+    expect(backend.hasPendingInput(local, "d0123456789")).toBe(false);
+    expect(() => backend.hasPendingInput(local, "%1")).toThrow("Invalid daemon terminal id");
+    expect(daemon.request).not.toHaveBeenCalled();
+    expect(daemon.notify).not.toHaveBeenCalled();
   });
 
   it("passes a supervisor's expected daemon generation through every checked input", async () => {
@@ -589,7 +715,126 @@ it("restarts only the selected host's daemon client", async () => {
   expect(localRestart).not.toHaveBeenCalled();
 });
 
+it("enriches both local tmux list paths and never probes a remote pane against local PIDs", async () => {
+  const tmux = new TmuxBackend({} as RemoteCommandRunner);
+  const pane = { paneId: "%5", panePid: 900, sessionName: "a", windowIndex: 0, paneIndex: 0, active: true, windowActive: true,
+    currentCommand: "agy", currentPath: "/tmp", seq: 1, agent: "antigravity" as const, state: "idle" as const };
+  vi.spyOn(tmux.service, "listWithPanes").mockResolvedValue({ sessions: [], panes: [{ ...pane }] });
+  vi.spyOn(tmux.hookStates, "refresh").mockImplementation(async () => [{ ...pane }]);
+  const probe = vi.spyOn(processInfo, "nestedAgentsInProcessTree").mockResolvedValueOnce([{ pid: 901, agent: "antigravity", command: "task-4" }])
+    .mockResolvedValue([]);
+  try {
+    expect((await tmux.listSessionsAndPanes(local)).panes?.[0].subagents).toMatchObject([{ pid: 901, detail: "task-4" }]);
+    expect(probe).toHaveBeenCalledWith(900, expect.objectContaining({ tmux: true, terminalId: "%5" }));
+    expect((await tmux.panes(local))[0].subagents).toBeUndefined();
+    expect(tmux.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+    await tmux.panes(remote);
+    expect(probe).toHaveBeenCalledTimes(2);
+  } finally { vi.restoreAllMocks(); }
+});
+
 describe("daemon live snapshot delivery", () => {
+  it.each(["options", "subagents", "list"])("retries a late task after %s and stops polling once it drains", async via => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle", "@moshi_event": "Stop", "@moshi_seq": "3" };
+    const count = () => daemon.calls.filter(([type]) => type === "processInfo").length;
+    try {
+      daemon.terminals = [terminal({ options: { ...options, "@moshi_state": via === "subagents" ? "idle" : "working", "@moshi_event": "PreInvocation" } })];
+      await live.panes(local);
+      daemon.terminals = [terminal({ options })];
+      if (via === "list") await live.panes(local);
+      else if (via === "options") daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options });
+      else daemon.emit({ type: "event", event: "subagents", sessionId: terminal().id, subagents: [] });
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(count()).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(count()).toBe(3);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: [{ pid: 5100, agent: "antigravity", command: "task-9" }] };
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(count()).toBe(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toMatchObject([{ state: "working", detail: "task-9" }]);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(count()).toBe(5);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
+  it("limits empty Stop probes and cancels retries on a new working turn", async () => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle", "@moshi_event": "Stop" };
+    try {
+      daemon.terminals = [terminal({ options })];
+      await live.panes(local);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(daemon.calls).toHaveLength(3);
+      daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options });
+      await vi.advanceTimersByTimeAsync(25);
+      daemon.emit({ type: "event", event: "options", sessionId: terminal().id, options: { ...options, "@moshi_state": "working" } });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(daemon.calls).toHaveLength(5);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each(["claude", "codex"])("drains a process-only child under idle %s without a new hook", async agent => {
+    vi.useFakeTimers();
+    const live = new DaemonBackend(daemon);
+    try {
+      daemon.terminals = [terminal({ options: { "@moshi_agent": agent, "@moshi_state": "idle" } })];
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: [{ pid: 12, agent: "codex" }] };
+      expect((await live.panes(local))[0].subagents).toHaveLength(1);
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(live.cachedPanes(local.id)?.[0].subagents).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { live.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each(["finished", "unavailable", "forgotten"])("refreshes only a live idle Antigravity roster until %s", async outcome => {
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    const live = new DaemonBackend(daemon, { onChanged: changed });
+    try {
+      daemon.terminals = [terminal({ options: { "@moshi_agent": "antigravity", "@moshi_state": "idle" } })];
+      daemon.processInfo = { ...daemon.processInfo, foreground: "agy", nestedAgents: [
+        { pid: 5100, agent: "antigravity", command: "task-9" },
+      ] };
+      const [pane] = await live.panes(local);
+      expect(pane).toMatchObject({ state: "idle", subagents: [
+        { pid: 5100, agent: "antigravity", state: "working", detail: "task-9", source: "process-tree" },
+      ] });
+      const readCount = () => vi.mocked(daemon.request).mock.calls.filter(([type]) => type === "processInfo").length;
+      expect(readCount()).toBe(1);
+      if (outcome === "forgotten") live.forgetPanes(local.id);
+      if (outcome === "unavailable") vi.mocked(daemon.request).mockRejectedValueOnce(new Error("unreachable"));
+      daemon.processInfo = { ...daemon.processInfo, nestedAgents: undefined };
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(readCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      if (outcome !== "forgotten") {
+        expect(live.cachedPanes(local.id)?.[0]).not.toHaveProperty("subagents");
+        expect(changed).toHaveBeenCalledExactlyOnceWith(local.id);
+      }
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(readCount()).toBe(outcome === "forgotten" ? 1 : 2);
+    } finally {
+      live.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not project a cached task into a new process or a different hook state", () => {
+    const info = { ...daemon.processInfo, nestedAgents: [{ pid: 5100, agent: "antigravity", command: "task-9" }] };
+    const options = { "@moshi_agent": "antigravity", "@moshi_state": "idle" };
+    expect(paneState(terminal({ pid: 999, options }), info)).not.toHaveProperty("subagents");
+    expect(paneState(terminal({ options: { ...options, "@moshi_agent": "codex" } }), info)).not.toHaveProperty("subagents");
+    expect(paneState(terminal({ options: { ...options, "@moshi_state": "ended" } }), info)).not.toHaveProperty("subagents");
+  });
+
   it("discards a process probe started before a child push and publishes only its fresh replacement", async () => {
     const observations: string[][] = [];
     const live = new DaemonBackend(daemon, { now: () => clock, onChanged: () => {

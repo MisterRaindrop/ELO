@@ -5,11 +5,15 @@ import {
   isSyntheticUplinkAddress,
   type HostBinding,
   type HostRoutePolicy,
+  type HostSummarySyncStatus,
   type HostUplinkRuntimeState,
+  type UplinkDeployCoreInput,
+  type UplinkDeployCoreResult,
   type UplinkCapabilityReport,
   type UplinkOnboardingOperation,
   type UplinkOnboardingStage,
 } from "../../../shared/uplink/contracts";
+import { confirmAction } from "../components/ConfirmSheet";
 import { activeLanguage } from "../locale";
 import "./uplink-settings.css";
 
@@ -21,6 +25,20 @@ export interface HostUplinkStatusResponse {
   binding?: HostBinding;
   runtime?: HostUplinkRuntimeState;
   operation?: UplinkOnboardingOperation;
+  summarySyncStatus?: HostSummarySyncStatus;
+}
+
+function summarySyncLabel(status: HostSummarySyncStatus, enabled: boolean, en: boolean): string {
+  const labels: Record<HostSummarySyncStatus, [string, string]> = {
+    off: ["", ""],
+    pending: enabled ? ["正在同步…", "Syncing…"] : ["正在移除远端配置…", "Removing remote settings…"],
+    waiting: enabled ? ["连接后将自动同步", "Will sync on connection"] : ["连接后将移除远端密钥", "Will remove the key on connection"],
+    synced: ["模型配置已同步", "Model settings synced"],
+    removed: ["已移除远端配置", "Remote settings removed"],
+    unconfigured: ["AI 总结未启用或配置不完整，已移除远端配置", "AI summaries are off or incomplete. Remote settings removed."],
+    failed: ["同步失败，重新连接后将重试", "Sync failed. Will retry on reconnect."],
+  };
+  return labels[status]?.[en ? 1 : 0] ?? "";
 }
 
 function errorText(error: unknown): string {
@@ -102,7 +120,9 @@ export function HostUplinkPanel({
 }): React.JSX.Element {
   const en = activeLanguage(language) === "en";
   const [data, setData] = useState<HostUplinkStatusResponse>();
-  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | undefined>("loading");
+  const [busy, setBusy] = useState<"loading" | "enable" | "policy" | "revoke" | "decommission" | "attach" | "core" | "summary" | undefined>("loading");
+  const [enableHooks, setEnableHooks] = useState(true);
+  const [core, setCore] = useState<UplinkDeployCoreResult>();
   const [directAddress, setDirectAddress] = useState("");
   const [directPort, setDirectPort] = useState("");
   const [error, setError] = useState<string>();
@@ -126,11 +146,30 @@ export function HostUplinkPanel({
 
   useEffect(() => {
     setData(undefined);
+    setCore(undefined);
+    setEnableHooks(true);
     void load();
+    return () => { request.current++; };
   }, [load]);
 
+  const deployCore = async () => {
+    const id = ++request.current;
+    setBusy("core");
+    setCore(undefined);
+    setError(undefined);
+    try {
+      const input: UplinkDeployCoreInput = { hostId, enableHooks };
+      const result = await invoke<UplinkDeployCoreResult>(uplinkChannels.hostDeployCore, input);
+      if (id === request.current) setCore(result);
+    } catch (caught) {
+      if (id === request.current) setError(errorText(caught));
+    } finally {
+      if (id === request.current) setBusy(undefined);
+    }
+  };
+
   const runAction = async (
-    kind: "enable" | "policy" | "revoke" | "decommission" | "attach",
+    kind: "enable" | "policy" | "revoke" | "decommission" | "attach" | "summary",
     channel: string,
     payload: unknown,
   ): Promise<void> => {
@@ -157,6 +196,24 @@ export function HostUplinkPanel({
 
   const badge = statusBadge(data, busy === "loading", en);
   const binding = data?.binding;
+  const summaryEnabled = binding?.summarySyncEnabled === true;
+  const summaryLabel = en ? "Sync AI summary model to this host (offline auto-titles & summaries)" : "同步 AI 总结模型到该主机（离线自动总结标题与进展）";
+  const syncStatus = data?.summarySyncStatus ?? (summaryEnabled ? "pending" : "off");
+  useEffect(() => {
+    if (!binding || busy || (!summaryEnabled && (syncStatus === "off" || syncStatus === "removed"))) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    // Poll only the local sync state. Refreshing hostStatus would also probe the relay.
+    const poll = async () => {
+      try {
+        const status = await invoke<HostSummarySyncStatus>(uplinkChannels.hostSummarySyncStatus, { hostId });
+        if (!cancelled) setData((previous) => previous && { ...previous, summarySyncStatus: status });
+      } catch { /* The binding may have just changed. */ }
+      if (!cancelled) timer = setTimeout(poll, 2000);
+    };
+    timer = setTimeout(poll, syncStatus === "pending" ? 750 : 2000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [binding, busy, hostId, invoke, summaryEnabled, syncStatus]);
   const synthetic = binding && isSyntheticUplinkAddress(binding.boundTarget.address);
   const runtime = data?.runtime;
   const caps = runtime?.capabilities ?? binding?.capabilities;
@@ -282,6 +339,25 @@ export function HostUplinkPanel({
         </div>
       ) : null}
 
+      {binding && (summaryEnabled || (data?.spaceConfigured && !runtime?.identityConflict && !targetChanged(data))) ? (
+        <div className="uplink-switch-group">
+          <label className="uplink-switch-row">
+            <span>
+              <strong>{summaryLabel}</strong>
+              <small>{en
+                ? "This saves the provider API key on the host. Enable only for a host you trust."
+                : "开启后会在远端保存模型 API 密钥。请仅为信任的主机开启。"}</small>
+              <small aria-live="polite">{summarySyncLabel(syncStatus, summaryEnabled, en)}</small>
+            </span>
+            <input type="checkbox" role="switch" aria-label={summaryLabel} checked={summaryEnabled}
+              disabled={Boolean(busy)}
+              onChange={(event) => void runAction("summary", uplinkChannels.hostSetSummarySync, {
+                hostId, enabled: event.target.checked,
+              })} />
+          </label>
+        </div>
+      ) : null}
+
       {caps ? (
         <ul className="host-uplink__caps" aria-label={en ? "Uplink capabilities" : "中继能力诊断"}>
           <li className={caps.controlOnline ? "host-uplink__cap--ok" : "host-uplink__cap--no"}>
@@ -306,6 +382,46 @@ export function HostUplinkPanel({
       {caps?.warnings.map((warning) => <p key={warning} className="uplink-callout--warn">{warning}</p>)}
       {runtime?.lastError ? <p className="dialog-error" role="alert">{runtime.lastError}</p> : null}
       {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+
+      {binding && data?.spaceConfigured && !runtime?.identityConflict && !targetChanged(data) ? (
+        <div className="host-uplink__core">
+          <div className="host-uplink__core-row">
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={Boolean(busy)}
+              onClick={() => void deployCore()}
+            >
+              {busy === "core"
+                ? (en ? "Deploying Core…" : "正在部署 Core…")
+                : (en ? "Deploy / upgrade mobile Core" : "一键部署 / 升级手机直连 Core")}
+            </button>
+            <label className="uplink-checkbox">
+              <input type="checkbox" checked={enableHooks} disabled={Boolean(busy)}
+                onChange={(event) => setEnableHooks(event.target.checked)} />
+              {en ? "Install Claude / Codex wake hooks" : "安装 Claude / Codex 唤醒钩子"}
+            </label>
+          </div>
+          <p className="host-hooks__hint">
+            {en
+              ? "Shares this host’s projects, home, /workspace and /data with authorized phones. Relay may briefly reconnect."
+              : "已授权的手机可访问本机项目、主目录、/workspace 和 /data。部署期间中继可能短暂重连。"}
+          </p>
+          <div role="status" aria-live="polite" className="host-hooks__hint">
+            {busy === "core" && (en ? "Checking the host, installing Core and verifying the mobile socket…" : "正在检查主机、安装 Core 并验证手机直连套接字…")}
+            {core?.socketReady && (
+              <details>
+                <summary>
+                  {en ? `Core ${core.coreVersion} · Socket ready · ${core.roots.length} roots` : `Core ${core.coreVersion} · 套接字就绪 · ${core.roots.length} 个根目录`}
+                  {core.hooksInstalled && (en ? " · Hooks installed" : " · 钩子已安装")}
+                </summary>
+                {core.roots.map((dir) => <div key={dir}>{dir}</div>)}
+              </details>
+            )}
+          </div>
+          {core && !core.ok && <p role="alert" className="dialog-error">{core.error || (en ? "Core deployment failed" : "Core 部署失败")}</p>}
+        </div>
+      ) : null}
 
       <div className="host-hooks__actions">
         {data?.spaceConfigured && !synthetic ? (
@@ -335,9 +451,11 @@ export function HostUplinkPanel({
                 const msg = en
                   ? "Revoke this Mac's uplink access to this host? Other authorized Macs will keep working."
                   : "取消本台 Mac 对这台主机的中继授权？其他已授权 Mac 不受影响。";
-                if (window.confirm(msg)) {
-                  void runAction("revoke", uplinkChannels.hostRevokeThisDevice, { hostId });
-                }
+                void (async () => {
+                  if (await confirmAction({ message: msg, danger: true })) {
+                    await runAction("revoke", uplinkChannels.hostRevokeThisDevice, { hostId });
+                  }
+                })();
               }}
             >
               {busy === "revoke" ? (en ? "Revoking…" : "正在取消…") : (en ? "Unbind this Mac" : "取消本机授权")}
@@ -350,9 +468,11 @@ export function HostUplinkPanel({
                 const msg = en
                   ? "Decommission uplink globally on this remote host? ALL Macs in your Space will lose relay access to this host."
                   : "彻底退役这台远端主机的中继服务？同空间内的所有 Mac 都将失去该主机的中继连接。";
-                if (window.confirm(msg)) {
-                  void runAction("decommission", uplinkChannels.hostDecommission, { hostId });
-                }
+                void (async () => {
+                  if (await confirmAction({ message: msg, danger: true })) {
+                    await runAction("decommission", uplinkChannels.hostDecommission, { hostId });
+                  }
+                })();
               }}
             >
               {busy === "decommission" ? (en ? "Decommissioning…" : "正在退役…") : (en ? "Decommission host" : "彻底退役远端中继")}

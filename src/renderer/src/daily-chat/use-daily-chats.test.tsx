@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   dailyChatChannels, type DailyChatListResponse, type DailyChatModelOption, type DailyChatSummary, type DailyChatSummaryPatch,
 } from "../../../shared/daily-chat";
+import type { BrainModelOption } from "../../../shared/bot-contracts";
 import { dailyChatClient, useDailyChats, type DailyChatClient } from "./use-daily-chats";
 
 beforeEach(() => {
@@ -169,10 +170,101 @@ describe("useDailyChats", () => {
     expect(client.models.mock.calls).toEqual([[undefined], [{ refresh: true }]]);
   });
 
+  it("uses ACP capabilities on cached Antigravity rows while discovery is pending", async () => {
+    const model: DailyChatModelOption = {
+      id: "neon", label: "Neon", model: "neon", providerLabel: "Antigravity", providerLabelEn: "Antigravity",
+      provider: "antigravity", driver: "antigravity", status: "ready",
+      binding: { kind: "cli", provider: "antigravity", model: "neon", accountId: "system" },
+      capabilities: { supportsEffort: true, supportedEfforts: ["high"], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+    };
+    localStorage.setItem("elo.daily-chat-models.v1", JSON.stringify([model]));
+    const capabilities = { ...model.capabilities, supportsImages: true, supportsTools: true, resumeMode: "native" };
+    const models = vi.fn().mockResolvedValueOnce({ models: [], discoveryPending: true })
+      .mockResolvedValue({ models: [{ ...model, capabilities, label: "Gemini Neon" }] });
+    let invalidate!: () => void;
+    vi.stubGlobal("moshi", {
+      invoke: async (channel: string) => channel === dailyChatChannels.models ? models() : { summaryVersion: 0, chats: [] },
+      onModelOptionsUpdated: () => vi.fn(),
+      onDailyChatModelsInvalidated: (fn: () => void) => { invalidate = fn; return vi.fn(); },
+    });
+    const { result } = renderHook(() => useDailyChats());
+    expect(result.current.models?.[0]).toMatchObject({ label: "Neon", capabilities });
+    await act(async () => { await result.current.loadModels(); });
+    expect(result.current.models?.[0]?.capabilities).toEqual(capabilities);
+    act(() => invalidate());
+    await waitFor(() => expect(result.current.models?.[0]).toMatchObject({ label: "Gemini Neon", capabilities }));
+  });
+
+  it("shows a persistent default catalog during reload and re-reads a pushed change without a forced refresh", async () => {
+    const model: DailyChatModelOption = {
+      id: "m", label: "Cached", model: binding.model, providerLabel: "OpenAI", providerLabelEn: "OpenAI",
+      provider: "openai", driver: "api", binding, status: "ready",
+      capabilities: { supportsEffort: false, supportedEfforts: [], supportsImages: true, supportsTools: false, resumeMode: "local-jsonl" },
+    };
+    localStorage.setItem("elo.daily-chat-models.v1", JSON.stringify([model]));
+    let push!: (options: BrainModelOption[]) => void;
+    let finish!: (response: { models: DailyChatModelOption[] }) => void;
+    const models = vi.fn().mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue({ models: [{ ...model, label: "New" }] });
+    const invoke = vi.fn(async (channel: string, input?: unknown) =>
+      channel === dailyChatChannels.models ? models(input) : { summaryVersion: 0, chats: [] });
+    vi.stubGlobal("moshi", { invoke, onModelOptionsUpdated: (fn: typeof push) => { push = fn; return vi.fn(); } });
+    const { result, unmount } = renderHook(() => useDailyChats());
+    expect(result.current.models).toEqual([model]);
+    expect(result.current.modelsLoading).toBe(false);
+    await waitFor(() => expect(models).toHaveBeenCalledOnce());
+    const rows: BrainModelOption[] = [{ provider: "openai", id: "test", label: "New", supportedEfforts: [] }];
+    act(() => { push(rows); push(rows); });
+    // The old read can hang forever. It must neither gate nor overwrite the pushed refresh.
+    await waitFor(() => expect(result.current.models?.[0].label).toBe("New"));
+    await act(async () => finish({ models: [model] }));
+    expect(result.current.models?.[0].label).toBe("New");
+    expect(models.mock.calls).toEqual([[undefined], [undefined]]);
+    expect(JSON.parse(localStorage.getItem("elo.daily-chat-models.v1")!)[0].label).toBe("New");
+    unmount();
+    localStorage.setItem("elo.daily-chat-models.v1", "invalid");
+    const next = renderHook(() => useDailyChats());
+    expect(next.result.current.models?.[0].label).toBe("New");
+    await waitFor(() => expect(next.result.current.summaryVersion).toBe(0));
+  });
+
+  it("revalidates bindings even when active models are identical and keeps good rows on empty or unsafe refreshes", async () => {
+    const model: DailyChatModelOption = {
+      id: "m", label: "Cached", model: binding.model, providerLabel: "OpenAI", providerLabelEn: "OpenAI",
+      provider: "openai", driver: "api", binding, status: "ready",
+      capabilities: { supportsEffort: false, supportedEfforts: [], supportsImages: true, supportsTools: false, resumeMode: "local-jsonl" },
+    };
+    const next = { ...model, binding: { ...binding, endpointHost: "other.example" } };
+    const models = vi.fn().mockResolvedValueOnce({ models: [model] }).mockResolvedValueOnce({ models: [next] })
+      .mockResolvedValueOnce({ models: [] }).mockResolvedValueOnce({ models: [{ ...model, binding: { ...binding, token: "private" } }] });
+    let invalidate!: () => void;
+    const stop = vi.fn();
+    vi.stubGlobal("moshi", {
+      invoke: async (channel: string) => channel === dailyChatChannels.models ? models() : { summaryVersion: 0, chats: [] },
+      onModelOptionsUpdated: () => vi.fn(),
+      onDailyChatModelsInvalidated: (listener: () => void) => { invalidate = listener; return stop; },
+    });
+    const { result, unmount } = renderHook(() => useDailyChats());
+    await waitFor(() => expect(result.current.models).toEqual([model]));
+    await act(async () => { await result.current.loadModels(); });
+    expect(models).toHaveBeenCalledOnce();
+    act(() => { invalidate(); invalidate(); });
+    await waitFor(() => expect(result.current.models).toEqual([next]));
+    await act(async () => { await result.current.loadModels(true); });
+    expect(result.current.modelsLoading).toBe(false);
+    await act(async () => { await expect(result.current.loadModels(true)).rejects.toThrow(); });
+    expect(result.current.models).toEqual([next]);
+    expect(JSON.parse(localStorage.getItem("elo.daily-chat-models.v1")!)).toEqual([next]);
+    unmount();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
   it("remembers independent draft defaults and tolerates missing or invalid preload listeners", async () => {
     const { client } = mockClient();
     const { result, unmount } = renderHook(() => useDailyChats(client));
     await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.updateDefaults({ modelId: "sk-proj-private", effort: "high" }));
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ effort: "high" });
     act(() => result.current.updateDefaults({ modelId: "codex-system", effort: "high" }));
     expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: "codex-system", effort: "high" });
     unmount();

@@ -12,6 +12,9 @@ const copy = {
     revealSessionsHint: "例如从看板任务打开它关联的终端",
     revealBots: "Bot 对话",
     revealBotsHint: "例如从通知打开 Bot 对话",
+    workbenchTitle: "工作台",
+    docking: "工作台多方向停靠与窗口磁吸（旧版）",
+    dockingHint: "默认固定在右侧。开启后可拖到四边或在窗口内浮动。磁吸设置在下次弹出 Code 窗口时生效。",
   },
   en: {
     deleteTitle: "Delete confirmations",
@@ -24,6 +27,9 @@ const copy = {
     revealSessionsHint: "For example, the terminal linked to a board task",
     revealBots: "Bot conversations",
     revealBotsHint: "For example, a Bot conversation opened from a notification",
+    workbenchTitle: "Workbench",
+    docking: "Multi-edge workbench docking & window snap (legacy)",
+    dockingHint: "Fixed on the right by default. Enable to dock on any edge or float inside the window. Snapping changes apply the next time you pop out Code.",
   },
 } as const;
 
@@ -52,6 +58,19 @@ export function SidebarPage({ language, value, onChange }: DisplayPageProps): Re
             aria-label={t.revealBots}
             checked={value.revealBots}
             onChange={(event) => onChange({ ...value, revealBots: event.target.checked })}
+          />
+        </label>
+      </div>
+      <h3 className="settings-section-title">{t.workbenchTitle}</h3>
+      <div className="settings-box">
+        <label className="settings-row settings-row--switch">
+          <span><strong>{t.docking}</strong><small>{t.dockingHint}</small></span>
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label={t.docking}
+            checked={value.surfaceDockingEnabled}
+            onChange={(event) => onChange({ ...value, surfaceDockingEnabled: event.target.checked })}
           />
         </label>
       </div>

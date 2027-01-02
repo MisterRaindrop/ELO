@@ -1417,7 +1417,7 @@ mod history_tests {
 
         // Hold the real single-flight result unpublished until both replies
         // arrive. This cannot accidentally pass because the OS scan was fast.
-        let flight = server.process_cache.flight(pid, Some(pid));
+        let flight = server.process_cache.flight(pid, Some(pid), None);
         flight.get_or_init(|| {
             for i in 0..18 {
                 send(json!({"type":"processInfo","id":i.to_string(),"payload":{"id":"term"}}));
@@ -1435,7 +1435,7 @@ mod history_tests {
             assert_eq!(attach["payload"]["info"]["cols"], 90);
             assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
             assert_eq!(Arc::strong_count(&flight), 19);
-            server.process_cache.read(pid, Some(pid))
+            server.process_cache.read(pid, Some(pid), None)
         });
         let mut replies = std::collections::HashSet::new();
         for _ in 0..18 {

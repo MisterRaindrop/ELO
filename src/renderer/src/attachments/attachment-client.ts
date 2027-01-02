@@ -604,6 +604,8 @@ export function useComposerAttachments({
   const activeJobsRef = useRef(new Map<string, { jobId: string; hostId: string; token: number }>());
   const jobTokenRef = useRef(0);
   const pendingTasksRef = useRef(new Set<Promise<unknown>>());
+  // Keep hasPendingTasks() synchronous for Enter, and refresh the Send button during inspection.
+  const [, setPending] = useState(false);
   const localFilesRef = useRef(new Map<string, File>());
 
   const setItems = useCallback((updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])): void => {
@@ -632,7 +634,9 @@ export function useComposerAttachments({
   const trackTask = useCallback(<T,>(promise: Promise<T>): Promise<T> => {
     const tracked = promise.finally(() => {
       pendingTasksRef.current.delete(tracked);
+      if (!pendingTasksRef.current.size && mountedRef.current) setPending(false);
     });
+    if (!pendingTasksRef.current.size) setPending(true);
     pendingTasksRef.current.add(tracked);
     return tracked;
   }, []);
@@ -1019,30 +1023,27 @@ export function useComposerAttachments({
     return true;
   }, [reportError, setItems, stageItem]);
 
-  const pickFiles = useCallback(async (): Promise<boolean> => {
-    if (optionsRef.current.disabled) return false;
-    const result = await clientRef.current.pick({
-      mode: optionsRef.current.cloudTarget ? "image" : "file",
-      multiple: true,
-    });
-    if (!result) return false;
-    if (result.canceled || !result.items.length) return true;
-    appendInspectedItems(result.items);
-    return true;
-  }, [appendInspectedItems]);
-
-  const pickFolders = useCallback(async (): Promise<boolean> => {
-    if (optionsRef.current.disabled) return false;
-    if (optionsRef.current.cloudTarget) {
-      reportError(optionsRef.current.t.cloudImagesOnly);
+  const pick = useCallback(async (mode: "file" | "folder"): Promise<boolean> => {
+    const { disabled, cloudTarget, t } = optionsRef.current;
+    if (disabled) return false;
+    if (mode === "folder" && cloudTarget) {
+      reportError(t.cloudImagesOnly);
       return true;
     }
-    const result = await clientRef.current.pick({ mode: "folder", multiple: true });
-    if (!result) return false;
-    if (result.canceled || !result.items.length) return true;
-    appendInspectedItems(result.items);
+    const generation = generationRef.current;
+    try {
+      const result = await clientRef.current.pick({ mode: cloudTarget ? "image" : mode, multiple: true });
+      if (!mountedRef.current || generation !== generationRef.current) return true;
+      if (!result) return false;
+      if (!result.canceled && result.items.length) appendInspectedItems(result.items);
+    } catch (reason) {
+      if (mountedRef.current && generation === generationRef.current) reportError(cleanAttachmentError(reason));
+    }
     return true;
   }, [appendInspectedItems, reportError]);
+
+  const pickFiles = useCallback(() => pick("file"), [pick]);
+  const pickFolders = useCallback(() => pick("folder"), [pick]);
 
   const addDroppedFiles = useCallback((files: readonly File[]): Promise<boolean> => {
     if (optionsRef.current.disabled || !files.length) return Promise.resolve(false);
@@ -1089,13 +1090,16 @@ export function useComposerAttachments({
           extrasByPath.set(path, { file, previewUrl, ownsPreviewUrl, memoryImage });
         }
 
-        const inspected = await clientRef.current.inspect({ paths: withPath.map((entry) => entry.path) });
+        let inspected: InspectedLocalAttachment[] | null;
+        try {
+          inspected = await clientRef.current.inspect({ paths: withPath.map((entry) => entry.path) });
+        } catch (reason) {
+          extrasByPath.forEach(revokeOwnedAttachmentPreview);
+          if (mountedRef.current && generation === generationRef.current) reportError(cleanAttachmentError(reason));
+          return false;
+        }
         if (!mountedRef.current || generation !== generationRef.current) {
-          for (const extra of extrasByPath.values()) {
-            if (extra.ownsPreviewUrl && extra.previewUrl) {
-              revokeOwnedAttachmentPreview({ previewUrl: extra.previewUrl, ownsPreviewUrl: true });
-            }
-          }
+          extrasByPath.forEach(revokeOwnedAttachmentPreview);
           return false;
         }
         const resolved: InspectedLocalAttachment[] = inspected ?? withPath.map(({ file, path }) => {

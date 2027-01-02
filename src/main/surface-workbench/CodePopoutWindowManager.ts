@@ -134,11 +134,12 @@ export class CodePopoutWindowManager {
       minWidth: Math.min(MIN_POPUP_WIDTH, bounds.width),
       minHeight: Math.min(380, bounds.height),
       show: false,
-      backgroundColor: payload.colorScheme === "light" ? "#ffffff" : "#1b1b1d",
+      backgroundColor: payload.colorScheme === "light" ? "#ffffff" : "#111114",
       title: payload.workspacePath
         ? `Code · ${payload.workspacePath.split("/").pop() || payload.workspacePath}`
         : "ELO · Code",
       titleBarStyle: "hiddenInset",
+      ...(process.platform === "darwin" ? { trafficLightPosition: { x: 12, y: 12 } } : {}),
       webPreferences: {
         preload: join(__dirname, "../preload/index.cjs"),
         additionalArguments: [
@@ -188,7 +189,7 @@ export class CodePopoutWindowManager {
           this.finishDock(dockRequest, ownerScopeKey);
           dockRequest.finish(true);
         } else if (announcedOpen) {
-          this.options.emitToMain({ type: "code-popout-changed", open: false, ownerScopeKey });
+          this.options.emitToMain({ type: "code-popout-changed", open: false, reason: "closed", ownerScopeKey });
         }
         resolve({ open: false });
       });
@@ -205,7 +206,7 @@ export class CodePopoutWindowManager {
         popup.webContents.removeListener("did-fail-load", onFailLoad);
         popup.show();
         if (popup.isDestroyed()) return;
-        this.startSnapTracking(popup, language);
+        if (payload.snapDockingEnabled === true) this.startSnapTracking(popup, language);
         this.opening = null;
         this.options.emitToMain({ type: "code-popout-changed", open: true, ownerScopeKey });
         resolve({ open: true });
@@ -332,6 +333,7 @@ export class CodePopoutWindowManager {
     this.options.emitToMain({
       type: "code-popout-changed",
       open: false,
+      reason: "return",
       ownerScopeKey,
       dockEdge: req?.dockEdge,
       activeFilePath: req?.activeFilePath,

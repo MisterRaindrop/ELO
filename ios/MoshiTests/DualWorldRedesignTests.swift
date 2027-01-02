@@ -1,5 +1,8 @@
+import CryptoKit
 import Foundation
+import Observation
 import SwiftUI
+import Synchronization
 import XCTest
 @testable import Moshi
 @testable import MoshiCore
@@ -275,7 +278,11 @@ import XCTest
         let sortedByName = SidebarGroupingEngine.buildGroups(
             topology: topology, macName: "Studio", groupBy: .project, sortBy: .name, hideIdle: false
         ).flatMap(\.items)
-        XCTAssertEqual(sortedByName.map(\.title), ["claude-review", "修复 iOS 侧边栏会话标题"])
+        // The order of Han and Latin scripts depends on the simulator's locale.
+        let expected = ["claude-review", "修复 iOS 侧边栏会话标题"].sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        XCTAssertEqual(sortedByName.map(\.title), expected)
 
         // Prefetched titleOverrides fill in semantic titles for older Mac hosts without snapshot `title`,
         // while direct `session.title` still wins when present.
@@ -321,6 +328,55 @@ import XCTest
         titleStore.ingestInbox(inbox)
         XCTAssertEqual(titleStore.titlesBySessionID["s-fallback"], "收件箱更新后的标题")
         XCTAssertGreaterThan(titleStore.revision, revBefore)
+    }
+
+    func testWorkInboxAndSidebarPreferNativeTitlesOverInboxSummaries() throws {
+        let native = "Explain relay or node discovery feature"
+        let summary = "核查 iOS 多设备中继直连功能"
+        var snapshot = makeStore().snapshot
+        snapshot.sessions = [
+            .init(id: "relay", hostID: "local", name: "ELO-relay", kind: .tmux,
+                  directory: "/ELO", state: "completed", title: native),
+            .init(id: "legacy", hostID: "local", name: "ELO-legacy", kind: .tmux,
+                  directory: "/ELO", state: "completed"),
+            .init(id: "fallback", hostID: "local", name: "ELO-fallback", kind: .tmux,
+                  directory: "/ELO", state: "completed", title: "Untitled")
+        ]
+        let topology = WorkspaceTopology(snapshot: snapshot, preferences: Preferences())
+        let inbox = try inboxSnapshot([
+            inboxEvent("relay", title: summary),
+            inboxEvent("legacy", title: "Older summary"),
+            inboxEvent("fallback", title: "Review deployment")
+        ])
+        let overrides = ["relay": "Stale cached title", "legacy": "Check host connectivity"]
+        let work = WorkHomeEngine.buildInbox(
+            inboxSnapshot: inbox, topology: topology, isRemote: true, macName: "Studio",
+            botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [], titleOverrides: overrides, now: now
+        )
+        let sidebar = SidebarGroupingEngine.buildGroups(
+            topology: topology, macName: "Studio", groupBy: .project, sortBy: .recent, hideIdle: false,
+            titleOverrides: overrides
+        ).flatMap(\.items)
+
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "relay" }?.title, native)
+        XCTAssertEqual(sidebar.first { $0.id == "relay" }?.title, native)
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "legacy" }?.title, "Check host connectivity")
+        XCTAssertEqual(work.inbox.first { $0.sessionID == "fallback" }?.title, "Review deployment")
+    }
+
+    func testSessionTitleIngestionBatchesRevision() throws {
+        let titles = SessionTitleStore(defaults: try isolatedDefaults())
+        let snapshot = try inboxSnapshot([
+            inboxEvent("a", title: "Review the plan"),
+            inboxEvent("b", title: "Run the tests"),
+            inboxEvent("c", title: "Update the docs")
+        ])
+        let before = titles.revision
+        titles.ingestInbox(snapshot)
+        XCTAssertEqual(titles.titlesBySessionID, ["a": "Review the plan", "b": "Run the tests", "c": "Update the docs"])
+        XCTAssertEqual(titles.revision, before + 1)
+        titles.ingestInbox(snapshot)
+        XCTAssertEqual(titles.revision, before + 1)
     }
 
     func testWorktreeDetectionRejectsSyntheticMainAndUnlinkedDirectories() throws {
@@ -509,6 +565,144 @@ import XCTest
         XCTAssertTrue(resurfaced.inbox.contains { $0.id == "session:done-1" })
     }
 
+    func testWorkInboxBackgroundRebuildKeepsReadyPhase() async throws {
+        let store = makeStore()
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        let initial = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(initial.phase, .connecting)
+        await cache.inbox.prepare(initial.key, cache: cache, store: store)
+        let loaded = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(loaded.phase, .active)
+        XCTAssertFalse(try XCTUnwrap(loaded.projection).working.isEmpty)
+
+        store.preferences.lastTerminalSessionID = "check"
+        let pending = WorkInboxState(cache: cache, store: store)
+        XCTAssertNotEqual(pending.key.home.workspace.topologyRevision, loaded.key.home.workspace.topologyRevision)
+        XCTAssertEqual(cache.inbox.preparedKey, loaded.key)
+        XCTAssertEqual(pending.projection, loaded.projection)
+        XCTAssertEqual(pending.phase, .active)
+        await cache.inbox.prepare(pending.key, cache: cache, store: store)
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).phase, .active)
+    }
+
+    func testWorkInboxEquivalentProjectionReusesEntry() async throws {
+        let store = makeStore()
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        let first = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        await cache.inbox.prepare(first, cache: cache, store: store)
+        let entry = try XCTUnwrap(cache.inbox.entry)
+        let published = Mutex(false)
+        withObservationTracking {
+            _ = cache.inbox.entry
+        } onChange: {
+            published.withLock { $0 = true }
+        }
+        cache.updateArchive(["not-in-this-workspace"])
+        let next = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        XCTAssertNotEqual(first, next)
+        await cache.inbox.prepare(next, cache: cache, store: store)
+        XCTAssertEqual(cache.inbox.preparedKey, next)
+        XCTAssertEqual(cache.inbox.entry, entry)
+        XCTAssertFalse(published.withLock { $0 })
+
+        store.removeHost("cloud")
+        let changed = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        await cache.inbox.prepare(changed, cache: cache, store: store)
+        XCTAssertTrue(published.withLock { $0 })
+        XCTAssertEqual(cache.inbox.entry?.key, changed)
+        XCTAssertNotEqual(cache.inbox.entry?.value, entry.value)
+    }
+
+    func testWorkInboxRowPresentationEquality() throws {
+        let original = try XCTUnwrap(inboxSnapshot([inboxEvent("s")]).items.first)
+        let updated = try XCTUnwrap(inboxSnapshot([
+            inboxEvent("s", summaryText: "New detail", searchText: "New keywords")
+        ]).items.first)
+        func label(_ event: MobileInboxItem, title: String = "Review", status: String = "已完成",
+                   tone: WorkInboxItemTone = .completed, project: String = "ELO", host: String = "Studio",
+                   time: String = "1m", offset: TimeInterval = 0, dimmed: Bool = false) -> WorkHomeRowLabel {
+            let item = WorkInboxRowItem(
+                id: event.threadKey, target: .session(id: "s"), title: title, projectLabel: project,
+                hostLabel: host, tone: tone, statusLabel: status, timeText: time, sortDate: now.addingTimeInterval(offset),
+                unread: false, priorityRank: 5, canArchive: true, canUnarchive: false, sessionID: "s", inboxItem: event
+            )
+            return WorkHomeRowLabel(item: item, dimmed: dimmed)
+        }
+        let row = label(original)
+        XCTAssertNotEqual(original, updated)
+        XCTAssertEqual(row, label(updated))
+        XCTAssertEqual(row, label(original, time: "2m"))
+        XCTAssertNotEqual(row, label(original, time: ""))
+        XCTAssertNotEqual(row, label(original, title: "Revised"))
+        XCTAssertNotEqual(row, label(original, status: "已归档"))
+        XCTAssertNotEqual(row, label(original, tone: .failed))
+        XCTAssertNotEqual(row, label(original, project: "Docs"))
+        XCTAssertNotEqual(row, label(original, host: "Atlas"))
+        XCTAssertNotEqual(row, label(original, offset: 1))
+        XCTAssertNotEqual(row, label(original, dimmed: true))
+    }
+
+    func testWorkInboxStableOrderingForEqualDatesAndTitles() throws {
+        let events = InboxBucket.allCases.flatMap { bucket in
+            ["z", "a"].map { inboxEvent("\(bucket.rawValue)-\($0)", bucket: bucket) }
+        }
+        for order in [events, Array(events.reversed())] {
+            let result = WorkHomeEngine.buildInbox(
+                inboxSnapshot: try inboxSnapshot(order), topology: WorkspaceTopology(snapshot: .empty, preferences: Preferences()),
+                isRemote: true, macName: "Studio", botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [], now: now
+            )
+            XCTAssertEqual(result.inbox.map(\.id), ["session:inbox-a", "session:inbox-z"])
+            XCTAssertEqual(result.working.map(\.id), ["session:working-a", "session:working-z"])
+            XCTAssertEqual(result.archived.map(\.id), ["session:settled-a", "session:settled-z"])
+        }
+    }
+
+    func testWorkInboxFallbackCompletedArchiveRoundTrip() async throws {
+        let doneID = UUID().uuidString
+        let runningID = UUID().uuidString
+        var snapshot = makeStore().snapshot
+        snapshot.sessions = [
+            .init(id: doneID, hostID: "local", name: "Review", kind: .tmux, directory: "/ELO", state: "completed", agentType: "codex"),
+            .init(id: runningID, hostID: "local", name: "Build", kind: .tmux, directory: "/ELO", state: "working", agentType: "codex")
+        ]
+        let store = WorkspaceStore(initialSnapshot: snapshot)
+        let inbox = WorkInboxStore()
+        inbox.syncClientIfNeeded(store)
+        defer {
+            SessionArchiveStore.setArchived(false, sessionID: doneID)
+            SessionArchiveStore.setArchived(false, sessionID: runningID)
+        }
+        let fallback = MobileInboxSnapshot.fallback(workspace: snapshot, now: now)
+        func project() -> WorkInboxProjection {
+            WorkHomeEngine.buildInbox(
+                inboxSnapshot: fallback, topology: store.topology, isRemote: false, macName: store.macName,
+                botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [],
+                archivedSessionIDs: inbox.archivedSessionIDs, localArchivedEvents: inbox.localArchivedEvents, now: now
+            )
+        }
+        let initial = project()
+        let completed = try XCTUnwrap(initial.inbox.first { $0.sessionID == doneID })
+        let worker = try XCTUnwrap(initial.working.first { $0.sessionID == runningID })
+        XCTAssertEqual(completed.tone, .completed)
+        XCTAssertTrue(completed.canArchive)
+        XCTAssertFalse(worker.canArchive)
+        XCTAssertFalse(worker.canUnarchive)
+        let revision = inbox.revision
+        await inbox.archive(worker, store: store)
+        await inbox.unarchive(worker, store: store)
+        XCTAssertEqual(inbox.revision, revision)
+        await inbox.archive(completed, store: store)
+        XCTAssertTrue(SessionArchiveStore.isArchived(doneID))
+        let archived = project()
+        XCTAssertFalse(archived.inbox.contains { $0.id == completed.id })
+        let settled = try XCTUnwrap(archived.archived.first { $0.id == completed.id })
+        XCTAssertTrue(settled.canUnarchive)
+        XCTAssertFalse(settled.canArchive)
+        await inbox.unarchive(settled, store: store)
+        XCTAssertFalse(SessionArchiveStore.isArchived(doneID))
+        XCTAssertEqual(project(), initial)
+    }
+
     func testWorkInboxKeepsOfflineSessionsVisibleAndRejectsPreviousConnection() async throws {
         let cache = WorkProjectionCache(defaults: try isolatedDefaults())
         var snapshot = makeStore().snapshot
@@ -586,37 +780,46 @@ import XCTest
         XCTAssertNil(cache.visibleHome(store))
     }
 
-    func testBoardReusesGroupedRowsAcrossColumnSwitchAndUpdatesArchivesAndTopology() async throws {
-        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+    func testBoardReusesGroupedRowsAcrossColumnSwitchAndIgnoresInboxArchives() async throws {
+        let defaults = try isolatedDefaults()
+        let board = WorkBoardStore(defaults: defaults)
+        let cache = WorkProjectionCache(defaults: defaults, boardStore: board)
         var snapshot = makeStore().snapshot
         snapshot.sessions[0].state = "failed"
+        snapshot.sessions[0].title = "Review notes"
         snapshot.hosts[1].online = false
+        snapshot.hosts[2].isLocal = true
         let store = WorkspaceStore(initialSnapshot: snapshot)
         let nav = NavigationCoordinator()
-        let key = cache.workspaceKey(store)
+        let key = cache.boardRowsKey(store)
         await cache.prepareBoard(key, store: store)
-        let board = try XCTUnwrap(cache.board?.value)
-        XCTAssertEqual(board.columns, [.waiting, .running, .paused, .done, .failed, .unavailable])
-        XCTAssertEqual(board.sessionsByColumn[.failed]?.map(\.id), ["notes"])
-        XCTAssertEqual(board.sessionsByColumn[.unavailable]?.map(\.id), ["publish"])
-        let first = try XCTUnwrap(board.sessionsByColumn[.running])
+        XCTAssertEqual(cache.visibleBoard(store)?.addableRows.count, 5)
+        XCTAssertTrue(try XCTUnwrap(cache.visibleBoard(store)).rowsByColumn.isEmpty)
+
+        board.addSessions(["publish", "notes", "check"], toColumn: "todo")
+        let first = try XCTUnwrap(cache.visibleBoard(store)?.rowsByColumn["todo"])
+        XCTAssertEqual(first.compactMap(\.sessionID), ["notes", "publish", "check"])
+        XCTAssertEqual(first.map(\.statusLabel), ["失败", "不可用", "工作中"])
+        XCTAssertEqual(first.first?.title, "Review notes")
+        XCTAssertEqual(first.first?.hostLabel, "本机")
         for column in board.columns {
-            nav.boardColumn = column
-            await cache.prepareBoard(cache.workspaceKey(store), store: store)
-            XCTAssertEqual(cache.board?.key, key)
+            nav.boardColumnID = column.id
+            await cache.prepareBoard(cache.boardRowsKey(store), store: store)
+            XCTAssertEqual(cache.boardRowsKey(store), key)
         }
-        let after = try XCTUnwrap(cache.board?.value.sessionsByColumn[.running])
+        let after = try XCTUnwrap(cache.visibleBoard(store)?.rowsByColumn["todo"])
         first.withUnsafeBufferPointer { left in
             after.withUnsafeBufferPointer { right in XCTAssertEqual(left.baseAddress, right.baseAddress) }
         }
         cache.updateArchive(["notes", "publish"])
-        await cache.prepareBoard(cache.workspaceKey(store), store: store)
-        XCTAssertEqual(cache.board?.value.columns, [.waiting, .running, .paused, .done])
+        await cache.prepareBoard(cache.boardRowsKey(store), store: store)
+        XCTAssertEqual(cache.visibleBoard(store)?.rowsByColumn["todo"]?.compactMap(\.sessionID), ["notes", "publish", "check"])
         store.removeHost("local")
-        await cache.prepareBoard(cache.workspaceKey(store), store: store)
+        await cache.prepareBoard(cache.boardRowsKey(store), store: store)
         await cache.prepareBoard(key, store: store)
-        XCTAssertEqual(cache.board?.value.sessionsByColumn[.unavailable]?.count, 3)
-        XCTAssertNil(cache.board?.value.sessionsByColumn[.running])
+        XCTAssertEqual(cache.visibleBoard(store)?.rowsByColumn["todo"]?.map(\.statusLabel), ["失败", "不可用", "不可用"])
+        store.detach()
+        XCTAssertNil(cache.visibleBoard(store))
     }
 
     func testWorkHomeDistinguishesFirstLoadCacheFailurePartialAndEmptyAfterRecovery() {
@@ -699,6 +902,22 @@ import XCTest
         XCTAssertTrue(DrawerInteraction.target(open: true, translation: -70, velocity: 0, width: 300))
         XCTAssertTrue(DrawerInteraction.target(open: false, translation: 70, velocity: 900, width: 300))
         XCTAssertFalse(DrawerInteraction.target(open: true, translation: -70, velocity: -900, width: 300))
+    }
+
+    func testDrawerOpeningRespectsWorkRowOwnership() {
+        let right = CGPoint(x: 250, y: 10)
+        for tenth in 0..<320 {
+            let x = CGFloat(tenth) / 10
+            XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right,
+                                                      startsInProtectedRow: true), "Protected row at \(x)")
+            XCTAssertTrue(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right),
+                          "Unobstructed edge at \(x)")
+        }
+        for x: CGFloat in [-0.1, 32, 32.1, 390] {
+            XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right))
+        }
+        XCTAssertTrue(DrawerInteraction.accepts(open: true, root: false, startX: 120,
+                                                velocity: CGPoint(x: -250, y: 10), startsInProtectedRow: true))
     }
 
     func testWorkRowWrapsBilingualSessionAndHostNamesAtAccessibilitySizes() {
@@ -888,6 +1107,179 @@ import XCTest
 
     // MARK: - New Work
 
+    func testChatMatchesTerminalVariantsInBothDirectionsAndFallsBackToInstalledCLIs() async throws {
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["remote-chat:create"], replies: [])
+        defer { store.detach() }
+        let cache = ModelCatalogCache(defaults: try isolatedDefaults())
+        let key = try XCTUnwrap(store.macClient?.credentials.pairingCacheKey)
+        var family = catalogModel("antigravity", "gemini-4-neon")
+        family.variants = ["high": "gemini-4-neon-high"]
+        let fixed = catalogModel("antigravity", "gemini-4-neon-high")
+        let defaults = MobileAgentDefaultsSnapshot(defaultAgent: "antigravity", defaultWorktreeMode: false, agents: [
+            .init(id: "cursor", label: "Cursor", installed: true, model: "", reasoningEffort: "", permissionMode: ""),
+            .init(id: "shell", label: "Shell", installed: true, model: "", reasoningEffort: "", permissionMode: "")
+        ])
+        cache.save(dailyModels: [fixed, family, catalogModel("gemini", ""), catalogModel("opencode", "")],
+                   agentDefaults: defaults, for: key)
+        let flow = NewWorkFlowModel(modelCache: cache)
+        flow.loadModels(store: store)
+        let launch = NewWorkFlowModel.Launch()
+        launch.mode = .chat
+        await flow.loadChatModels(launch, store: store, refresh: false)
+        XCTAssertEqual(launch.models.map(\.agentCLI), ["antigravity", "antigravity", "gemini", "opencode", "cursor"])
+        XCTAssertTrue(bridge.commands.isEmpty)
+
+        let other = catalogModel("antigravity", "")
+        launch.models = MinimalComposerModelCatalog.workCLIOptions(from: [other, family])
+        flow.syncChatSelection(launch)
+        XCTAssertEqual(launch.modelID, family.id)
+        XCTAssertEqual(launch.effort, .high)
+        XCTAssertEqual(flow.effort, .auto)
+        flow.selectedAgentID = family.id
+        flow.effort = .high
+        launch.models = MinimalComposerModelCatalog.workCLIOptions(from: [other, fixed])
+        flow.syncChatSelection(launch)
+        XCTAssertEqual(launch.modelID, fixed.id)
+        XCTAssertEqual(launch.effort, .high)
+    }
+
+    func testFederatedTerminalSwitchesCatalogsAndFallsBackWhenUnavailable() async throws {
+        let first = WorkCommandFixture(), second = WorkCommandFixture()
+        let firstStore = try await first.connect(capabilities: [], replies: [
+            .init(result: ["agents": [], "discoveryPending": true]),
+            .init(result: ["agents": [
+                ["id": "gemini", "label": "Gemini", "available": true, "models": [["id": "pro", "label": "Gemini Pro"]]],
+                ["id": "claude", "label": "Claude", "available": false, "models": []]
+            ]])
+        ])
+        let cursor: JSONValue = ["id": "cursor", "label": "Cursor", "available": true, "models": []]
+        let secondStore = try await second.connect(capabilities: [], replies: [
+            .init(result: ["agents": [cursor]]),
+            .init(result: ["agents": [cursor], "discoveryPending": true]),
+            .init(result: ["agents": [
+                ["id": "antigravity", "label": "Antigravity", "available": true, "models": [
+                    ["id": "neon", "label": "Neon", "variants": ["high": "neon-high"]]
+                ]],
+                cursor
+            ]]),
+            .init(result: ["agents": []])
+        ])
+        defer {
+            firstStore.detach()
+            secondStore.detach()
+        }
+        let a = try XCTUnwrap(firstStore.macClient), b = try XCTUnwrap(secondStore.macClient)
+        let nodes = try ["a", "b"].map { id in
+            let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            return try PairedNode(spaceID: "space", host: .init(
+                hostID: id, noisePubKey: key.base64EncodedString(), sshUser: "dev", sshLoopbackPort: 22,
+                sshHostKeys: [], hostKeyRevision: 1, alwaysOn: true, hostname: id))
+        }
+        var discovery = SpaceDiscoverySnapshot()
+        discovery.apply(.hostsSnapshot(["a", "b"].map {
+            RelayDiscoveredHost(hostID: $0, name: $0, online: true, capabilities: ["core"])
+        }, snapshotSeq: 1))
+        let store = WorkspaceStore(initialSnapshot: .empty)
+        defer { store.detach() }
+        store.federation.transport.snapshot = { client in
+            let id = client === a ? "wire-a" : "wire-b"
+            var workspace = WorkspaceSnapshot.empty
+            workspace.hosts = [.init(id: id, name: id, address: "localhost", username: "", port: 22, online: true)]
+            return MacSnapshotResponse(workspace: workspace, name: id, version: "1", protocol: 1,
+                                       capabilities: ["mobile:session-start", "remote-chat:models"])
+        }
+        store.configureFederation(scope: UUID().uuidString, nodes: nodes, discovery: discovery, defaults: try isolatedDefaults()) {
+            $0.uplinkHostID == "a" ? a : b
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.federatedClientsByHostID.count != 2 {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let flow = NewWorkFlowModel()
+        flow.bootstrap(store: store, prefill: .init(hostID: "uplink:a", directory: nil, prompt: ""))
+        try await waitForCatalog(flow)
+        XCTAssertEqual(flow.selectableModels.map(\.id), ["gemini:pro"])
+        XCTAssertEqual(first.commands.first?["input"]["hostId"], "wire-a")
+        // Switching hosts before the queued refresh starts must cancel the request to A.
+        flow.loadModels(store: store, refresh: true)
+        flow.selectEnvironment(.init(kind: .ssh, label: "B", hostID: "uplink:b"), store: store)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(flow.selectedAgent.id, "cursor:")
+        XCTAssertEqual(second.commands.first?["input"]["hostId"], "wire-b")
+        flow.loadModels(store: store, refresh: true)
+        try await waitForCatalog(flow)
+        // The cached snapshot is usable while discovery continues in the background.
+        XCTAssertEqual(flow.selectableModels.map(\.id), ["cursor:"])
+        let followUpDeadline = ContinuousClock.now + .seconds(2)
+        while flow.selectableModels.count == 1, ContinuousClock.now < followUpDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(flow.selectableModels.map(\.id), ["antigravity:neon", "cursor:"])
+        XCTAssertEqual(flow.selectableModels.first?.variants, ["high": "neon-high"])
+        XCTAssertEqual(flow.selectedAgent.id, "cursor:")
+        XCTAssertEqual(second.commands.map { $0["input"]["refresh"] }, [false, true, false])
+        flow.loadModels(store: store, refresh: true)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(flow.selectableModels, MinimalAgentOption.defaults)
+        flow.selectEnvironment(.init(kind: .ssh, label: "Offline", hostID: "uplink:offline"), store: store)
+        XCTAssertFalse(flow.isLoadingModels)
+        XCTAssertEqual(flow.selectableModels, MinimalAgentOption.defaults)
+        XCTAssertEqual(first.commands.map { $0["input"]["refresh"] }, [false, false])
+        XCTAssertEqual(second.commands.count, 4)
+    }
+
+    func testBookmarkRechecksStaleGitBranchAndKeepsWorktreeOrNewerChoice() async throws {
+        for choice in ["新建 Worktree", "release"] {
+            let bridge = WorkCommandFixture()
+            let store = try await bridge.connect(capabilities: ["remote-git:inspect", "remote-git:branches"], replies: [
+                .init(result: ["repositoryPath": "/srv/Notes", "branch": "live", "changes": []]),
+                .init(result: ["current": "live", "branches": [["name": "release", "isRemote": false, "isCurrent": false]]])
+            ])
+            defer { store.detach() }
+            let flow = NewWorkFlowModel()
+            flow.env = ssh
+            flow.branch = "新建 Worktree"
+            flow.applySelectedDirectory(.init(name: "Notes", path: "/srv/Notes", isGit: true, branch: "deleted"), store: store)
+            XCTAssertEqual(flow.branch, "新建 Worktree")
+            XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], .null)
+            flow.branch = choice
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !flow.availableBranches.contains("release"), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertEqual(bridge.commands.map { $0["command"].string }, ["remote-git:inspect", "remote-git:branches"])
+            XCTAssertEqual(flow.dir.branch, "live")
+            XCTAssertEqual(flow.branch, choice)
+            if choice == "新建 Worktree" {
+                XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], "refs/heads/live")
+            }
+        }
+    }
+
+    func testBookmarkRechecksGitStatusForDetachedAndNonRepositoryPaths() async throws {
+        for detached in [true, false] {
+            let bridge = WorkCommandFixture()
+            let context: JSONValue = detached
+                ? ["repositoryPath": "/repo", "branch": "abc1234", "detached": true, "changes": []]
+                : ["changes": []]
+            let store = try await bridge.connect(capabilities: ["remote-git:inspect"], replies: [.init(result: context)])
+            defer { store.detach() }
+            let flow = NewWorkFlowModel()
+            flow.branch = "新建 Worktree"
+            flow.applySelectedDirectory(.init(name: "Repo", path: "/repo", isGit: !detached, branch: "stale"), store: store)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while flow.dir.isGit != detached, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertEqual(flow.showsBranchChip, detached)
+            XCTAssertNil(flow.dir.branch)
+            XCTAssertEqual(flow.remoteChatInput(images: [])["checkout"], detached ? "worktree" : "current")
+            XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], .null)
+        }
+    }
+
     func testBranchChipFollowsGitStatusEvenWithoutABranchOrWithAMainFallback() {
         let store = makeStore()
         let flow = NewWorkFlowModel()
@@ -903,6 +1295,36 @@ import XCTest
         XCTAssertNil(flow.dir.branch)
         XCTAssertEqual(flow.branch, "main")
         XCTAssertEqual(flow.availableBranches, ["main", "新建 Worktree"])
+    }
+
+    func testNewWorkKeepsDetachedOrMissingBranchUnsetAfterRefresh() async throws {
+        let workspace = makeStore().snapshot
+        let contexts: [JSONValue] = [
+            ["repositoryPath": "/srv/Notes", "branch": "abc1234", "detached": true, "changes": []],
+            ["repositoryPath": "/srv/Notes", "branch": "", "changes": []]
+        ]
+        for context in contexts {
+            let bridge = WorkCommandFixture()
+            let store = try await bridge.connect(workspace: workspace, capabilities: ["remote-git:inspect", "remote-git:branches"], replies: [
+                .init(workspace: workspace, result: context),
+                .init(workspace: workspace, result: [
+                    "current": "", "branches": [["name": "release", "isRemote": false, "isCurrent": false]]
+                ])
+            ])
+            defer { store.detach() }
+            let flow = NewWorkFlowModel()
+            flow.selectEnvironment(ssh, store: store)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !flow.availableBranches.contains("release"), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertEqual(bridge.commands.map { $0["command"].string }, ["remote-git:inspect", "remote-git:branches"])
+            XCTAssertTrue(flow.showsBranchChip)
+            XCTAssertEqual(flow.availableBranches, ["main", "新建 Worktree", "release"])
+            XCTAssertNil(flow.dir.branch)
+            flow.branch = "新建 Worktree"
+            XCTAssertEqual(flow.remoteChatInput(images: [])["baseRef"], .null)
+        }
     }
 
     func testSwitchingEnvironmentReplacesDirectoryAndBranchesButKeepsTheDraft() {
@@ -932,7 +1354,452 @@ import XCTest
         XCTAssertTrue(flow.canSubmit)
     }
 
+    func testNewWorkSubmitOmitsSessionNameAndRecordsWorktreeAssociation() async throws {
+        let store = makeStore()
+        let flow = NewWorkFlowModel()
+        flow.bootstrap(store: store, prefill: .init(hostID: "local", directory: "~/worktrees/ELO/zulu", prompt: "Review"))
+        flow.branch = "新建 Worktree"
+        let directory = WorkDirSelection(name: "ELO", path: "/src/ELO", isGit: true, branch: "main")
+        flow.applySelectedDirectory(directory, store: store)
+        XCTAssertEqual(flow.branch, "新建 Worktree")
+        XCTAssertEqual(flow.availableBranches, ["main", "新建 Worktree"])
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "  修复 / 登录_2！ "), "修复-登录_2")
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "?! 🚀 ___---。"), "")
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "   abcdefghijklmnop"), "abcdefghijklmn")
+
+        // The preview backend allocates a unique name only when the caller leaves it empty.
+        flow.branch = "main"
+        let firstResult = await flow.submit(store: store)
+        let first = try XCTUnwrap(firstResult, flow.errorMessage ?? "")
+        flow.draftText = "Review again"
+        let secondResult = await flow.submit(store: store)
+        let second = try XCTUnwrap(secondResult, flow.errorMessage ?? "")
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertNotEqual(first.name, second.name)
+        let expected = SessionWorktreeLink(hostID: "local", projectName: "ELO", worktreeName: "main",
+                                           branch: "main", path: directory.path)
+        for session in [first, second] {
+            XCTAssertNotEqual(session.name, directory.name)
+            XCTAssertEqual(store.preferences.manualSessionWorktrees?[session.id], expected)
+            XCTAssertEqual(store.topology.sessionsByID[session.id]?.project?.name, "ELO")
+        }
+        XCTAssertNil(flow.createdSession)
+        XCTAssertTrue(flow.draftText.isEmpty)
+    }
+
+    func testNewWorkTerminalSubmitsPhotosAndClearsThemOnlyAfterSuccess() async throws {
+        let initial = makeStore().snapshot
+        var updated = initial
+        updated.sessions.append(.init(id: "created", hostID: "ssh", name: "review", kind: .tmux,
+                                      directory: "/src", state: "idle"))
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(workspace: initial, capabilities: ["mobile:session-start"], replies: [
+            .init(workspace: updated, result: [
+                "sessionId": "created", "hostId": "ssh", "launch": "sent", "launchError": "Prompt not delivered"
+            ]),
+            .init(workspace: updated, result: ["sessionId": "created", "hostId": "ssh", "launch": "sent"])
+        ])
+        defer { store.detach() }
+        let flow = NewWorkFlowModel()
+        flow.selectEnvironment(ssh, store: store)
+        let launch = NewWorkFlowModel.Launch()
+        let image = DailyChatImage(name: "input.jpg", mimeType: "image/jpeg", data: "/9j/")
+        launch.images = [image]
+        launch.importing = true
+        let importing = await flow.submit(store: store, launch: launch)
+        XCTAssertNil(importing)
+        XCTAssertTrue(bridge.commands.isEmpty)
+        XCTAssertEqual(launch.images, [image])
+        launch.importing = false
+        let undelivered = await flow.submit(store: store, launch: launch)
+        XCTAssertNil(undelivered)
+        XCTAssertTrue(flow.errorMessage?.contains("Prompt not delivered") == true)
+        XCTAssertEqual(launch.images, [image])
+        let session = await flow.submit(store: store, launch: launch)
+        XCTAssertEqual(session?.id, "created", flow.errorMessage ?? "")
+        XCTAssertEqual(bridge.commands.map { $0["command"].string }, ["mobile:session-start", "mobile:session-start"])
+        guard case let .object(input) = bridge.commands.last?["input"] else { return XCTFail("Missing session input") }
+        XCTAssertNil(input["prompt"])
+        XCTAssertEqual(input["images"], [image.payload])
+        XCTAssertTrue(launch.images.isEmpty)
+    }
+
+    func testNewWorkKeepsCreatedSessionAndWorktreeWhenLaunchFails() async throws {
+        let initial = makeStore().snapshot
+        var updated = initial
+        updated.sessions.append(.init(id: "created", hostID: "ssh", name: "moshi-42", kind: .tmux,
+                                      directory: "/worktrees/42", state: "idle"))
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(workspace: initial, capabilities: ["mobile:session-start"], replies: [
+            .init(workspace: updated, result: [
+                "sessionId": "created", "hostId": "ssh", "directory": "/src/ELO",
+                "worktree": ["path": "/worktrees/42", "branch": "moshi/review", "repo": "/src/ELO"],
+                "launch": "failed", "launchError": "Agent unavailable"
+            ])
+        ])
+        defer { store.detach() }
+        let flow = NewWorkFlowModel()
+        flow.selectEnvironment(ssh, store: store)
+        let directory = WorkDirSelection(name: "ELO", path: "/src/ELO", isGit: true, branch: "main")
+        flow.applySelectedDirectory(directory, store: store)
+        flow.branch = "新建 Worktree"
+        flow.draftText = "修复 / 登录！"
+
+        let launch = NewWorkFlowModel.Launch()
+        let image = DailyChatImage(name: "input.jpg", mimeType: "image/jpeg", data: "/9j/")
+        launch.images = [image]
+        let opened = await flow.submit(store: store, launch: launch)
+        XCTAssertNil(opened)
+        XCTAssertEqual(launch.images, [image])
+        XCTAssertEqual(bridge.commands.map { $0["command"].string }, ["mobile:session-start"])
+        guard case let .object(input) = bridge.commands.first?["input"] else { return XCTFail("Missing session input") }
+        XCTAssertEqual(input["hostId"], "ssh")
+        XCTAssertEqual(input["checkout"], "worktree")
+        XCTAssertEqual(input["worktreeTask"], "修复-登录")
+        XCTAssertEqual(input["images"], [image.payload])
+        XCTAssertEqual(input["prompt"], "修复 / 登录！")
+        XCTAssertNil(input["name"])
+        XCTAssertNil(input["worktreeBranch"])
+        XCTAssertEqual(flow.createdSession?.id, "created")
+        XCTAssertEqual(flow.draftText, "修复 / 登录！")
+        XCTAssertTrue(flow.errorMessage?.contains("Agent unavailable") == true)
+        XCTAssertEqual(store.preferences.manualSessionWorktrees?["created"], SessionWorktreeLink(
+            hostID: "ssh", projectName: "ELO", worktreeName: "moshi/review", branch: "moshi/review", path: "/worktrees/42"
+        ))
+        flow.applySelectedDirectory(directory, store: store)
+        XCTAssertNil(flow.createdSession)
+    }
+
     // MARK: - Host directory browser
+
+    private final class DirectoryHost: Sendable {
+        private let requests = Mutex<[JSONValue]>([])
+        var inputs: [JSONValue] { requests.withLock { $0 } }
+        let home: String
+        let children: [String: [String]]
+        let workspace: JSONValue
+
+        init(home: String, children: [String: [String]], snapshot: WorkspaceSnapshot) throws {
+            self.home = home
+            self.children = children
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            workspace = try JSONDecoder().decode(JSONValue.self, from: encoder.encode(snapshot))
+        }
+
+        func reply(_ request: Data) -> Data {
+            let missing = Data(#"{"error":"ENOENT: no such file or directory"}"#.utf8)
+            func response(_ status: Int, _ body: Data) -> Data {
+                Data("HTTP/1.1 \(status) Response\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body
+            }
+            guard let end = request.range(of: Data("\r\n\r\n".utf8)),
+                  let body = try? JSONDecoder().decode(JSONValue.self, from: request[end.upperBound...]),
+                  body["command"].string == "remote-directory:list" else { return response(400, missing) }
+            let input = body["input"]
+            requests.withLock { $0.append(input) }
+            let path = input["path"].string ?? home
+            if path == "/private" {
+                return response(403, Data(#"{"error":"EACCES: permission denied"}"#.utf8))
+            }
+            guard let names = children[path] ?? (path == home ? [] : nil) else { return response(404, missing) }
+            let entries: [JSONValue] = names.map { name in
+                ["name": .string(name), "path": .string(path == "/" ? "/" + name : path + "/" + name), "kind": "directory"]
+            }
+            let payload: JSONValue = ["workspace": workspace, "result": ["path": .string(path), "entries": .array(entries)]]
+            return response(200, (try? JSONEncoder().encode(payload)) ?? Data())
+        }
+    }
+
+    private func connectDirectoryHost(_ store: WorkspaceStore, home: String, children: [String: [String]]) async throws -> DirectoryHost {
+        let snapshot = makeStore().snapshot
+        let host = try DirectoryHost(home: home, children: children, snapshot: snapshot)
+        let url = try XCTUnwrap(URL(string: "https://127.0.0.1:1"))
+        let pin = String(repeating: "a", count: 64)
+        let credentials = PairedMac(baseURL: url, fingerprint: pin, token: "fixture", name: "Fixture", deviceID: "phone")
+        let transport = PinnedHTTPTransport(origin: url, fingerprint: pin, pool: PinnedConnectionPool()) { _, _, _ in
+            FixtureConnection(reply: host.reply)
+        }
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let persistence = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: snapshot, name: "Fixture", version: "test", protocol: 1,
+                                capabilities: ["remote-directory:list"])
+        })
+        return host
+    }
+
+    func testDirectoryPathCleanupPreservesHostRootsAndPastedNames() {
+        for (input, expected) in [
+            ("  \"/opt//work/./a/..\" \n", "/opt/work"),
+            ("\t'~/github//ELO/' ", "~/github/ELO"),
+            ("/Users/a/b/..", "/Users/a"), ("~/a/../b", "~/b"),
+            ("/../.././", "/"), ("~/../other", "~/../other"),
+            ("  ' /opt/O'Brien/Code Space '  ", "/opt/O'Brien/Code Space"),
+            (" /tmp/test\" ", "/tmp/test\""), ("\"\"", ""), (".", ".")
+        ] {
+            XCTAssertEqual(DirectoryPathHelpers.normalized(DirectoryPathHelpers.cleaned(input)), expected, input)
+        }
+        XCTAssertEqual(DirectoryPathHelpers.normalized("~/../other", home: "/srv/me"), "/srv/other")
+        XCTAssertEqual(DirectoryPathHelpers.normalized("~/a/../../../..", home: "/srv/me"), "/")
+    }
+
+    func testDirectoryCompletionSplitsTheUnfinishedComponentBeforeNormalizing() throws {
+        for (input, parent, query) in [
+            ("/", "/", ""), ("~", "~", ""), ("~/", "~", ""),
+            ("~/github/ag", "~/github", "ag"), ("/opt/w", "/opt", "w"), ("/wo", "/", "wo"),
+            (" '/opt/a/..//work/' ", "/opt/work", ""), ("~/github//./.c", "~/github", ".c"),
+            ("/srv/.", "/srv", "."), ("~/a/../b/", "~/b", "")
+        ] {
+            let parts = try XCTUnwrap(DirectoryPathHelpers.splitPath(input), input)
+            XCTAssertEqual(parts.parentDir, parent, input)
+            XCTAssertEqual(parts.query, query, input)
+        }
+        XCTAssertNil(DirectoryPathHelpers.splitPath(".c"))
+        XCTAssertNil(DirectoryPathHelpers.splitPath("agent"))
+    }
+
+    func testHomeRelativeBookmarkUsesInspectedDetachedStatusForTheOpenDirectory() async throws {
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["remote-directory:list", "remote-git:inspect"], replies: [
+            .init(result: ["path": "/srv/person"]),
+            .init(result: ["path": "/srv/person/repo", "entries": []]),
+            .init(result: ["repositoryPath": "/srv/person/repo", "branch": "abc1234", "detached": true, "changes": []])
+        ])
+        defer { store.detach() }
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "~/repo")
+        await browser.load(path: browser.currentPath, store: store)
+        let bookmark = MinimalDirBookmark(id: "repo", label: "Repo", path: "~/repo", isRootShortcut: false,
+                                          isGit: true, branch: "stale")
+        XCTAssertEqual(browser.confirmBookmark(bookmark),
+                       .init(name: "Repo", path: "/srv/person/repo", isGit: true, branch: nil))
+    }
+
+    func testDirectoryLocalAbsoluteStartDiscoversHomeAndReusesLoadedChildren() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/srv/person", children: [
+            "/srv/person/worktrees/ELO": ["alpha", "zulu", "Agent", "a-agent", ".config", ".git", ".cache"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "/srv/person/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.currentPath, "/srv/person/worktrees/ELO")
+        XCTAssertEqual(browser.currentDisplayPath, "~/worktrees/ELO")
+        XCTAssertEqual(browser.pathInput, browser.currentDisplayPath)
+        XCTAssertEqual(browser.displayPath(for: "/srv/person"), "~")
+        XCTAssertEqual(browser.displayPath(for: "/srv/person2/ELO"), "/srv/person2/ELO")
+        XCTAssertEqual(browser.displayPath(for: "/opt/work"), "/opt/work")
+        XCTAssertEqual(browser.inputMode, .browse)
+        XCTAssertTrue(browser.canConfirm(in: store))
+        XCTAssertEqual(host.inputs.count, 2)
+        XCTAssertTrue(host.inputs.contains(["hostId": "local"]))
+        XCTAssertEqual(browser.matchingDirectories.map(\.name).sorted(), ["Agent", "a-agent", "alpha", "zulu"])
+        XCTAssertEqual(browser.directories.first { $0.name == "alpha" }?.gitBranch, "feat/alpha")
+        let bookmark = try XCTUnwrap(browser.bookmarks.first { $0.path == "~/worktrees/ELO/alpha" })
+        XCTAssertEqual(browser.confirmBookmark(bookmark).path, "/srv/person/worktrees/ELO/alpha")
+
+        browser.pathInput = "  \"~/worktrees//ELO/./\" "
+        XCTAssertEqual(browser.inputMode, .browse)
+        browser.pathInput = "~/worktrees/ELO/ag"
+        XCTAssertNil(browser.completionParent)
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["Agent", "a-agent"])
+        browser.pathInput = "/srv/person/worktrees/ELO/.C"
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), [".cache", ".config"])
+        browser.pathInput = "config"
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        browser.pathInput = "."
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), [".cache", ".config", ".git"])
+        XCTAssertEqual(host.inputs.count, 2)
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/srv/person/worktrees/ELO")
+    }
+
+    func testDirectorySearchDeduplicatesAbsoluteChildrenAgainstHomeRelativeBookmarks() async throws {
+        let store = makeStore()
+        _ = try await connectDirectoryHost(store, home: "/srv/home", children: [
+            "/srv/home/worktrees/ELO": ["alpha", "another-alpha"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "/srv/home/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = ""
+        XCTAssertEqual(browser.inputMode, .bookmarks)
+        XCTAssertEqual(browser.matchingBookmarks(excluding: []).map(\.path), browser.bookmarks.map(\.path))
+        browser.pathInput = "AlPhA"
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["alpha", "another-alpha"])
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+        browser.pathInput = "eLo"
+        XCTAssertEqual(browser.matchingBookmarks(excluding: browser.matchingDirectories).map(\.path),
+                       ["~/worktrees/ELO/alpha", "~/worktrees/ELO/zulu"])
+        browser.pathInput = "e"
+        XCTAssertEqual(browser.matchingBookmarks(excluding: browser.matchingDirectories).map(\.path),
+                       ["~/worktrees/ELO/alpha", "~/worktrees/ELO/zulu", "~/worktrees/Docs/manual"])
+        browser.pathInput = "~/worktrees/ELO/a"
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/worktrees/ELO")
+        XCTAssertTrue(browser.matchingBookmarks(excluding: browser.matchingDirectories).isEmpty)
+    }
+
+    func testDirectoryCompletionDoesNotNavigateOrLeakFailureIntoTheField() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/home/dev", children: [
+            "/srv": ["Notes"], "/opt": ["work", ".config", "my-work"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/srv")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = "/opt/w"
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.path), ["/opt/work", "/opt/my-work"])
+        browser.pathInput = "/opt/.c"
+        XCTAssertEqual(browser.matchingDirectories.map(\.path), ["/opt/.config"])
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/srv", "/opt"])
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertEqual(browser.directories.map(\.name), ["Notes"])
+        XCTAssertFalse(browser.canConfirm(in: store))
+
+        browser.pathInput = "/absent/"
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        await browser.loadCompletions(store: store)
+        XCTAssertNil(browser.errorMessage)
+        XCTAssertFalse(browser.isCompleting)
+        let success = await browser.submit(store: store)
+        XCTAssertFalse(success)
+        XCTAssertEqual(browser.pathInput, "/absent/")
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertEqual(browser.directories.map(\.name), ["Notes"])
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertTrue(browser.errorMessage?.contains("未找到") == true)
+        browser.pathInput = "Not"
+        XCTAssertNil(browser.errorMessage)
+        let partial = await browser.submit(store: store)
+        XCTAssertFalse(partial)
+        XCTAssertEqual(browser.errorMessage, "请输入以 / 或 ~ 开头的完整路径")
+        XCTAssertEqual(browser.currentPath, "/srv")
+        browser.cancelEditing()
+        XCTAssertNil(browser.errorMessage)
+        XCTAssertEqual(browser.pathInput, "/srv")
+        XCTAssertTrue(browser.canConfirm(in: store))
+    }
+
+    func testDirectoryCompletionDropsChangedParentAndPreviousConnectionDuringDebounce() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/home/first", children: [
+            "/srv": [], "/old": ["old"], "/next": ["apple"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/srv")
+        await browser.load(path: browser.currentPath, store: store)
+        browser.pathInput = "/old/o"
+        let edit = Task { @MainActor in
+            XCTAssertTrue(browser.isCompleting)
+            browser.pathInput = "/next/a"
+        }
+        await browser.loadCompletions(store: store)
+        await edit.value
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+
+        let reconnect = Task { @MainActor in
+            try await self.connectDirectoryHost(store, home: "/home/second", children: ["/next": ["apricot"]])
+        }
+        await browser.loadCompletions(store: store)
+        let second = try await reconnect.value
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/srv"])
+        XCTAssertTrue(second.inputs.isEmpty)
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+        XCTAssertFalse(browser.isCompleting)
+        XCTAssertFalse(browser.canConfirm(in: store))
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["apricot"])
+        XCTAssertEqual(browser.currentPath, "/srv")
+        XCTAssertNil(browser.errorMessage)
+    }
+
+    func testDirectorySSHCompletionReusesCurrentDirectoryAfterDiscoveringHome() async throws {
+        let store = makeStore()
+        let host = try await connectDirectoryHost(store, home: "/mnt/me", children: [
+            "/mnt/me/repos": ["ELO", ".env"]
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/mnt/me/repos")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.currentDisplayPath, "/mnt/me/repos")
+        browser.pathInput = "~/repos/e"
+        await browser.loadCompletions(store: store)
+        XCTAssertEqual(host.inputs.map { $0["path"].string }, ["/mnt/me/repos", nil])
+        XCTAssertNil(browser.completionParent)
+        XCTAssertEqual(browser.currentPath, "/mnt/me/repos")
+        XCTAssertEqual(browser.currentDisplayPath, "~/repos")
+        XCTAssertEqual(browser.pathInput, "~/repos/e")
+        XCTAssertEqual(browser.matchingDirectories.map(\.name), ["ELO"])
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/repos")
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/mnt/me/repos")
+    }
+
+    func testDirectoryFailedInitialLoadCannotBeConfirmedAndCanRecover() async throws {
+        let store = makeStore()
+        _ = try await connectDirectoryHost(store, home: "/home/dev", children: ["/work": []])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: "/private")
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.errorMessage, "无权访问该目录，请检查权限")
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertEqual(browser.pathInput, "/private")
+        browser.pathInput = "  '/work/.'  "
+        XCTAssertNil(browser.errorMessage)
+        let success = await browser.submit(store: store)
+        XCTAssertTrue(success)
+        XCTAssertEqual(browser.pathInput, "/work")
+        XCTAssertTrue(browser.canConfirm(in: store))
+        XCTAssertTrue(browser.matchingDirectories.isEmpty)
+    }
+
+    func testDirectoryPreviewRejectsUnknownPathAndPreservesTheOriginalDraft() async {
+        let store = makeStore()
+        let browser = HostDirectoryBrowserModel(env: .localDefault, initialPath: "~/worktrees/ELO")
+        await browser.load(path: browser.currentPath, store: store)
+        let input = "  \"/not/a/known/directory\"  "
+        browser.pathInput = input
+        let success = await browser.submit(store: store)
+        XCTAssertFalse(success)
+        XCTAssertFalse(browser.canConfirm(in: store))
+        XCTAssertEqual(browser.currentPath, "~/worktrees/ELO")
+        XCTAssertEqual(browser.pathInput, input)
+        XCTAssertNotNil(browser.errorMessage)
+        browser.cancelEditing()
+        XCTAssertEqual(browser.pathInput, "~/worktrees/ELO")
+        XCTAssertTrue(browser.canConfirm(in: store))
+    }
+
+    func testDirectorySSHHomeSubmissionExactHiddenChildAndNewConnection() async throws {
+        let store = makeStore()
+        let first = try await connectDirectoryHost(store, home: "/mnt/users/alice", children: [
+            "/": ["mnt"], "/mnt/users/alice/github": [".config"], "/mnt/users/alice/github/.config": [],
+            "/mnt/users/shared": []
+        ])
+        let browser = HostDirectoryBrowserModel(env: ssh, initialPath: nil)
+        await browser.load(path: browser.currentPath, store: store)
+        XCTAssertEqual(browser.bookmarks.first?.path, "/")
+        browser.pathInput = "  '~/github/./temp/..' "
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.pathInput, "~/github")
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/mnt/users/alice/github")
+        browser.pathInput = ".CONFIG"
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.currentPath, "~/github/.config")
+        XCTAssertEqual(browser.inputMode, .browse)
+        browser.pathInput = "~/../shared"
+        await browser.submit(store: store)
+        XCTAssertEqual(browser.currentPath, "/mnt/users/shared")
+        XCTAssertEqual(first.inputs.map { $0["path"].string },
+                       ["/", nil, "/mnt/users/alice/github", "/mnt/users/alice/github/.config", "/mnt/users/shared"])
+        XCTAssertTrue(first.inputs.allSatisfy { $0["hostId"].string == "ssh" })
+
+        let second = try await connectDirectoryHost(store, home: "/data/bob", children: ["/data/bob/github": []])
+        XCTAssertFalse(browser.canConfirm(in: store))
+        await browser.load(path: "~/github", store: store)
+        XCTAssertEqual(second.inputs.map { $0["path"].string }, [nil, "/data/bob/github"])
+        XCTAssertEqual(browser.confirmCurrentDirectory().path, "/data/bob/github")
+        XCTAssertEqual(browser.displayPath(for: "/mnt/users/alice/github"), "/mnt/users/alice/github")
+    }
 
     func testBreadcrumbsAndParentPathsRespectBothRemoteRoots() {
         for (path, labels, paths) in [
@@ -1157,6 +2024,203 @@ import XCTest
 
     // MARK: - Composer
 
+    func testWorkCLIOptionsFiltersDeduplicatesAndRecognizesNewModelFamilies() {
+        let system = catalogModel("codex", "gpt-6.3-astra")
+        let ready = catalogModel("claude", "claude-opus-5-6", account: "work")
+        let options = MinimalComposerModelCatalog.workCLIOptions(from: [
+            catalogModel("openai", "api-only", kind: "api"),
+            catalogModel("claude", "unavailable", status: "unavailable"),
+            catalogModel("codex", ""),
+            catalogModel("codex", "GPT-6.3-ASTRA", account: "work"),
+            catalogModel("claude", "claude-opus-5-6", status: "candidate"),
+            catalogModel("codex", "gpt-6.2-astra"),
+            catalogModel("gemini", ""),
+            catalogModel("gemini", "gemini-4-neon", status: "candidate"),
+            catalogModel("gemini", "gemini-4-helium"),
+            ready, system,
+            catalogModel("claude", "claude-fable-5-2"),
+            catalogModel("agy", "gemini-4-neon")
+        ], defaults: .init(defaultAgent: "codex", defaultWorktreeMode: false, agents: [
+            .init(id: "codex", label: "Codex", installed: true, model: "gpt-6.3-astra", reasoningEffort: "high", permissionMode: ""),
+            .init(id: "opencode", label: "OpenCode", installed: true, model: "provider/edge", reasoningEffort: "", permissionMode: ""),
+            .init(id: "cursor", label: "Cursor", installed: true, model: "", reasoningEffort: "", permissionMode: ""),
+            .init(id: "aider", label: "Aider", installed: false, model: "", reasoningEffort: "", permissionMode: "")
+        ]))
+
+        XCTAssertEqual(options.map(\.cliModel), [
+            "", "gpt-6.3-astra", "claude-opus-5-6", "gpt-6.2-astra", "", "gemini-4-neon",
+            "gemini-4-helium", "claude-fable-5-2", "gemini-4-neon", "provider/edge", ""
+        ])
+        XCTAssertEqual(options.map(\.agentCLI), [
+            "codex", "codex", "claude", "codex", "gemini", "gemini", "gemini", "claude", "antigravity", "opencode", "cursor"
+        ])
+        XCTAssertEqual(options.dropFirst().prefix(2).map(\.id), [system.id, ready.id])
+        XCTAssertEqual(options.filter { $0.cliModel.isEmpty }.map(\.model), ["默认", "默认", "默认"])
+        XCTAssertEqual(options.prefix(9).map(\.shortLabel), [
+            "Codex", "GPT-6.3 Astra", "Opus", "GPT-6.2 Astra", "Gemini", "Neon", "Helium", "Fable", "Neon"
+        ])
+        XCTAssertEqual(MinimalComposerModelCatalog.workCLIOptions(from: []), MinimalAgentOption.defaults)
+    }
+
+    func testModelCatalogCachePersistsPerMacRespectsTTLAndSkipsFreshRefetch() async throws {
+        let disk = try isolatedDefaults()
+        var instant = now
+        let cache = ModelCatalogCache(defaults: disk, now: { instant })
+        let original = [catalogModel("codex", ""), catalogModel("codex", "gpt-6.3-astra")]
+        let updated = original + [catalogModel("claude", "claude-fable-5-2")]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [
+            .init(id: "codex", label: "Codex", installed: true, model: "gpt-6.3-astra", reasoningEffort: "high", permissionMode: "")
+        ])
+        var refreshedSettings = settings
+        refreshedSettings.agents[0].reasoningEffort = "xhigh"
+        // Both RPCs run concurrently. Either response can arrive first.
+        let reply = try catalogReply(updated, defaults: refreshedSettings)
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["daily-chat:models", "mobile:agent-defaults-get"],
+                                             replies: [reply, reply])
+        defer { store.detach() }
+        let key = try XCTUnwrap(store.macClient?.credentials.pairingCacheKey)
+        cache.save(dailyModels: original, agentDefaults: settings, for: key)
+        cache.save(dailyModels: [catalogModel("gemini", "gemini-4-neon")], agentDefaults: nil, for: "other-mac")
+        let restored = ModelCatalogCache(defaults: disk, now: { instant })
+        XCTAssertEqual(restored.cached(for: key)?.dailyModels, original)
+        XCTAssertEqual(restored.cached(for: key)?.agentDefaults, settings)
+        XCTAssertNil(restored.cached(for: "other-mac")?.agentDefaults)
+        XCTAssertEqual(restored.cached(for: "other-mac")?.dailyModels.first?.launchModelID, "gemini-4-neon")
+        XCTAssertFalse(restored.isFresh(for: "unknown"))
+        XCTAssertEqual(ModelCatalogCache.defaultTTL, 600)
+        instant.addTimeInterval(599)
+        XCTAssertTrue(restored.isFresh(for: key))
+
+        // No suspension between opening Work and reading the selected model and effort.
+        let flow = NewWorkFlowModel(modelCache: ModelCatalogCache(defaults: disk, now: { instant }))
+        flow.loadModels(store: store)
+        XCTAssertFalse(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), original.map(\.id))
+        XCTAssertEqual(flow.selectedAgentID, original[1].id)
+        XCTAssertEqual(flow.effort, .high)
+        await Task.yield()
+        XCTAssertTrue(bridge.commands.isEmpty)
+
+        flow.selectedAgentID = original[0].id
+        flow.loadModels(store: store, refresh: true)
+        XCTAssertTrue(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), original.map(\.id))
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.compactMap { $0["command"].string }.sorted(),
+                       ["daily-chat:models", "mobile:agent-defaults-get"])
+        XCTAssertEqual(bridge.commands.first { $0["command"] == "daily-chat:models" }?["input"]["refresh"], true)
+        XCTAssertEqual(flow.availableModels.map(\.id), updated.map(\.id))
+        XCTAssertEqual(flow.selectedAgentID, original[0].id)
+        let reopened = ModelCatalogCache(defaults: disk, now: { instant })
+        XCTAssertEqual(reopened.cached(for: key)?.dailyModels, updated)
+        XCTAssertEqual(reopened.cached(for: key)?.agentDefaults, refreshedSettings)
+        XCTAssertEqual(reopened.cached(for: key)?.fetchedAt, instant)
+        instant.addTimeInterval(1)
+        XCTAssertFalse(reopened.isFresh(for: "other-mac"))
+        XCTAssertTrue(reopened.isFresh(for: key))
+        instant.addTimeInterval(599)
+        XCTAssertFalse(reopened.isFresh(for: key))
+        XCTAssertEqual(reopened.cached(for: key)?.dailyModels, updated)
+    }
+
+    func testModelCatalogCacheSharesStaleRefreshAndPreservesModelsOnFailure() async throws {
+        var instant = now
+        let cache = ModelCatalogCache(defaults: try isolatedDefaults(), ttl: 5, now: { instant })
+        let old = catalogModel("codex", "gpt-6.2-astra", account: "work")
+        let replacement = catalogModel("codex", "gpt-6.2-astra")
+        let updated = [catalogModel("claude", "claude-opus-5-6"), replacement]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [])
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["daily-chat:models"], replies: [
+            try catalogReply(updated),
+            .init(result: [:]) // Missing the required models field.
+        ])
+        defer { store.detach() }
+        let key = try XCTUnwrap(store.macClient?.credentials.pairingCacheKey)
+        cache.save(dailyModels: [old], agentDefaults: settings, for: key)
+        instant.addTimeInterval(6)
+        let flow = NewWorkFlowModel(modelCache: cache)
+        flow.bootstrap(store: store)
+        XCTAssertTrue(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), [old.id])
+        flow.selectedAgentID = old.id
+        flow.effort = .xhigh
+        let chat = await cache.revalidate(for: key, store: store, refresh: false, includeAgentDefaults: false)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.count, 1)
+        XCTAssertEqual(bridge.commands.first?["input"]["refresh"], false)
+        XCTAssertEqual(chat?.dailyModels, updated)
+        XCTAssertEqual(chat?.agentDefaults, settings)
+        XCTAssertEqual(flow.selectedAgentID, replacement.id)
+        XCTAssertEqual(flow.effort, .xhigh)
+
+        instant.addTimeInterval(6)
+        flow.loadModels(store: store)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.count, 2)
+        XCTAssertFalse(cache.isFresh(for: key))
+        XCTAssertEqual(cache.cached(for: key)?.dailyModels, updated)
+        XCTAssertEqual(flow.availableModels.map(\.id), updated.map(\.id))
+    }
+
+    func testModelCatalogCacheMergesPartialSavesAndBoundsPersistedMacs() throws {
+        let disk = try isolatedDefaults()
+        var instant = now
+        let cache = ModelCatalogCache(defaults: disk, now: { instant })
+        let models = [catalogModel("codex", "gpt-6.3-astra")]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [])
+        cache.save(dailyModels: models, agentDefaults: settings, for: "")
+        XCTAssertNil(cache.cached(for: ""))
+        XCTAssertFalse(cache.isFresh(for: ""))
+        for index in 0...8 {
+            cache.save(dailyModels: models, agentDefaults: nil, for: "mac-\(index)")
+            instant.addTimeInterval(1)
+        }
+        cache.save(dailyModels: [], agentDefaults: settings, for: "mac-1")
+        let restored = ModelCatalogCache(defaults: disk)
+        XCTAssertNil(restored.cached(for: "mac-0"))
+        XCTAssertEqual(restored.cached(for: "mac-1")?.dailyModels, models)
+        XCTAssertEqual(restored.cached(for: "mac-1")?.agentDefaults, settings)
+        restored.clear(for: "mac-1")
+        XCTAssertNil(restored.cached(for: "mac-1"))
+        let cleared = ModelCatalogCache(defaults: disk)
+        XCTAssertNil(cleared.cached(for: "mac-1"))
+        XCTAssertEqual(cleared.cached(for: "mac-8")?.dailyModels, models)
+    }
+
+    private func catalogModel(_ provider: String, _ model: String, account: String = "system",
+                              status: String = "ready", kind: String = "cli") -> DailyChatModelOption {
+        DailyChatModelOption(
+            id: "\(provider):\(account):\(model)", driver: kind == "cli" ? provider : "api",
+            providerLabel: provider.capitalized, label: model.isEmpty ? "\(provider)（默认）" : model,
+            status: status, unavailableReason: nil,
+            binding: ["kind": .string(kind), "provider": .string(provider), "accountId": .string(account), "model": .string(model)],
+            isDefault: model.isEmpty,
+            capabilities: .init(supportsImages: false, supportsEffort: true, supportedEfforts: ["high", "xhigh"]),
+            model: model
+        )
+    }
+
+    private func catalogReply(_ models: [DailyChatModelOption],
+                              defaults: MobileAgentDefaultsSnapshot? = nil) throws -> WorkCommandFixture.Reply {
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        var result: [String: JSONValue] = [:]
+        if let defaults {
+            result = try decoder.decode([String: JSONValue].self, from: encoder.encode(defaults))
+        }
+        result["models"] = try decoder.decode(JSONValue.self, from: encoder.encode(models))
+        return .init(result: .object(result))
+    }
+
+    private func waitForCatalog(_ flow: NewWorkFlowModel) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while flow.isLoadingModels, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertFalse(flow.isLoadingModels)
+    }
+
     func testOnlyClaudeBrandsQualifyForTheTerracottaSendButton() {
         for provider in ["Claude", " claude-code\n", "ANTHROPIC"] {
             XCTAssertTrue(MinimalComposerModelCatalog.isClaudeBrand(provider), provider)
@@ -1272,6 +2336,23 @@ import XCTest
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let cloud = WorkEnvSelection(kind: .cloud, label: "Build Cloud", hostID: "cloud")
     private let ssh = WorkEnvSelection(kind: .ssh, label: "Atlas", hostID: "ssh")
+
+    private func inboxEvent(_ id: String, bucket: InboxBucket = .inbox, title: String = "Review",
+                            summaryText: String = "", searchText: String = "") -> JSONValue {
+        [
+            "threadKey": .string("session:\(id)"), "eventId": .string("event-\(id)"),
+            "bucket": .string(bucket.rawValue), "source": "session", "sessionId": .string(id),
+            "title": "Terminal", "summaryTitle": .string(title),
+            "summaryText": .string(summaryText), "searchText": .string(searchText),
+            "state": bucket == .working ? "running" : "completed", "priority": 3,
+            "timestamp": .number(now.timeIntervalSince1970 * 1_000), "unread": false, "bell": false,
+            "archived": .bool(bucket == .settled), "actions": ["open"]
+        ]
+    }
+
+    private func inboxSnapshot(_ events: [JSONValue]) throws -> MobileInboxSnapshot {
+        try MobileInboxSnapshot.parse(["items": .array(events), "badgeCount": 0, "updatedAt": .string(now.ISO8601Format())])
+    }
 
     private func makeStore() -> WorkspaceStore {
         let hosts = [

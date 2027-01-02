@@ -102,6 +102,20 @@ describe("project names and states", () => {
     expect(projectState({ sessions: [session("1", "/a", { runtimeState: "working" })] }, new Set())).toBe("active");
     expect(projectState({ sessions: [session("1", "/a")] }, new Set(["1"]))).toBe("active");
     expect(projectState({ sessions: [session("1", "/a")] }, new Set())).toBe("idle");
+    expect(projectState({
+      sessions: [],
+      chats: [{
+        id: "c1", hostId: "h1", cwd: "/a", agent: "antigravity", title: "bg", createdAt: "2026-12-01T00:00:00Z", status: "idle",
+        runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+      }],
+    }, new Set())).toBe("active");
+    expect(projectState({
+      sessions: [],
+      chats: [{
+        id: "c1", hostId: "h1", cwd: "/a", agent: "antigravity", title: "bg", createdAt: "2026-12-01T00:00:00Z", status: "idle",
+        runningSummary: { revision: 2, backgroundTaskCount: 0, subagentCount: 0, totalCount: 1 },
+      }],
+    }, new Set())).toBe("idle");
   });
 
   it("lists what waits for the user: approvals first, then unseen results, then bells", () => {

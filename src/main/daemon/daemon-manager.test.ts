@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Terminal } from "@xterm/headless";
+import headless from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonServer } from "../../daemon/server/daemon-server";
 import { daemonEndpointPaths } from "../../daemon/daemon-paths";
@@ -14,7 +14,7 @@ import type { SpawnPty } from "../../daemon/session/session";
 import { DaemonManager, type DaemonEngine, type DaemonEndpointSource } from "./daemon-manager";
 import { DaemonClient, DaemonConnectionError, DaemonRequestError } from "./daemon-client";
 import * as daemonLauncher from "./daemon-launcher";
-import { OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonClientRequestMap, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
+import { DAEMON_CAPABILITIES, OWNER_PROOF_CAPABILITY, PROTOCOL_VERSION, type DaemonClientRequestMap, type DaemonEvent, type DaemonIdentity } from "../../daemon/protocol/daemon-protocol";
 import { createRequestRouter } from "../../daemon/server/daemon-request-router";
 import { TerminalHost } from "../../daemon/server/terminal-host";
 import { createNoopDaemonLog } from "../../daemon/shared/daemon-log";
@@ -186,7 +186,7 @@ describe.skipIf(process.platform === "win32")("DaemonManager views with POSIX sh
     const secondOut = collect(second);
     await until(() => secondOut.text(), (text) => text.includes("FLOOD-2-DONE\r\n"), 20_000);
 
-    const term = new Terminal({ cols: 80, rows: 24, scrollback: 20_000, allowProposedApi: true });
+    const term = new headless.Terminal({ cols: 80, rows: 24, scrollback: 20_000, allowProposedApi: true });
     await new Promise<void>((resolve) => term.write(secondOut.text(), resolve));
     const numbers: number[] = [];
     for (let row = 0; row < term.buffer.active.length; row += 1) {
@@ -307,6 +307,26 @@ describe("DaemonManager connected listing", () => {
       identity: {},
     };
   }
+
+  it("checks exact foreground support on the daemon that owns each terminal", async () => {
+    const manager = new DaemonManager({ runtimeDir: "/tmp/daemon-manager-test", daemonVersion: "test", entryPath: "/unused" });
+    const current = fakeConnected(1, vi.fn(async () => [terminal("current")]));
+    const older = fakeConnected(2, vi.fn(async () => [terminal("older")]));
+    Object.assign(current.client, { daemon: { capabilities: DAEMON_CAPABILITIES } });
+    Object.assign(older.client, { daemon: { capabilities: ["binary-write"] } });
+    const internals = manager as unknown as { daemons: Map<string, FakeConnected>; own: FakeConnected };
+    for (const daemon of [current, older]) internals.daemons.set(daemon.paths.name, daemon);
+    internals.own = current;
+    try {
+      await manager.listTerminals({ snapshot: true });
+      expect(manager.supportsGuardedForegroundCommand("current")).toBe(true);
+      expect(manager.supportsBinaryWrite("older")).toBe(true);
+      expect(manager.supportsGuardedForegroundCommand("older")).toBe(false);
+      expect(manager.supportsGuardedForegroundCommand("unknown")).toBe(false);
+    } finally {
+      manager.stop();
+    }
+  });
 
   it("lists daemons in insertion order while using at most six concurrent RPCs", async () => {
     const manager = new DaemonManager({ runtimeDir: "/tmp/daemon-manager-test", daemonVersion: "test", entryPath: "/unused" });

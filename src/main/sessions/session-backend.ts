@@ -74,8 +74,15 @@ export interface SessionBackend extends AgentTerminal {
   setClientSize(host: HostRecord, clientKey: string, claim: boolean): Promise<boolean>;
   /** Forgets the client a closed connection of Moshi's noted. */
   forgetClient(host: HostRecord, clientKey: string): Promise<void>;
+  /** True while a view has queued, unacknowledged or interrupted input for this pane. */
+  hasPendingInput?(host: HostRecord, paneId: string): boolean;
 
   // --- reading screen and history -----------------------------------------------------------
+  /**
+   * A string is the saved normal screen behind an active alternate screen, including an empty screen.
+   * `undefined` means inline mode. `null` means the alternate-screen baseline is unavailable.
+   */
+  captureNormalScreen?(host: HostRecord, paneId: string, options?: { lines?: number }): Promise<string | null | undefined>;
   /** Up to 20000 lines of history and screen, for the history dialog. */
   captureHistory(host: HostRecord, target: string): Promise<string>;
   /** The last 200 lines (at most 16000 characters), for voice discussions. */
@@ -94,6 +101,10 @@ export interface SessionBackend extends AgentTerminal {
    * the resume of that Agent only.
    */
   typeCommand?(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult>;
+  /** Sends EOF directly to a pane only if the expected command still owns its foreground. */
+  sendEof?(host: HostRecord, paneId: string, expectedCommand: string): Promise<TypeCommandResult>;
+  /** Sends Ctrl+C directly to the pane. Leaving copy mode consumes the key. */
+  sendCancel?(host: HostRecord, paneId: string): Promise<"sent" | "copy_mode">;
   /**
    * Optional shell-readiness probe for newly created terminals (e.g. daemon OSC 133;A prompt mark).
    * Prevents typing while shell startup files (such as Powerlevel10k instant prompt) are still running.

@@ -13,8 +13,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.11.0"
-    CURRENT_PROJECT_VERSION: "27"
+    MARKETING_VERSION: "0.11.2"
+    CURRENT_PROJECT_VERSION: "29"
     TARGETED_DEVICE_FAMILY: "1,2"
     MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.shared
   configs:

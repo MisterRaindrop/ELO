@@ -7,18 +7,34 @@ cd "$(dirname "$0")/.."
 export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 export LANG="${LANG:-en_US.UTF-8}"
 
-publish_mode="${1:-draft}"
-case "$publish_mode" in
-  local|draft|prerelease|always|never) ;;
-  *)
-    echo "Usage: $0 [local|draft|prerelease|always|never]" >&2
-    exit 1
-    ;;
-esac
+publish_mode=""
+for arg in "$@"; do
+  case "$arg" in
+    --install) export ELO_INSTALL_AFTER_VERIFY=1 ;;
+    local|draft|prerelease|always|never)
+      if [[ -n "$publish_mode" ]]; then echo "Specify only one release mode." >&2; exit 1; fi
+      publish_mode="$arg"
+      ;;
+    *) echo "Usage: $0 [local|draft|prerelease|always|never] [--install]" >&2; exit 1 ;;
+  esac
+done
+publish_mode="${publish_mode:-draft}"
 
 if [[ "$publish_mode" != local && -f "$HOME/.moshi/signing/notarize.env" ]]; then
   # shellcheck disable=SC1090
   source "$HOME/.moshi/signing/notarize.env"
+fi
+
+# Only this signed release entry point auto-discovers a local Developer ID profile.
+if [[ -z "${MAC_PROVISIONING_PROFILE+x}" && -f "$HOME/.moshi/signing/elo-mac.provisionprofile" ]]; then
+  MAC_PROVISIONING_PROFILE="$HOME/.moshi/signing/elo-mac.provisionprofile"
+fi
+if [[ -n "${MAC_PROVISIONING_PROFILE:-}" ]]; then
+  if [[ ! -f "$MAC_PROVISIONING_PROFILE" || ! -r "$MAC_PROVISIONING_PROFILE" ]]; then
+    echo "Error: MAC_PROVISIONING_PROFILE must name a readable Mac provisioning profile." >&2
+    exit 1
+  fi
+  export MAC_PROVISIONING_PROFILE
 fi
 
 if ! security find-identity -v -p codesigning | grep -F "Developer ID Application:" >/dev/null; then
@@ -106,7 +122,7 @@ start_job() {
 
 finish_phase() {
   local i status failed=0
-  for i in "${!pids[@]}"; do
+  for ((i = 0; i < ${#pids[@]}; i++)); do
     if wait "${pids[$i]}"; then
       echo "[release-mac] ${names[$i]} passed"
     else
@@ -146,10 +162,16 @@ fi
 # Vite writes out/{main,preload,renderer}. The daemon bundles in a private
 # work dir and publishes out/remote-daemon. Voice staging leaves runtime/bin alone.
 start_job app npm run build:app
-start_job rust npm run build:rust-binaries
-start_job remote-daemon npm run build:remote-daemon -- --release --darwin
-start_job uplink node scripts/uplink/build-uplink.mjs --darwin
 start_job voice node scripts/prepare-local-voice-runtime.cjs
+# One Cargo invocation supplies both the app and the two independent archive signers.
+# Keep the handoff private to this release and wait for it before either consumer starts.
+native_dir="$log_dir/darwin"
+if ! ELO_DARWIN_PREBUILT_DIR="$native_dir" npm run build:rust-binaries; then
+  finish_phase B || true
+  exit 1
+fi
+start_job remote-daemon env ELO_DARWIN_PREBUILT_DIR="$native_dir" npm run build:remote-daemon -- --release --darwin
+start_job uplink env ELO_DARWIN_PREBUILT_DIR="$native_dir" node scripts/uplink/build-uplink.mjs --darwin
 finish_phase B
 
 start_job check-remote-daemon node scripts/remote-daemon/check-remote-daemon.mjs
@@ -190,13 +212,14 @@ else
   targets=(dmg zip)
 fi
 
+# Bash 3.2 treats an empty extra_args array as unset under set -u.
 npx --no-install electron-builder \
   --mac "${targets[@]}" \
   --arm64 \
   --publish never \
   -c.forceCodeSigning=true -c.mac.notarize=false \
   "-c.publish.releaseType=${release_type}" \
-  "${extra_args[@]}"
+  ${extra_args[@]+"${extra_args[@]}"}
 report_phase packaging
 
 if [[ "$publish_mode" == local ]]; then
@@ -205,7 +228,11 @@ if [[ "$publish_mode" == local ]]; then
 elif [[ "$publish_mode" == never ]]; then
   bash scripts/publish-mac-release.sh --verify-artifacts
 else
+  # Publishing verifies and, when requested, installs before starting uploads.
   bash scripts/publish-mac-release.sh
+fi
+if [[ "$upload" == 0 && "${ELO_INSTALL_AFTER_VERIFY:-0}" == 1 ]]; then
+  bash scripts/install-macos.sh
 fi
 report_phase verification-and-publish
 echo "[release-mac] $publish_mode finished in ${SECONDS}s total"

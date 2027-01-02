@@ -354,6 +354,57 @@ import XCTest
 }
 
 extension MoshiUITests {
+    func testWorkBoardLeadingSwipeRevealsArchiveAndRemovesSession() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--reset-preview", "--isolated-drafts", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+
+        let homeMenu = app.buttons["workHome.menu"]
+        XCTAssertTrue(homeMenu.waitForExistence(timeout: 10))
+        homeMenu.tap()
+        let board = app.buttons["drawer.work.board"]
+        waitUntil(timeout: 5) { board.exists && board.isHittable }
+        board.tap()
+
+        let addMenu = app.buttons["workBoard.addMenu"]
+        waitUntil(timeout: 5) { addMenu.exists && addMenu.isEnabled && addMenu.isHittable }
+        let addExisting = app.buttons["添加已有会话"]
+        if !addExisting.exists { addMenu.tap() }
+        XCTAssertTrue(addExisting.waitForExistence(timeout: 5))
+        addExisting.tap()
+
+        let pickerPrefix = "workBoard.picker."
+        let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", pickerPrefix)).firstMatch
+        waitUntil(timeout: 5) { choice.exists && choice.isHittable }
+        // Capture the ID before the picker removes the chosen session from its list.
+        let itemID = choice.identifier.dropFirst(pickerPrefix.count)
+        choice.tap()
+        let done = app.navigationBars.buttons["完成"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+
+        let row = app.buttons["workBoard.row.\(itemID)"]
+        waitUntil(timeout: 5) { row.exists && row.isHittable }
+        let archive = app.buttons["归档"]
+        XCTAssertFalse(archive.exists && archive.isHittable)
+        let start = row.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.5))
+        let end = row.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+        start.press(forDuration: 0.06, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.12)
+        XCTAssertTrue(archive.waitForExistence(timeout: 5))
+        XCTAssertTrue(archive.isHittable)
+        archive.tap()
+        XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+
+        let boardMenu = app.buttons["workBoard.menu"]
+        waitUntil(timeout: 5) { boardMenu.exists && boardMenu.isHittable }
+        boardMenu.tap()
+        let drawerHome = app.buttons["drawer.work.home"]
+        waitUntil(timeout: 5) { drawerHome.exists && drawerHome.isHittable }
+    }
+
     func testWorkDrawerInteractivePanAndWorldSwitch() {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

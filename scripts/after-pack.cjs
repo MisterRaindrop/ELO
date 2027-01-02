@@ -239,6 +239,16 @@ function verifyPackagedRuntime(appPath, projectDir) {
       timeout: 30_000,
       stdio: "pipe",
     });
+    // Load the addon in Electron before sealing the app. Probing is read-only
+    // and a missing entitlement is expected at this stage.
+    const keychainAddon = join(resources, "mac-icloud-keychain", "elo-icloud-keychain.node");
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", keychainAddon], { stdio: "pipe" });
+    execFileSync(appExecutable, [
+      "-e", `const addon = require(process.argv[1]);
+        if (!["probe", "saveItem", "listItems", "deleteItem"].every(k => typeof addon[k] === "function") ||
+            typeof addon.probe().available !== "boolean") process.exit(1);`,
+      keychainAddon,
+    ], { env: { ...dependencyProbeEnv(), ELECTRON_RUN_AS_NODE: "1" }, timeout: 15_000, stdio: "pipe" });
     const simulatorAddon = join(resources, "simulator-preview", "dist", "native", "serve-sim-native.node");
     // Validate the packaged native module with the Electron runtime that will
     // spawn the helper. This does not launch the app or touch a simulator.
@@ -686,7 +696,7 @@ module.exports = async function afterPack(context) {
   await applyElectronFuses(appPath, electronPlatformName);
 
   if (!adHoc) {
-    if (rustBinaries.length > 0) configureRustDaemonSigning(context.packager.platformSpecificBuildOptions);
+    configureRustDaemonSigning(context.packager.platformSpecificBuildOptions);
     return;
   }
 

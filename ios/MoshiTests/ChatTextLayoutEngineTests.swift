@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 import SwiftUI
 import Synchronization
@@ -43,6 +44,17 @@ import XCTest
         let initialCell = try XCTUnwrap(view.cellForItem(at: reply))
         let initialHeight = initialCell.frame.height
         XCTAssertTrue(initialCell.contentView.subviews.contains { $0 is UITextView })
+
+        // Settling a turn adds only the native cell's metadata footer.
+        let settled = makeFeed([.init(id: "reply", contentSignature: "A short reply.".hashValue,
+                                      proseText: "A short reply.",
+                                      accessory: .turnEnd(id: "reply", at: nil, language: .zhHans),
+                                      copyText: "A short reply.")]) { _ in Text("A short reply.") }
+        coordinator.apply(parent: settled, to: view)
+        try await settle(view) { initialCell.frame.height >= initialHeight + 32 }
+        XCTAssertTrue(view.cellForItem(at: reply) === initialCell)
+        coordinator.apply(parent: initial, to: view)
+        try await settle(view) { abs(initialCell.frame.height - initialHeight) < 1 }
 
         let longer = String(repeating: "The assistant is still streaming a reply. ", count: 28)
         coordinator.apply(parent: feed(longer), to: view)
@@ -189,6 +201,50 @@ import XCTest
         }
     }
 
+    func testLatestTurnInsetConsumesReplyGrowthAndTracksKeyboardOnlyWhenEnabled() async throws {
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 520))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let history = (0..<20).map { ChatFeedRowItem(id: String($0), contentSignature: $0) }
+        var feed = makeFeed(history, startAtBottom: true, followsBottom: true) { _ in Color.clear.frame(height: 60) }
+        let coordinator = feed.makeCoordinator()
+        let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
+        view.contentInsetAdjustmentBehavior = .never
+        host.view.addSubview(view)
+        coordinator.attach(to: view)
+        coordinator.apply(parent: feed, to: view)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.contentInset.bottom, 0)
+
+        feed.latestTurnAnchorID = "19"
+        feed.enableLatestTurnReserve = true
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom > 0 }
+        let path = IndexPath(item: 19, section: 0)
+        func userY() -> CGFloat {
+            (view.layoutAttributesForItem(at: path)?.frame.minY ?? -1) - view.contentOffset.y
+        }
+        let position = userY()
+        XCTAssertGreaterThan(position, 0)
+        XCTAssertLessThan(position, view.bounds.height / 2)
+        let originalInset = view.contentInset.bottom
+        feed.items.append(.init(id: "reply", contentSignature: 1))
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom < originalInset && abs(userY() - position) < 1 }
+        view.frame.size.height = 220
+        try await settle(view) { view.contentInset.bottom == 0 }
+        XCTAssertGreaterThanOrEqual(userY(), 0)
+        XCTAssertLessThan(userY(), view.bounds.height)
+
+        view.frame.size.height = 520
+        try await settle(view) { view.contentInset.bottom > 0 }
+        feed.enableLatestTurnReserve = false
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) { view.contentInset.bottom == 0 }
+    }
+
     func testShortEmptyFeedCentersAndLoadingFeedReturnsToTop() async throws {
         let host = UIViewController()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
@@ -242,7 +298,7 @@ import XCTest
         let engine = ChatTextLayoutEngine(markdown: cache)
         let source = "# Heading\n\nA **bold** *italic* `let` [link](https://example.com)."
         let prose = try XCTUnwrap(engine.proseLayout(for: source, width: 320, dark: false, category: .large))
-        XCTAssertEqual(prose.attributed.string, "Heading\n\nA bold italic let link.")
+        XCTAssertEqual(prose.attributed.string, "Heading\nA bold italic let link.")
         let string = prose.attributed.string as NSString
 
         func font(for text: String) throws -> UIFont {
@@ -251,9 +307,17 @@ import XCTest
 
         let heading = try font(for: "Heading")
         XCTAssertGreaterThan(heading.pointSize, try font(for: "A ").pointSize)
-        XCTAssertTrue(heading.fontDescriptor.symbolicTraits.contains(.traitBold))
-        XCTAssertTrue(try font(for: "bold").fontDescriptor.symbolicTraits.contains(.traitBold))
-        XCTAssertTrue(try font(for: "italic").fontDescriptor.symbolicTraits.contains(.traitItalic))
+        // MiSans Semibold does not advertise traitBold and its italic is synthetic.
+        for strong in [heading, try font(for: "bold")] {
+            let expected = UIFont(name: "MiSans-Semibold", size: strong.pointSize)
+                ?? UIFont.systemFont(ofSize: strong.pointSize, weight: .semibold)
+            XCTAssertEqual(strong, expected)
+        }
+        let italic = try font(for: "italic")
+        let shear = CTFontGetMatrix(italic as CTFont).c
+        XCTContext.runActivity(named: "Italic shear (CoreText \(shear), UIKit descriptor \(italic.fontDescriptor.matrix.c))") { _ in
+            XCTAssertEqual(shear, 0.16, accuracy: 0.001)
+        }
         let codeFont = try font(for: "let")
         XCTAssertEqual(
             ("i" as NSString).size(withAttributes: [.font: codeFont]).width,
@@ -271,6 +335,160 @@ import XCTest
             " \n",
         ] {
             XCTAssertNil(engine.proseLayout(for: mixed, width: 320, dark: false, category: .large), mixed)
+        }
+    }
+
+    func testStructuredBlocksShareTheInlineParseWithLegacySegments() throws {
+        let calls = Mutex<[String]>([])
+        let cache = ChatMarkdownCache { source in
+            calls.withLock { $0.append(source) }
+            return AttributedString(source)
+        }
+        let source = "# Heading\n\nBody\n\n- Item\n  1. Child\n\n> Quote\n> More\n\n---\n\n```sql\nSELECT 1\n```\n\nEnd"
+        let rendered = cache.renderedDocument(for: source, dark: false)
+        XCTAssertEqual(calls.withLock { $0 }, ["Heading", "Body", "Item", "Child", "Quote\nMore", "End"])
+        XCTAssertEqual(rendered.blocks, [
+            .prose([
+                .heading(level: 1, text: AttributedString("Heading")),
+                .paragraph(AttributedString("Body")),
+                .list([.init(marker: "•", depth: 0, text: AttributedString("Item")),
+                       .init(marker: "1.", depth: 1, text: AttributedString("Child"))]),
+                .quote([AttributedString("Quote"), AttributedString("More")]),
+                .rule
+            ]),
+            .code(language: "sql", value: "SELECT 1"),
+            .prose([.paragraph(AttributedString("End"))])
+        ])
+        guard case .prose(let flat) = rendered.segments.first else { return XCTFail("Missing flattened prose") }
+        XCTAssertEqual(String(flat.characters), "Heading\n\nBody\n\n• Item\n  1. Child\n\n│ Quote\n│ More\n\n──────────")
+    }
+
+    func testStructuredProseUsesReadingStylesHangingIndentsAndInlineCode() throws {
+        let source = """
+        # 第一章
+
+        段落 **重点** 和 `let`、[链接](https://example.com)。
+
+        ## 次标题
+
+        - 项目
+          10. 编号
+
+        > 引用
+        > 下一行
+
+        ---
+
+        #### 小标题
+        """
+        let traits = UITraitCollection(preferredContentSizeCategory: .large)
+        let rendered = ChatMarkdownCache().renderedDocument(for: source, dark: false)
+        let text = try XCTUnwrap(ChatTextLayoutEngine.makeProseAttributedString(
+            from: rendered, dark: false, traitCollection: traits
+        ))
+        XCTAssertFalse(text.string.contains("\n\n"))
+        XCTAssertTrue(text.string.contains("•\t项目\n10.\t编号"))
+        func attribute<T>(_ key: NSAttributedString.Key, _ token: String, as type: T.Type) throws -> T {
+            let range = try XCTUnwrap(text.string.range(of: token))
+            let index = NSRange(range, in: text.string).location
+            return try XCTUnwrap(text.attribute(key, at: index, effectiveRange: nil) as? T)
+        }
+        func paragraph(_ token: String) throws -> NSParagraphStyle {
+            try attribute(.paragraphStyle, token, as: NSParagraphStyle.self)
+        }
+        func font(_ token: String) throws -> UIFont {
+            try attribute(.font, token, as: UIFont.self)
+        }
+        let body = try font("段落")
+        if ChatTypography.registerBundledFontsIfNeeded() {
+            XCTAssertEqual(body.fontName, "MiSans-Regular")
+            XCTAssertEqual(try font("重点").fontName, "MiSans-Semibold")
+            XCTAssertEqual(try font("第一章").fontName, "MiSans-Semibold")
+        } else {
+            XCTAssertNil(Bundle.main.url(forResource: "MiSans-Regular", withExtension: "otf"),
+                         "The app bundle contains MiSans but registration did not succeed")
+            XCTAssertEqual(body, UIFont.systemFont(ofSize: body.pointSize))
+        }
+        XCTAssertEqual(body.pointSize, 15.5, accuracy: 0.01)
+        XCTAssertEqual(try paragraph("段落").lineSpacing, 5)
+        XCTAssertEqual(try paragraph("段落").paragraphSpacing, 10)
+        XCTAssertEqual(try attribute(.kern, "段落", as: NSNumber.self).doubleValue, 0.2, accuracy: 0.001)
+        for (label, size, before, after, kern) in [
+            ("第一章", 19.5, 0.0, 6.0, -0.25), ("次标题", 17.0, 15.0, 5.0, -0.2), ("小标题", 15.5, 12.0, 4.0, -0.1)
+        ] {
+            XCTAssertEqual(try font(label).pointSize, CGFloat(size), accuracy: 0.01)
+            XCTAssertEqual(try paragraph(label).paragraphSpacingBefore, CGFloat(before))
+            XCTAssertEqual(try paragraph(label).paragraphSpacing, CGFloat(after))
+            XCTAssertEqual(try attribute(.kern, label, as: NSNumber.self).doubleValue, kern, accuracy: 0.001)
+        }
+
+        let bullet = try paragraph("项目")
+        let numbered = try paragraph("编号")
+        XCTAssertEqual(bullet.firstLineHeadIndent, 0)
+        XCTAssertEqual(bullet.headIndent, 15)
+        XCTAssertEqual(bullet.lineSpacing, 4)
+        XCTAssertEqual(bullet.paragraphSpacing, 5.5)
+        XCTAssertEqual(numbered.firstLineHeadIndent, 16)
+        XCTAssertGreaterThanOrEqual(numbered.headIndent, numbered.firstLineHeadIndent + 22)
+        XCTAssertEqual(numbered.paragraphSpacing, 10)
+        for (marker, item) in [("•", bullet), ("10.", numbered)] {
+            XCTAssertEqual(item.tabStops.first?.location, item.headIndent)
+            XCTAssertEqual(item.tabStops.first?.alignment, .left)
+            let advance = (marker as NSString).size(withAttributes: [.font: try font(marker)]).width
+            XCTAssertLessThan(advance, item.headIndent - item.firstLineHeadIndent,
+                              "A marker wider than its tab stop can occupy its own line in TextKit")
+        }
+
+        let quote = try paragraph("引用")
+        XCTAssertEqual(quote.firstLineHeadIndent, 12)
+        XCTAssertEqual(quote.headIndent, 12)
+        XCTAssertEqual(quote.lineSpacing, 4.5)
+        XCTAssertEqual(quote.paragraphSpacingBefore, 10)
+        XCTAssertEqual(quote.paragraphSpacing, 0)
+        XCTAssertEqual(try paragraph("下一行").paragraphSpacing, 10)
+        XCTAssertEqual(try paragraph("\u{200B}").paragraphSpacingBefore, 6)
+        XCTAssertEqual(try paragraph("\u{200B}").paragraphSpacing, 10)
+        XCTAssertEqual(try font("let").pointSize, body.pointSize * 0.87, accuracy: 0.01)
+        XCTAssertEqual(try attribute(.backgroundColor, "let", as: UIColor.self), UIColor(Palette(dark: false).fill))
+        XCTAssertEqual(try attribute(.underlineStyle, "链接", as: NSNumber.self).intValue, NSUnderlineStyle.single.rawValue)
+        XCTAssertEqual(try attribute(.underlineColor, "链接", as: UIColor.self), UIColor(Palette(dark: false).ink.opacity(0.32)))
+    }
+
+    func testMultiParagraphHeightMatchesTheNativeTextViewAcrossWidthsAndDynamicType() throws {
+        let source = """
+        ## 阅读布局 Layout
+
+        这是中英混合的第一段，包含 **重点** 和 `SELECT`。The paragraph should wrap naturally.
+
+        另一个段落。A new paragraph with an explicit line break
+        and one more line.
+
+        - 第一项在较窄的屏幕上会换行，续行应该与正文左侧对齐。
+          10. Mixed English and 中文列表内容，验证编号后的制表位和换行。
+        - 最后一项，最后一行也必须完整显示。
+        """
+        let rendered = ChatMarkdownCache().renderedDocument(for: source, dark: false)
+        let view = UITextView(usingTextLayoutManager: true)
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.linkTextAttributes = [:]
+        for category: UIContentSizeCategory in [.large, .extraExtraLarge, .accessibilityMedium] {
+            let traits = UITraitCollection(preferredContentSizeCategory: category)
+            let text = try XCTUnwrap(ChatTextLayoutEngine.makeProseAttributedString(
+                from: rendered, dark: false, traitCollection: traits
+            ))
+            view.attributedText = text
+            for width: CGFloat in [238, 338] {
+                let measured = ChatTextLayoutEngine.measureHeight(for: text, width: width)
+                let fitted = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+                let context = "\(category.rawValue) at \(width)pt"
+                XCTAssertGreaterThan(fitted, 100, context)
+                XCTAssertEqual(measured, fitted, accuracy: 1, context)
+                // The native cell reserves one final point for display pixel rounding.
+                XCTAssertGreaterThanOrEqual(measured + 1, fitted, context)
+            }
         }
     }
 
@@ -421,7 +639,7 @@ extension ChatTextLayoutEngineTests {
         let text = "Chat · 中文消息"
         let model = "Development Agent · 长模型名称 · Mac Studio /数据库项目"
         let feed = makeFeed([.init(id: "reply", contentSignature: text.hashValue, proseText: text,
-                                   accessory: .dailyFooter(model))]) { _ in Text(text) }
+                                   accessory: .turnEnd(id: "reply", at: nil, language: .zhHans, model: model), copyText: text)]) { _ in Text(text) }
         let coordinator = feed.makeCoordinator()
         let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
         host.view.addSubview(view)

@@ -156,7 +156,7 @@ enum MinimalSearchHighlighter {
 
         if scope != .bot {
             for item in topology.sessions {
-                let resolvedTitle = SessionTitleStore.resolveTitle(session: item.session, override: titleOverrides[item.id])
+                let resolvedTitle = SessionTitleStore.resolveTitle(session: item.session, cachedTitle: titleOverrides[item.id])
                 if !term.isEmpty,
                    !WorkspaceTopology.matches(term, fields: [
                     resolvedTitle, item.session.name, item.session.title, item.host?.name ?? "主机待确认",

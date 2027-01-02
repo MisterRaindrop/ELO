@@ -3,9 +3,10 @@ import { allowsAppShortcut, useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
-import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
+import type { BrainModelOption } from "../../../shared/bot-contracts";
+import { catalogText } from "../../../shared/model-catalog-cache";
 import { agentPermissions, isBuiltinAgent, isTerminalAgentId, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
-import { agentCatalogChannels, isAgentModelId, resolveAgentPermission, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
+import { isAgentModelId, resolveAgentPermission, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
 import {
   AGY_CLOUD_WEB_URL,
   cloudChannels,
@@ -41,7 +42,12 @@ import { hostSessionKeeper, isLocalHost } from "../../../shared/session-keeper";
 import type { ChatAttachmentPayload, ComposerAttachment } from "../../../shared/attachments";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import type { ChatImage } from "../../../shared/structured-chat";
-import { customAgentChannels, type CustomAgentDto } from "../../../shared/custom-agents";
+import type { CustomAgentDto } from "../../../shared/custom-agents";
+import {
+  getCachedAgentDetection, getCachedCustomAgents, getCachedLaunchDefaults, getCachedModelOptions,
+  detectionState, isCustomAgent, loadAgentDetection, loadCustomAgents, loadLaunchDefaults, loadModelOptions,
+  subscribeAgentDetection, subscribeLaunchDefaults, subscribeModelOptions, type DetectionState,
+} from "../lib/model-catalog-store";
 import {
   AttachmentDropOverlay,
   AttachmentStrip,
@@ -163,26 +169,10 @@ const reads = {
     window.moshi.invoke<ClipboardImageData | null>(ipcChannels.clipboardReadImage),
   inspectGit: (hostId: string, directory: string) =>
     window.moshi.invoke<RemoteGitStatus>(ipcChannels.remoteGitInspect, { hostId, directory }),
-  modelOptions: () => window.moshi.invoke<BrainModelOption[]>(botChannels.modelOptions),
-  detectAgents: (hostId: string, refresh?: boolean) => window.moshi.invoke<AgentDetection>(agentCatalogChannels.detect, { hostId, ...(refresh ? { refresh: true } : {}) }),
-  launchDefaults: () => window.moshi.invoke<AgentLaunchDefaults>(agentCatalogChannels.defaultsGet),
-  customAgents: (): Promise<CustomAgentDto[]> => {
-    const bridge = typeof window !== "undefined"
-      ? (window as Window & {
-          moshi?: {
-            invoke?: <T = unknown>(channel: string, payload?: unknown) => Promise<T>;
-            customAgents?: { list?: () => Promise<CustomAgentDto[]> };
-          };
-        }).moshi
-      : undefined;
-    if (typeof bridge?.customAgents?.list === "function") {
-      return Promise.resolve(bridge.customAgents.list()).catch(() => []);
-    }
-    if (typeof bridge?.invoke === "function") {
-      return Promise.resolve(bridge.invoke<CustomAgentDto[]>(customAgentChannels.list)).catch(() => []);
-    }
-    return Promise.resolve([]);
-  },
+  modelOptions: () => loadModelOptions(window.moshi),
+  detectAgents: (hostId: string, refresh?: boolean) => loadAgentDetection(window.moshi, hostId, { refresh }),
+  launchDefaults: () => loadLaunchDefaults(window.moshi),
+  customAgents: () => loadCustomAgents(window.moshi),
   openExternal: (url: string) => {
     void Promise.resolve(window.moshi?.invoke?.(ipcChannels.externalOpen, { url })).catch(() => undefined);
   },
@@ -492,7 +482,7 @@ function readPreferences(): Preferences {
       (Partial<Preferences> & { effort?: Effort }) | null;
     if (!stored || typeof stored !== "object") return fallback;
     const models: Preferences["models"] = Object.fromEntries(Object.entries(stored.models ?? {})
-      .filter(([id, value]) => isTerminalAgentId(id) && typeof value === "string"));
+      .filter(([id, value]) => isTerminalAgentId(id) && catalogText.safeParse(value).success));
     const efforts: Preferences["efforts"] = Object.fromEntries(Object.entries(stored.efforts ?? {})
       .filter(([id, value]) => isTerminalAgentId(id) && EFFORTS.includes(value)));
     if (current === null) {
@@ -515,9 +505,9 @@ function readPreferences(): Preferences {
   }
 }
 
-function writePreferences(preferences: Preferences): void {
+function writePreferences(serialized: string): void {
   try {
-    window.localStorage.setItem(PREFERENCES_KEY, JSON.stringify(preferences));
+    window.localStorage.setItem(PREFERENCES_KEY, serialized);
   } catch {
     // Only a convenience: the next page starts from the defaults.
   }
@@ -897,7 +887,19 @@ export function NewSessionPage({
       initialTargetRef.current = initial;
     }
   }, [draftStore, initial]);
-  const preferences = useMemo(readPreferences, []);
+  const modelBridge = onModelOptions === reads.modelOptions ? window.moshi : undefined;
+  const detectionBridge = onDetectAgents === reads.detectAgents ? window.moshi : undefined;
+  const defaultsBridge = onLaunchDefaults === reads.launchDefaults ? window.moshi : undefined;
+  const [launchDefaults, setLaunchDefaults] = useState(() => getCachedLaunchDefaults(defaultsBridge));
+  const preferences = useMemo(() => {
+    const saved = readPreferences();
+    const initialAgent = launchDefaults?.defaultAgent ?? saved.agent;
+    if (!isTerminalAgentId(initialAgent)) return saved;
+    const defaults = launchDefaults?.agents[initialAgent];
+    if (defaults?.model) saved.models[initialAgent] = defaults.model;
+    if (defaults?.effort) saved.efforts[initialAgent] = defaults.effort;
+    return { ...saved, agent: initialAgent };
+  }, []);
   const [agent, setAgent] = useState<SelectableSessionAgent>(preferences.agent);
   const effectiveAgent = cloudTarget === "Codex" ? "codex" : cloudTarget === "AGY" ? "antigravity" : agent;
   // Remote models and effort are opt-in. Do not inherit or overwrite local CLI preferences.
@@ -986,15 +988,19 @@ export function NewSessionPage({
     }));
     return [...legacy, ...attachmentsCtrl.attachments];
   }, [images, attachmentsCtrl.attachments, t.image]);
-  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>(() => getCachedModelOptions(modelBridge) ?? []);
   const [modelsLoading, setModelsLoading] = useState(false);
   const modelsRequestRef = useRef(0);
   const [git, setGit] = useState<{ key: string; status?: RemoteGitStatus; loading: boolean; failed?: boolean }>();
   const [gitInspectNonce, setGitInspectNonce] = useState(0);
   const [listed, setListed] = useState<{ hostId: string; sessions?: TmuxSessionInfo[]; error?: string }>();
-  const [detection, setDetection] = useState<{ hostId: string; loading: boolean; result?: AgentDetection }>();
-  const [launchDefaults, setLaunchDefaults] = useState<AgentLaunchDefaults>();
-  const [customAgents, setCustomAgents] = useState<CustomAgentDto[]>([]);
+  const detectionRequest = useRef(0);
+  const [detection, setDetection] = useState<DetectionState | undefined>(() => {
+    const result = !cloudTarget && getCachedAgentDetection(detectionBridge, hostId ?? initial.hostId);
+    return result ? { hostId: result.hostId, loading: false, result } : undefined;
+  });
+  const [customAgents, setCustomAgents] = useState<CustomAgentDto[]>(() =>
+    onCustomAgents === reads.customAgents ? getCachedCustomAgents(window.moshi) ?? [] : []);
   /** Set once the user changes an Agent choice here, so defaults arriving late do not undo it. */
   const touched = useRef(false);
   /** The gitKey for which the user manually picked checkout, so late-arriving repo settings never overwrite it. */
@@ -1020,27 +1026,33 @@ export function NewSessionPage({
   const isLocalTarget = !host || host === registeredLocal || isLocalHost(host, localUser);
   const targetLabel = cloudTarget ? `${cloudTarget} ${t.cloud}` : isLocalTarget ? t.computer : host.displayName;
 
-  const refreshModels = useCallback((): void => {
+  const refreshModels = useCallback((refresh = false): void => {
     const requestId = ++modelsRequestRef.current;
-    setModelsLoading(true);
+    if (!getCachedModelOptions(modelBridge)) setModelsLoading(true);
     void Promise.resolve()
-      .then(() => onModelOptions())
+      .then(() => modelBridge ? loadModelOptions(modelBridge, { refresh }) : onModelOptions())
       .then((options) => {
         if (!mountedRef.current || requestId !== modelsRequestRef.current) return;
-        if (Array.isArray(options)) setModelOptions(options);
+        if (Array.isArray(options) && options.length) setModelOptions(getCachedModelOptions(modelBridge) ?? options);
       })
       .catch(() => undefined)
       .finally(() => {
         if (mountedRef.current && requestId === modelsRequestRef.current) setModelsLoading(false);
       });
-  }, [onModelOptions]);
+  }, [modelBridge, onModelOptions]);
 
   useEffect(() => {
+    const unsubscribe = modelBridge && subscribeModelOptions(modelBridge, (options) => {
+      modelsRequestRef.current++;
+      setModelOptions(options);
+      setModelsLoading(false);
+    });
     refreshModels();
     return () => {
+      unsubscribe?.();
       modelsRequestRef.current += 1;
     };
-  }, [refreshModels]);
+  }, [modelBridge, refreshModels]);
 
   useEffect(() => {
     let active = true;
@@ -1048,14 +1060,7 @@ export function NewSessionPage({
       .then(() => onCustomAgents())
       .then((list) => {
         if (!active || !Array.isArray(list)) return;
-        const valid = list.filter((entry): entry is CustomAgentDto => (
-          Boolean(entry)
-          && typeof entry === "object"
-          && typeof entry.id === "string"
-          && typeof entry.displayName === "string"
-          && (entry.protocol === "cli" || entry.protocol === "acp" || entry.protocol === "openai-compatible")
-        ));
-        setCustomAgents(valid);
+        setCustomAgents(list.filter(isCustomAgent));
       })
       .catch(() => undefined);
     return () => {
@@ -1063,8 +1068,14 @@ export function NewSessionPage({
     };
   }, [onCustomAgents]);
 
+  const lastWritten = useRef<string | undefined>(undefined);
   useEffect(() => {
-    writePreferences({ version: 2, agent, models, efforts: agentEfforts, permission });
+    // Models can also be typed by hand or copied from Agent launch settings.
+    const safeModels = Object.fromEntries(Object.entries(models).filter(([, id]) => catalogText.safeParse(id).success));
+    const serialized = JSON.stringify({ version: 2, agent, models: safeModels, efforts: agentEfforts, permission } satisfies Preferences);
+    if (serialized === lastWritten.current) return;
+    lastWritten.current = serialized;
+    writePreferences(serialized);
   }, [agent, agentEfforts, models, permission]);
 
   useEffect(() => {
@@ -1093,51 +1104,79 @@ export function NewSessionPage({
   }, []);
   useEffect(() => {
     let active = true;
-    void Promise.resolve()
-      .then(() => onLaunchDefaults())
-      .then((value) => {
-        if (!active || !value || typeof value !== "object") return;
-        setLaunchDefaults(value);
-        if (!touched.current) {
-          const next: SelectableSessionAgent = value.defaultAgent && value.agents[value.defaultAgent]?.enabled !== false
-            ? value.defaultAgent
-            : isTerminalAgentId(agent) && value.agents[agent]?.enabled === false
-              ? terminalAgents.find((candidate) => value.agents[candidate.id]?.enabled !== false)?.id ?? "shell"
-              : agent;
-          setAgent(next);
-          applyDefaults(next, value);
-        }
-      })
-      .catch(() => undefined);
+    const receive = (value: AgentLaunchDefaults) => {
+      if (!active || !value?.agents) return;
+      setLaunchDefaults(value);
+      if (!touched.current) {
+        const next: SelectableSessionAgent = value.defaultAgent && value.agents[value.defaultAgent]?.enabled !== false
+          ? value.defaultAgent
+          : isTerminalAgentId(agent) && value.agents[agent]?.enabled === false
+            ? terminalAgents.find((candidate) => value.agents[candidate.id]?.enabled !== false)?.id ?? "shell"
+            : agent;
+        setAgent(next);
+        applyDefaults(next, value);
+      }
+    };
+    let updated = false;
+    const unsubscribe = defaultsBridge && subscribeLaunchDefaults(defaultsBridge, (defaults) => {
+      updated = true;
+      receive(defaults);
+    });
+    void Promise.resolve().then(() => onLaunchDefaults()).then((value) => {
+      if (!updated) receive(value);
+    }).catch(() => undefined);
     return () => {
       active = false;
+      unsubscribe?.();
     };
-    // Read once per page; the Agent chosen later applies them itself.
-  }, [onLaunchDefaults]);
+    // A choice made on the page takes precedence over later changes to defaults.
+  }, [defaultsBridge, onLaunchDefaults]);
 
   // Which Agent CLIs the host has; the previous host's answer never shows.
-  const detect = useCallback((target: string, refresh: boolean): (() => void) => {
-    let active = true;
-    setDetection({ hostId: target, loading: true });
+  const detect = useCallback((target: string, refresh: boolean): void => {
+    const request = ++detectionRequest.current;
+    const cached = getCachedAgentDetection(detectionBridge, target);
+    setDetection((prev) => ({
+      hostId: target, loading: refresh || !cached,
+      result: cached ?? (prev?.hostId === target ? prev.result : undefined),
+    }));
     void Promise.resolve()
       .then(() => onDetectAgents(target, refresh))
+      .catch((reason: unknown): AgentDetection => ({ hostId: target, installed: [], checkedAt: "", error: message(reason) }))
       .then((result) => {
-        if (active) setDetection({ hostId: target, loading: false, result });
-      })
-      .catch((reason: unknown) => {
-        if (active) setDetection({ hostId: target, loading: false, result: { hostId: target, installed: [], checkedAt: "", error: message(reason) } });
+        if (!mountedRef.current || request !== detectionRequest.current) return;
+        if (result?.hostId === target) setDetection((prev) => detectionState(prev, result));
       });
-    return () => {
-      active = false;
-    };
-  }, [onDetectAgents]);
+  }, [detectionBridge, onDetectAgents]);
   useEffect(() => {
     if (!hostId || cloudTarget) {
       setDetection(undefined);
-      return undefined;
+      return;
     }
-    return detect(hostId, false);
-  }, [detect, hostId, cloudTarget]);
+    const unsubscribe = detectionBridge && subscribeAgentDetection(detectionBridge, hostId, (result) => {
+      detectionRequest.current++;
+      setDetection((prev) => detectionState(prev, result));
+    });
+    detect(hostId, false);
+    return () => {
+      detectionRequest.current++;
+      unsubscribe?.();
+    };
+  }, [detect, detectionBridge, hostId, cloudTarget]);
+
+  // A composer may stay mounted while hidden. Revalidate on open without changing the visible rows.
+  useEffect(() => {
+    if (panel !== "agent" || !visible) return;
+    if (modelBridge) void loadModelOptions(modelBridge).catch(() => undefined);
+    if (detectionBridge && hostId && !cloudTarget) void loadAgentDetection(detectionBridge, hostId).catch(() => undefined);
+    if (defaultsBridge) void loadLaunchDefaults(defaultsBridge).catch(() => undefined);
+    if (onCustomAgents !== reads.customAgents || !window.moshi) return;
+    let current = true;
+    void loadCustomAgents(window.moshi).then((list) => {
+      if (current) setCustomAgents(list);
+    }).catch(() => undefined);
+    return () => { current = false; };
+  }, [panel, visible, modelBridge, detectionBridge, defaultsBridge, onCustomAgents, hostId, cloudTarget]);
   const hostDetection = detection && detection.hostId === hostId ? detection : undefined;
 
   useEffect(() => {
@@ -1322,9 +1361,9 @@ export function NewSessionPage({
   // The local catalog supplies choices. Leaving the model unset uses the target host's CLI default.
   const catalogProviders = useMemo(() => new Set(modelOptions.map((option) => option.provider)), [modelOptions]);
   const builtin = isBuiltinAgent(effectiveAgent);
-  const agentModels = spec ? modelOptions.filter((option) => option.provider === spec.id) : [];
-  const namedModels = agentModels.filter((option) => option.id)
-    .map((option) => !zh && option.labelEn ? { ...option, label: option.labelEn } : option);
+  const agentModels = useMemo(() => modelOptions.filter((option) => option.provider === spec?.id), [modelOptions, spec?.id]);
+  const namedModels = useMemo(() => agentModels.filter((option) => option.id)
+    .map((option) => !zh && option.labelEn ? { ...option, label: option.labelEn } : option), [agentModels, zh]);
   const storedModel = cloudTarget ? cloudModels[cloudTarget] ?? "" : spec ? models[spec.id] ?? "" : "";
   const match = spec ? findModelOption(namedModels, spec.id, storedModel) : undefined;
   const selectedModel = match?.option;
@@ -2164,7 +2203,7 @@ export function NewSessionPage({
           if (isTerminalAgentId(agent)) setAgentEfforts((current) => ({ ...current, [agent]: next }));
         }}
         onRefresh={() => {
-          refreshModels();
+          refreshModels(true);
           if (hostId) detect(hostId, true);
           else void run("detect", async () => {
             if (await ensureLocalHost()) setMenu("agent");
@@ -2469,12 +2508,15 @@ export function NewSessionPage({
                   </button>
                 </div>
               </div>
+              <ComposerIdleScene
+                eligible={visible && !busy && !hasFirstMessage && panel == null && !createProjectOpen && !cloudDialog && !isDraggingFiles}
+              />
             </div>
             <div className="fast-composer-footer">
               <div className="fast-composer-footer__left" style={cloudTarget ? { flexWrap: "nowrap", maxWidth: "100%" } : undefined}>
                 <div className="new-session__anchor" data-ns-menu="host" style={cloudTarget ? { flexShrink: 0 } : undefined}>
                   <button {...triggerProps("host")} className="fast-composer-trigger fast-composer-trigger--footer" title={t.connectTo}>
-                    {cloudTarget ? <CloudIcon /> : isLocalTarget ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
+                    {cloudTarget ? <CloudIcon size={14} /> : isLocalTarget ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
                     <span className="new-session__path">{targetLabel}</span>
                     {!cloudTarget && entry && entry.runtimeState !== "online" ? (
                       <span className={`new-session__dot new-session__dot--${entry.runtimeState}`} title={statusLabel(entry)} />
@@ -2505,7 +2547,7 @@ export function NewSessionPage({
                   </span>
                 ) : null}
               </div>
-              {cloudStatus ?? <ComposerIdleScene eligible={visible && !busy && !hasFirstMessage && panel === null} />}
+              {cloudStatus}
             </div>
           </form>
           {/* Commit and model pickers have their own forms. Keep their submits separate. */}
@@ -2563,6 +2605,11 @@ function ComposerPopover({ panel, label, alignRight, up, extraClassName, childre
     const stage = inner?.closest(".fast-composer");
     if (!popover || !inner || !anchor || !stage) return;
     const minWidth = getComputedStyle(popover).minWidth || "280px";
+    const style = popover.style;
+    const initialMinWidth = style.minWidth;
+    const write = (key: "top" | "bottom" | "left" | "right" | "maxHeight" | "minWidth" | "maxWidth", value: string): void => {
+      if (style[key] !== value) style[key] = value;
+    };
     const position = (): void => {
       const bounds = stage.getBoundingClientRect();
       const origin = inner.getBoundingClientRect();
@@ -2571,30 +2618,41 @@ function ComposerPopover({ panel, label, alignRight, up, extraClassName, childre
       const above = rect.top - bounds.top - 12;
       const below = bounds.bottom - rect.bottom - 12;
       const opensUp = up ? above >= 400 || above > below : below < 400 && above > below;
-      popover.style.top = opensUp ? "auto" : `${rect.bottom - origin.top + 6}px`;
-      popover.style.bottom = opensUp ? `${origin.bottom - rect.top + 6}px` : "auto";
-      popover.style.maxHeight = `${Math.min(400, Math.max(0, opensUp ? above : below))}px`;
-      popover.style.minWidth = `min(${minWidth}, ${bounds.width - 12}px)`;
-      popover.style.maxWidth = `${bounds.width - 12}px`;
-      const width = popover.offsetWidth;
+      // Finish all geometry reads before writing styles. ResizeObserver handles any subsequent size change.
+      const maxWidth = Math.max(0, bounds.width - 12);
+      const width = Math.min(popover.offsetWidth, maxWidth);
       const left = Math.max(bounds.left + 6, Math.min(alignRight ? rect.right - width : rect.left, bounds.right - width - 6));
-      popover.style.left = `${left - origin.left}px`;
-      popover.style.right = "auto";
+      write("top", opensUp ? "auto" : `${rect.bottom - origin.top + 6}px`);
+      write("bottom", opensUp ? `${origin.bottom - rect.top + 6}px` : "auto");
+      write("maxHeight", `${Math.min(400, Math.max(0, opensUp ? above : below))}px`);
+      write("minWidth", `min(${minWidth}, ${maxWidth}px)`);
+      write("maxWidth", `${maxWidth}px`);
+      write("left", `${left - origin.left}px`);
+      write("right", "auto");
     };
     position();
     // The popover follows the form in DOM order, so tabbing from its trigger would skip it.
     if (anchor.contains(document.activeElement)) {
       popover.querySelector<HTMLElement>('button:not(:disabled, [aria-disabled="true"]), input')?.focus({ preventScroll: true });
     }
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
+    let frame: number | undefined;
+    const schedule = (): void => {
+      frame ??= window.requestAnimationFrame(() => {
+        frame = undefined;
+        position();
+      });
+    };
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
     observer?.observe(stage);
     observer?.observe(inner);
     observer?.observe(anchor);
     observer?.observe(popover);
-    stage.addEventListener("scroll", position);
+    stage.addEventListener("scroll", schedule, { passive: true });
     return () => {
       observer?.disconnect();
-      stage.removeEventListener("scroll", position);
+      stage.removeEventListener("scroll", schedule);
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      style.minWidth = initialMinWidth;
     };
   }, [panel, alignRight, up]);
   const className = [

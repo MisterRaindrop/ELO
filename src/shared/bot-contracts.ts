@@ -716,6 +716,7 @@ export const botChannels = {
   repoRulesRunNow: "bot:repo-rules-run-now",
 } as const;
 
+export const botModelOptionsUpdatedChannel = "bot:model-options-updated";
 export const botChangedChannel = "bot:changed";
 /** Main asks the window to open a conversation (e.g. after a notification click). */
 export const botFocusChannel = "bot:focus-conversation";

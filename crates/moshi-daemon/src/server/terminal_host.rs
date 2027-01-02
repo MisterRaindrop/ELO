@@ -343,6 +343,7 @@ impl Server {
                     "MOSHI_DAEMON",
                     "MOSHI_NODE",
                     "MOSHI_PANE_TOOL",
+                    "MOSHI_LAUNCH_ID",
                     "NO_COLOR",
                     "CLICOLOR",
                     "AI_AGENT",

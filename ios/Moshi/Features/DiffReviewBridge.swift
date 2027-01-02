@@ -116,7 +116,8 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
         let send = "mobile:session-chat-send"
         guard let sessionID = scope.sessionID, let hostID = scope.hostID,
               store.session(sessionID)?.hostID == hostID,
-              let client = store.macClient, store.capabilities.contains(chat), store.capabilities.contains(send) else {
+              let client = store.client(forSessionID: sessionID), store.supports(command: chat, forSessionID: sessionID),
+              store.supports(command: send, forSessionID: sessionID) else {
             fallbackDraft = prompt
             return prompt
         }
@@ -125,7 +126,7 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
             "hostId": .string(hostID), "sessionId": .string(sessionID), "cursor": .string(#"{"positionOnly":true}"#)
         ])
         try validateReview()
-        guard store.macClient === client else { throw MacError.disconnected }
+        guard store.client(forSessionID: sessionID) === client else { throw MacError.disconnected }
         guard let transcript, transcript["available"].bool, transcript["state"].string == "idle",
               let identity = transcript["identity"].string, !identity.isEmpty,
               let sequence = transcript["sequence"].number else {

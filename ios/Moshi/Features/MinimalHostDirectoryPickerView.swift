@@ -1,21 +1,19 @@
 import SwiftUI
 import MoshiCore
 
-/// Finder / iOS Files style Host Directory Browser following `HANDOVER-SPEC.md` §2.6 & §5
-/// and `docs/ios-ui-redesign/elo-ios-dual-world-minimal.html`.
-///
-/// Redline invariants:
-/// - Strictly browses the `env` selected in chip #1 — NEVER shows a host-switching bar.
-/// - Never uses a manual path "Go to" text box as the primary entry.
+/// One path field for browsing, pasting and searching on the selected host.
+/// Cloud environments keep their repository picker.
 struct MinimalHostDirectoryPickerView: View {
     let env: WorkEnvSelection
-    let initialPath: String
     let onSelect: (WorkDirSelection) -> Void
     let onBack: () -> Void
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
     @State private var browser: HostDirectoryBrowserModel
+    @FocusState private var pathFocused: Bool
+    @State private var navigationTask: Task<Void, Never>?
+    @State private var listPosition = ScrollPosition(edge: .top)
 
     init(
         env: WorkEnvSelection,
@@ -24,7 +22,6 @@ struct MinimalHostDirectoryPickerView: View {
         onBack: @escaping () -> Void
     ) {
         self.env = env
-        self.initialPath = initialPath
         self.onSelect = onSelect
         self.onBack = onBack
         self._browser = State(initialValue: HostDirectoryBrowserModel(env: env, initialPath: initialPath))
@@ -39,18 +36,20 @@ struct MinimalHostDirectoryPickerView: View {
                 cloudRepoList
             } else {
                 explorerTopBar
-                bookmarksStrip
-                breadcrumbBar
+                pathBar
                 explorerList
-                footerBar
+                    .task(id: browser.completionParent) {
+                        await browser.loadCompletions(store: store)
+                    }
             }
         }
         .background(palette.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .task {
-            browser.buildBookmarks(topology: store.topology)
+        .task(id: store.connectionGeneration) {
+            navigationTask?.cancel()
             await browser.load(path: browser.currentPath, store: store)
         }
+        .onDisappear { navigationTask?.cancel() }
     }
 
     // MARK: Shared Top Bar Back Button
@@ -179,7 +178,7 @@ struct MinimalHostDirectoryPickerView: View {
     // MARK: Local / SSH Explorer Mode
 
     private var explorerTopBar: some View {
-        EloTopNavBar(showBorder: true) {
+        EloTopNavBar(showBorder: false) {
             backButton
         } center: {
             VStack(spacing: 1) {
@@ -187,350 +186,264 @@ struct MinimalHostDirectoryPickerView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .tracking(EloTypography.navTitleTracking)
                     .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                Text(env.label)
-                    .font(EloTypography.navSubtitleMono)
+                Text(subtitle)
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
             }
+            .lineLimit(1)
             .multilineTextAlignment(.center)
-        }
-    }
-
-    private var bookmarksStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Text("快捷")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(palette.muted)
-
-                ForEach(browser.bookmarks) { bookmark in
-                    let isActive = browser.currentPath == bookmark.path
-                    Button {
+        } trailing: {
+            if browser.inputMode == .bookmarks {
+                Button("取消", action: cancelEditing)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 4)
+                    .buttonStyle(DirBackPressButtonStyle())
+                    .accessibilityIdentifier("dirPicker.cancel")
+            } else {
+                let browsing = browser.inputMode == .browse
+                Button {
+                    if browsing {
+                        guard browser.canConfirm(in: store) else { return }
                         Haptics.select()
-                        Task {
-                            await browser.load(path: bookmark.path, store: store)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if !bookmark.isRootShortcut {
-                                EloLineIcon(kind: .folder, size: 10.5, lineWidth: 2.0)
-                            }
-                            Text(bookmark.label)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isActive ? palette.background : palette.ink)
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
-                        .background(
-                            Capsule().fill(isActive ? palette.ink : palette.fill)
-                        )
-                        .contentShape(Capsule())
+                        onSelect(browser.confirmCurrentDirectory())
+                    } else {
+                        navigate()
                     }
-                    .buttonStyle(DirChipPressButtonStyle())
-                    .accessibilityIdentifier("dirPicker.bookmark.\(bookmark.id)")
-                    .accessibilityAddTraits(isActive ? [.isSelected] : [])
+                } label: {
+                    Text(browsing ? "选用" : "前往")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.invertedFg)
+                        .padding(.horizontal, 13)
+                        .frame(height: 30)
+                        .background(palette.invertedBg, in: Capsule())
                 }
+                .buttonStyle(DirConfirmButtonStyle())
+                .disabled(browsing && !browser.canConfirm(in: store))
+                .accessibilityIdentifier(browsing ? "dirPicker.confirm" : "dirPicker.go")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(palette.subtleLine)
-                .frame(height: 0.5)
         }
     }
 
-    private var breadcrumbBar: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
-                    let crumbs = browser.breadcrumbs
-                    ForEach(Array(crumbs.enumerated()), id: \.element.id) { index, crumb in
-                        let isCurrent = index == crumbs.count - 1
+    private var subtitle: String {
+        guard browser.currentIsGit else { return env.label }
+        let branch = browser.currentGitBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return "\(env.label) · \(branch.isEmpty ? "git" : branch)"
+    }
 
-                        if index > 0 {
-                            Text("›")
-                                .font(EloTypography.monoMeta)
-                                .foregroundStyle(palette.secondary.opacity(0.45))
-                                .accessibilityHidden(true)
-                        }
+    private var pathBar: some View {
+        @Bindable var browser = browser
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let border = pathFocused ? palette.ink.opacity(palette.dark ? 0.28 : 0.22) : palette.subtleLine
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                TextField("输入路径或搜索目录…", text: $browser.pathInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, design: .monospaced))
+                    .tracking(-0.15)
+                    .foregroundStyle(palette.ink)
+                    .tint(palette.ink)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($pathFocused)
+                    .onSubmit { navigate() }
+                    .accessibilityIdentifier("dirPicker.pathInput")
 
-                        Button {
-                            guard !isCurrent else { return }
-                            Haptics.tap()
-                            Task {
-                                await browser.load(path: crumb.path, store: store)
-                            }
-                        } label: {
-                            Text(crumb.label)
-                                .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
-                                .foregroundStyle(isCurrent ? palette.ink : palette.secondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        .buttonStyle(DirCrumbButtonStyle(highlight: palette.fill))
-                        .id(crumb.id)
-                        .accessibilityIdentifier("dirPicker.crumb.\(crumb.id)")
-                    }
+                if browser.isLoading || browser.isCompleting {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(palette.secondary)
+                        .accessibilityLabel("正在读取目录")
+                        .accessibilityIdentifier("dirPicker.loading")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
+                if !browser.pathInput.isEmpty {
+                    Button {
+                        navigationTask?.cancel()
+                        browser.pathInput = ""
+                        pathFocused = true
+                    } label: {
+                        EloLineIcon(kind: .close, size: 14, lineWidth: 2.1)
+                            .foregroundStyle(palette.muted)
+                            .frame(width: 24, height: 38)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DirBackPressButtonStyle())
+                    .accessibilityLabel("清空路径")
+                    .accessibilityIdentifier("dirPicker.clear")
+                }
             }
-            .onChange(of: browser.currentPath) { _, _ in
-                if let lastID = browser.breadcrumbs.last?.id {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        proxy.scrollTo(lastID, anchor: .trailing)
-                    }
+            .padding(.leading, 11)
+            .padding(.trailing, 6)
+            .frame(height: 38)
+            .background(pathFocused ? palette.background : palette.bgSoft, in: shape)
+            .overlay(shape.strokeBorder(browser.errorMessage == nil ? border : palette.bad.opacity(0.65), lineWidth: 1))
+            .background(shape.inset(by: -3).fill(palette.ink.opacity(pathFocused ? 0.06 : 0)))
+            .animation(.easeOut(duration: 0.15), value: pathFocused)
+
+            if let message = browser.errorMessage {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                    Text(message).lineLimit(1)
                 }
+                .font(.system(size: 12))
+                .foregroundStyle(palette.bad)
+                .padding(.horizontal, 2)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("dirPicker.error")
             }
         }
-        .background(palette.bgSoft)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(palette.subtleLine)
-                .frame(height: 0.5)
-        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) { Rectangle().fill(palette.subtleLine).frame(height: 0.5) }
     }
 
     private var explorerList: some View {
-        ScrollView {
+        let mode = browser.inputMode
+        let directories = browser.matchingDirectories
+        let bookmarks = browser.matchingBookmarks(excluding: directories)
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if browser.isLoading {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(palette.secondary)
-                        Text("正在读取目录…")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(palette.muted)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .accessibilityIdentifier("dirPicker.loading")
-                }
-
-                if let errorMessage = browser.errorMessage, !errorMessage.isEmpty {
-                    HStack(spacing: 10) {
-                        Text(errorMessage)
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(palette.bad)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Button {
-                            Haptics.tap()
-                            Task {
-                                await browser.load(path: browser.currentPath, store: store)
-                            }
-                        } label: {
-                            Text("重试")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.ink)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(palette.fill, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .accessibilityIdentifier("dirPicker.error")
-                }
-
-                if browser.canGoUp {
-                    Button {
-                        Haptics.tap()
-                        Task {
-                            await browser.goParent(store: store)
-                        }
-                    } label: {
+                if mode == .browse, let parent = browser.parentPath {
+                    Button { navigate(to: parent) } label: {
                         HStack(spacing: 12) {
-                            EloLineIcon(kind: .folderUp, size: 15, lineWidth: 1.85)
-                                .foregroundStyle(palette.secondary)
-                                .frame(width: 18, height: 20)
-
-                            Text(".. 返回上级目录")
+                            EloLineIcon(kind: .arrowUp, size: 15, lineWidth: 1.9)
+                                .frame(width: 18, height: 18)
+                            Text("..")
                                 .font(.system(size: 14.5, weight: .medium))
-                                .tracking(-0.2)
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-
                             Spacer(minLength: 0)
                         }
+                        .foregroundStyle(palette.secondary)
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 13)
+                        .padding(.vertical, 12.5)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(DirListRowButtonStyle(highlight: palette.bgSoft))
+                    .accessibilityLabel("返回上级目录")
                     .accessibilityIdentifier("dirPicker.parent")
-
-                    if !browser.directories.isEmpty {
-                        rowHairline(leading: 50)
-                    }
+                    if !directories.isEmpty { rowHairline(leading: 50) }
                 }
 
-                ForEach(Array(browser.directories.enumerated()), id: \.element.id) { index, dir in
-                    Button {
-                        Haptics.tap()
-                        Task {
-                            await browser.enterDirectory(dir, store: store)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            EloLineIcon(kind: .folder, size: 16, lineWidth: 1.75)
-                                .foregroundStyle(palette.secondary)
-                                .frame(width: 18, height: 20)
-
-                            Text(dir.name)
-                                .font(.system(size: 14.5, weight: .medium))
-                                .tracking(-0.2)
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Spacer(minLength: 8)
-
-                            HStack(spacing: 6) {
-                                if dir.isGit {
-                                    Text(dir.gitBranch ?? "git")
-                                        .font(EloTypography.monoMeta)
-                                        .foregroundStyle(palette.muted)
-                                        .lineLimit(1)
-                                } else if let itemCount = dir.itemCount, itemCount > 0 {
-                                    Text("\(itemCount) 项")
-                                        .font(.system(size: 11.5, weight: .regular))
-                                        .foregroundStyle(palette.muted)
-                                }
-
-                                EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
-                                    .foregroundStyle(palette.muted)
-                            }
-                            .layoutPriority(1)
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 13)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(DirListRowButtonStyle(highlight: palette.bgSoft))
-                    .accessibilityIdentifier("dirPicker.dir.\(dir.name)")
-
-                    if index < browser.directories.count - 1 {
-                        rowHairline(leading: 50)
-                    }
+                ForEach(directories) { directory in
+                    directoryRow(name: directory.name, path: directory.path, branch: directory.gitBranch, query: mode.query)
+                        .accessibilityIdentifier("dirPicker.dir.\(directory.name)")
+                    if directory.id != directories.last?.id { rowHairline(leading: 50) }
                 }
 
-                if !browser.files.isEmpty {
-                    Text("当前目录文件预览")
-                        .font(.system(size: 12, weight: .semibold))
+                if !directories.isEmpty && !bookmarks.isEmpty {
+                    rowHairline(leading: 20).padding(.vertical, 6)
+                }
+                ForEach(bookmarks) { bookmark in
+                    let root = bookmark.isRootShortcut
+                    let rootTitle = env.kind == .local ? "主目录" : "根目录"
+                    directoryRow(name: root ? rootTitle : bookmark.label, path: bookmark.path,
+                                 branch: bookmark.branch, query: mode.query,
+                                 subtitle: root ? bookmark.path : browser.displayPath(for: bookmark.path), root: root)
+                        .accessibilityIdentifier("dirPicker.bookmark.\(bookmark.id)")
+                    if bookmark.id != bookmarks.last?.id { rowHairline(leading: 50) }
+                }
+
+                if directories.isEmpty && bookmarks.isEmpty && browser.errorMessage == nil
+                    && !browser.isLoading && !browser.isCompleting {
+                    Text(emptyMessage(for: mode))
+                        .font(.system(size: 13))
                         .foregroundStyle(palette.muted)
-                        .padding(.horizontal, 20)
-                        .padding(.top, browser.directories.isEmpty && !browser.canGoUp ? 12 : 14)
-                        .padding(.bottom, 4)
-
-                    ForEach(Array(browser.files.enumerated()), id: \.element.id) { index, file in
-                        HStack(spacing: 11) {
-                            EloLineIcon(kind: .file, size: 14, lineWidth: 1.7)
-                                .foregroundStyle(palette.muted)
-                                .frame(width: 16, height: 18)
-
-                            Text(file.name)
-                                .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                .foregroundStyle(palette.muted)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 9)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("文件预览：\(file.name)")
-
-                        if index < browser.files.count - 1 {
-                            Rectangle()
-                                .fill(palette.subtleLine.opacity(0.55))
-                                .frame(height: 0.5)
-                                .padding(.leading, 47)
-                                .padding(.trailing, 20)
-                        }
-                    }
-                }
-
-                if !browser.isLoading && browser.errorMessage == nil && browser.directories.isEmpty && browser.files.isEmpty {
-                    Text("该目录暂无子文件夹，可直接点击下方按钮选用。")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(palette.muted)
+                        .lineSpacing(4)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 28)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 56)
                 }
             }
             .padding(.top, 4)
-            .padding(.bottom, 24)
+            .padding(.bottom, 28)
         }
+        .scrollPosition($listPosition)
+        .onChange(of: mode) { listPosition.scrollTo(edge: .top) }
+        .onChange(of: browser.currentPath) { listPosition.scrollTo(edge: .top) }
+        .scrollDismissesKeyboard(.interactively)
         .scrollIndicators(.hidden)
     }
 
-    // MARK: Fixed Footer Bar
-
-    private var footerStatusLine: String {
-        if browser.currentIsGit {
-            let branchLabel: String
-            if let branch = browser.currentGitBranch, !branch.isEmpty {
-                branchLabel = branch
-            } else {
-                branchLabel = "git"
+    private func directoryRow(name: String, path: String, branch: String?, query: String,
+                              subtitle: String? = nil, root: Bool = false) -> some View {
+        Button { navigate(to: path) } label: {
+            HStack(spacing: 12) {
+                EloLineIcon(kind: root ? .home : .folder, size: root ? 15 : 16, lineWidth: 1.75)
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 18, height: 18)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(highlighted(name, query: query))
+                        .font(.system(size: 14.5, weight: .medium))
+                        .tracking(-0.2)
+                        .foregroundStyle(palette.ink)
+                    if let subtitle {
+                        Text(highlighted(subtitle, query: query, mono: true))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(palette.muted)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    if let branch, !branch.isEmpty {
+                        Text(branch)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .truncationMode(.middle)
+                    }
+                    EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
+                }
+                .foregroundStyle(palette.muted)
             }
-            return "\(env.label) · Git (\(branchLabel))"
+            .lineLimit(1)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12.5)
+            .contentShape(Rectangle())
         }
-        return "\(env.label) · 普通目录"
+        .buttonStyle(DirListRowButtonStyle(highlight: palette.bgSoft))
     }
 
-    private var footerBar: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(footerStatusLine)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(palette.muted)
-                    .lineLimit(1)
-
-                Text(browser.currentPath)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                Haptics.select()
-                onSelect(browser.confirmCurrentDirectory())
-            } label: {
-                Text("选用「\(browser.currentFolderName)」")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(palette.invertedFg)
-                    .lineLimit(1)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
-                    .background(palette.invertedBg, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(DirConfirmButtonStyle())
-            .layoutPriority(1)
-            .accessibilityIdentifier("dirPicker.confirm")
+    private func highlighted(_ text: String, query: String, mono: Bool = false) -> AttributedString {
+        var result = AttributedString(text)
+        if !query.isEmpty, let range = result.range(of: query, options: .caseInsensitive) {
+            result[range].swiftUI.font = .system(size: mono ? 11.5 : 14.5, weight: .bold, design: mono ? .monospaced : .default)
+            result[range].swiftUI.foregroundColor = palette.ink
+            result[range].swiftUI.backgroundColor = palette.ink.opacity(palette.dark ? 0.14 : 0.09)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(palette.background)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(palette.subtleLine)
-                .frame(height: 0.5)
+        return result
+    }
+
+    private func emptyMessage(for mode: HostDirectoryBrowserModel.InputMode) -> String {
+        switch mode {
+        case .browse: "该目录下没有子文件夹\n点击右上角「选用」即可使用当前目录"
+        case .path: "未匹配到目录\n可修改路径或点击右上角「前往」校验"
+        case .keyword(let query): "没有包含「\(query)」的目录"
+        case .bookmarks: ""
+        }
+    }
+
+    private func cancelEditing() {
+        navigationTask?.cancel()
+        browser.cancelEditing()
+        pathFocused = false
+    }
+
+    private func navigate(to path: String? = nil) {
+        if path == nil, browser.inputMode == .bookmarks {
+            cancelEditing()
+            return
+        }
+        Haptics.tap()
+        navigationTask?.cancel()
+        navigationTask = Task {
+            let success = if let path {
+                await browser.load(path: path, store: store)
+            } else {
+                await browser.submit(store: store)
+            }
+            if success && !Task.isCancelled { pathFocused = false }
         }
     }
 
@@ -561,28 +474,6 @@ private struct DirListRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(configuration.isPressed ? highlight : Color.clear)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-private struct DirChipPressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-private struct DirCrumbButtonStyle: ButtonStyle {
-    let highlight: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(configuration.isPressed ? highlight : Color.clear)
-            )
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

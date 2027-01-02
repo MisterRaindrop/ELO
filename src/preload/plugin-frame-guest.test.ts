@@ -1,15 +1,15 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import { transformSync } from "esbuild";
-import { describe, expect, it, vi } from "vitest";
+import { build } from "vite";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createGestureTracker, createGuestSendBudget, GUEST_IPC_CHANNEL, GUEST_TRANSPORT_GLOBAL, measureGuestMessageBytes } from "./plugin-frame-guest";
 
 type Listener = (event: { isTrusted: boolean }) => void;
 
+let source: string;
+
 /** The preload as Electron runs it: CommonJS in a sandbox with only `require("electron")`. */
 function runPreload(isMainFrame: boolean, contentType = "text/html") {
-  const source = transformSync(readFileSync(join(__dirname, "plugin-frame-guest.ts"), "utf8"), { loader: "ts", format: "cjs" }).code;
   const sendToHost = vi.fn();
   const ipcListeners: Array<(event: unknown, message: unknown) => void> = [];
   const domListeners = new Map<string, Listener>();
@@ -37,6 +37,25 @@ function runPreload(isMainFrame: boolean, contentType = "text/html") {
 }
 
 describe("plugin frame guest preload", () => {
+  beforeAll(async () => {
+    const bundle = await build({
+      configFile: false,
+      logLevel: "warn",
+      build: {
+        ssr: join(import.meta.dirname, "plugin-frame-guest.ts"),
+        target: "node24",
+        write: false,
+        rolldownOptions: {
+          external: ["electron"],
+          output: { format: "cjs", codeSplitting: false },
+        },
+      },
+    });
+    if (!("output" in bundle)) throw new Error("Expected one preload bundle");
+    expect(bundle.output).toHaveLength(1);
+    source = bundle.output[0].code;
+  });
+
   it("installs a transport only in the top HTML document", () => {
     expect(GUEST_TRANSPORT_GLOBAL in runPreload(false).pageWindow).toBe(false);
     expect(GUEST_TRANSPORT_GLOBAL in runPreload(true, "image/svg+xml").pageWindow).toBe(false);

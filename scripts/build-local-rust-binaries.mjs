@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -97,9 +98,27 @@ export function buildLocalRustBinaries(options = {}) {
     ...binaries.flatMap(({ pkg, bin }) => ["-p", pkg, "--bin", bin]),
   ];
 
+  const buildEnv = { ...env, CARGO_TARGET_DIR: targetDir, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") };
+  const prebuilt = platform === "darwin" && env.ELO_DARWIN_PREBUILT_DIR;
+  let sourceHashes;
+  if (prebuilt) {
+    // Use the remote packagers' release profile and path mappings for all four binaries.
+    const require = createRequire(import.meta.url);
+    const { rustPathFlags, computeDaemonSourceHash } = require("./remote-daemon/build-remote-daemon.mjs");
+    const { computeUplinkBinaryHash } = require("./uplink/build-uplink.mjs");
+    // The packagers recompute these after compilation, before signing or reusing an archive.
+    sourceHashes = {
+      "moshi-daemon": computeDaemonSourceHash(project, "rust"),
+      "elo-uplink": computeUplinkBinaryHash(project),
+    };
+    buildEnv.CARGO_ENCODED_RUSTFLAGS = rustPathFlags({ env, home, checkout: project, targetDir });
+    buildEnv.CARGO_PROFILE_RELEASE_STRIP = "symbols";
+    buildEnv.SOURCE_DATE_EPOCH ??= "0";
+    mkdirSync(prebuilt, { mode: 0o700 });
+  }
   execFileSync(cargo, args, {
     cwd: project,
-    env: { ...env, CARGO_TARGET_DIR: targetDir, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") },
+    env: buildEnv,
     stdio: "inherit",
   });
 
@@ -112,7 +131,15 @@ export function buildLocalRustBinaries(options = {}) {
     try {
       copyFileSync(built, stage);
       if (platform !== "win32") chmodSync(stage, 0o755);
-      assertNoDeveloperHomePath(readFileSync(stage), home);
+      const bytes = readFileSync(stage);
+      assertNoDeveloperHomePath(bytes, home);
+      if (sourceHashes?.[bin]) {
+        // Never share a writable Cargo target or the app's ad-hoc signed copy with a signer.
+        const path = join(prebuilt, bin);
+        writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        writeFileSync(`${path}.json`, JSON.stringify({ sha256, sourceHash: sourceHashes[bin] }), { flag: "wx" });
+      }
       if (platform === "darwin") {
         execFileSync("/usr/bin/codesign", ["--force", "--options", "runtime", "--sign", "-", "--timestamp=none", stage], {
           stdio: "pipe",

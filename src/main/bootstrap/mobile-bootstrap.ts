@@ -11,6 +11,7 @@ import { canInferTerminalActivity } from "../../shared/session-turn-state";
 import { TerminalActivityTracker } from "../../shared/terminal-activity-tracker";
 import { voiceRuntimeManifestSchema } from "../../shared/voice-runtime-manifest";
 import type { ActivityInboxService } from "../activity/ActivityInboxService";
+import type { SessionTitleService } from "../activity/session-title-service";
 import type { SnapshotCoordinator } from "../application";
 import type { AutopilotRuntime } from "../autopilot/AutopilotRuntime";
 import type { BotComputers } from "../bots/bot-computers";
@@ -21,6 +22,7 @@ import type { DailyChatService } from "../daily-chat/daily-chat-service";
 import type { BotSupervisor } from "../executions/BotSupervisor";
 import type { ExecutionStore } from "../executions/ExecutionStore";
 import type { HostStore, KeychainService, SshAskpassService } from "../hosts";
+import { hostSessionConversationKey } from "../hosts/host-session-meta";
 import { loginEnvironment } from "../login-environment";
 import type { MobileApprovals } from "../mobile/mobile-approvals";
 import { MobileBotSharing } from "../mobile/mobile-bot-sharing";
@@ -51,6 +53,7 @@ import type { BotScheduleStore } from "../schedules/BotScheduleStore";
 import type { SecretRequestService } from "../secrets/SecretRequestService";
 import type { SecretRequestCancelInput, SecretRequestSubmitInput } from "../../shared/secret-requests";
 import { sessionTarget, type SessionBackend, type SessionBackends } from "../sessions";
+import type { GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import type { BoardStageStore, TaskStore } from "../tasks";
 import { LocalVoiceStackManager } from "../voice/local-voice-stack";
 import { ProjectReader } from "../voice/project-reader";
@@ -69,13 +72,14 @@ interface MobileSessionCommands {
   rateLimits: RateLimitService;
   usageStats: ConstructorParameters<typeof MobileUsageStats>[0];
   sessionChat: MobileSessionChat;
+  sessionTitleService: Pick<SessionTitleService, "setCustomTitle" | "peekConversationId">;
   autopilotRuntime: AutopilotRuntime;
   sshRunner: KeychainSshRunner;
   secretRequests?: Pick<SecretRequestService, "list" | "submit" | "cancel">;
 }
 
 export function createMobileCommandRegistry({
-  coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests,
+  coordinator, providerAccounts, rateLimits, usageStats, sessionChat, sessionTitleService, autopilotRuntime, sshRunner, secretRequests,
 }: MobileSessionCommands): CommandRegistry {
   const commandRegistry = new Map<string, (value: unknown) => unknown>();
   let usage: MobileUsage | undefined;
@@ -95,7 +99,20 @@ export function createMobileCommandRegistry({
   commandRegistry.set("mobile:autopilot-approval", (value) => autopilotRuntime.mobile.decideApproval(value));
   commandRegistry.set("mobile:autopilot-run-action", (value) => autopilotRuntime.mobile.runAction(value));
   commandRegistry.set("mobile:session-chat", (value) => sessionChat.read(value));
+  commandRegistry.set("mobile:session-title-set", async (value) => {
+    const { hostId, sessionId, title } = (value ?? {}) as Record<string, unknown>;
+    if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 512 ||
+        (title != null && (typeof title !== "string" || title.length > 200))) throw new Error("Invalid session title request");
+    const matches = coordinator.getSnapshot().hosts.flatMap(({ host, sessions }) =>
+      sessions.filter((s) => s.id === sessionId && s.hostId === host.id));
+    const session = matches[0];
+    if (matches.length !== 1 || (hostId !== undefined && session.hostId !== hostId)) throw new Error("Unknown session");
+    const titles = await sessionTitleService.setCustomTitle(sessionId, title ?? undefined);
+    const conversationKey = hostSessionConversationKey(session, sessionTitleService.peekConversationId(sessionId));
+    return { ok: true, sessionId, ...(conversationKey ? { conversationKey } : {}), title: titles[sessionId]?.title ?? null };
+  });
   commandRegistry.set("mobile:session-chat-send", (value) => sessionChat.send(value));
+  commandRegistry.set("mobile:session-chat-interrupt", (value) => sessionChat.chatInterrupt(value));
   commandRegistry.set("mobile:session-chat-prompt", (value) => sessionChat.mobilePrompt(value));
   commandRegistry.set("mobile:session-chat-answer", (value) => sessionChat.mobileAnswer(value));
   commandRegistry.set("mobile:session-approval", (value) => sessionChat.approval(value));
@@ -372,13 +389,14 @@ interface DesktopVoiceDependencies {
   executionStore: ExecutionStore;
   supervisor: BotSupervisor;
   sessionBackends: SessionBackends;
+  guardTerminalAction?: GuardTerminalAction;
   isDeviceAuthorized(id: string): boolean;
 }
 
 export function createDesktopVoice({
   voiceOptions, voiceRuntime, geminiSocket, readPluginModelSecret, dailyChats, dataDirectory,
   coreDatabase, coordinator, runtimeProfile, terminalBackend, sessionChat, taskStore, boardStageStore,
-  botRepository, executionStore, supervisor, sessionBackends, isDeviceAuthorized,
+  botRepository, executionStore, supervisor, sessionBackends, guardTerminalAction, isDeviceAuthorized,
 }: DesktopVoiceDependencies): VoiceModule {
   // Resolver and Gemini share this reference. Runtime users await the same
   // preparation barrier before reading PATH, mirror overrides or credentials.
@@ -413,7 +431,8 @@ export function createDesktopVoice({
     auditContext: (event) => console.info("[voice context]", event),
     actions: {
       boardId: "board", tasks: taskStore, stages: boardStageStore, snapshot: () => coordinator.getSnapshot(),
-      reloadTasks: () => coordinator.reloadTasks(), bots: botRepository, executions: executionStore, supervisor, terminal: sessionBackends,
+      reloadTasks: () => coordinator.reloadTasks(), bots: botRepository, executions: executionStore, supervisor,
+      terminal: sessionBackends, guardTerminalAction,
       canAccessTarget: (_sessionId, target) => {
         if (target.kind === "board") return target.id === "board";
         const snapshot = coordinator.getSnapshot();
@@ -502,6 +521,7 @@ interface MobileRuntimeDependencies {
   initialLanguage: Language;
   commandRegistry: CommandRegistry;
   mobileTerminal: MobileServerOptions["terminal"];
+  terminalInput?: MobileServerOptions["terminalInput"];
   terminalActivity: TerminalActivity;
   keychain: KeychainService;
   localCliHost(): Promise<HostRecord>;
@@ -510,6 +530,7 @@ interface MobileRuntimeDependencies {
   uplinkRouteResolver?: UplinkRouteResolver;
   uplinkHostIdFor?(hostId: string): string | undefined;
   sessionTitleFor?(sessionId: string): string | undefined;
+  sessionConversationIdFor?(sessionId: string): string | undefined;
   mobileNotifications: MobileNotifications;
   getSnapshot(): AppSnapshot;
   localUser: string | undefined;
@@ -523,11 +544,13 @@ interface MobileRuntimeDependencies {
 }
 
 export function createMobileRuntime({
-  dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity, keychain, localCliHost,
+  dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
   checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion, sessionTitleFor,
+  sessionConversationIdFor,
 }: MobileRuntimeDependencies): MobileRuntime {
-  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
+  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal,
+    terminalInput, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
     secrets: {
       get: (ref) => keychain.getSecret(keychain.referenceForMobile(ref)),
       set: (ref, value) => keychain.setSecret(keychain.referenceForMobile(ref), value),
@@ -551,7 +574,9 @@ export function createMobileRuntime({
     voiceLibrary: mobileVoiceLibrary,
     terminalDiscussion: (source, screen) => voiceService.createFromPhoneTerminal(source, screen),
     terminalDiscussionOnce: (source, connectionID, key, screen) => voiceService.createFromPhoneTerminalOnce(source, connectionID, key, screen),
-    snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser), uplinkHostIdFor, sessionTitleFor), files: {
+    snapshot: () => mobileSnapshot(getSnapshot(), {
+      isLocal: (host) => isLocalHost(host, localUser), uplinkHostIdFor, sessionTitleFor, sessionConversationIdFor,
+    }), files: {
     supportsFolders: true,
     upload: async (hostId, directory, localPath, signal) => {
       const host = await hostStore.get(hostId); if (!host) throw new Error("主机不存在");

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { confirmAction } from "../../components/ConfirmSheet";
 import { directoryErrorMessage } from "../RemoteExplorer";
 import {
   CODE_SHORTCUT_ACTIONS,
@@ -5250,7 +5251,7 @@ export function MonacoCodeSurface({
   }, [tabs, fileTabs, openFile, saveFileByTabId]);
   async function moveOrDelete(oldPath: string, newPath?: string) {
     if (!hostId || !ownedTreePath(oldPath) || (newPath && (!ownedTreePath(newPath) || isPathWithinWorkspaceRoot(newPath, oldPath)))) return;
-    if (!newPath && !window.confirm(menuLabel("删除 ", "Delete ") + oldPath + "?")) return;
+    if (!newPath && !(await confirmAction({ message: menuLabel("删除 ", "Delete ") + oldPath + "?", danger: true }))) return;
     const affected = (tab: OpenTab): tab is OpenFileTab => isFileTab(tab) && tab.hostId === hostId && !tab.revision && isPathWithinWorkspaceRoot(tab.path, oldPath);
     const files = tabsRef.current.filter(affected);
     if (newPath && tabsRef.current.some(tab => isFileTab(tab) && !tab.revision && tab.hostId === hostId &&
@@ -5522,9 +5523,11 @@ export function MonacoCodeSurface({
       { label: t.gitStageAllChanges, disabled: gitUnavailable || !unstagedChanges.length, action: () => { void runGitMutation("stage"); } },
       { label: t.gitUnstageAllChanges, disabled: gitUnavailable || !stagedChanges.length, action: () => { void runGitMutation("unstage"); } },
       { label: menuLabel("放弃所有未暂存更改", "Discard All Unstaged Changes"), disabled: gitUnavailable || !unstagedChanges.length, action: () => {
-        if (window.confirm(menuLabel("放弃所有未暂存更改？此操作无法撤销。", "Discard all unstaged changes? This cannot be undone."))) {
-          void (async () => { for (const change of unstagedChanges) await runGitMutation("discard", change.path); })();
-        }
+        void (async () => {
+          if (await confirmAction({ message: menuLabel("放弃所有未暂存更改？此操作无法撤销。", "Discard all unstaged changes? This cannot be undone."), danger: true })) {
+            for (const change of unstagedChanges) await runGitMutation("discard", change.path);
+          }
+        })();
       } },
     ] },
     { label: menuLabel("拉取，推送", "Pull, Push"), children: [gitActionItem(menuLabel("同步 (拉取并推送)", "Sync (Pull then Push)"), "sync"), gitActionItem(menuLabel("拉取", "Pull"), "pull"), gitActionItem(menuLabel("推送", "Push"), "push"), gitActionItem(menuLabel("抓取", "Fetch"), "fetch")] },
@@ -5587,7 +5590,7 @@ export function MonacoCodeSurface({
   }
   async function applyStash(entry: SurfaceGitStashEntry, action: "Apply" | "Pop" | "Drop") {
     if (!hostId || !repo || gitBusyKey) return;
-    if (action === "Drop" && !window.confirm("Drop " + entry.ref + " · " + entry.message + "?")) return;
+    if (action === "Drop" && !(await confirmAction({ message: "Drop " + entry.ref + " · " + entry.message + "?", danger: true }))) return;
     const payload = { hostId, repositoryPath: repo, stashRef: entry.ref };
     const checkSelection = async () => {
       const entries = await window.moshi.invoke<SurfaceGitStashEntry[]>(ch.gitStashList, payload);
@@ -5633,8 +5636,11 @@ export function MonacoCodeSurface({
     if (!scopeCurrent()) return;
     if (preview.errors?.length) throw new Error(preview.errors.map(item => item.path + " · " + item.error).join("\n"));
     if (!preview.replacements) { showToast(t.searchNoResults); return; }
-    if (!window.confirm(menuLabel(`替换 ${preview.filesChanged} 个文件中的 ${preview.replacements} 处匹配？`,
-      `Replace ${preview.replacements} matches in ${preview.filesChanged} files?`))) return;
+    if (!(await confirmAction({
+      message: menuLabel(`替换 ${preview.filesChanged} 个文件中的 ${preview.replacements} 处匹配？`,
+        `Replace ${preview.replacements} matches in ${preview.filesChanged} files?`),
+      danger: true,
+    }))) return;
     await editDiskFiles(preview.changedPaths, async () => {
       const result = await window.moshi.invoke<SurfaceSearchReplaceResult>(ch.searchReplace, { ...request, targetFiles: preview.changedPaths.map(path => ({ path })) });
       if (result.errors?.length) showToast(result.errors.map(item => item.path + " · " + item.error).join("\n"), "warn");
@@ -5682,7 +5688,7 @@ export function MonacoCodeSurface({
               isDeleted: pair.isDeleted,
             });
       if (!patch) throw new Error(t.noHunks);
-      if (channel === ch.gitRevertHunk && !window.confirm(menuLabel("撤销当前块？", "Revert the current hunk?"))) return;
+      if (channel === ch.gitRevertHunk && !(await confirmAction({ message: menuLabel("撤销当前块？", "Revert the current hunk?"), danger: true }))) return;
       if (isBufferDirty(tab)) return;
       await editDiskFiles([tab.path], async () => {
         await window.moshi.invoke(channel, { ...request, patch });
@@ -6380,8 +6386,13 @@ export function MonacoCodeSurface({
                               <input placeholder={menuLabel("标记名", "Tag name")} value={gitOperand} onChange={e => setGitOperand(e.target.value)} />
                               <button disabled={!gitOperand.trim() || !!gitBusyKey}>{menuLabel("创建", "Create")}</button></form>
                             {tags.map(name => <div className="monaco-code__inline-bar" key={name}><span>{name}</span>
-                              <button disabled={!!gitBusyKey} onClick={() => { if (window.confirm("Delete tag " + name + "?"))
-                                void gitOperation(ch.gitDeleteTag, { name }, "Delete tag").catch(actionError); }}>{menuLabel("删除", "Delete")}</button></div>)}
+                              <button disabled={!!gitBusyKey} onClick={() => {
+                                void (async () => {
+                                  if (await confirmAction({ message: "Delete tag " + name + "?", danger: true })) {
+                                    void gitOperation(ch.gitDeleteTag, { name }, "Delete tag").catch(actionError);
+                                  }
+                                })();
+                              }}>{menuLabel("删除", "Delete")}</button></div>)}
                           </> : <form className="monaco-code__inline-bar" onSubmit={event => {
                             event.preventDefault();
                             const channel = { "delete-branch": ch.gitDeleteBranch, "rename-branch": ch.gitRenameBranch, merge: ch.gitMergeBranch, rebase: ch.gitRebaseBranch }[gitInlinePanel];

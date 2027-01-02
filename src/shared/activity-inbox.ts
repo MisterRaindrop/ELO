@@ -12,7 +12,7 @@ import { programStatusAttentionLabel, programStatusTooltip } from "./program-sta
 import { isTerminalAgentId, terminalAgent } from "./agent-catalog";
 import { boardCompletionCopy } from "./bot-items";
 import type { HostSnapshot, Language, SessionDirectories, SessionRecord } from "./contracts";
-import type { StructuredChatSummary } from "./structured-chat";
+import { isChatWorking, type StructuredChatSummary } from "./structured-chat";
 import type { DailyChatSummary } from "./daily-chat";
 import type { NeedsYouRow } from "./needs-you";
 import { ACCESS_SOURCE_NAMES, type BotAccessRequest } from "./bot-connectors";
@@ -320,7 +320,7 @@ function threadShelf(
 
 function structuredChatActivity(chat: StructuredChatSummary, seen: boolean): { status: ActivityStatus; at: number; event?: string } | undefined {
   const at = time(chat.updatedAt ?? chat.createdAt);
-  if (chat.status === "working") return { status: "working", at };
+  if (isChatWorking(chat)) return { status: "working", at };
   if (chat.status === "waiting") return { status: "waiting", at, event: chat.prompt ? `prompt:${chat.prompt.id}` : `waiting:${at}` };
   if (chat.status === "starting" || chat.status === "unavailable") return undefined;
   // Older main processes have no outcome in their patch. Follow an observed turn to idle
@@ -330,6 +330,19 @@ function structuredChatActivity(chat: StructuredChatSummary, seen: boolean): { s
   if (!status) return undefined;
   const eventAt = chat.lastTurn?.status === status ? chat.lastTurn.endedAt : chat.updatedAt ?? chat.createdAt;
   return { status, at: time(eventAt), event: `chat-turn:${status}:${eventAt}` };
+}
+
+/** The event a read of this chat's thread refers to; none while nothing happened worth reading. */
+export function structuredChatEvent(chat: StructuredChatSummary, marks: ActivityMarks): string | undefined {
+  return structuredChatActivity(chat, marks.reads[`chat:${chat.id}`] !== undefined)?.event;
+}
+
+export function structuredChatUnread(chat: StructuredChatSummary, marks: ActivityMarks): boolean {
+  const key = `chat:${chat.id}`;
+  const activity = structuredChatActivity(chat, marks.reads[key] !== undefined);
+  if (!activity) return false;
+  return (marks.unread[key] !== undefined && marks.unread[key] === (activity.event ?? ""))
+    || (activity.event !== undefined && marks.reads[key] !== activity.event);
 }
 
 /** Daily Chat contributes only its outstanding approvals. */
@@ -376,7 +389,7 @@ export function buildActivityThreads(sources: ActivitySources): ActivityThread[]
     if (!activity) continue;
     const { status, at, event } = activity;
     const approval = status === "waiting" && chat.prompt?.kind === "permission";
-    const unread = forced(key, event) || (event !== undefined && marks.reads[key] !== event);
+    const unread = structuredChatUnread(chat, marks);
     const host = sources.hosts.find((snapshot) => snapshot.host.id === chat.hostId)?.host;
     threads.push({
       key, kind: "chat", status, approval,

@@ -729,17 +729,6 @@ private final class W05URLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private final class W05ChallengeSender: NSObject, URLAuthenticationChallengeSender {
-    func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
-    func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
-    func cancel(_ challenge: URLAuthenticationChallenge) {}
-}
-
-private final class W05ProtectionSpace: URLProtectionSpace, @unchecked Sendable {
-    var leafTrust: SecTrust?
-    override var serverTrust: SecTrust? { leafTrust }
-}
-
 struct W05UplinkTests {
     // Public self-signed fixture for w05.test. Pin the trust evaluation date
     // inside the fixture's validity interval to keep this test independent of time.
@@ -775,36 +764,19 @@ struct W05UplinkTests {
         #expect(!PinnedHTTPRequest.validate(trust, host: "w05.test", fingerprint: phase2Pin))
     }
 
-    @Test func urlSessionDisablesSharedStorageRejectsRedirectsAndChecksPins() async throws {
+    @Test func unpinnedURLSessionDisablesSharedStorageAndRejectsRedirects() async throws {
         let request = URLRequest(url: URL(string: "https://relay.test/enroll")!)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [W05URLProtocol.self]
-        let (bytes, status) = try await UplinkHTTP.send(request, fingerprint: phase2Pin, configuration: config)
+        let (bytes, status) = try await UplinkHTTP.send(request, fingerprint: nil, configuration: config)
         #expect(bytes.isEmpty && status == 204)
         #expect(config.tlsMinimumSupportedProtocolVersion == .TLSv13)
         #expect(!config.httpShouldSetCookies && config.httpCookieStorage == nil)
         #expect(config.urlCache == nil && config.urlCredentialStorage == nil)
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        let (trust, pin) = try trustFixture()
-        let space = W05ProtectionSpace(host: "w05.test", port: 443, protocol: "https", realm: nil,
-                                       authenticationMethod: NSURLAuthenticationMethodServerTrust)
-        space.leafTrust = trust
-        let challenge = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil,
-            previousFailureCount: 0, failureResponse: nil, error: nil, sender: W05ChallengeSender())
-        let hex = pin.map { String(format: "%02x", $0) }.joined()
-        let cases: [(String?, URLSession.AuthChallengeDisposition)] = [
-            (nil, .performDefaultHandling), (phase2Pin, .cancelAuthenticationChallenge), (hex, .useCredential)
-        ]
-        for (fingerprint, expected) in cases {
-            let delegate = try EnrollmentDelegate(fingerprint: fingerprint)
-            delegate.urlSession(session, didReceive: challenge) { disposition, credential in
-                #expect(disposition == expected)
-                #expect((credential != nil) == (expected == .useCredential))
-            }
-        }
         let redirect = try #require(HTTPURLResponse(url: request.url!, statusCode: 302, httpVersion: nil, headerFields: nil))
-        let delegate = try EnrollmentDelegate(fingerprint: nil)
+        let delegate = EnrollmentDelegate()
         let task = session.dataTask(with: request)
         defer { task.cancel() }
         delegate.urlSession(session, task: task, willPerformHTTPRedirection: redirect,

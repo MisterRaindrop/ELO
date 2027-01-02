@@ -567,6 +567,51 @@ describe("card view and unified rightmost settings menu", () => {
     expect(buttons).toEqual(["筛选", "关闭收件箱（2）", "收件箱选项"]);
   });
 
+  it("uses searchable sidebar titles in compact rows, hover previews and semantic cards", async () => {
+    const native = "Explain relay or node discovery feature";
+    const aiTitle = "核查 iOS 多设备中继直连功能";
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel !== activityChannels.preview || (payload as { sessionId: string }).sessionId !== done.id) return undefined;
+      return { available: true, title: aiTitle, text: "Relay verified", summary: "Relay verified" };
+    });
+    render(hub({
+      sessionTitlesById: new Map([[done.id, `  ${native}  `], ["chat:review", "Custom chat title"]]),
+      chats: {
+        list: [{ id: "review", hostId: "h1", title: "Raw chat", cwd: "/work", agent: "codex", status: "waiting", createdAt: at(1) }],
+        onSelect: vi.fn(), onEnd: vi.fn(), onDelete: vi.fn(),
+      },
+    }));
+    openView();
+    expect(row(native)).not.toHaveClass("activity-row--card");
+    expect(row(native)).not.toHaveTextContent("fix-login");
+    expect(titles()).toContain("Custom chat title");
+    fireEvent.click(within(view()).getByRole("button", { name: "筛选" }));
+    const filter = within(view()).getByRole("searchbox", { name: "筛选" });
+    fireEvent.change(filter, { target: { value: "NODE DISCOVERY" } });
+    expect(titles()).toEqual([native]);
+    fireEvent.change(filter, { target: { value: "custom chat" } });
+    expect(titles()).toEqual(["Custom chat title"]);
+    fireEvent.keyDown(filter, { key: "Escape" });
+
+    fireEvent.pointerEnter(row(native));
+    const tooltip = await screen.findByRole("tooltip", {}, { timeout: 2_000 });
+    await waitFor(() => expect(tooltip).toHaveTextContent("Relay verified"));
+    expect(tooltip.querySelector(".activity-hover__title")).toHaveTextContent(native);
+    fireEvent.pointerLeave(row(native));
+
+    fireEvent.click(within(view()).getByRole("button", { name: "收件箱选项" }));
+    const options = screen.getByRole("menu", { name: "收件箱选项" });
+    fireEvent.click(within(options).getByRole("button", { name: "详情卡片" }));
+    await waitFor(() => expect(row(native)).toHaveTextContent("Relay verified"));
+    expect(row(native).querySelector(".activity-card__raw-id")).toHaveTextContent("fix-login");
+    expect(row(native)).not.toHaveTextContent(aiTitle);
+    expect(row("Custom chat title")).toHaveTextContent("Raw chat");
+    fireEvent.click(within(options).getByRole("button", { name: /卡片显示字段/u }));
+    fireEvent.click(within(options).getByRole("menuitemcheckbox", { name: "语义任务标题" }));
+    expect(titles()).toContain("fix-login");
+    expect(titles()).toContain("Raw chat");
+  });
+
   it("switches to vertical card mode, renders semantic title/summary/model/progress, and toggles card fields", async () => {
     invoke.mockImplementation(async (channel: string, payload?: unknown) => {
       if (channel !== activityChannels.preview) return undefined;

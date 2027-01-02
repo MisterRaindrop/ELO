@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ipcChannels } from "../../../../shared/contracts";
 import type { RemoteDirectoryListing } from "../../../../shared/contracts";
 import {
@@ -25,7 +25,7 @@ interface PopoutStateResponse {
 const popoutCopy = {
   "zh-CN": {
     agentTarget: "目标 Agent 终端",
-    dockBack: "停靠回主窗口",
+    dockBack: "返回侧边栏",
     dragHint: "拖向主窗口边缘可自动吸附停靠",
     snapTop: "松手停靠到主窗口顶部",
     snapBottom: "松手停靠到主窗口底部",
@@ -36,7 +36,7 @@ const popoutCopy = {
   },
   en: {
     agentTarget: "Target Agent terminal",
-    dockBack: "Dock to Main Window",
+    dockBack: "Return to Sidebar",
     dragHint: "Drag toward main window edge to snap & dock",
     snapTop: "Drop to dock to Main Window Top",
     snapBottom: "Drop to dock to Main Window Bottom",
@@ -104,6 +104,7 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
   }, []);
 
   const language = payload?.language ?? "zh-CN";
+  const snapDockingEnabled = payload?.snapDockingEnabled === true;
   const colorScheme = payload?.colorScheme ?? "dark";
   const folderName = folderBaseName(payload?.workspacePath);
   const t = popoutCopy[language];
@@ -178,7 +179,8 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
     void (async () => {
       try {
         const transfer = await prepare();
-        const closed = await window.moshi.invoke<boolean>(ch.codePopoutDock, { dockEdge, transfer });
+        const closed = await window.moshi.invoke<boolean>(ch.codePopoutDock, snapDockingEnabled
+          ? { dockEdge, transfer } : { transfer });
         if (!closed) setDockFailed(true);
       } catch {
         setDockFailed(true);
@@ -187,12 +189,14 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
         setDocking(false);
       }
     })();
-  }, [payload?.dockEdge]);
+  }, [payload?.dockEdge, snapDockingEnabled]);
 
-  useEffect(() => window.moshi?.onSurfaceWorkbench?.((event: SurfaceWorkbenchEvent) => {
-    if (event.type === "code-popout-snap-preview") setSnapEdge(event.edge);
+  // Keep one IPC subscription while the initial payload and dock handler change.
+  const handleSurfaceEvent = useEffectEvent((event: SurfaceWorkbenchEvent) => {
+    if (snapDockingEnabled && event.type === "code-popout-snap-preview") setSnapEdge(event.edge);
     if (event.type === "code-popout-dock-request") handleDockBack(event.dockEdge);
-  }), [handleDockBack]);
+  });
+  useLayoutEffect(() => window.moshi?.onSurfaceWorkbench?.(event => handleSurfaceEvent(event)), []);
 
   const handleTransferResult = useCallback((receipt: CodeTransferReceipt) => {
     void window.moshi.invoke(ch.codePopoutReady, receipt).then(() => {
@@ -218,7 +222,7 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
   };
 
   return (
-    <div className={`standalone-code-popout${snapEdge ? " standalone-code-popout--snapping" : ""}`}>
+    <div className={`standalone-code-popout${snapDockingEnabled && snapEdge ? " standalone-code-popout--snapping" : ""}`}>
       <HoverTooltip />
       <header className="standalone-code-popout__titlebar">
         <div className="standalone-code-popout__left">
@@ -235,13 +239,13 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
           ) : null}
         </div>
         <div className="standalone-code-popout__right">
-          {snapEdge ? (
+          {snapDockingEnabled && (snapEdge ? (
             <span className="standalone-code-popout__snap-pill" role="status" aria-live="polite">
               {snapLabel(snapEdge)}
             </span>
           ) : (
             <span className="standalone-code-popout__hint">{t.dragHint}</span>
-          )}
+          ))}
           <button
             type="button"
             className="standalone-code-popout__dock-btn"
@@ -260,7 +264,7 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
         </div>
       </header>
 
-      {dockFailed && <div role="alert">{language === "zh-CN" ? "停靠失败，更改仍在此窗口。" : "Could not dock the editor. Your edits are still here."}</div>}
+      {dockFailed && <div role="alert">{language === "zh-CN" ? "返回侧边栏失败，更改仍在此窗口。" : "Could not return to the sidebar. Your edits are still here."}</div>}
       <main className="standalone-code-popout__body" inert={docking}>
         {loading ? (
           <div className="right-surface-placeholder">

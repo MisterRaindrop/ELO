@@ -92,7 +92,8 @@ struct BotMessageView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 HStack {
                     Spacer(minLength: 48)
-                    Text(ChatMarkdownView.linkified(text)).padding(.horizontal, 13).padding(.vertical, 9)
+                    ChatInlineText(text: ChatMarkdownView.linkified(text), style: .userBubble)
+                        .padding(.horizontal, 15).padding(.vertical, 10)
                         .background(palette.bubble, in: .rect(cornerRadius: 16)).textSelection(.enabled)
                 }
                 attachmentChips
@@ -105,7 +106,7 @@ struct BotMessageView: View {
                         .font(.caption.weight(.semibold)).foregroundStyle(decision == "approved" ? palette.ok : palette.bad)
                     Text(text).font(.caption).foregroundStyle(palette.secondary).lineLimit(2)
                 } else {
-                    ChatMarkdownView(source: text).foregroundStyle(palette.ink)
+                    ChatMarkdownView(source: text, style: .body).foregroundStyle(palette.ink)
                         .contextMenu { Button(lang.t("Copy", zh: "复制"), systemImage: "doc.on.doc") { UIPasteboard.general.string = text } }
                 }
                 attachmentChips

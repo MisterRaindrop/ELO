@@ -78,6 +78,8 @@
 }
 
 .daily-chat-sidebar__row {
+  --tail: 52px;
+  position: relative;
   content-visibility: auto;
   contain-intrinsic-block-size: auto 34px;
   display: flex;
@@ -86,7 +88,15 @@
   align-items: center;
   padding: 0 10px;
   border-radius: 8px;
-  transition: background-color 120ms var(--ease-out);
+  transition: background-color 90ms ease-out, color 90ms ease-out;
+}
+
+.daily-chat-sidebar__row:hover:not([data-active="true"]) {
+  transition: background-color 150ms cubic-bezier(.30, .10, .30, 1), color 150ms cubic-bezier(.30, .10, .30, 1);
+}
+
+.daily-chat-sidebar__row:is(:active, :focus-visible, [data-active="true"]) {
+  transition-duration: 0ms;
 }
 
 .daily-chat-sidebar button.daily-chat-sidebar__open {
@@ -96,11 +106,10 @@
   align-items: center;
   gap: 8px;
   padding: 0;
+  padding-inline-end: var(--tail);
   font-size: 13.5px;
   text-align: start;
 }
-
-.daily-chat-sidebar button.daily-chat-sidebar__open[aria-current="page"] { font-weight: 550; }
 
 .daily-chat-sidebar__open > svg {
   flex: none;
@@ -116,16 +125,25 @@
 }
 
 .daily-chat-sidebar__time {
-  flex: none;
-  margin-inline-start: auto;
+  position: absolute;
+  inset-inline-end: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  width: var(--tail);
+  justify-content: flex-end;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--elo-muted, var(--mac-tertiary));
   white-space: nowrap;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 90ms ease-out;
 }
 
 .daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) .daily-chat-sidebar__time {
-  display: none;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .daily-chat-sidebar__dot {
@@ -137,38 +155,38 @@
   background: var(--sidebar-waiting, var(--mac-orange));
 }
 
-.daily-chat-sidebar__time + .daily-chat-sidebar__dot {
-  margin-inline-start: 0;
-}
-
-.daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) .daily-chat-sidebar__dot {
-  margin-inline-start: auto;
-}
-
 .daily-chat-sidebar__dot[data-tone="working"] { background: var(--sidebar-working, var(--mac-blue)); }
 
 .daily-chat-sidebar__actions {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 10px;
   display: grid;
-  width: 0;
-  height: 100%;
-  flex: none;
+  width: var(--tail);
   grid-template-columns: repeat(2, 22px);
   place-content: center;
+  justify-content: end;
   gap: 2px;
-  overflow: clip;
   opacity: 0;
   pointer-events: none;
-  transition: width 120ms ease, opacity 120ms ease;
+  transition: opacity 110ms ease-out;
 }
 
 .daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) > .daily-chat-sidebar__actions {
-  width: 52px;
   opacity: 1;
   pointer-events: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .daily-chat-sidebar__row,
+  .daily-chat-sidebar__time,
   .daily-chat-sidebar__actions { transition: none; }
+}
+
+:root[data-reduce-effects="true"] .daily-chat-sidebar__row,
+:root[data-reduce-effects="true"] .daily-chat-sidebar__time,
+:root[data-reduce-effects="true"] .daily-chat-sidebar__actions {
+  transition: none;
 }
 
 .daily-chat-sidebar button.daily-chat-sidebar__icon {
@@ -332,6 +350,8 @@
 }
 
 .daily-chat > .chat-view { flex: 1; }
+
+.daily-chat[data-handoff-pending="true"] .chat-view__empty { opacity: 0; }
 
 .daily-chat .daily-chat__header {
   display: flex;
@@ -512,9 +532,13 @@
   box-shadow: var(--fc-card-shadow-focus);
 }
 
+.daily-chat-draft__composer > .att-strip { margin: -4px 0 10px; }
+.daily-chat-draft__composer > .att-drop-overlay { overflow: hidden; border-radius: inherit; }
+
 /* The draft card's padding is the text inset. The toolbar reaches out of it, so the send circle
    rests 14px from the right and bottom edges, as in the Work card. */
 .daily-chat-draft__content > .daily-chat-draft__composer {
+  position: relative;
   width: 100%;
   margin-top: 26px;
   padding: 20px 22px 14px;
@@ -571,15 +595,25 @@
   background: var(--mac-danger-soft);
 }
 
+.daily-chat-draft__composer[data-drop="true"] {
+  border-color: var(--mac-accent, #30d158);
+  box-shadow: var(--fc-card-shadow-focus);
+}
+
+@supports (corner-shape: superellipse(1.7)) {
+  .daily-chat-draft__composer > .att-drop-overlay {
+    corner-shape: inherit;
+  }
+}
+
 /* Existing conversations share Work Chat’s composer and textarea metrics. */
 .daily-chat .chat-composer {
   grid-template-columns: minmax(0, 1fr);
   container-type: inline-size;
-  border-radius: 16px;
 }
 
 .daily-chat .chat-composer :is(.chat-citations, .chat-composer__snapshots, .chat-composer__images-wrap) { padding: 4px 8px 6px; }
-.daily-chat .chat-composer__image { border-radius: 12px; }
+.daily-chat .chat-composer__image { border-radius: 10px; }
 
 .daily-chat .chat-composer__bar {
   align-items: center;
@@ -625,7 +659,7 @@
 .daily-chat .chat-composer__bar .chat-composer__send > .bot-symbol {
   width: 18px;
   height: 18px;
-  stroke-width: 2;
+  stroke-width: 2.2;
 }
 
 .daily-chat-draft__toolbar .new-session__send:hover:not(:disabled),
@@ -810,49 +844,6 @@
 .daily-chat-button--primary:not(:disabled):hover { background: var(--mac-primary-hover); }
 
 .daily-chat__error { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
-
-.daily-chat-draft__images {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  max-height: 152px;
-  margin-bottom: 10px;
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-
-.daily-chat-draft__image {
-  position: relative;
-  display: block;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: var(--mac-control);
-}
-
-/* A block, so no line gap hangs under the image and leaves the strip a few pixels to scroll. */
-.daily-chat-draft__image img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: inherit;
-  object-fit: cover;
-}
-
-.daily-chat-draft__image button {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  display: grid;
-  width: 19px;
-  height: 19px;
-  place-items: center;
-  padding: 0;
-  border: 1px solid var(--mac-field-border);
-  border-radius: 50%;
-  color: var(--mac-text);
-  background: var(--mac-elevated);
-}
 
 .daily-chat-popover {
   min-width: 0;

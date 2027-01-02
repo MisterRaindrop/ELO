@@ -28,6 +28,7 @@ import type { TerminalDisconnectReason } from "../../shared/contracts";
 import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
 import {
   BINARY_WRITE_CAPABILITY,
+  GUARDED_FOREGROUND_COMMAND_CAPABILITY,
   OWNER_PROOF_CAPABILITY,
   PROTOCOL_VERSION,
   type AttachBarrier,
@@ -1060,6 +1061,10 @@ export class DaemonManager {
    */
   supportsBinaryWrite(id: string): boolean {
     return this.owners.get(id)?.client.daemon?.capabilities?.includes(BINARY_WRITE_CAPABILITY) === true;
+  }
+
+  supportsGuardedForegroundCommand(id: string): boolean {
+    return this.owners.get(id)?.client.daemon?.capabilities?.includes(GUARDED_FOREGROUND_COMMAND_CAPABILITY) === true;
   }
 
   /** Keystrokes and resizes: no reply, dropped while the owning daemon is unreachable. */

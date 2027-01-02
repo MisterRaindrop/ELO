@@ -1,16 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, appendFile, readdir, rm, symlink, realpath, stat, utimes } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import { mobileInteraction } from "./mobile-chat-interaction";
+import { SessionCommandCatalog } from "./agent-transcript-commands";
 import { readAgentTranscript } from "./agent-transcript-reader";
 import { MobileSessionChat, mobileHostServices, normalizeAgentRecord } from "./mobile-session-chat";
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import type { AgentTerminal } from "../executions/AgentTerminal";
 import { paneForTarget } from "../hooks/pane-state";
+import { CodexCloudInputBlockedError, type GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import { isTmuxPaneId, tmuxStateKey } from "../sessions/tmux-ids";
 import { DaemonBackend } from "../sessions/DaemonBackend";
 import { SessionBackends } from "../sessions/SessionBackends";
@@ -46,12 +49,187 @@ async function antigravityLog(base: string, sid: string, content: string, name =
   return path;
 }
 
+describe("live session context and commands", () => {
+  const target = { hostId: "mac", sessionId: "s" };
+  function setup(agent: string, home: string) {
+    const session = { id: "s", provider: "tmux", remoteSessionId: "s", cwd: join(home, "workspace") };
+    const host = { id: "mac", address: "127.0.0.1", username: userInfo().username };
+    const snapshot = () => ({ hosts: [{ host, sessions: [session] }] }) as unknown as AppSnapshot;
+    const terminal = { ...tmuxRules, panes: async () => [{ paneId: "%1", panePid: 42, agent, seq: 5,
+      state: "idle", currentCommand: agent, sessionName: "s", active: true, windowActive: true }] } as unknown as AgentTerminal;
+    let offset = 0;
+    const run = vi.fn();
+    const chat = new MobileSessionChat(snapshot, terminal, { run } as never, { skills: { home } });
+    const push = (records: object[], identity = "session", extra: object = {}) => {
+      const rows = records.map(value => ({ value, offset: offset++ }));
+      run.mockResolvedValueOnce({ stdout: JSON.stringify({ available: true, agent, agentSessionID: "sid", identity,
+        cursor: JSON.stringify({ identity, offset }), records: rows, ...extra }), stderr: "", exitCode: 0 });
+    };
+    const read = async (cursor = "") => {
+      const page = await chat.read({ ...target, cursor });
+      if (!("events" in page)) throw new Error(String(page.reason));
+      return page;
+    };
+    return { read, push, chat, session };
+  }
+
+  it("uses only the newest main-chain Claude snapshot and shares it with terminal reads", async () => {
+    const { root } = await fixture();
+    const { push, read, chat } = setup("claude", root);
+    const assistant = (usage: object) => ({ type: "assistant", message: { model: "claude-opus-5-5", usage } });
+    push([assistant({ input_tokens: 6000 }), assistant({ input_tokens: 11, cache_read_input_tokens: 85,
+      cache_creation_input_tokens: 4, output_tokens: 5 }), { ...assistant({ input_tokens: 100000 }), isSidechain: true },
+      { ...assistant({ input_tokens: 99999 }), parent_tool_use_id: "sub" }]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 105, maxTokens: 200000, inputTokens: 11, cachedInputTokens: 89, outputTokens: 5 });
+    expect(first.availableCommands?.map(c => c.name)).toEqual(expect.arrayContaining(["compact", "clear", "security-review"]));
+    push([]);
+    expect(await chat.chatRead({ ...target, cursor: first.cursor })).toMatchObject({ record: {
+      model: "claude-opus-5-5", contextUsage: first.contextUsage, events: [],
+    } });
+    push([{ type: "system", subtype: "compact_boundary", compact_metadata: { pre_tokens: 105, post_tokens: 31 } }]);
+    const compact = await read(first.cursor);
+    expect(compact.contextUsage).toEqual({ usedTokens: 31, maxTokens: 200000 });
+    expect(compact.events).toMatchObject([{ kind: "notice", text: "上下文已压缩（105 → 31 tokens）" }]);
+    expect(compact).not.toHaveProperty("availableCommands");
+    push([assistant({ input_tokens: 999 })], "session", { mode: "older" });
+    await read(compact.cursor);
+    push([]);
+    expect((await read(compact.cursor)).contextUsage).toEqual(compact.contextUsage);
+    push([], "session", { reset: true });
+    const reset = await read(compact.cursor);
+    expect(reset.contextUsage).toBeUndefined();
+    expect(reset.model).toBeUndefined();
+    expect(reset.availableCommands).toEqual(first.availableCommands);
+  });
+
+  it("keeps Codex last_token_usage rather than cumulative counters and drops stale identity state", async () => {
+    const { root } = await fixture();
+    const { push, read } = setup("codex", root);
+    const count = (info: object) => ({ type: "event_msg", payload: { type: "token_count",
+      info: { total_token_usage: { total_tokens: 999000 }, ...info } } });
+    push([{ type: "turn_context", payload: { model: "gpt-6" } },
+      count({ model_context_window: 400000, last_token_usage: {
+        input_tokens: 200, cached_input_tokens: 90, output_tokens: 50, reasoning_output_tokens: 12, total_tokens: 251,
+      } })]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 251, maxTokens: 400000, inputTokens: 200,
+      cachedInputTokens: 90, outputTokens: 50, reasoningTokens: 12 });
+    expect(first.availableCommands?.map(c => c.name)).toContain("review");
+    push([count({ last_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 5 } })]);
+    expect((await read(first.cursor)).contextUsage).toMatchObject({ usedTokens: 105, maxTokens: 258400 });
+    push([], "other");
+    const other = await read(first.cursor);
+    expect(other.contextUsage).toBeUndefined();
+    expect(other.model).toBeUndefined();
+    expect(other.availableCommands).toEqual(first.availableCommands);
+  });
+
+  it("follows Antigravity's actual model and separate input, cache and output counters", async () => {
+    const { root } = await fixture();
+    const { push, read } = setup("antigravity", root);
+    push([{ type: "PLANNER_RESPONSE", model: "claude-opus-5-5", input_tokens: 500, cache_read_tokens: 100, output_tokens: 60 }]);
+    const first = await read();
+    expect(first.contextUsage).toEqual({ usedTokens: 660, inputTokens: 500, cachedInputTokens: 100, outputTokens: 60, maxTokens: 200000 });
+    push([{ type: "PLANNER_RESPONSE", model: "gemini-4-high" }]);
+    expect(await read(first.cursor)).toMatchObject({ model: "gemini-4-high", contextUsage: { usedTokens: 660, maxTokens: 1000000 } });
+    push([{ type: "PLANNER_RESPONSE", tokens: { input: 600, cached: 400, output: 23, thoughts: 7, tool: 5 } }]);
+    expect((await read(first.cursor)).contextUsage).toEqual({ inputTokens: 205, cachedInputTokens: 400,
+      outputTokens: 30, reasoningTokens: 7, usedTokens: 635, maxTokens: 1000000 });
+    push([{ type: "PLANNER_RESPONSE", model: "claude-opus-5-5" }], "next");
+    const fresh = await read();
+    expect(fresh.model).toBe("claude-opus-5-5");
+    expect(fresh.contextUsage).toBeUndefined();
+  });
+
+  it("reads remote skill headers on their own host, once per workspace, without transferring bodies", async () => {
+    const { root } = await fixture();
+    const workspace = join(root, "repo");
+    const path = join(workspace, ".codex/skills/remote-review");
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "SKILL.md"), "---\nname: remote-review\ndescription: Remote tool\n---\nSECRET BODY");
+    const host = { id: "remote", address: "example.invalid" } as HostRecord;
+    const run = vi.fn(async (_host: unknown, argv: string[]) => {
+      const result = await execute(argv[0], argv.slice(1), { env: { ...process.env, HOME: root } });
+      expect(result.stdout).not.toContain("SECRET BODY");
+      return result;
+    });
+    const catalog = new SessionCommandCatalog();
+    const read = (cwd: string) => catalog.read({ run } as never, host, cwd, "codex");
+    const [one, two] = await Promise.all([read(workspace), read(workspace)]);
+    expect(one.commands).toContainEqual({ name: "remote-review", description: "Remote tool" });
+    expect(two).toEqual(one);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0]).toBe(host);
+    expect((await read(root)).commands.map(c => c.name)).not.toContain("remote-review");
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not delay transcript reads on a slow remote skill scan", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (reply: { stdout: string }) => void;
+      const run = vi.fn(() => new Promise<{ stdout: string }>(resolve => { finish = resolve; }));
+      const catalog = new SessionCommandCatalog();
+      const read = () => catalog.read({ run } as never, { id: "remote", address: "example.invalid" } as HostRecord, "/repo", "codex");
+      const first = read();
+      await vi.advanceTimersByTimeAsync(251);
+      const fallback = await first;
+      expect(fallback.commands.map(c => c.name)).toContain("compact");
+      expect(await read()).toEqual(fallback);
+      finish({ stdout: JSON.stringify({ slug: "later", text: "" }) });
+      await vi.advanceTimersByTimeAsync(1);
+      const loaded = await read();
+      expect(loaded.revision).not.toBe(fallback.revision);
+      expect(loaded.commands.map(c => c.name)).toContain("later");
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("discovers only invocable skill headers and refreshes each reader after 30 seconds", async () => {
+    const { root } = await fixture();
+    const { push, read, session } = setup("antigravity", root);
+    const install = async (directory: string, name: string, meta = "") => {
+      const path = join(directory, name);
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), `---\nname: ${name}\ndescription: use ${name}\n${meta}\n---\nPRIVATE BODY`);
+    };
+    const workspace = join(session.cwd, ".agents/skills");
+    await install(workspace, "project-tool", "argument-hint: <task>");
+    await install(workspace, "hidden", "disable-slash-command: true");
+    await install(workspace, "plan");
+    await install(join(root, ".gemini/antigravity-cli/builtin/skills"), "agy-customizations");
+    await install(join(root, ".agents/skills"), "user-tool");
+    push([]);
+    const first = await read();
+    const commands = first.availableCommands!;
+    expect(commands.map(c => c.name)).toEqual(expect.arrayContaining(["user-tool", "project-tool", "agy-customizations", "grill-me", "usage"]));
+    expect(commands.filter(c => c.name === "plan")).toHaveLength(1);
+    expect(commands.find(c => c.name === "project-tool")).toEqual({ name: "project-tool", description: "use project-tool", inputHint: "<task>" });
+    expect(JSON.stringify(commands)).not.toMatch(/hidden|PRIVATE BODY/u);
+    await install(workspace, "later");
+    push([]);
+    expect((await read(first.cursor)).availableCommands).toBeUndefined();
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    try {
+      push([]);
+      const updated = await read(first.cursor);
+      expect(updated.availableCommands?.map(c => c.name)).toContain("later");
+      push([]);
+      expect((await read(first.cursor)).availableCommands).toEqual(updated.availableCommands);
+      push([]);
+      expect((await read(updated.cursor)).availableCommands).toBeUndefined();
+    } finally { now.mockRestore(); }
+  });
+});
+
 describe("native Agent transcript view", () => {
-  it("normalizes user/assistant/tool/result and ignores sidechains and private reasoning", () => {
+  it("normalizes user/assistant/tool/result and separates thinking from answers while ignoring sidechains", () => {
     expect(normalizeAgentRecord("claude", { type: "assistant", message: { model: "model", content: [
       { type: "thinking", thinking: "not display text" }, { type: "text", text: "answer" },
       { type: "tool_use", id: "call", name: "Read", input: { file: "test" } },
     ] } }, "a")).toEqual([
+      { id: "a:0", kind: "thinking", text: "not display text" },
       { id: "a:1", kind: "assistant", text: "answer", model: "model" },
       { id: "a:2", kind: "tool", text: '{"file":"test"}', name: "Read", callID: "call" },
     ]);
@@ -69,16 +247,56 @@ describe("native Agent transcript view", () => {
       .toEqual([{ id: "long", kind: "user", text: "x".repeat(24_000) }]);
     expect(normalizeAgentRecord("antigravity", { type: "PLANNER_RESPONSE", content: " I can help. ", thinking: "private", model,
       tool_calls: [{ id: "read", name: "read_file", args: { Path: "/work/app" } }, null, { arguments: "raw args" }] }, "p")).toEqual([
+      { id: "p:thinking", kind: "thinking", text: "private" },
       { id: "p:text", kind: "assistant", text: " I can help. ", model },
       { id: "p:tool:0", kind: "tool", text: '{"Path":"/work/app"}', callID: "read", name: "read_file" },
       { id: "p:tool:2", kind: "tool", text: "raw args", callID: "p:tool:2", name: "工具" },
     ]);
     expect(normalizeAgentRecord("antigravity", { type: "PLANNER_RESPONSE", content: " \n", thinking: "private", model }, "m"))
-      .toEqual([{ id: "m:meta", kind: "metadata", text: "", model }]);
+      .toEqual([{ id: "m:thinking", kind: "thinking", text: "private" }, { id: "m:meta", kind: "metadata", text: "", model }]);
     expect(normalizeAgentRecord("antigravity", { type: "GENERIC", tool_call_id: "read", content: "result" }, "r"))
       .toEqual([{ id: "r", kind: "result", callID: "read", text: "result" }]);
     expect(normalizeAgentRecord("antigravity", { type: "GENERIC", content: "orphan" }, "r")).toEqual([]);
   });
+  it("keeps readable summaries and excludes encrypted, redacted, empty and non-summary data", () => {
+    const reasoning = (summary: unknown[]) => normalizeAgentRecord("codex", { type: "response_item", payload: {
+      type: "reasoning", encrypted_content: "opaque", content: [{ type: "text", text: "private" }], summary,
+    } }, "r");
+    expect(reasoning([])).toEqual([]);
+    expect(reasoning([{ type: "summary_text", text: "One" }, { type: "text", text: "  " },
+      { type: "encrypted", text: "opaque" }, { type: "text", text: "Two" }]))
+      .toEqual([{ id: "r", kind: "thinking", text: "One\nTwo" }]);
+    expect(normalizeAgentRecord("claude", { type: "assistant", message: { content: [
+      { type: "redacted_thinking", data: "secret" }, { type: "thinking", thinking: "   " },
+      { type: "thinking", redacted: true, thinking: "redacted" }, { type: "thinking", thinking: "[REDACTED]" },
+    ] } }, "a")).toEqual([]);
+    expect(normalizeAgentRecord("agy", { type: "PLANNER_RESPONSE", thought: "Plan", thinking: "duplicate" }, "t"))
+      .toEqual([{ id: "t:thinking", kind: "thinking", text: "Plan" }]);
+  });
+
+  it("projects only typed event metadata and never treats tool input as an approval", () => {
+    const artifact = { id: "card", revision: "2", title: "Report", kind: "text", mimeType: "text/plain", userFacing: true };
+    const [tool] = normalizeAgentRecord("codex", { type: "response_item", timestamp: "2026-01-01T00:00:00Z", payload: {
+      type: "function_call", name: "exec", turn_id: "t", startedAt: 1, endedAt: 2, toolKind: "execute", toolStatus: "completed",
+      artifacts: [{ ...artifact, extra: "hidden" }, { id: "bad" }], arguments: { approvalReceipt: { title: "a", answer: "ok" } },
+    } }, "call");
+    expect(tool).toMatchObject({ turnId: "t", at: "2026-01-01T00:00:00Z", startedAt: 1, endedAt: 2, toolKind: "execute", toolStatus: "completed" });
+    expect(tool.artifacts).toEqual([artifact]);
+    expect(tool.approvalReceipt).toBeUndefined();
+    const receipt = normalizeAgentRecord("claude", { type: "notice", text: "never show", approvalReceipt: {
+      title: "Password", toolCallId: "call", answer: "never show", isSecret: true,
+    } }, "receipt")[0];
+    expect(receipt.approvalReceipt).toEqual({ title: "Password", toolCallId: "call", answer: "", isSecret: true });
+    expect(receipt.text).toBe("");
+    const second = { ...artifact, id: "second-card", toolCallId: "second" };
+    const calls = normalizeAgentRecord("agy", { type: "PLANNER_RESPONSE", artifacts: [artifact, second],
+      approvalReceipt: { title: "Run", toolCallId: "second", answer: "Yes" },
+      tool_calls: [{ id: "first" }, { id: "second" }],
+    }, "t");
+    expect(calls.map((call) => call.artifacts)).toEqual([[artifact], [second]]);
+    expect(calls.map((call) => call.approvalReceipt?.answer)).toEqual([undefined, "Yes"]);
+  });
+
   it("normalizes the agy alias and only presents completed or failed tool results", () => {
     expect(normalizeAgentRecord("agy", { type: "USER_INPUT", content: "<ADDITIONAL_METADATA>internal</ADDITIONAL_METADATA> hello" }, "u"))
       .toEqual([{ id: "u", kind: "user", text: "hello" }]);
@@ -673,7 +891,8 @@ describe("Agent records without Moshi Hooks", () => {
   const service = (pane: Record<string, unknown>) => {
     const run = vi.fn(async () => ({ stdout: JSON.stringify(page), stderr: "", exitCode: 0 }));
     const sendText = vi.fn(async () => "sent");
-    const terminal = { panes: async () => [{ paneId: "%1", sessionName: "s", active: true, windowActive: true, seq: 0, ...pane }], sendText , ...tmuxRules } as unknown as AgentTerminal;
+    const terminal = { panes: async () => [{ paneId: "%1", sessionName: "s", active: true, windowActive: true, seq: 0, ...pane }],
+      capture: async () => "", sendText, ...tmuxRules } as unknown as AgentTerminal;
     return { chat: new MobileSessionChat(snapshot, terminal, { run } as never), run, sendText };
   };
 
@@ -721,13 +940,32 @@ describe("Agent records without Moshi Hooks", () => {
 
   it("serves a hooked agy pane as Antigravity and keeps records from the selected conversation", async () => {
     const { chat, run } = service({ panePid: 42, currentCommand: "agy", agent: "agy", state: "idle" });
-    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", byProcess: false, records: [
+    const at = "2026-10-01T10:00:00Z";
+    const headRecords = [{ offset: 0, value: { type: "PLANNER_RESPONSE", created_at: at, thought: "Plan" } }];
+    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", byProcess: false, headRecords, records: [
       { offset: 0, value: { type: "USER_INPUT", conversation_id: page.agentSessionID, content: "current" } },
       { offset: 1, value: { type: "USER_INPUT", conversationId: "unrelated", content: "other" } },
     ] }), stderr: "", exitCode: 0 });
     const input = { hostId: "h", sessionId: "s" };
-    expect(await chat.read(input)).toMatchObject({ available: true, agent: "antigravity", events: [{ kind: "user", text: "current" }] });
+    expect(await chat.read(input)).toMatchObject({ available: true, agent: "antigravity", events: [{ kind: "user", text: "current" }],
+      headEvents: [{ at, text: "Plan", kind: "thinking" }] });
     expect(await chat.chatRead(input)).toMatchObject({ pane: true, agent: "antigravity", record: { available: true, agent: "antigravity" } });
+  });
+
+  it("keeps pending text and choice questions visible without allowing unverified key input", async () => {
+    const { chat, run, sendText } = service({ panePid: 42, currentCommand: "agy", agent: "agy",
+      state: "working", event: "PreToolUse", detail: "ask_question" });
+    const questions = [{ question: "Where?" }, { question: "Which?", options: ["A", "B"] }];
+    run.mockResolvedValue({ stdout: JSON.stringify({ ...page, agent: "antigravity", records: [
+      { offset: 1, value: { type: "PLANNER_RESPONSE", tool_calls: [{ name: "ask_question", args: { questions } }] } },
+    ] }), stderr: "", exitCode: 0 });
+    const input = { hostId: "h", sessionId: "s" };
+    const prompt = await chat.mobilePrompt(input);
+    expect(prompt).toMatchObject({ open: true, canAnswer: false, interaction: { kind: "question", questions: [
+      { question: "Where?", selection: "text", options: [] }, { question: "Which?", selection: "single" },
+    ] } });
+    await expect(chat.mobileAnswer({ ...input, promptId: prompt.open && prompt.id, text: "here" })).rejects.toThrow("终端");
+    expect(sendText).not.toHaveBeenCalled();
   });
 
   it("still needs the hooks to send, and reads nothing from a pane back at a shell", async () => {
@@ -764,6 +1002,41 @@ describe("phone answers to Agent permission prompts", () => {
     expect((await service({ screen: "Do you want to proceed?\n❯ Yes\n  No" }).chat.approval(target)).canAnswer).toBe(false);
     expect(await service({ state: "working" }).chat.approval(target)).toEqual({ open: false });
   });
+  it("projects command, edit, patch, MCP and unverified terminal prompts without reading files", () => {
+    const interaction = (tool: string, input: object | string, canAnswer = true) => mobileInteraction({
+      id: "permission:7", open: true, kind: "permission", canAnswer, tool,
+      input: typeof input === "string" ? input : JSON.stringify(input),
+    });
+    expect(interaction("run_command", { CommandLine: "make test", Cwd: "/repo", reason: "verify" })).toMatchObject({
+      category: "command", command: { display: "make test", cwd: "/repo", reason: "verify" },
+    });
+    expect(interaction("replace_file_content", { TargetFile: "a", TargetContent: "1", ReplacementContent: "2" }))
+      .toMatchObject({ category: "fileChange", diffs: [{ path: "a", oldText: "1", newText: "2" }] });
+    expect(interaction("apply_patch", "*** Begin Patch\n*** Add File: a\n+x\n*** Delete File: b\n*** End Patch"))
+      .toMatchObject({ category: "fileChange", diffs: [{ path: "a", kind: "create" }, { path: "b", kind: "delete" }] });
+    expect(interaction("mcp__db__list", {})).toMatchObject({ category: "mcpTool", mcpServer: "db", mcpTool: "list" });
+    expect(interaction("unknown", {}, false)).toMatchObject({ kind: "handoff", target: "terminal" });
+  });
+
+  it("keeps V1 options and verifies the exact V2 extra grant before pressing a key", async () => {
+    const { chat, sendApprovalKey } = service();
+    const prompt = await chat.mobilePrompt(target);
+    expect(prompt).toMatchObject({ kind: "permission", canAnswer: true, options: expect.any(Array), interaction: {
+      kind: "permission", source: { agent: "claude", transport: "terminal" }, category: "command",
+      command: { display: "rm -rf build" }, decisions: [
+        { id: "approve", effect: "allow", scope: "once" }, { effect: "allow", scope: "persistent" }, { id: "deny", effect: "deny" },
+      ],
+    } });
+    if (!prompt.open || prompt.interaction?.kind !== "permission") throw new Error("missing permission");
+    const payload = { ...target, promptId: prompt.id, structured: { kind: "permission", decisionId: prompt.interaction.decisions[1].id } };
+    const changed = service({ screen: claudePrompt.replace("don't ask again", "always allow everything") });
+    await expect(changed.chat.mobileAnswer(payload)).rejects.toThrow();
+    expect(changed.sendApprovalKey).not.toHaveBeenCalled();
+    await expect(chat.mobileAnswer({ ...payload, structured: { kind: "review", decisionId: "approve" } })).rejects.toThrow();
+    await chat.mobileAnswer(payload);
+    expect(sendApprovalKey).toHaveBeenCalledExactlyOnceWith({ id: "h" }, "%1", "2", "7");
+  });
+
   it("closes a request whose prompt left the screen with no hook, but only when the screen plainly shows why", async () => {
     const question = "先做哪个？\n❯ 1. 先修登录\n  2. 先补测试\nEnter to select · ↑/↓ to navigate · Esc to cancel";
     const asking = service({ screen: question });
@@ -865,13 +1138,38 @@ describe("filling a review or conclusion into the session's Agent", () => {
     for (const operation of Object.values(terminal)) expect(operation).not.toHaveBeenCalled();
   });
 
+  it.each(["reconnecting", "unconfirmed"] as const)("blocks direct mobile paste before pane lookup while %s", async (reason) => {
+    const blocked = new CodexCloudInputBlockedError(reason);
+    const guardTerminalAction = vi.fn(async () => { throw blocked; });
+    const terminal = { ...tmuxRules, panes: vi.fn(), resolveTarget: vi.fn(), pasteText: vi.fn() };
+    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider: "codex" } }),
+      terminal as unknown as AgentTerminal, { run: vi.fn() }, { guardTerminalAction });
+    await expect(chat.paste({ hostId: host.id, sessionId: "s1", text: "draft" })).rejects.toBe(blocked);
+    expect(guardTerminalAction).toHaveBeenCalledExactlyOnceWith("s1", expect.any(Function));
+    expect(terminal.panes).not.toHaveBeenCalled();
+    expect(terminal.resolveTarget).not.toHaveBeenCalled();
+    expect(terminal.pasteText).not.toHaveBeenCalled();
+  });
+
   it.each(["codex", "agy"])("allows checked text paste for %s cloud without reading the local transcript", async (provider) => {
-    const pasteText = vi.fn(async () => "sent" as const);
+    const steps: string[] = [];
+    const guardTerminalAction: GuardTerminalAction = async (id, write, options) => {
+      expect(id).toBe("s1");
+      expect(options).toBeUndefined();
+      steps.push("guard");
+      const result = await write();
+      steps.push("release");
+      return result;
+    };
+    const pasteText = vi.fn(async () => { steps.push("paste"); return "sent" as const; });
     const run = vi.fn();
-    const terminal = { ...tmuxRules, panes: async () => [{ ...pane, currentCommand: provider }], pasteText };
-    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider } }), terminal as unknown as AgentTerminal, { run });
+    const panes = async () => { steps.push("panes"); return [{ ...pane, currentCommand: provider }]; };
+    const terminal = { ...tmuxRules, panes, pasteText };
+    const chat = new MobileSessionChat(snapshot({ provider: "tmux", cloud: { provider } }),
+      terminal as unknown as AgentTerminal, { run }, { guardTerminalAction });
     const text = "Review the screenshot at https://example.org/screen.png";
     await expect(chat.paste({ hostId: host.id, sessionId: "s1", text })).resolves.toBe("sent");
+    expect(steps).toEqual(["guard", "panes", "paste", "release"]);
     expect(pasteText).toHaveBeenCalledExactlyOnceWith(host, "%7", text);
     expect(run).not.toHaveBeenCalled();
   });

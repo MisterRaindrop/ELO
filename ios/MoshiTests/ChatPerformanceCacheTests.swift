@@ -449,6 +449,20 @@ import XCTest
         XCTAssertTrue(hud.following)
     }
 
+    func testDailyDisclosurePauseDoesNotOverrideManualRailJump() {
+        let hud = DailyChatScrollHUDState()
+        hud.didResizeDisclosure(atBottom: false)
+        XCTAssertFalse(hud.following)
+        hud.didResizeDisclosure(atBottom: true)
+        XCTAssertTrue(hud.following)
+        hud.didResizeDisclosure(atBottom: false)
+        hud.jump(follow: false)
+        hud.didResizeDisclosure(atBottom: true)
+        XCTAssertFalse(hud.following)
+        hud.jump(follow: true)
+        XCTAssertTrue(hud.following)
+    }
+
     func testClearDiscardsParserAndRenderedResultsAndAllowsRepopulation() {
         let cache = ChatMarkdownCache()
         let source = "`src/Agent.swift:12` https://example.com/report.pdf"
@@ -581,14 +595,15 @@ import XCTest
         try model.transcript.apply(page(cursor: "3", events: [result]))
         XCTAssertEqual(model.cachedBlocks.map(\.id), blocks.map(\.id))
         XCTAssertEqual(model.cachedJumpAnchors, anchors)
-        guard case .tools(let calls)? = model.cachedBlocks.dropFirst().first else {
+        guard case .process(let process)? = model.cachedBlocks.dropFirst().first,
+              case .tool(let call)? = process.items.first else {
             return XCTFail("Expected a grouped tool call")
         }
-        XCTAssertEqual(calls.first?.result, "denied")
-        XCTAssertEqual(calls.first?.failed, true)
+        XCTAssertEqual(call.result?.text, "denied")
+        XCTAssertTrue(ChatRowsEngine.isToolRowFailed(call))
     }
 
-    func testToolRunProjectionSeparatesThePinnedPlanAndIndexesEveryTarget() async throws {
+    func testToolRunProjectionUpdatesThePlanDockAndIndexesEveryTarget() async throws {
         let model = AgentSessionModel()
         let calls: [JSONValue] = (0..<58).map { index in
             ["id": .string("t\(index)"), "kind": "tool", "name": "Read", "callID": .string("c\(index)"),
@@ -599,36 +614,37 @@ import XCTest
         events.append(["id": "plan", "kind": "tool", "name": "TodoWrite",
                        "text": #"{"todos":[{"content":"Inspect","status":"in_progress"}]}"#])
         events.append(contentsOf: calls.suffix(3))
-        events.append(["id": "next", "kind": "user", "text": "Continue"])
 
         try await model.applyTranscriptPage(page(cursor: "1", state: "working", events: events))
-        XCTAssertEqual(model.cachedBlocks.map(\.id), ["u", "tools-t0", "plan", "tools-t55", "next"])
-        XCTAssertEqual(model.cachedBlockIndexByID["t54"], 1)
-        XCTAssertEqual(model.cachedBlockIndexByID["tools-t55"], 3)
-        XCTAssertEqual(model.cachedBlockIndexByID["t57"], 3)
-        XCTAssertEqual(model.cachedAnchorIndexByID["next"], 1)
-        XCTAssertEqual(model.cachedAnchorInsertionIndexByBlockID["tools-t55"], 1)
-        let firstGroup = try XCTUnwrap(model.toolGroupSummary(for: "tools-t0"))
-        XCTAssertEqual(firstGroup.label, "读取 11 个文件")
-        XCTAssertEqual(firstGroup.count, 55)
-        XCTAssertTrue(firstGroup.isRunning)
-        XCTAssertEqual(model.toolGroupSummary(for: "tools-t55")?.count, 3)
-        XCTAssertNil(model.toolGroupSummary(for: "plan"))
-
+        XCTAssertEqual(model.cachedBlocks.map(\.id), ["u", "process:u"])
+        for key in ["t54", "t57", "plan", "process:u"] {
+            XCTAssertEqual(model.cachedBlockIndexByID[key], 1)
+        }
+        XCTAssertNil(model.cachedBlockIndexByID["plan:plan"])
+        XCTAssertEqual(model.planSteps, [.init(title: "Inspect", status: "in_progress")])
+        XCTAssertEqual(model.cachedAnchorInsertionIndexByBlockID["process:u"], 1)
+        let running = try XCTUnwrap(model.tailProcess(cwd: "/repo"))
+        XCTAssertEqual(running.toolCount, 59)
+        XCTAssertTrue(running.running)
         let revision = model.transcriptEntriesRevision
         try await model.applyTranscriptPage(page(cursor: "2", events: []))
         XCTAssertEqual(model.transcriptEntriesRevision, revision)
-        XCTAssertEqual(model.toolGroupSummary(for: "tools-t0"), firstGroup.withSessionWorking(false))
+        XCTAssertEqual(model.tailProcess(cwd: "/repo")?.running, false)
 
         let result: JSONValue = ["id": "r", "kind": "result", "callID": "c56", "text": "missing", "failed": true]
-        try await model.applyTranscriptPage(page(cursor: "3", state: "working", events: [result]))
+        let next: JSONValue = ["id": "next", "kind": "user", "text": "Continue"]
+        try await model.applyTranscriptPage(page(cursor: "3", state: "working", events: [result, next]))
         XCTAssertEqual(model.transcriptEntriesRevision, revision + 1)
-        XCTAssertTrue(model.toolGroupSummary(for: "tools-t55")?.hasError == true)
-        XCTAssertEqual(model.toolGroupSummary(for: "tools-t0"), firstGroup)
+        XCTAssertEqual(model.cachedAnchorIndexByID["next"], 1)
+        guard case .process(let settled) = model.cachedBlocks[1] else { return XCTFail("lost group") }
+        XCTAssertFalse(settled.running)
+        XCTAssertEqual(settled.failedCount, 1)
+        XCTAssertFalse(settled.lastToolFailed)
+        XCTAssertEqual(model.tailProcess(cwd: nil)?.id, "process:next")
         try await model.applyTranscriptPage(page(identity: "new", cursor: "1", events: []))
         XCTAssertTrue(model.cachedBlockIndexByID.isEmpty)
         XCTAssertTrue(model.cachedAnchorIndexByID.isEmpty)
-        XCTAssertNil(model.toolGroupSummary(for: "tools-t0"))
+        XCTAssertNil(model.tailProcess(cwd: nil))
     }
 
     func testCachedChoicePromptFollowsTheLastTranscriptEntry() throws {

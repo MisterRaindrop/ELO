@@ -21,6 +21,7 @@ import { capText, fenceQuotedText, inlineUntrusted } from "../../shared/quoted-t
 import { redactSecrets } from "../../shared/secret-policy";
 import { forgeEvents, type ForgeEvent, type ForgeSnapshot, type ForgeWatchState } from "../connectors/forge-snapshot";
 import type { AgentTerminal } from "../executions/AgentTerminal";
+import type { GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import { sessionBackendId, sessionTarget } from "../sessions/session-backend";
 import { writeMobileFile } from "../mobile/mobile-persistence";
 import { serializeWorkspaceMutation, workspaceForwarder, type RustCoreForwarder } from "../shell/ipc-routing-table";
@@ -43,6 +44,7 @@ export interface PrWatchServiceOptions {
   readSnapshot: (target: PrWatchTarget) => Promise<PrWatchPollReading>;
   getAppSnapshot?: () => AppSnapshot;
   terminal?: Pick<AgentTerminal, "panes" | "resolveTarget" | "sendText" | "pasteText">;
+  guardTerminalAction?: GuardTerminalAction;
   structuredChats?: PrWatchStructuredChatPort;
   notify?: (payload: { watchId: string; hostId: string; repositoryPath: string; prUrl: string; title: string; body: string }) => void;
   onEvent?: (event: PrReviewEvent) => void;
@@ -626,8 +628,12 @@ export class PrWatchService {
     }
 
     if (record.mode === "fill") {
-      await this.fillTarget(record, prompt, item.summary);
-      return "filled";
+      // The renderer can paste in response to the fill event, so guard the event too.
+      const filled = await this.withTerminalGuard(record, async () => {
+        await this.fillTarget(record, prompt, item.summary);
+        return true;
+      });
+      return filled ? "filled" : "skipped-busy";
     }
 
     // Mode === "auto-send": enforce budget, cooldown, and idle-only guardrails
@@ -677,21 +683,8 @@ export class PrWatchService {
       summary,
     });
 
-    // If bound to a terminal session and pasteText is available, also paste directly without Enter.
-    if (record.target.sessionId && this.options.terminal?.pasteText && this.options.getAppSnapshot) {
-      const resolved = this.resolveTerminalSession(record.target.hostId, record.target.sessionId);
-      if (resolved) {
-        try {
-          const panes = await this.options.terminal.panes(resolved.host);
-          const pane = this.options.terminal.resolveTarget(panes, resolved.target, resolved.backend);
-          if (pane) {
-            await this.options.terminal.pasteText(resolved.host, pane.paneId, prompt);
-          }
-        } catch {
-          // Renderer fill event was already emitted.
-        }
-      }
-    }
+    // The renderer already received the fill event even if the direct paste fails.
+    if (this.options.terminal?.pasteText) await this.writeTerminal(record, prompt, "paste").catch(() => false);
   }
 
   private async autoSendToTarget(record: PrWatchRecord, prompt: string): Promise<boolean> {
@@ -707,28 +700,39 @@ export class PrWatchService {
       }
     }
 
-    // 2. Terminal session target: ONLY send when pane.state === "idle", not copy-mode, passing expectSeq: pane.seq
-    if (record.target.sessionId && this.options.terminal && this.options.getAppSnapshot) {
-      const resolved = this.resolveTerminalSession(record.target.hostId, record.target.sessionId);
-      if (!resolved) return false;
-      try {
-        const panes = await this.options.terminal.panes(resolved.host);
-        const pane = this.options.terminal.resolveTarget(panes, resolved.target, resolved.backend);
-        if (!pane || pane.state !== "idle") return false;
-        const result = await this.options.terminal.sendText(
-          resolved.host,
-          pane.paneId,
-          prompt,
-          pane.seq,
-          ...(pane.daemon ? [{ identity: { lineageId: pane.daemon.lineageId, generation: pane.daemon.generation } }] : []),
-        );
-        return result === "sent";
-      } catch {
-        return false;
-      }
-    }
+    return this.withTerminalGuard(record, () => this.writeTerminal(record, prompt, "send"), true);
+  }
 
-    return false;
+  private async withTerminalGuard(record: PrWatchRecord, write: () => Promise<boolean>, submits = false): Promise<boolean> {
+    const { sessionId } = record.target;
+    const { guardTerminalAction } = this.options;
+    try {
+      if (!sessionId || !guardTerminalAction) return await write();
+      if (submits) return await guardTerminalAction(sessionId, write, { submitted: (sent) => sent });
+      return await guardTerminalAction(sessionId, write);
+    } catch {
+      return false;
+    }
+  }
+
+  private async writeTerminal(record: PrWatchRecord, prompt: string, mode: "paste" | "send"): Promise<boolean> {
+    const { sessionId, hostId } = record.target;
+    const { terminal } = this.options;
+    if (!sessionId || !terminal || !this.options.getAppSnapshot) return false;
+    const resolved = this.resolveTerminalSession(hostId, sessionId);
+    if (!resolved) return false;
+    const pane = terminal.resolveTarget(await terminal.panes(resolved.host), resolved.target, resolved.backend);
+    if (!pane) return false;
+    if (mode === "paste") return await terminal.pasteText?.(resolved.host, pane.paneId, prompt) === "sent";
+    if (pane.state !== "idle") return false;
+    const result = await terminal.sendText(
+      resolved.host,
+      pane.paneId,
+      prompt,
+      pane.seq,
+      ...(pane.daemon ? [{ identity: { lineageId: pane.daemon.lineageId, generation: pane.daemon.generation } }] : []),
+    );
+    return result === "sent";
   }
 
   private resolveTerminalSession(hostId: string, sessionId: string): {

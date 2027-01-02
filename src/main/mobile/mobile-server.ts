@@ -23,12 +23,17 @@ import {
   cloudAgentForProvider, cloudChannels, isValidCloudProjectId, parseCloudExecutionTarget, sessionCapabilities,
   type CloudExecutionTarget, type CloudProviderOrUnknown, type SessionCapabilities,
 } from "../../shared/cloud-sessions";
-import { dailyChatChannels } from "../../shared/daily-chat";
+import { dailyChatChannels, frameDailyChatAnswer } from "../../shared/daily-chat";
+import { chatHostRequest, type ChatHostResults, type ChatHostRequest } from "../../chat-host/chat-host-protocol";
+import type { StructuredChatSummary } from "../../shared/structured-chat";
+import { DeliveryUnknownError } from "../structured-chat/connection";
+import type { RemoteChatRouter } from "../structured-chat/remote-chat-router";
 import { coreHostId } from "../../shared/execution-contracts";
 import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
 import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
 import { currentLocalUser } from "../local-user";
 import { hostRoutedRunner, LocalCommandRunner } from "../remote/local-runner";
+import type { TerminalInputGuard } from "../sessions/codex-cloud-auto-reconnect";
 import { parseStartSessionInput, startNewSession, type NewSessionDependencies } from "../sessions/new-session";
 import { MOBILE_PROTOCOL, mobileCommands, mobilePathWithin, mobileProjectScope, mobileReadCommands, publicResult, type mobileSnapshot, type ResolveMobileProject } from "./protocol";
 import { FOLDER_BYTES, FOLDER_CONTENT_TYPE, FOLDER_WIRE_BYTES, packFolder, unpackFolder } from "./folder-bundle";
@@ -46,6 +51,7 @@ import { MobileEnvDoctor, mobileEnvDoctorBridgeCommand, type MobileEnvDoctorBrid
 import { MOBILE_FILE_WRITE_BYTES, MobileFileConflictError, MobileFileEditor } from "./mobile-file-editor";
 import { MobileFileSearch } from "./mobile-file-search";
 import { MobileGitActions } from "./mobile-git-actions";
+import { stageSessionImages } from "./mobile-session-images";
 import { MobileGlobalSearch } from "./mobile-global-search";
 import { guestRequestKind, handleGuestLinksRequest, MobileGuestLinksManager } from "./mobile-guest-links";
 import { MobileHandoff, MobileThreadRequestError } from "./mobile-handoff";
@@ -67,8 +73,11 @@ export const mobileGuestLinkSecretsCommand = "internal:guest-link-provider-secre
 const scopedSessionReads = new Set(["mobile:session-chat", "mobile:session-chat-prompt", "mobile:session-approval", "tmux:capture-history"]);
 const scopedTaskCommands = new Set(["mobile:task-read", "mobile:task-edit", "mobile:task-create"]);
 const scopedFileReads = new Set(["remote-file:read", "remote-directory:list"]);
+const largeBodyCommands = new Set([
+  "remote-file:write", "mobile:session-start", "remote-chat:create", "remote-chat:send", "daily-chat:send",
+]);
 export type MobileDirectEndpoint = { url: string; fingerprint: string; kind: "lan" | "tailscale" };
-export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat"; chatId?: string; revision?: number; ts?: number };
+export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat" | "remote-chat"; chatId?: string; revision?: number; ts?: number };
 export interface MobileTerminal {
   authorityScreen?(id: string): AuthorityScreen | undefined;
   open(input: { hostId: string; sessionId: string; columns: number; rows: number }): Promise<{ connectionId: string; transport: string }>;
@@ -180,6 +189,7 @@ export interface MobileServerOptions {
   /** Resolve desktop-configured project IDs to their authoritative host and root path. */
   resolveProject?: ResolveMobileProject;
   terminal: MobileTerminal; now?: () => number;
+  terminalInput?: TerminalInputGuard;
   terminalActivity?: (sessionId: string, event: "open" | "close" | "output" | "input" | "bell") => void;
   /** How long one HTTP caller waits for a write that may still be running remotely. */
   requestWaitMs?: number;
@@ -198,6 +208,125 @@ export interface MobileServerOptions {
     download(hostId: string, remotePath: string, localPath: string, kind?: "directory", signal?: AbortSignal): Promise<{ name: string }>;
   };
 }
+type MobileChats = Pick<RemoteChatRouter, "list" | "models" | "create" | "remoteCommand" | "snapshot" | "loadEarlier" | "localDeliveryState" |
+  "send" | "answer" | "interrupt" | "setOptions" | "setPermission" | "rename" | "archive" | "delete" | "recover">;
+
+const chatMethods = ["list", "models", "snapshot", "create", "send", "answer", "stop", "options",
+  "rename", "archive", "delete", "recover"] as const;
+
+function mobileSummary({ accountId: _, turn: _turn, usageLimit: _limit, ...chat }: StructuredChatSummary) {
+  return { archived: false, pinned: false, ...chat };
+}
+
+/** The registry is shared with MobileRuntime. The normal read-only, project
+ * scope, write replay and publicResult gates still apply to every method. */
+export function registerRemoteChatCommands(commands: MobileServerOptions["commands"], chats: MobileChats, options: {
+  localHostId(): string | undefined;
+  models(hostId: string, refresh: boolean): Promise<ChatHostResults["models"]>;
+  renamed?(chatId: string, title: string): Promise<void>;
+  changed?(): Promise<void>;
+}) {
+  async function run(request: Extract<ChatHostRequest, { method: typeof chatMethods[number] }>, hostId?: string) {
+    const { method, params } = request;
+    if (method === "list") {
+      const list = await chats.list(params);
+      return { chats: list.filter((row) => !hostId || row.hostId === hostId).map(mobileSummary) };
+    }
+    if (method === "models" || method === "create") {
+      const target = hostId ?? options.localHostId();
+      if (!target) throw new RequestError(400, "请选择主机");
+      if (method === "models") return await chats.models(target, params.refresh) ?? options.models(target, params.refresh === true);
+      const result = await chats.create({ ...params, directory: params.directory ?? params.cwd, hostId: target });
+      return { ...result, chat: mobileSummary(result.chat) };
+    }
+
+    const { chatId } = params;
+    const scoped = { ...params, hostId };
+    if (method === "rename") {
+      const chat = await chats.rename(scoped);
+      await options.renamed?.(chatId, chat.title);
+      return { chat: mobileSummary(chat) };
+    }
+    if (method === "archive") return { chat: mobileSummary(await chats.archive(scoped)) };
+    if (method === "delete") {
+      await chats.delete(scoped);
+      return { ok: true, chatId };
+    }
+    const result = await chats.remoteCommand(method, scoped);
+    if (result) return "chat" in result && result.chat ? { ...result, chat: mobileSummary(result.chat) } : result;
+    const summary = async () => {
+      const row = (await chats.list({ includeArchived: true, cached: true })).find((row) => row.id === chatId);
+      if (!row) throw new RequestError(404, "找不到这段聊天");
+      return mobileSummary(row);
+    };
+    switch (method) {
+      case "snapshot": {
+        const { beforeEventId, afterVersion, limit } = params;
+        let page = await chats.snapshot({ chatId }, { waitForHistory: true }).catch((error) => {
+          if (error instanceof Error && error.message.includes("Could not load chat history")) return chats.snapshot({ chatId });
+          throw error;
+        });
+        if (!beforeEventId && afterVersion === page.version) return { unchanged: true, chatId, version: page.version };
+        const cursor = () => beforeEventId ? page.snapshot.events.findIndex((row) => row.id === beforeEventId) : page.snapshot.events.length;
+        while (beforeEventId && page.snapshot.hasEarlier && cursor() < (limit ?? 1)) {
+          const version = page.version;
+          await chats.loadEarlier({ chatId });
+          page = await chats.snapshot({ chatId });
+          if (version === page.version) break;
+        }
+        const end = cursor();
+        if (end < 0) throw new RequestError(400, "聊天记录游标无效");
+        const start = limit ? Math.max(0, end - limit) : 0;
+        return { unchanged: false, chatId, version: page.version, chat: await summary(),
+          snapshot: { ...page.snapshot, events: page.snapshot.events.slice(start, end), hasEarlier: start > 0 || page.snapshot.hasEarlier } };
+      }
+      case "send": {
+        const clientMessageId = params.clientMessageId ?? randomUUID();
+        const before = chats.localDeliveryState(chatId, clientMessageId);
+        try {
+          await chats.send({ ...params, clientMessageId });
+        } catch (error) {
+          if (!(error instanceof DeliveryUnknownError)) throw error;
+          return { chat: await summary(), deliveryPending: true };
+        }
+        const after = chats.localDeliveryState(chatId, clientMessageId);
+        return { chat: await summary(), ...(after.queuedId && after.queuedId !== before.queuedId ? { queued: true } : {}),
+          ...(after.deliveryPending ? { deliveryPending: true } : {}) };
+      }
+      case "answer":
+        try {
+          await chats.answer({ chatId, promptId: params.promptId, ...("kind" in params.answer ? { structured: params.answer } : params.answer) });
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("这个问题已经不在等回答了")) return { ok: true, alreadyResolved: true };
+          throw error;
+        }
+        break;
+      case "stop": await chats.interrupt(params); break;
+      case "options": {
+        const permission = params.permission !== undefined ? await chats.setPermission(params) : undefined;
+        const selection = await chats.setOptions(params);
+        const chat = await summary();
+        return { ...selection, chat, permission: chat.permission ?? "default", permissionPendingRestart: permission?.applied === "next_restart" };
+      }
+      case "recover": await chats.recover(params); break;
+    }
+    return { ok: true, chat: await summary() };
+  }
+
+  for (const method of chatMethods) {
+    const command = "remote-chat:" + method;
+    commands.set(command, async (value) => {
+      const params = object(value ?? {});
+      const target = params.hostId ?? params.hostID;
+      const parsed = chatHostRequest.safeParse({ id: "mobile", method, params });
+      if (!parsed.success || parsed.data.method !== method) throw new RequestError(400, "聊天请求格式无效");
+      const result = await run(parsed.data, target === undefined ? undefined : text(target, 200));
+      if (!mobileReadCommands.has(command)) await options.changed?.();
+      return result;
+    });
+  }
+}
+
 async function registerMobileHostCommands(
   commands: MobileServerOptions["commands"], dataDirectory: string, now: () => number, directEndpoints: () => number,
   sharedCheckpoints?: MobileCheckpoints,
@@ -323,13 +452,18 @@ async function registerMobileHostCommands(
     if (!session) throw new Error("The new agent session was not recorded in the workspace.");
     return session;
   });
-  const startMobileSession = async (start: StartSessionInput, label?: string) => {
+  const startMobileSession = async (start: StartSessionInput, { label, images }: { label?: string; images?: unknown } = {}) => {
     // Cloud metadata and account identity must never pass through external session:create.
     const create = start.cloud ? services.createInternalSession : saveLocalSession ?? services.createInternalSession;
     if (!backends || !createTerminal || !create) throw new Error("Launching an agent session is unavailable.");
     if (start.cloud?.projectId && !services.cloudProjects) throw new Error("云端项目存储不可用 / Cloud project store unavailable");
     const hostEntry = snapshot().hosts.find(({ host }) => host.id === start.hostId);
     if (!hostEntry) throw new Error("Session host not found.");
+    if (images != null) {
+      start = await stageSessionImages(start, images, {
+        host: hostEntry.host, local: isLocalHost(hostEntry.host, localUser), runner, directory: services.localImageDirectory,
+      });
+    }
     return startNewSession({
       backends: {
         listAllSessions: (host) => backends.listAllSessions(host),
@@ -381,7 +515,7 @@ async function registerMobileHostCommands(
       if (!isTerminalAgentId(agent)) throw new Error("Unknown terminal agent.");
       const start = parseStartSessionInput({ hostId, directory, agent, prompt: initialPrompt });
       if (!start.directory) throw new Error("The session needs a working directory.");
-      const outcome = await startMobileSession(start, name);
+      const outcome = await startMobileSession(start, { label: name });
       const launchError = outcome.launchError ?? (outcome.launch !== "sent" ? "The agent launch did not send the first message." : undefined);
       return { sessionId: outcome.session.id, ...(launchError ? { launchError } : {}) };
     },
@@ -421,14 +555,14 @@ async function registerMobileHostCommands(
           ? "antigravity"
           : agent;
       // Translate the phone's worktree options before applying desktop validation.
+      if (worktreeBase !== undefined && typeof worktreeBase !== "string") throw new Error("新建会话的 worktreeBase 无效");
       const start = parseStartSessionInput({
         ...input,
         hostId,
         agent: normalizedAgent,
         taskName: input.worktreeTask ?? input.taskName,
         branchName: input.worktreeBranch ?? input.branchName,
-        baseRef: typeof worktreeBase === "string" && worktreeBase && !worktreeBase.startsWith("refs/")
-          ? `refs/heads/${worktreeBase}` : worktreeBase ?? input.baseRef,
+        baseRef: worktreeBase || input.baseRef,
       });
       if (isTerminalAgentId(start.agent)) {
         const selection = resolveLaunchSelection(start.agent, { model: start.model, effort: start.effort });
@@ -436,7 +570,7 @@ async function registerMobileHostCommands(
         start.model = selection.model;
         start.effort = selection.effort;
       }
-      const outcome = await startMobileSession(start);
+      const outcome = await startMobileSession(start, { images: input.images });
       return {
         sessionId: outcome.session.id,
         hostId: start.hostId,
@@ -779,6 +913,7 @@ export class MobileServer {
         const stream = this.streams.get(connectionId);
         if (!stream) return;
         stream.exitCode = exitCode;
+        this.options.terminalInput?.clearPasteSource?.(stream.sessionId, `mobile:${stream.connectionId}`);
         stream.wake?.();
         stream.subscriber?.schedule();
       }),
@@ -1009,7 +1144,11 @@ export class MobileServer {
     const stream = this.streams.get(id);
     stream?.subscriber?.destroy();
     stream?.wake?.();
-    if (stream) { stream.unsubscribeShell?.(); stream.replay.clear(); }
+    if (stream) {
+      this.options.terminalInput?.clearPasteSource?.(stream.sessionId, `mobile:${stream.connectionId}`);
+      stream.unsubscribeShell?.();
+      stream.replay.clear();
+    }
     this.streams.delete(id);
     this.terminalMirrors.close(id);
     if (stream) this.options.terminalActivity?.(stream.sessionId, "close");
@@ -1055,7 +1194,7 @@ export class MobileServer {
   }
   private async body(req: IncomingMessage): Promise<Record<string, unknown>> {
     if (!req.headers["content-type"]?.startsWith("application/json")) throw new RequestError(415, "需要 JSON 请求");
-    // JSON can escape each byte of a quick edit as six characters (e.g. \\u0001).
+    // Quick edits can expand sixfold in JSON. The same ceiling fits eight compressed phone photos.
     const limit = req.url === "/v1/command" ? 6 * MOBILE_FILE_WRITE_BYTES + 32 * 1024 : 1_000_000;
     const chunks: Buffer[] = []; let size = 0;
     for await (const data of req) {
@@ -1066,7 +1205,9 @@ export class MobileServer {
     let parsed: Record<string, unknown>;
     try { parsed = object(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
     catch { throw new RequestError(400, "请求格式无效"); }
-    if (size > 1_000_000 && parsed.command !== "remote-file:write") throw new RequestError(413, "请求过大");
+    if (size > 1_000_000 && (typeof parsed.command !== "string" || !largeBodyCommands.has(parsed.command))) {
+      throw new RequestError(413, "请求过大");
+    }
     return parsed;
   }
   private authenticate(req: IncomingMessage, transport: MobileTransport): Device {
@@ -1105,6 +1246,20 @@ export class MobileServer {
       provider = live ?? attachedProvider;
     }
     return sessionCapabilities(provider ? { cloud: { provider } } : undefined);
+  }
+  private writeTerminal(stream: TerminalStream, data: string): void {
+    const { connectionId, hostId, sessionId } = stream;
+    // Rejected input must not interrupt a probe.
+    if (stream.exitCode !== undefined || this.streams.get(connectionId) !== stream) throw terminalAttachmentExpired();
+    const capabilities = this.terminalCapabilities(hostId, sessionId, stream.cloudProvider);
+    stream.cloudProvider = capabilities.cloudProvider;
+    if (!canWriteMobileTerminal(capabilities, data)) throw cloudReadOnly(capabilities);
+    const write = () => {
+      this.options.terminal.write(connectionId, data);
+      if (/[\r\n]/u.test(data)) this.options.terminalActivity?.(sessionId, "input");
+    };
+    if (this.options.terminalInput) this.options.terminalInput.writeForSession(sessionId, data, write, `mobile:${connectionId}`);
+    else write();
   }
   private async scopedFilePath(scope: ProjectScope, hostId: unknown, path: unknown): Promise<string> {
     // This resolver runs on the Mac. An SSH host requires a scope-aware filesystem adapter.
@@ -1424,7 +1579,7 @@ export class MobileServer {
   }
   private queueEvent(event: MobilePushEvent): void {
     if (!this.active || !this.eventStreams.size) return;
-    const key = event.type === "daily-chat" && event.chatId ? `daily-chat:${event.chatId}` : event.type;
+    const key = (event.type === "daily-chat" || event.type === "remote-chat") && event.chatId ? `${event.type}:${event.chatId}` : event.type;
     this.pendingEvents.set(key, event);
     this.eventFlush ??= setTimeout(() => {
       this.eventFlush = undefined;
@@ -1735,7 +1890,8 @@ export class MobileServer {
         if (!run) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
         // Also cover pre-registered commands that don't use the built-in mobile launcher.
         const commandInput = command === ipcChannels.sessionCreate || command === "mobile:session-start"
-          ? mobileCreationInput(scopedInput, command) : scopedInput;
+          ? mobileCreationInput(scopedInput, command)
+          : command === dailyChatChannels.answer ? frameDailyChatAnswer(scopedInput) : scopedInput;
         if (command === "mobile:session-upload-directory") {
           const { hostId, sessionId } = object(commandInput);
           if (typeof hostId === "string" && typeof sessionId === "string") {
@@ -1879,13 +2035,7 @@ export class MobileServer {
           case "/v1/terminal/write": {
             const { data } = body;
             if (typeof data !== "string" || !data.length || data.length > 64_000) throw new RequestError(400, "终端输入无效");
-            await this.once(device, body, async () => {
-              const capabilities = this.terminalCapabilities(stream.hostId, stream.sessionId, stream.cloudProvider);
-              stream.cloudProvider = capabilities.cloudProvider;
-              if (!canWriteMobileTerminal(capabilities, data)) throw cloudReadOnly(capabilities);
-              this.options.terminal.write(id, data);
-              if (/[\r\n]/u.test(data)) this.options.terminalActivity?.(stream.sessionId, "input");
-            });
+            await this.once(device, body, async () => this.writeTerminal(stream, data));
             break;
           }
           case "/v1/terminal/resize": {

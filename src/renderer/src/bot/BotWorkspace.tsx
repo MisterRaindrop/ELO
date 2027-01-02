@@ -1,3 +1,4 @@
+import { getCachedModelOptions, loadModelOptions, subscribeModelOptions } from "../lib/model-catalog-store";
 import { findModelOption } from "../../../shared/agent-launch-selection";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { botRunsOnBackends } from "./bot-runs-on";
@@ -6,6 +7,7 @@ import { Presence } from "../Presence";
 import { AgentGlyph } from "../shell/icons";
 import { isTerminalAgentId } from "../../../shared/agent-catalog";
 import { showToast } from "../Toasts";
+import { confirmAction, confirmActionWithOption } from "../components/ConfirmSheet";
 import { ImageLightbox, type LightboxImage } from "../components/ImageLightbox";
 import { ipcChannels, type BoardStageRecord, type HostSnapshot, type Language, type TaskRecord } from "../../../shared/contracts";
 import {
@@ -198,7 +200,7 @@ interface BotWorkspaceProps {
   /** Opens a terminal session (a Bot's worker); false when the sidebar does not have it. */
   onOpenSession?(hostId: string, sessionId: string): boolean;
   onOpenDiff?(target: { cwd?: string; filePath?: string; hostId?: string; branch?: string }): void;
-  onOpenFile?(target: { filePath: string; cwd?: string; hostId?: string }): void;
+  onOpenFile?(target: { filePath: string; cwd?: string; hostId?: string; line?: number }): void;
 }
 
 export function BotWorkspace({
@@ -439,7 +441,7 @@ export function BotWorkspace({
   const [conversationListElement, setConversationListElement] = useState<HTMLDivElement | null>(null);
   const [effortOptions, setEffortOptions] = useState<string[]>();
   const [modelLabel, setModelLabel] = useState("Codex");
-  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<BrainModelOption[]>(() => getCachedModelOptions(client.catalogBridge) ?? []);
   const modelOptionsLoader = useMemo(() => ({ active: false, pending: undefined as Promise<void> | undefined }), [client]);
   const [hostSearch, setHostSearch] = useState("");
   // The takeover picker shows the Bot's default hosts (or attached hosts) unless "all hosts" is chosen.
@@ -615,6 +617,13 @@ export function BotWorkspace({
   }, [client]);
 
   const refreshModelOptions = useCallback((): Promise<void> => {
+    // A main-process push can supersede a stalled IPC call in the shared store.
+    if (client.catalogBridge) {
+      const bridge = client.catalogBridge;
+      return loadModelOptions(bridge).then((options) => {
+        if (modelOptionsLoader.active) setModelOptions(getCachedModelOptions(bridge) ?? options);
+      }).catch(() => undefined);
+    }
     if (modelOptionsLoader.pending) return modelOptionsLoader.pending;
     const pending = client.invoke<BrainModelOption[]>(botChannels.modelOptions)
       .then((options) => {
@@ -631,6 +640,7 @@ export function BotWorkspace({
 
   useEffect(() => {
     modelOptionsLoader.active = true;
+    const unsubscribeModels = client.catalogBridge && subscribeModelOptions(client.catalogBridge, setModelOptions);
     const refresh = (): void => { void refreshModelOptions(); };
     refresh();
     window.addEventListener("focus", refresh);
@@ -639,9 +649,10 @@ export function BotWorkspace({
     return () => {
       window.removeEventListener("focus", refresh);
       unsubscribeAccounts?.();
+      unsubscribeModels?.();
       modelOptionsLoader.active = false;
     };
-  }, [modelOptionsLoader, refreshModelOptions]);
+  }, [client, modelOptionsLoader, refreshModelOptions]);
 
   useEffect(() => {
     if (composerChoiceMenu === "model" || botEditorOpen) void refreshModelOptions();
@@ -1167,6 +1178,20 @@ export function BotWorkspace({
     withExecutionLock(executionId, () => client.invoke(channel, payload));
   };
 
+  const confirmCancelExecution = (id: string): void => {
+    void confirmAction({
+      title: en ? "Cancel task" : "取消任务",
+      message: en
+        ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish."
+        : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。",
+      confirmLabel: en ? "Cancel task" : "取消任务",
+      cancelLabel: en ? "Keep running" : "继续运行",
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed) executionAction(id, executionChannels.cancel, id);
+    });
+  };
+
 
   const attachmentOptions = useMemo(() => {
     if (attachmentType === "host") {
@@ -1592,9 +1617,17 @@ export function BotWorkspace({
 
   const deleteBotById = async (botId: string): Promise<boolean> => {
     const bot = state.bots.find((candidate) => candidate.id === botId);
-    if (!bot || !window.confirm(en
-      ? `Delete Bot "${bot.name}"? It will be removed from contacts, chats, and group memberships.`
-      : `删除 Bot“${bot.name}”？它会从联系人、会话和群聊成员中移除。`)) return false;
+    if (!bot) return false;
+    const confirmed = await confirmAction({
+      title: en ? "Delete Bot" : "删除 Bot",
+      message: en
+        ? `Delete Bot "${bot.name}"? It will be removed from contacts, chats, and group memberships.`
+        : `删除 Bot“${bot.name}”？它会从联系人、会话和群聊成员中移除。`,
+      confirmLabel: en ? "Delete" : "删除",
+      cancelLabel: en ? "Cancel" : "取消",
+      danger: true,
+    });
+    if (!confirmed) return false;
     const done = await run(async () => {
       await client.deleteBot(botId);
       return true;
@@ -1646,15 +1679,26 @@ export function BotWorkspace({
   };
 
   const deleteConversation = async (target = parentConversation): Promise<void> => {
-    if (!target || !window.confirm(en
-      ? `Delete group chat "${target.name}"? Local chat history will also be removed.`
-      : `删除群聊“${target.name}”？本地聊天记录也会被移除。`)) return;
-    const conversationId = target.id;
+    if (!target) return;
     const temp = target.workspace?.kind === "temp" ? target.workspace.path : undefined;
+    const { confirmed, checked } = await confirmActionWithOption({
+      title: en ? "Delete group chat" : "删除群聊",
+      message: en
+        ? `Delete group chat "${target.name}"? Local chat history will also be removed.`
+        : `删除群聊“${target.name}”？本地聊天记录也会被移除。`,
+      confirmLabel: en ? "Delete" : "删除",
+      danger: true,
+      ...(temp ? {
+        checkboxLabel: en
+          ? `Also move the temporary workspace to Trash (${temp})`
+          : `同时把临时工作区移到废纸篓（${temp}）`,
+        checkboxDefaultChecked: false,
+      } : {}),
+    });
+    if (!confirmed) return;
+    const conversationId = target.id;
     // Kept unless the user says otherwise: what the Agents made there may be what they wanted.
-    const removeWorkspace = Boolean(temp) && window.confirm(en
-      ? `Also move the temporary workspace to Trash?\n${temp}\n\nClick Cancel to keep it.`
-      : `同时把临时工作区移到废纸篓吗？\n${temp}\n\n点“取消”会保留它。`);
+    const removeWorkspace = Boolean(temp) && checked;
     const done = await run(async () => {
       await client.deleteConversation(conversationId, removeWorkspace);
       return true;
@@ -1956,6 +2000,14 @@ export function BotWorkspace({
   // nothing it shows changes: typing or a status tick then leaves a long history alone.
   const rowHandlers = useRef<MessageRowActions>(undefined!);
   rowHandlers.current = {
+    openFile: (execution, filePath, line) => {
+      const workspace = activeConversation?.workspace;
+      const location = execution && executionLocation(execution);
+      const hostId = location?.hostId ?? workspace?.hostId;
+      const cwd = location?.cwd || (workspace?.hostId === hostId
+        ? workspace?.worktree?.cwd || workspace?.worktree?.path || workspace?.path : undefined);
+      if (hostId && (cwd || filePath.startsWith("/"))) onOpenFile?.({ hostId, cwd, filePath, line });
+    },
     retryHandoff: (conversationId) => void run(() => client.invoke<number>(botChannels.handoffRetry, { conversationId })),
     answerWorkOffer: (messageId, accept) => void run(() => client.invoke(botChannels.workOfferAnswer, { messageId, accept })),
     answerWorktreeClaim: (conversationId, messageId, accept) => void run(() => client.invoke(botChannels.worktreeClaim, { conversationId, messageId, accept })),
@@ -1965,9 +2017,7 @@ export function BotWorkspace({
     retryConnectorOffer: (conversationId, messageId, offerId) => void run(() => client.invoke(botChannels.connectorOfferRetry, { conversationId, messageId, offerId })),
     undoMemory: (messageId) => void run(() => client.invoke(botChannels.memoryUndo, { messageId })),
     confirmPlan: (id) => executionAction(id, executionChannels.confirmPlan, id),
-    cancel: (id) => {
-      if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-    },
+    cancel: confirmCancelExecution,
     decide: (message, approvalId, approve, always) => {
       if (message.meta && "executionId" in message.meta && message.meta.executionId) executionAction(message.meta.executionId, executionChannels.decideApproval, { approvalId, approve, ...(always ? { always: true } : {}) });
     },
@@ -1993,6 +2043,7 @@ export function BotWorkspace({
     openImage: (src) => setOpenImage({ images: [{ src, alt: en ? "Pasted image" : "贴进来的图片" }], index: 0 }),
   };
   const rowActions = useMemo<MessageRowActions>(() => ({
+    openFile: (...args) => rowHandlers.current.openFile(...args),
     retryHandoff: (...args) => rowHandlers.current.retryHandoff(...args),
     answerWorkOffer: (...args) => rowHandlers.current.answerWorkOffer(...args),
     answerWorktreeClaim: (...args) => rowHandlers.current.answerWorktreeClaim(...args),
@@ -2515,9 +2566,7 @@ export function BotWorkspace({
               language={lang}
               onPause={(id) => executionAction(id, executionChannels.pause, id)}
               onResume={(id) => executionAction(id, executionChannels.resume, id)}
-              onCancel={(id) => {
-                if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-              }}
+              onCancel={confirmCancelExecution}
             />
 
             {activeConversation.kind === "group" ? (
@@ -3123,8 +3172,16 @@ export function BotWorkspace({
             void refreshWorkspace();
           })}
           onDelete={(id) => {
-            if (!window.confirm(en ? "Delete this schedule?" : "删除这个自动推进计划？")) return;
-            void run(() => client.invoke(botChannels.scheduleDelete, id)).then(() => refreshWorkspace());
+            void confirmAction({
+              title: en ? "Delete schedule" : "删除自动推进计划",
+              message: en ? "Delete this schedule?" : "删除这个自动推进计划？",
+              confirmLabel: en ? "Delete" : "删除",
+              cancelLabel: en ? "Cancel" : "取消",
+              danger: true,
+            }).then((confirmed) => {
+              if (!confirmed) return;
+              void run(() => client.invoke(botChannels.scheduleDelete, id)).then(() => refreshWorkspace());
+            });
           }}
           onRun={(id) => void run(() => client.invoke(botChannels.scheduleRun, id)).then(() => refreshWorkspace())}
           onResetBreaker={(id) => void run(() => client.invoke(botChannels.scheduleBreakerReset, { scheduleId: id })).then(() => refreshWorkspace())}
@@ -3147,9 +3204,7 @@ export function BotWorkspace({
             onOpenDiff(executionLocation(execution));
           } : undefined}
           onResume={(id) => executionAction(id, executionChannels.resume, id)}
-          onStop={(id) => {
-            if (window.confirm(en ? "Cancel this task? The Bot will stop driving it; the Agent's current turn will finish." : "取消这个任务？Bot 会停止推进，Agent 当前这一轮不受影响。")) executionAction(id, executionChannels.cancel, id);
-          }}
+          onStop={confirmCancelExecution}
           onDecideApproval={(approval, approve) => executionAction(approval.executionId, executionChannels.decideApproval, { approvalId: approval.id, approve })}
           onCancel={() => { runtimeNavigationRef.current += 1; setRuntimeCenterOpen(false); }}
           onEdit={(id, goal) => void run(() => client.invoke(executionChannels.queueUpdate, { id, goal })).then(() => refreshWorkspace())}

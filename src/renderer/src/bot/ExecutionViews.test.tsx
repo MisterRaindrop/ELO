@@ -5,9 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionRecord } from "../../../shared/execution-contracts";
 import type { BotScheduleRecord } from "../../../shared/bot-contracts";
 import { localeTag } from "../locale";
+import { ChatFileOpener } from "../chat/chat-file-links";
 import { RichText, RuntimeCenterDialog, ScheduleDialog } from "./ExecutionViews";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const execution = (state: ExecutionRecord["state"]): ExecutionRecord => ({
   id: "run", botId: "b1", conversationId: "c1", hostId: "h1", target: "pxf", sessionId: "s1",
@@ -19,6 +20,107 @@ const schedule = (overrides: Partial<BotScheduleRecord> = {}): BotScheduleRecord
   timeZone: "Asia/Shanghai", weekdaysOnly: true, enabled: true, retryLimit: 3, retryInitialMinutes: 1, retryMaxMinutes: 30,
   misfirePolicy: "run_once", misfireGraceMinutes: 60, notifyOnFailure: true, lastExecutionIds: [],
   nextRunAt: "2026-10-26T01:00:00.000Z", createdAt: "", updatedAt: "", ...overrides,
+});
+
+describe("RichText code blocks", () => {
+  it("copies only the current code, preserves indentation and resets the checkmark after 1.2s", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const prefix = "```c++\n  int value = ";
+    const { container, rerender } = render(<RichText streaming text={prefix} />);
+    const button = container.querySelector<HTMLButtonElement>(".bot-code__bar button.bot-code__copy")!;
+    expect(button.type).toBe("button");
+    expect(button.closest(".bot-code")).toHaveAttribute("data-lang", "c++");
+    expect(button.querySelector("svg rect")).toBeInTheDocument();
+    const label = button.getAttribute("aria-label");
+    rerender(<RichText streaming text={prefix + "3;  \n\n"} />);
+    await act(async () => { fireEvent.click(button); });
+    expect(writeText).toHaveBeenCalledWith("  int value = 3;  \n");
+    expect(button.getAttribute("aria-label")).not.toBe(label);
+    expect(button.querySelector("svg rect")).toBeNull();
+    act(() => vi.advanceTimersByTime(1199));
+    expect(button.getAttribute("aria-label")).not.toBe(label);
+    act(() => vi.advanceTimersByTime(1));
+    expect(button.getAttribute("aria-label")).toBe(label);
+    expect(button.querySelector("svg rect")).toBeInTheDocument();
+  });
+
+  it("decorates nested unlabelled fences while leaving inline code alone", () => {
+    const { container } = render(<RichText text={"`inline`\n\n> ```\n> example\n> ```"} />);
+    expect(container.querySelectorAll(".bot-code")).toHaveLength(1);
+    const block = container.querySelector("blockquote .bot-code")!;
+    expect(block).not.toHaveAttribute("data-lang");
+    expect(block.querySelector(".bot-code__lang")).toBeNull();
+    expect(block.querySelector("pre code")).toHaveTextContent("example");
+    expect(container.querySelector("p > code")).toHaveTextContent("inline");
+  });
+});
+
+describe("RichText file links", () => {
+  it.each([false, true])("keeps file navigation and code copying independent in the same reply (streaming %s)", async (streaming) => {
+    const open = vi.fn();
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const text = "> [Plan](file:///repo/plan.md#L8)\n>\n> ```md\n> [Example](docs/example.md)\n> ```";
+    const { container } = render(<ChatFileOpener.Provider value={open}>
+      <RichText text={text} streaming={streaming} />
+    </ChatFileOpener.Provider>);
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    await act(async () => { fireEvent.click(container.querySelector("blockquote .bot-code__copy")!); });
+    expect(writeText).toHaveBeenCalledWith("[Example](docs/example.md)");
+    expect(open).not.toHaveBeenCalled();
+    expect(fireEvent.click(screen.getByRole("link", { name: "Plan" }))).toBe(false);
+    expect(open).toHaveBeenCalledExactlyOnceWith("/repo/plan.md", 8);
+  });
+
+  it.each([false, true])("keeps file locations inert without a workbench (streaming %s)", (streaming) => {
+    const { container } = render(<RichText streaming={streaming}
+      text="[file](file:///repo/spec.md#L8) [local](notes.md:5) [relative](docs/plan.md) [root](/repo/README.md) [hash](#top) [empty]()" />);
+    const links = [...container.querySelectorAll("a")];
+    expect(links.map(link => link.getAttribute("href"))).toEqual([
+      "file:///repo/spec.md#L8", "notes.md:5", "docs/plan.md", "/repo/README.md", "#top", "",
+    ]);
+    for (const link of links) {
+      expect(link).not.toHaveAttribute("target");
+      expect(fireEvent.click(link)).toBe(false);
+      expect(fireEvent(link, new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }))).toBe(false);
+    }
+  });
+
+  it("keeps safe external targets and strips unsafe schemes without dispatching them as files", () => {
+    const open = vi.fn();
+    render(<ChatFileOpener.Provider value={open}><RichText text={[
+      "[web](https://example.com)", "[plain](http://example.com)", "[mail](mailto:dev@example.com)",
+      "[js](javascript:alert(1))", "[vb](vbscript:msgbox(1))", "[data](data:text/html,test)", "[nul](file:///bad%00name.md)",
+    ].join(" ")} /></ChatFileOpener.Provider>);
+    for (const name of ["web", "plain", "mail"]) {
+      const link = screen.getByRole("link", { name });
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noreferrer");
+      expect(fireEvent.click(link)).toBe(true);
+    }
+    for (const name of ["js", "vb", "data", "nul"]) {
+      const link = screen.getByText(name);
+      expect(link.getAttribute("href")).toBeFalsy();
+      expect(fireEvent.click(link)).toBe(false);
+    }
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("binds the same cached anchors independently in each chat and preserves encoded filenames", () => {
+    const one = vi.fn();
+    const two = vi.fn();
+    const text = "[link](file:///tmp/a%3A42#L6) [win](C:\\docs\\plan.md:4)";
+    render(<>
+      <ChatFileOpener.Provider value={one}><RichText text={text} /></ChatFileOpener.Provider>
+      <ChatFileOpener.Provider value={two}><RichText text={text} /></ChatFileOpener.Provider>
+    </>);
+    fireEvent.click(screen.getAllByText("link")[0]);
+    fireEvent.click(screen.getAllByText("win")[1]);
+    expect(one.mock.calls).toEqual([["/tmp/a:42", 6]]);
+    expect(two.mock.calls).toEqual([["C:/docs/plan.md", 4]]);
+  });
 });
 
 describe("RichText GFM autolinks", () => {

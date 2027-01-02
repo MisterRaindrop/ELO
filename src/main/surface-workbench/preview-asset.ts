@@ -33,11 +33,12 @@ process.chdir(root);
 if (fs.realpathSync('.') !== root) throw Error('Preview root changed');
 const parts = relative.split('/');
 const file = parts.pop();
+let expected = root;
 for (const part of parts) {
   if (fs.lstatSync(part).isSymbolicLink()) throw Error('Preview symlink');
   process.chdir(part);
-  const child = path.relative(root, fs.realpathSync('.'));
-  if (child === '..' || child.startsWith('..' + path.sep) || path.isAbsolute(child)) throw Error('Preview escape');
+  expected = path.join(expected, part);
+  if (fs.realpathSync('.') !== expected) throw Error('Preview escape');
 }
 if (fs.lstatSync(file).isSymbolicLink()) throw Error('Preview symlink');
 const realFile = fs.realpathSync(file);
@@ -47,10 +48,10 @@ const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ??
 try {
   const stat = fs.fstatSync(fd);
   if (!stat.isFile() || stat.size > limit) throw Error('Invalid preview asset');
-  const bytes = Buffer.alloc(limit + 1);
+  const bytes = Buffer.alloc(stat.size + 1);
   let size = 0, count;
   while (size < bytes.length && (count = fs.readSync(fd, bytes, size, bytes.length - size, null))) size += count;
-  if (size > limit) throw Error('Preview asset too large');
+  if (size !== stat.size) throw Error('Preview asset changed');
   process.stdout.write(bytes.subarray(0, size));
 } finally { fs.closeSync(fd); }
 `;
@@ -59,16 +60,39 @@ export function readLocalPreviewAsset(root: string, relativePath: string, limit:
   if (hasHiddenPreviewPathSegment(root) || !previewAssetContentType(relativePath)) {
     return Promise.reject(new Error("Preview asset not readable"));
   }
+  return readPinnedLocalAsset(root, relativePath, limit);
+}
+
+/** The caller applies its own hidden-directory and file-type policy before opening. */
+export function readPinnedLocalAsset(root: string, relativePath: string, limit: number, signal?: AbortSignal): Promise<Buffer> {
+  if (relativePath.split(/[/\\]/u).some(part => !part || part === "." || part === "..")) {
+    return Promise.reject(new Error("Invalid asset path"));
+  }
   return new Promise((resolve, reject) => {
     execFile(process.execPath, ["-e", LOCAL_READ, root, relativePath, String(limit)], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, encoding: "buffer",
-      maxBuffer: limit + 1024, timeout: 20_000,
+      maxBuffer: limit + 1024, timeout: 20_000, signal,
     }, (error, stdout) => error ? reject(new Error("Preview asset not readable")) : resolve(stdout));
   });
 }
 
 // Remote Unix hosts use openat through Python. Every directory and the final file are opened
 // with NOFOLLOW; descriptors remain pinned even if a path is replaced during the read.
+export const REMOTE_OPEN_PINNED_ASSET = String.raw`
+def open_asset(parts):
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        raise ValueError('Invalid asset path')
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+`;
+
 export const REMOTE_PREVIEW_READ = String.raw`
 import os, stat, sys, base64
 root, relative, text_limit = sys.argv[1:]
@@ -81,27 +105,20 @@ if any(not part or any(char in part for char in '\\:\r\n') for part in parts):
     raise ValueError('Invalid preview path')
 if os.path.splitext(parts[-1])[1].lower() not in ${JSON.stringify([...mimeTypes.keys()])}:
     raise ValueError('Unsupported preview asset')
-fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+${REMOTE_OPEN_PINNED_ASSET}
+asset = open_asset(root_parts + parts)
 try:
-    for part in root_parts + parts[:-1]:
-        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        os.close(fd)
-        fd = next_fd
-    asset = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    try:
-        info = os.fstat(asset)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            raise ValueError('Invalid preview asset')
-        chunks, size = [], 0
-        while size <= limit:
-            chunk = os.read(asset, min(65536, limit + 1 - size))
-            if not chunk: break
-            chunks.append(chunk)
-            size += len(chunk)
-        if size > limit: raise ValueError('Preview asset too large')
-        sys.stdout.write(base64.b64encode(b''.join(chunks)).decode('ascii'))
-    finally:
-        os.close(asset)
+    info = os.fstat(asset)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        raise ValueError('Invalid preview asset')
+    chunks, size = [], 0
+    while size <= limit:
+        chunk = os.read(asset, min(65536, limit + 1 - size))
+        if not chunk: break
+        chunks.append(chunk)
+        size += len(chunk)
+    if size > limit: raise ValueError('Preview asset too large')
+    sys.stdout.write(base64.b64encode(b''.join(chunks)).decode('ascii'))
 finally:
-    os.close(fd)
+    os.close(asset)
 `;

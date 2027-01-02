@@ -104,7 +104,7 @@ struct Inner {
     auth: Arc<AuthService>,
     handlers: Arc<dyn MobileHandlers>,
     guest_links: GuestLinkStore,
-    events: EventHub,
+    events: Arc<EventHub>,
     instance_id: String,
     revision: AtomicU64,
     snapshots: Mutex<SnapshotCache>,
@@ -165,7 +165,7 @@ impl MobileServer {
         handlers: Arc<dyn MobileHandlers>,
         guest_links: GuestLinkStore,
     ) -> Self {
-        let events = EventHub::new(config.event_capacity);
+        let events = Arc::new(EventHub::new(config.event_capacity));
         Self(
             Arc::new(Inner {
                 config,
@@ -192,7 +192,7 @@ impl MobileServer {
     pub fn auth(&self) -> &AuthService {
         &self.0.auth
     }
-    pub fn events(&self) -> &EventHub {
+    pub fn events(&self) -> &Arc<EventHub> {
         &self.0.events
     }
 
@@ -342,12 +342,14 @@ impl MobileServer {
         if !self.host_native() {
             return handlers::supports(self.0.handlers.as_ref(), command);
         }
-        // Fail closed even if a desktop adapter claims to support every command.
-        (matches!(
-            command.name(),
-            "mobile:sessions" | "mobile:health" | "mobile:server-info"
-        ) || (!self.terminal_only() && (command.host_files() || command.host_agent())))
-            && self.0.handlers.supports(command)
+        // Terminal-only grants get just the three commands below, never
+        // agent reads such as inbox or history, even on a permissive adapter.
+        let allowed = match command.name() {
+            "mobile:sessions" | "mobile:health" | "mobile:server-info" => true,
+            _ if self.terminal_only() => false,
+            _ => command.host_files() || command.host_agent(),
+        };
+        allowed && self.0.handlers.supports(command)
     }
 
     fn check_host(&self, input: &Value) -> CoreResult<()> {
@@ -383,7 +385,23 @@ impl MobileServer {
         if self.terminal_only()
             && let Some(sessions) = value.as_array_mut()
         {
-            sessions.retain(|s| s.get("agentSessionID").is_none() && s.get("agentType").is_none());
+            sessions.retain_mut(|s| {
+                // An agent may be running in a real terminal. Keep its route,
+                // but never expose the transcript, hook or permission metadata.
+                if s["id"].as_str().is_some_and(|id| {
+                    id.starts_with("daemon:") || id.starts_with("tmux:") || id.starts_with("shell:")
+                }) {
+                    s.as_object_mut().unwrap().retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "id" | "hostID" | "remoteSessionID" | "name" | "kind" | "directory"
+                        )
+                    });
+                    s["state"] = json!("running");
+                    return true;
+                }
+                s.get("agentSessionID").is_none() && s.get("agentType").is_none()
+            });
         }
     }
 
@@ -404,6 +422,7 @@ impl MobileServer {
         Router::new()
             .route("/v1/health", get(health))
             .route("/v1/snapshot", get(snapshot))
+            .route("/v1/events", get(events))
             .route("/v1/command", post(command))
             .route("/v1/commands", post(command))
             .route("/v1/files/download", get(download))
@@ -560,15 +579,28 @@ impl MobileServer {
         let auth = Authorized { device, relay };
         let execute = move |state: MobileServer, auth: Authorized, input: Value| async move {
             state.require_active(&auth.device).await?;
-            handlers::run_command(
+            let result = handlers::run_command(
                 state.0.handlers.as_ref(),
                 &auth.device,
                 auth.context(),
                 command,
                 input,
             )
-            .await
-            .map(public_result)
+            .await?;
+            if state.host_native()
+                && matches!(
+                    command.name(),
+                    "mobile:session-start"
+                        | "mobile:session-resume"
+                        | "mobile:inbox-action"
+                        | "mobile:session-title-set"
+                        | "mobile:approval-resolve"
+                        | "mobile:session-approval-decide"
+                )
+            {
+                state.events().workspace_changed();
+            }
+            Ok(public_result(result))
         };
         let fingerprint = if command.is_read() {
             [0; 32]
@@ -646,9 +678,9 @@ impl MobileServer {
         if !self.host_native() {
             capabilities.push("mobile:result-only");
         }
-        if !scoped && !self.host_native() {
+        if !scoped && !self.terminal_only() {
             capabilities.push("mobile:events");
-            if !self.0.config.direct_endpoints.is_empty() {
+            if !self.host_native() && !self.0.config.direct_endpoints.is_empty() {
                 capabilities.push("mobile:direct-upgrade");
             }
         }
@@ -691,7 +723,11 @@ impl MobileServer {
         if let Some(fields) = workspace.as_object_mut() {
             // Swift's WorkspaceSnapshot requires the empty collection keys.
             if self.host_native() {
-                fields.retain(|key, _| matches!(key.as_str(), "hosts" | "sessions"));
+                let tasks = self.0.config.uplink_tier_t_only && !self.terminal_only();
+                fields.retain(|key, _| {
+                    matches!(key.as_str(), "hosts" | "sessions")
+                        || (tasks && matches!(key.as_str(), "stages" | "tasks"))
+                });
                 if let Some(sessions) = fields.get_mut("sessions") {
                     self.filter_sessions(sessions);
                 }
@@ -793,7 +829,9 @@ impl MobileServer {
                     let oldest_completed = writes
                         .receipts
                         .iter()
-                        .filter_map(|(k, receipt)| receipt.completed.map(|stamp| (stamp, k.clone())))
+                        .filter_map(|(k, receipt)| {
+                            receipt.completed.map(|stamp| (stamp, k.clone()))
+                        })
                         .min_by_key(|(stamp, _)| *stamp)
                         .map(|(_, k)| k);
                     if let Some(evict_key) = oldest_completed {
@@ -901,6 +939,17 @@ pub async fn serve_http(
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
+}
+
+pub fn valid_gateway_timestamp(value: &str) -> bool {
+    gateway_timestamp_nanos(value).is_some()
+}
+
+/// Compare wire timestamps with different UTC offsets or fractional precision.
+pub fn gateway_timestamp_nanos(value: &str) -> Option<i128> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|time| time.unix_timestamp_nanos())
 }
 
 pub fn gateway_timestamp(ms: i64) -> String {
@@ -1362,6 +1411,37 @@ fn with_etag(mut response: Response, etag: &str) -> Response {
     response
 }
 
+fn command_limit(command: &str) -> usize {
+    match command {
+        "remote-file:write"
+        | "mobile:session-start"
+        | "remote-chat:create"
+        | "remote-chat:send"
+        | "daily-chat:send" => COMMAND_LIMIT,
+        _ => JSON_LIMIT,
+    }
+}
+
+#[test]
+fn only_file_writes_and_image_commands_get_the_large_body_limit() {
+    for command in [
+        "remote-file:write",
+        "mobile:session-start",
+        "remote-chat:create",
+        "remote-chat:send",
+        "daily-chat:send",
+    ] {
+        assert_eq!(command_limit(command), COMMAND_LIMIT);
+    }
+    for command in [
+        "session:create",
+        "remote-chat:list",
+        "mobile:session-handoff",
+    ] {
+        assert_eq!(command_limit(command), JSON_LIMIT);
+    }
+}
+
 async fn command(
     State(state): State<MobileServer>,
     Extension(auth): Extension<Authorized>,
@@ -1371,7 +1451,7 @@ async fn command(
     let bytes = bounded(body, COMMAND_LIMIT).await?;
     let command: CommandRequest = serde_json::from_slice(&bytes)
         .map_err(|_| CoreError::invalid_argument("invalid mobile command JSON"))?;
-    if command.command != "remote-file:write" && bytes.len() > JSON_LIMIT {
+    if bytes.len() > command_limit(&command.command) {
         return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
     }
     let response = state.run_command(auth.device, auth.relay, command).await?;
@@ -1582,7 +1662,7 @@ async fn events(
     Query(query): Query<EventQuery>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    if auth.device.scope.projects().is_some() {
+    if state.terminal_only() || auth.device.scope.projects().is_some() {
         return Err(
             CoreError::forbidden("event stream is outside the device project scope").into(),
         );

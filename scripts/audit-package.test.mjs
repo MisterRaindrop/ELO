@@ -7,12 +7,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, it, vi } from "vitest";
+import { vi } from "vitest";
 
 import audit from "./audit-package.cjs";
 import afterPack from "./after-pack.cjs";
 import afterSign from "./after-sign.cjs";
 import { assertNoDeveloperPaths } from "./build-windows-rust-daemon.mjs";
+
+// Run the same parameterized package gates with Vitest and the standalone Node build tests.
+const { afterEach, describe, it: test } = process.env.VITEST ? await import("vitest") : await import("node:test");
+const it = process.env.VITEST ? test : Object.assign((...args) => test(...args), {
+  skipIf: (skip) => skip ? test.skip : test,
+  each: (rows) => (name, run) => rows.forEach((row, index) => {
+    const args = Array.isArray(row) ? row : [row];
+    test(`${name.replace(/%[si]/u, () => String(args[0]))} [${index}]`, () => run(...args));
+  }),
+});
 
 const require = createRequire(import.meta.url);
 const fromBuilder = createRequire(require.resolve("app-builder-lib"));
@@ -33,6 +43,13 @@ async function put(root, path, content) {
   await writeFile(file, content);
   return file;
 }
+
+it("uses the macOS LZFSE disk image format for the signed updater", () => {
+  const { build } = require("../package.json");
+  assert.equal(build.mac.minimumSystemVersion, "13.0");
+  assert.equal(build.dmg.format, "ULFO");
+  assert.ok(build.mac.target.some(({ target }) => target === "dmg"));
+});
 
 describe("packaged Electron fuses", () => {
   it.each([
@@ -196,6 +213,24 @@ it("audits packed, unpacked and remote files and reports source-map sizes", asyn
   assert.deepEqual(result.components.get("app.asar.unpacked"), { files: 1, bytes: 13, maps: 0, mapBytes: 0 });
   assert.equal(result.components.get("Resources/skills").maps, 1);
   assert.equal(result.components.get("remote-daemon tar").mapBytes, 2);
+});
+
+it("scans the Keychain addon and allows a regular provisioning profile only in Contents", async () => {
+  const addon = "mac-icloud-keychain/elo-icloud-keychain.node";
+  const { app, resourcesPath } = await fixture({ resources: { [addon]: "native binary" } });
+  const profile = join(app, "Contents", "embedded.provisionprofile");
+  await writeFile(profile, "fixture");
+  const result = await audit.auditApp(app);
+  assert.deepEqual([...result.findings], []);
+  assert.equal(result.components.get("Resources/mac-icloud-keychain").files, 1);
+  assert.equal(result.components.get("Contents").files, 1);
+  await writeFile(join(resourcesPath, addon), "ghp_" + "x".repeat(36));
+  await writeFile(join(resourcesPath, "mac-icloud-keychain", "extra.node"), "unexpected");
+  await writeFile(join(resourcesPath, "other.provisionprofile"), "fixture");
+  const findings = [...(await audit.auditApp(app)).findings].join("\n");
+  assert.match(findings, /elo-icloud-keychain.node.*GitHub token/u);
+  assert.match(findings, /extra.node.*unexpected Apple Keychain resource/u);
+  assert.match(findings, /other.provisionprofile.*outside the app bundle signing location/u);
 });
 
 it("rejects banned paths and contents in each package component without exposing secrets", async () => {
@@ -509,7 +544,8 @@ describe("packaged dependency probe", () => {
 
   it("resolves production dependencies from an empty cwd with no inherited NODE_PATH", async () => {
     const fixture = await probeFixture();
-    vi.stubEnv("NODE_PATH", join(fixture.root, "node_modules"));
+    const previous = process.env.NODE_PATH;
+    process.env.NODE_PATH = join(fixture.root, "node_modules");
     try {
       verifyPackagedDependencies(fixture, (file, args, options) => {
         assert.equal(options.env.NODE_PATH, undefined);
@@ -517,7 +553,8 @@ describe("packaged dependency probe", () => {
         return execFileSync(file, args, options);
       });
     } finally {
-      vi.unstubAllEnvs();
+      if (previous === undefined) delete process.env.NODE_PATH;
+      else process.env.NODE_PATH = previous;
     }
   });
 

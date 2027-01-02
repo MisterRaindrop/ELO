@@ -7,6 +7,7 @@ import {
   type MobileSettingsStatus,
   type RelayConnectionTest,
 } from "../../../shared/mobile-settings";
+import { confirmAction } from "../components/ConfirmSheet";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
 type ConnectionMode = "tailscale" | "relay";
@@ -642,14 +643,26 @@ export function PhoneSettingsPage({
               </span>
               <button type="button" className="settings-button settings-button--danger" disabled={busy}
                 aria-label={`${t.revokeOne} ${device.name}`}
-                onClick={() => { if (window.confirm(t.confirmOne(device.name))) act(mobileSettingsChannels.revokeDevice, device.id); }}>{t.revokeOne}</button>
+                onClick={() => {
+                  void (async () => {
+                    if (await confirmAction({ message: t.confirmOne(device.name), danger: true })) {
+                      act(mobileSettingsChannels.revokeDevice, device.id);
+                    }
+                  })();
+                }}>{t.revokeOne}</button>
             </div>
           );
         })}
         <div className="settings-row">
           <span><strong>{t.revoke}</strong><small>{t.revokeHint}</small></span>
           <button type="button" className="settings-button settings-button--danger" disabled={busy || (!status.authorizationBlocked && status.devices.length === 0)}
-            onClick={() => { if (window.confirm(t.revokeConfirm)) act(mobileSettingsChannels.revoke); }}>{status.authorizationBlocked ? t.retryRevoke : t.revoke}</button>
+            onClick={() => {
+              void (async () => {
+                if (await confirmAction({ message: t.revokeConfirm, danger: true })) {
+                  act(mobileSettingsChannels.revoke);
+                }
+              })();
+            }}>{status.authorizationBlocked ? t.retryRevoke : t.revoke}</button>
         </div>
       </div>
       {error || readError ? <p className="dialog-error" role="alert">{error || readError}</p> : null}

@@ -1,4 +1,5 @@
 import type { ChatEvent, ChatStatus } from "./chat-feed";
+import { hasMessageContent } from "./chat-rows";
 
 export interface ChatTurnNode {
   key: string;
@@ -33,46 +34,63 @@ function localTime(at?: string, startedAt?: number): string | undefined {
   return date.toTimeString().slice(0, 5);
 }
 
+// Feed snapshots retain the immutable events before a streaming replacement.
+// Weak keys let old conversations and intermediate token snapshots be collected.
+const turnByUser = new WeakMap<ChatEvent, ChatTurnNode>();
+const assistantSummaries = new WeakMap<ChatEvent, string>();
+
 export function deriveChatTurns(
   events: readonly ChatEvent[],
   eventToRowKey: ReadonlyMap<string, string>,
   { activeTurnUserEventId, status }: { activeTurnUserEventId?: string; status?: ChatStatus } = {},
 ): ChatTurnNode[] {
   const turns: ChatTurnNode[] = [];
-  let current: ChatTurnNode | undefined;
-  let lastAssistant: string | undefined;
-  function finishTurn() {
-    if (current && lastAssistant) current.assistantSummary = lastAssistant;
-    lastAssistant = undefined;
-    current = undefined;
+  let user: ChatEvent | undefined;
+  let anchorRowKey: string | undefined;
+  let assistantSummary: string | undefined;
+  function finishTurn(last: boolean) {
+    if (!user || !anchorRowKey) return;
+    const ordinal = turns.length + 1;
+    const active = activeTurnUserEventId === undefined ? last : activeTurnUserEventId === user.id;
+    const state = user.pending ? "pending" : active && (status === "working" || status === "waiting") ? status : "complete";
+    const cached = turnByUser.get(user);
+    if (cached && cached.ordinal === ordinal && cached.anchorRowKey === anchorRowKey
+      && cached.state === state && cached.assistantSummary === assistantSummary) {
+      turns.push(cached);
+      return;
+    }
+    const turn: ChatTurnNode = {
+      key: user.id,
+      userEventId: user.id,
+      turnId: user.turnId,
+      anchorRowKey,
+      ordinal,
+      at: user.at,
+      timeLabel: cached ? cached.timeLabel : localTime(user.at, user.startedAt),
+      userSummary: cached?.userSummary ?? (summary(user.text.trim() || user.attachments?.[0]?.name || "", 45) || "…"),
+      ...(assistantSummary ? { assistantSummary } : {}),
+      state,
+    };
+    turnByUser.set(user, turn);
+    turns.push(turn);
   }
 
   for (const event of events) {
     if (event.kind === "user") {
-      finishTurn();
-      const anchorRowKey = eventToRowKey.get(event.id);
-      if (!anchorRowKey || !event.text.trim() || event.approvalReceipt) continue;
-      current = {
-        key: event.id,
-        userEventId: event.id,
-        turnId: event.turnId,
-        anchorRowKey,
-        ordinal: turns.length + 1,
-        at: event.at,
-        timeLabel: localTime(event.at, event.startedAt),
-        userSummary: summary(event.text, 45) || "…",
-        state: event.pending ? "pending" : "complete",
-      };
-      turns.push(current);
-    } else if (current && event.kind === "assistant" && !event.approvalReceipt && event.text.trim()) {
-      if (event.turnId && current.turnId && event.turnId !== current.turnId) continue;
-      lastAssistant = summary(event.text, 80) || lastAssistant;
+      finishTurn(false);
+      assistantSummary = undefined;
+      anchorRowKey = eventToRowKey.get(event.id);
+      user = anchorRowKey && hasMessageContent(event) && !event.approvalReceipt ? event : undefined;
+    } else if (user && event.kind === "assistant" && !event.approvalReceipt) {
+      if (event.turnId && user.turnId && event.turnId !== user.turnId) continue;
+      let text = assistantSummaries.get(event);
+      if (text === undefined) {
+        text = summary(event.text, 80);
+        assistantSummaries.set(event, text);
+      }
+      if (text) assistantSummary = text;
     }
   }
-  if (status === "working" || status === "waiting") {
-    const active = activeTurnUserEventId === undefined ? current : turns.find(t => t.userEventId === activeTurnUserEventId);
-    if (active && active.state !== "pending") active.state = status;
-  }
-  finishTurn();
+  finishTurn(true);
   return turns;
 }

@@ -4,6 +4,8 @@ Browse the notes for each version or see the full [changelog](../../CHANGELOG.md
 
 | Version | Highlights |
 | --- | --- |
+| [v0.28.5](v0.28.5.md) | Desktop v0.28.5 + iOS 0.11.2 (build 29) bring a model context ring with `/compact`, Daily Chat attachments, a customizable iOS Work board, and a fix for long chats opening on old content |
+| [v0.28.3](v0.28.3.md) | Desktop v0.28.3 + iOS 0.11.1 (build 28) bring multi-host Relay Space, persistent remote chat, VPN-free Mac window control, and live Markdown editing |
 | [v0.28.2](v0.28.2.md) | Automatic cold recovery for Antigravity CLI (`agy`) terminal sessions and unified file/folder attachments with a redesigned composer `+` menu |
 | [v0.28.1](v0.28.1.md) | Codex and Antigravity cloud projects, headless macOS hosts, smoother terminal switching, automatic worktree dependency sharing, simpler sidebar controls and clearer chat recovery details |
 | [v0.28.0](v0.28.0.md) | Unified model-family & thinking-effort architecture across CLI/ACP/Bot/iOS (Desktop v0.28.0 + iOS 0.11.0 build 27), Antigravity Desktop visual & motion parity, unified interaction docks, Workspace Board single-task cards, Winter Wonderland idle composer, instant terminal tab switching, worktree delete fixes, and relay failover hardening |

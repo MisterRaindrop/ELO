@@ -7,6 +7,7 @@ import type { DailyChatService } from "../daily-chat/daily-chat-service";
 import { MobileGitActions } from "../mobile/mobile-git-actions";
 import type { RemoteCommandRunner } from "../remote";
 import { sessionTarget, type SessionBackends } from "../sessions";
+import { CodexCloudInputBlockedError, type GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import type { StructuredChatService } from "../structured-chat/structured-chat-service";
 import type { installSurfaceWorkbench } from "../surface-workbench/install-surface-workbench";
 import type { WorktreeOverviewService } from "../worktrees/worktree-overview";
@@ -18,6 +19,7 @@ export interface DesktopControlAdapterDeps {
   worktreeCommands: RemoteCommandRunner;
   worktreeOverview?: Pick<WorktreeOverviewService, "overview" | "forget">;
   sessionBackends: SessionBackends;
+  guardTerminalAction?: GuardTerminalAction;
   startSession(input: unknown): Promise<StartSessionResult>;
   endSession(sessionId: string): Promise<AppSnapshot>;
   deleteSession(sessionId: string): Promise<AppSnapshot>;
@@ -28,6 +30,7 @@ export interface DesktopControlAdapterDeps {
 }
 
 export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): DesktopControlHandlers {
+  const guardInput: GuardTerminalAction = deps.guardTerminalAction ?? ((_id, send) => send());
   const findHost = (hostId?: string): HostRecord => {
     const hosts = deps.getSnapshot().hosts.map((entry) => entry.host);
     if (hostId) {
@@ -201,7 +204,7 @@ export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): D
         };
       },
 
-      async send({ sessionId, text, submit }) {
+      send: ({ sessionId, text, submit = true }) => guardInput(sessionId, async () => {
         const { host, session } = findSession(sessionId);
         const backend = deps.sessionBackends.forSession(session, { includeCcmux: true });
         if (!backend) {
@@ -230,7 +233,10 @@ export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): D
 
         const outcome = await backend.pasteText(host, paneId, text);
         return { sessionId, status: outcome, submitted: false };
-      },
+      }, { submitted: (result) => submit && result.status === "sent" && result.submitted }).catch((error) => {
+        if (error instanceof CodexCloudInputBlockedError) throw new DesktopControlHttpError(409, error.message);
+        throw error;
+      }),
     },
 
     browser: {

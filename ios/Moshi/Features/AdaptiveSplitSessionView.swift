@@ -22,8 +22,18 @@ struct AdaptiveSplitSessionView<ChatContent: View, TerminalContent: View>: View 
     @Environment(\.moshiPalette) private var palette
 
     var body: some View {
+        // Legacy host and Settings routes can enter through SessionPagerView
+        // without passing through the Work navigation shell.
+        if let session, session.isStructuredChat {
+            RemoteStructuredChatView(sessionID: session.id)
+        } else {
+            splitWorkspace
+        }
+    }
+
+    private var splitWorkspace: some View {
         let showDrawer = split && rightPaneVisible
-        SplitSessionLayout(split: split, showDrawer: showDrawer,
+        return SplitSessionLayout(split: split, showDrawer: showDrawer,
                            chatVisible: chatVisible, terminalVisible: terminalVisible,
                            splitRatio: $splitRatio, onResizeEnded: onResizeEnded, chat: chatPane(), terminal: terminalPane()) {
             if showDrawer { paneSelector }

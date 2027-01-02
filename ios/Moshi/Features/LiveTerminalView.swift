@@ -4,7 +4,7 @@ import MoshiCore
 
 struct LiveTerminalScreen: View {
     private enum WorkspaceTool: String, Identifiable {
-        case git, files, history, web, simulator, settings, worktrees, mcp, timeline
+        case git, files, simulator, web
         var id: Self { self }
     }
 
@@ -14,6 +14,7 @@ struct LiveTerminalScreen: View {
     var switcher: SessionSwitcher? = nil
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var model: LiveTerminalModel
@@ -23,12 +24,16 @@ struct LiveTerminalScreen: View {
     @State private var dismissedPrompt: String?
     /// Approval and queue recovery can temporarily take the user to the other mode.
     @State private var showChatOverride: Bool?
+    @State private var resumingTranscript = false
+    @State private var renameTarget: TerminalSession?
+    @State private var titleDraft = ""
+    @State private var savingTitle = false
+    @State private var renameError: String?
     @State private var initialProjectCommand: String?
     private struct ProjectCommand {
         let text: String
         let target: LiveTerminalModel.DraftTarget
     }
-    @State private var selectedProjectCommand: ProjectCommand?
     @State private var replacementProjectCommand: ProjectCommand?
     @State private var confirmReplaceTerminalDraft = false
     @State private var showKeys = false
@@ -59,28 +64,23 @@ struct LiveTerminalScreen: View {
     private var chatDraft: String { model.scratch.chatDraft }
     private var chatAttachments: [SessionPendingAttachment] { model.scratch.chatAttachments }
     private var scratchBinding: Bindable<SessionScratch> { Bindable(model.scratch) }
-    @State private var continuousVoiceToggleSignal = 0
-    @State private var handledContinuousVoiceSignal = 0
     @State private var chatComposerHeight: CGFloat = 84
     @State private var terminalComposerHeight: CGFloat = 84
     private var session: TerminalSession? { store.session(sessionID) }
     private var queueFailed: Bool { agent.queue(store: store, sessionID: sessionID)?.messages.first?.failure != nil }
-    private var chatAvailable: Bool { session?.kind == .tmux && store.capabilities.contains("mobile:session-chat") }
+    private var chatAvailable: Bool { session?.kind == .tmux && store.supports(command: "mobile:session-chat", forSessionID: sessionID) }
+    private var transcriptOnly: Bool { store.isTranscriptOnly(sessionID) }
     private var showChat: Bool {
-        chatAvailable && (simulator.layout == .split || (showChatOverride ?? (store.preferences.resolvedDefaultSessionView == .chat)))
+        chatAvailable && (transcriptOnly || simulator.layout == .split || (showChatOverride ?? (store.preferences.resolvedDefaultSessionView == .chat)))
     }
 
     private var simulatorExpanded: Bool { simulator.layout == .expanded }
     @State private var showAttachments = false
     @State private var showImages = false
-    @State private var showQuickCommands = false
-    @State private var showCopyLines = false
-    @State private var showCheckpoints = false
-    @State private var showGuestShare = false
-    @StateObject private var guestLinksStore = GuestLinksStore(threadId: "")
     @State private var showHandoff = false
-    @State private var showProjectScripts = false
-    @State private var showArtifacts = false
+    @State private var forkingSession = false
+    @State private var forkError: String?
+    @State private var showCheckpoints = false
     @State private var splitRightPaneVisible = SplitWorkspaceLayoutPrefs.loadRightPaneVisible()
     @State private var splitSelectedPane = SplitWorkspaceLayoutPrefs.loadSelectedPane()
     @State private var splitRatio = SplitWorkspaceLayoutPrefs.loadRatio()
@@ -96,7 +96,7 @@ struct LiveTerminalScreen: View {
     private var suspended: Bool { scenePhase == .background }
     private var isSplitCockpitActive: Bool {
         SplitWorkspaceLayoutPrefs.shouldUseSplit(width: Double(viewportWidth), isRegularWidth: horizontalSizeClass == .regular)
-            && chatAvailable && !simulatorExpanded && simulator.layout != .split && session != nil
+            && chatAvailable && !transcriptOnly && !simulatorExpanded && simulator.layout != .split && session != nil
     }
     private var chatRenderingVisible: Bool { !simulatorExpanded && (isSplitCockpitActive || showChat) }
     private var terminalPaneVisible: Bool {
@@ -106,14 +106,17 @@ struct LiveTerminalScreen: View {
     }
     private var terminalRenderingVisible: Bool { terminalPaneVisible && !suspended }
     private var warmScopeKey: String {
-        "\(sessionID)-\(session?.hostID ?? "")-\(store.macClient.map(ObjectIdentifier.init)?.hashValue ?? 0)-\(store.remoteInstanceID ?? "")"
+        let client = store.client(forSessionID: sessionID)
+        let instance = client?.isUplink == true ? "" : store.remoteInstanceID ?? ""
+        return "\(sessionID)-\(session?.hostID ?? "")-\(client.map(ObjectIdentifier.init)?.hashValue ?? 0)-\(instance)"
     }
     @State private var openedFile: RemoteFilePreview.Request?
     @State private var openedPreviewURL: URL?
-    @State private var showScreenLinks = false
-    @State private var screenLinks: [TerminalLinkTarget] = []
-    @State private var selectedScreenLink: TerminalLinkTarget?
-    private var canUpload: Bool { store.capabilities.contains("mobile:session-upload-directory") }
+    private var canUpload: Bool { store.supports(command: "mobile:session-upload-directory", forSessionID: sessionID) }
+    private var prefersBinaryStream: Bool {
+        store.supports(command: "mobile:terminal-stream", forSessionID: sessionID)
+            || (!store.isFederated && store.capabilities.isEmpty)
+    }
     /// The usable terminal height before the keyboard appeared.
     @State private var keyboardHold: CGFloat?
     @State private var terminalSize: CGSize = .zero
@@ -153,7 +156,7 @@ struct LiveTerminalScreen: View {
         }
         bindScratch()
         model.predictiveEchoEnabled = store.preferences.resolvedTerminalPredictiveEcho
-        model.prefersBinaryStream = store.capabilities.contains("mobile:terminal-stream") || store.capabilities.isEmpty
+        model.prefersBinaryStream = prefersBinaryStream
         let file = $openedFile
         model.onOpenDetectedFile = { [store, sessionID] raw, line in
             guard let session = store.session(sessionID) else { return }
@@ -164,7 +167,7 @@ struct LiveTerminalScreen: View {
         model.onRendered = { scheduleMeasure() }
         model.fontSizeChanged = { [store] size in _ = store.setTerminalSize(String(min(24, max(10, size)))) }
         WarmSessionPool.shared.setChatVisible(chatRenderingVisible, terminal: model)
-        if let client = store.macClient, store.session(sessionID) != nil {
+        if let client = store.client(forSessionID: sessionID), store.session(sessionID) != nil {
             RecentSessions.shared.note(sessionID)
             var preferences = store.preferences
             if preferences.lastTerminalSessionID != sessionID || preferences.lastTerminalMacFingerprint != client.credentials.fingerprint {
@@ -245,7 +248,11 @@ struct LiveTerminalScreen: View {
                         }
                         .accessibilityLabel(splitRightPaneVisible ? "隐藏右侧面板" : "显示右侧面板")
                     }
-                    if chatAvailable && !isSplitCockpitActive && !simulatorExpanded {
+                    if transcriptOnly, store.isFederated, store.supports(command: "mobile:session-resume", forSessionID: sessionID) {
+                        Button("恢复") { Task { await resumeTranscript() } }
+                            .disabled(resumingTranscript)
+                            .accessibilityIdentifier("terminal.resumeTranscript")
+                    } else if !transcriptOnly && chatAvailable && !isSplitCockpitActive && !simulatorExpanded {
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
                                 showChatOverride = !showChat
@@ -268,6 +275,22 @@ struct LiveTerminalScreen: View {
 
     private var terminalWithSheets: some View {
         terminalPresentation
+            .alert(lang.t("Rename Session", zh: "重命名会话"), isPresented: Binding(
+                get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }
+            ), presenting: renameTarget) { target in
+                TextField(lang.t("Session title", zh: "会话标题"), text: $titleDraft)
+                Button(lang.t("Cancel", zh: "取消"), role: .cancel) {}
+                Button(lang.t("Save", zh: "保存")) { saveTitle(for: target, title: titleDraft) }
+            } message: { _ in
+                Text(lang.t("Leave blank to use the automatic title.", zh: "留空可恢复自动标题。"))
+            }
+            .alert(lang.t("Couldn’t Rename Session", zh: "重命名失败"), isPresented: Binding(
+                get: { renameError != nil }, set: { if !$0 { renameError = nil } }
+            )) {
+                Button(lang.t("OK", zh: "好"), role: .cancel) {}
+            } message: { Text(renameError ?? "") }
+            .onChange(of: store.connectionGeneration) { _, _ in renameTarget = nil }
+            .onChange(of: sessionID) { _, _ in renameTarget = nil }
             .sheet(item: $presentedTool, onDismiss: openPendingLaunchedThread, content: workspaceSheet)
             .sheet(item: $openedFile) { RemoteFilePreview(file: $0) }
             .sheet(isPresented: Binding(get: { openedPreviewURL != nil }, set: { if !$0 { openedPreviewURL = nil } })) {
@@ -278,7 +301,6 @@ struct LiveTerminalScreen: View {
                     }
                 }
             }
-            .sheet(isPresented: $showScreenLinks, onDismiss: openSelectedScreenLink) { screenLinksSheet }
             .sheet(isPresented: $showCheckpoints) {
                 if let session {
                     SessionCheckpointSheet(sessionID: session.id, hostID: session.hostID, directory: session.directory)
@@ -286,34 +308,11 @@ struct LiveTerminalScreen: View {
                         .tint(palette.link)
                 }
             }
-            .sheet(isPresented: $showGuestShare) {
-                GuestShareSheet(
-                    store: guestLinksStore,
-                    threadTitle: session?.name ?? "会话"
-                )
-                .environment(\.moshiPalette, palette)
-                .tint(palette.link)
-                .presentationDragIndicator(.visible)
-            }
             .sheet(isPresented: $showHandoff) {
                 if let session {
                     SessionHandoffSheet(sessionID: session.id)
                         .environment(\.moshiPalette, palette)
                         .tint(palette.link)
-                }
-            }
-            .sheet(isPresented: $showProjectScripts, onDismiss: stageSelectedProjectCommand) { projectScriptsSheet }
-            .sheet(isPresented: $showArtifacts) {
-                if let session {
-                    ArtifactsAndNotesSheet(
-                        sessionID: session.id,
-                        hostID: session.hostID,
-                        projectPath: session.directory,
-                        transcriptEntries: agent.transcript.entries,
-                        onJumpToMessage: jumpToArtifactMessage
-                    )
-                    .environment(\.moshiPalette, palette)
-                    .tint(palette.link)
                 }
             }
             .sheet(isPresented: $showKeys) {
@@ -334,55 +333,11 @@ struct LiveTerminalScreen: View {
         }
     }
 
-    private var screenLinksSheet: some View {
-        NavigationStack {
-            Group {
-                if screenLinks.isEmpty {
-                    ContentUnavailableView("当前屏幕没有文档或链接", systemImage: "link")
-                } else {
-                    List(screenLinks, id: \.self) { link in
-                        Button {
-                            selectedScreenLink = link
-                            showScreenLinks = false
-                        } label: {
-                            switch link {
-                            case .file(let path, let line):
-                                Label(path + (line.map { ":\($0)" } ?? ""), systemImage: "doc.text")
-                            case .url(let url):
-                                Label(url.absoluteString, systemImage: "globe")
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("屏幕文档与链接")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showScreenLinks = false } } }
-        }
-    }
-
-    private func openSelectedScreenLink() {
-        if let selectedScreenLink { model.openLink(selectedScreenLink) }
-        selectedScreenLink = nil
-    }
-
-    @ViewBuilder private var projectScriptsSheet: some View {
-        if let session {
-            ProjectScriptsSheet(
-                hostID: session.hostID,
-                directory: session.directory,
-                sessionName: session.name,
-                lastError: agent.error ?? "",
-                onRunInTerminal: { selectedProjectCommand = projectCommand($0) },
-                onInsertPrompt: chatAvailable ? { insertWorkflowPrompt($0) } : nil
-            )
-            .environment(\.moshiPalette, palette)
-            .tint(palette.link)
-        }
-    }
-
     var body: some View {
         terminalWithSheets
+            .alert("分叉会话失败", isPresented: Binding(get: { forkError != nil }, set: { if !$0 { forkError = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(forkError ?? "") }
             .confirmationDialog("替换未发送的终端草稿？", isPresented: $confirmReplaceTerminalDraft, titleVisibility: .visible) {
                 Button("替换草稿") {
                     if let command = replacementProjectCommand { fillTerminalDraft(command) }
@@ -400,8 +355,8 @@ struct LiveTerminalScreen: View {
             .onChange(of: store.preferences.resolvedTerminalPredictiveEcho, initial: true) { _, enabled in
                 model.predictiveEchoEnabled = enabled
             }
-            .onChange(of: store.capabilities.contains("mobile:terminal-stream"), initial: true) { _, supported in
-                model.prefersBinaryStream = supported || store.capabilities.isEmpty
+            .onChange(of: prefersBinaryStream, initial: true) { _, supported in
+                model.prefersBinaryStream = supported
             }
             .onDisappear {
                 model.scratch.keepPresentation(chatDraft: chatDraft, directInput: directInput)
@@ -423,7 +378,7 @@ struct LiveTerminalScreen: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in if phase != .active { simulator.stop() } }
-            .onChange(of: store.macClient.map(ObjectIdentifier.init)) { _, _ in
+            .onChange(of: store.client(forSessionID: sessionID).map(ObjectIdentifier.init)) { _, _ in
                 simulator.macChanged()
             }
             .onChange(of: conversationScope) { old, new in
@@ -499,8 +454,7 @@ struct LiveTerminalScreen: View {
                         sessionID: sessionID, embedded: true,
                         interrupt: model.connected ? { model.sendKey(.escape) } : nil,
                         visible: chatRenderingVisible, agent: agent, simulator: simulator, embeddedScratch: model.scratch,
-                        attachmentBinding: scratchBinding.chatAttachments, continuousVoiceToggleSignal: continuousVoiceToggleSignal,
-                        handledContinuousVoiceSignal: $handledContinuousVoiceSignal,
+                        attachmentBinding: scratchBinding.chatAttachments,
                         composerHeightChanged: { chatComposerHeight = $0 }, initialMessageID: messageID,
                         externalMessageID: $artifactMessageID, returnToTerminal: returnToTerminal
                     ).id(conversationScope)
@@ -508,6 +462,18 @@ struct LiveTerminalScreen: View {
             },
             terminalPane: { terminal }
         )
+    }
+
+    private func resumeTranscript() async {
+        guard !resumingTranscript, let session, let id = store.directTranscriptID(for: session) else { return }
+        resumingTranscript = true
+        defer { resumingTranscript = false }
+        do {
+            let result = try await store.resumeDirectSession(hostID: session.hostID, transcriptID: id,
+                                                            agent: session.agentType ?? String(id.prefix { $0 != ":" }))
+            guard store.activeSessionID == sessionID else { return }
+            MoshiDeepLinkRouter.shared.enqueueLaunchedSession(id: result.sessionId, launchError: result.launchError)
+        } catch { agent.error = error.localizedDescription }
     }
 
     private func returnToTerminal() {
@@ -529,22 +495,6 @@ struct LiveTerminalScreen: View {
         artifactMessageID = id
     }
 
-    private func insertWorkflowPrompt(_ prompt: String) {
-        let scratch = model.scratch
-        let generation = store.connectionGeneration
-        guard let scope = conversationScope, scratch.matches(scope), scope.isAgent, !agent.showingCachedPreview else {
-            model.draftError = "请等待会话身份确认后再插入工作流。"
-            return
-        }
-        Task {
-            let loaded = await scratch.restoreChat()
-            guard generation == store.connectionGeneration, scope == conversationScope, scratch === model.scratch else { return }
-            guard loaded else { model.draftError = "无法读取聊天草稿，请稍后重试。"; return }
-            scratch.appendChat(prompt)
-            withAnimation(.snappy) { showChatOverride = true }
-        }
-    }
-
     private func openLaunchedThread(id: String, error: String?) {
         launchedThread = (id, error)
         presentedTool = nil
@@ -554,12 +504,6 @@ struct LiveTerminalScreen: View {
         guard let launchedThread else { return }
         self.launchedThread = nil
         MoshiDeepLinkRouter.shared.enqueueLaunchedSession(id: launchedThread.id, launchError: launchedThread.error)
-    }
-
-    private func stageSelectedProjectCommand() {
-        guard let command = selectedProjectCommand else { return }
-        selectedProjectCommand = nil
-        stageProjectCommand(command)
     }
 
     private func projectCommand(_ text: String) -> ProjectCommand {
@@ -601,101 +545,120 @@ struct LiveTerminalScreen: View {
         case .exited: palette.secondary
         }
         let isLive: Bool = if case .connected = model.connectionState { true } else { false }
-        return SessionTitleView(name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端", subtitle: switcher?.subtitle ?? host,
-                                dot: isLive && activity != .unknown ? activity.color(palette) : connectionColor,
-                                currentID: sessionID, switcher: switcher)
+        let trailingButtons = 1
+            + (simulator.isActive ? 1 : 0)
+            + (isSplitCockpitActive ? 1 : 0)
+            + (chatAvailable && !isSplitCockpitActive && !simulatorExpanded ? 1 : 0)
+        let containerWidth = viewportWidth > 0 ? viewportWidth : HoldToTalkButton.screenSize.width
+        return SessionTitleView(
+            name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端",
+            subtitle: switcher?.subtitle ?? host,
+            dot: isLive && activity != .unknown ? activity.color(palette) : connectionColor,
+            currentID: sessionID,
+            switcher: switcher,
+            maxWidth: SessionTitleView.maxTitleWidth(containerWidth: containerWidth, trailingButtonCount: trailingButtons)
+        )
     }
 
-    /// Everything that used to be a sheet of tools, one tap away.
     @ViewBuilder private var sessionMenu: some View {
-        let previewEnabled = store.capabilities.contains("mobile:preview")
-        let liveScreenEnabled = previewEnabled || store.capabilities.contains("mobile:simulator-direct")
+        let previewEnabled = store.supports(command: "mobile:preview", forSessionID: sessionID)
+        let liveScreenEnabled = previewEnabled || store.supports(command: "mobile:simulator-direct", forSessionID: sessionID)
+        let canRename = session.map {
+            store.supports(command: "mobile:session-title-set", forHostID: $0.hostID)
+                && store.supports(command: "mobile:session-title-set", forSessionID: sessionID)
+        } ?? false
+        let canHandoff = store.supports(command: "mobile:session-handoff", forSessionID: sessionID)
+        let canFork = store.isRemote && store.supports(command: "mobile:session-fork", forSessionID: sessionID)
+        let canCheckpoint = store.supports(command: "mobile:checkpoint-list", forSessionID: sessionID)
+
         Section {
             Button("Git 变更与 PR", systemImage: "arrow.triangle.branch") { openTool(.git) }
             Button("文件", systemImage: "folder") { openTool(.files) }
-            Button("查看屏幕文档与链接", systemImage: "link") {
-                model.view?.resignFirstResponder()
-                screenLinks = model.view?.viewportLinks() ?? []
-                showScreenLinks = true
-            }
-            .disabled(!terminalPaneVisible)
-            if chatAvailable, !simulatorExpanded {
-                Button("免提连续语音（蓝牙耳机）", systemImage: "airpodspro") {
-                    if !showChat {
-                        withAnimation(.snappy) { showChatOverride = true }
+            Button("实时画面", systemImage: "macwindow.on.rectangle") { openTool(.simulator) }
+                .disabled(!liveScreenEnabled)
+            Button("网页预览", systemImage: "globe") { openTool(.web) }
+                .disabled(!previewEnabled)
+        }
+        if canRename || canHandoff || canFork || canCheckpoint {
+            Section {
+                Menu("会话操作", systemImage: "ellipsis.circle") {
+                    if canRename, let session {
+                        Button(lang.t("Rename", zh: "重命名会话"), systemImage: "pencil") {
+                            dismissSessionKeyboard()
+                            titleDraft = session.semanticTitle ?? SessionTitleStore.shared.resolvedTitle(for: session)
+                            renameTarget = session
+                        }
+                        .disabled(savingTitle)
+                        .accessibilityIdentifier("terminal.renameSession")
                     }
-                    continuousVoiceToggleSignal &+= 1
-                }
-            }
-            if store.capabilities.contains("remote-git:worktrees") {
-                Button("Worktree 管理", systemImage: "folder.badge.plus") { openTool(.worktrees) }
-            }
-            if store.capabilities.contains("remote-mcp:list") {
-                Button("MCP 服务", systemImage: "puzzlepiece.extension") { openTool(.mcp) }
-            }
-            Button("会话时间线", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") { openTool(.timeline) }
-            if SessionCheckpointClient.isSupported(store) {
-                Button("快照与回滚", systemImage: "clock.arrow.circlepath") {
-                    model.view?.resignFirstResponder()
-                    showCheckpoints = true
-                }
-            }
-            if store.isRemote {
-                Button("访客分享链接", systemImage: "person.2.badge.plus") {
-                    model.view?.resignFirstResponder()
-                    guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
-                    showGuestShare = true
-                }
-            }
-            Button(chatAvailable ? "工作流与项目脚本" : "项目脚本", systemImage: "bolt.badge.clock") {
-                model.view?.resignFirstResponder()
-                showProjectScripts = true
-            }
-            Button("产出物与笔记", systemImage: "doc.richtext") {
-                model.view?.resignFirstResponder()
-                showArtifacts = true
-            }
-            if SessionHandoffClient.supportsHandoff(store) {
-                Button("压缩交接新会话", systemImage: "arrow.right.circle") {
-                    model.view?.resignFirstResponder()
-                    showHandoff = true
-                }
-            }
-            if RemoteGitActionsClient.canBrowseHistory(store: store) {
-                Button("历史会话 (Resume / Fork)", systemImage: "clock.arrow.circlepath") { openTool(.history) }
-            }
-            if RemoteGitActionsClient.canFork(store: store) {
-                Button("分叉当前会话", systemImage: "arrow.branch") {
-                    Task {
-                        if let res = try? await RemoteGitActionsClient.forkSession(store: store, sessionID: sessionID),
-                           !res.sessionID.isEmpty {
-                            await store.refreshRemote()
-                            MoshiDeepLinkRouter.shared.enqueue(.session(id: res.sessionID))
+                    if canHandoff {
+                        Button("压缩交接新会话", systemImage: "arrow.right.circle") {
+                            dismissSessionKeyboard()
+                            showHandoff = true
+                        }
+                    }
+                    if canFork {
+                        Button("分叉当前会话", systemImage: "arrow.branch", action: forkCurrentSession)
+                            .disabled(forkingSession)
+                    }
+                    if canCheckpoint {
+                        Button("快照与回滚", systemImage: "clock.arrow.circlepath") {
+                            dismissSessionKeyboard()
+                            showCheckpoints = true
                         }
                     }
                 }
             }
-            Button("网页预览", systemImage: "globe") { openTool(.web) }.disabled(!previewEnabled)
-            Button("实时画面", systemImage: "macwindow.on.rectangle") { openTool(.simulator) }.disabled(!liveScreenEnabled)
         }
-        Section {
-            Button(showQuickCommands ? "隐藏终端快捷命令" : "显示终端快捷命令", systemImage: "bolt.horizontal") {
-                withAnimation(.snappy) { showQuickCommands.toggle() }
-            }
-            Button("单行快速复制输出", systemImage: "doc.on.doc") { showCopyLines = true }
-            Button("回到最新输出", systemImage: "arrow.down.to.line") { model.prepareForInput() }
-            Button("重新连接", systemImage: "arrow.clockwise") { reconnectSession() }
-            if chatAvailable, showChatOverride == false, store.preferences.resolvedDefaultSessionView == .chat {
-                Button("返回聊天模式", systemImage: "bubble.left") {
-                    withAnimation(.snappy) { showChatOverride = nil }
+    }
+
+    private func dismissSessionKeyboard() {
+        model.draftFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func forkCurrentSession() {
+        guard !forkingSession else { return }
+        forkingSession = true
+        Task { @MainActor in
+            defer { forkingSession = false }
+            do {
+                let generation = store.connectionGeneration
+                let result = try await RemoteGitActionsClient.forkSession(store: store, sessionID: sessionID)
+                let reason = result.launchError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !result.sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    forkError = reason.isEmpty ? "Mac 未返回新会话 ID，请先检查会话列表。" : reason
+                    return
                 }
+                await store.refreshRemote()
+                guard generation == store.connectionGeneration else {
+                    forkError = "Mac 连接已变化，请在原 Mac 的会话列表中查看分叉结果。"
+                    return
+                }
+                // The Mac can keep the new terminal even if the agent failed to start.
+                let fallback = result.ok ? nil : "终端已创建，但未能启动分叉会话。"
+                MoshiDeepLinkRouter.shared.enqueueLaunchedSession(
+                    id: result.sessionID, launchError: reason.isEmpty ? fallback : reason
+                )
+            } catch {
+                let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                forkError = message.isEmpty ? "Mac 未提供失败原因，请先检查会话列表再重试。" : message
             }
         }
-        Section {
-            if let openLocation = switcher?.openLocation {
-                Button(switcher?.locationTitle ?? "所在 Worktree", systemImage: "arrow.triangle.branch", action: openLocation)
+    }
+
+    private func saveTitle(for target: TerminalSession, title: String) {
+        let generation = store.connectionGeneration
+        savingTitle = true
+        Task {
+            defer { savingTitle = false }
+            guard generation == store.connectionGeneration, let current = store.session(target.id),
+                  current.hostID == target.hostID, current.conversationKey == target.conversationKey else { return }
+            do {
+                try await SessionTitleStore.shared.rename(current, title: title, store: store)
+            } catch {
+                if generation == store.connectionGeneration { renameError = error.localizedDescription }
             }
-            Button("会话与终端设置", systemImage: "textformat.size") { openTool(.settings) }
         }
     }
 
@@ -718,10 +681,6 @@ struct LiveTerminalScreen: View {
                     DiffReviewBridge.shared.bindSession(id: session.id, hostID: session.hostID, directory: session.directory)
                 }
         case .files: RemoteFilesView(hostID: session.hostID, initialPath: session.directory, onOpenThread: openLaunchedThread)
-        case .history:
-            AgentHistoryView(hostID: session.hostID, directory: session.directory) { newSessionID in
-                MoshiDeepLinkRouter.shared.enqueue(.session(id: newSessionID))
-            }
         case .web:
             HostPreviewView(
                 initialHostID: session.hostID,
@@ -730,31 +689,6 @@ struct LiveTerminalScreen: View {
                 await uploadPreviewScreenshot(pngData, pageURL: pageURL)
             }
         case .simulator: EmptyView()
-        case .settings: SessionModeSettingsView()
-        case .worktrees:
-            WorktreeManagerSheet(hostID: session.hostID, repoPath: session.directory) { newPath, _, _, launchedSessionID in
-                if let launchedSessionID {
-                    presentedTool = nil
-                    MoshiDeepLinkRouter.shared.enqueue(.session(id: launchedSessionID))
-                } else {
-                    MoshiDeepLinkRouter.shared.enqueue(.newTask(hostID: session.hostID, worktreePath: newPath, prompt: nil))
-                }
-            }
-        case .mcp:
-            let local = store.snapshot.hosts.first { $0.id == session.hostID }?.isLocal == true
-            MCPServersView(projectPath: local ? session.directory : nil)
-        case .timeline:
-            SessionTimelineSheet(
-                transcript: agent.transcript,
-                hostID: session.hostID,
-                sessionDirectory: session.directory,
-                onJumpToMessage: { _ in
-                    if chatAvailable { showChatOverride = true }
-                },
-                onOpenFile: { path in
-                    openedFile = .init(hostID: session.hostID, path: path, workingDirectory: session.directory)
-                }
-            )
         }
     }
 
@@ -929,15 +863,14 @@ struct LiveTerminalScreen: View {
                                     answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
                                     dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
                                 )
-                            } else {
-                                AgentApprovalCard(
-                                    approval: approval, deciding: agent.deciding, error: agent.approvalError,
-                                    decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
-                                    selectOption: { id, label in Task { await agent.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
-                                    answerChoice: { ids in Task { await agent.answerChoice(ids, store: store, sessionID: sessionID) } },
-                                    answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
-                                    returnToTerminal: nil, overTerminal: true,
-                                    dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
+                            } else if let interaction = agent.displayInteraction(agent: agent.transcriptAgent) {
+                                SessionInteractionDock(
+                                    interaction: interaction, model: agent, sessionID: sessionID, overTerminal: true,
+                                    onOpenFile: { path in
+                                        guard let session = store.session(sessionID) else { return }
+                                        openedFile = .init(hostID: session.hostID, path: path, workingDirectory: session.directory)
+                                    },
+                                    onDismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
                                 )
                             }
                         }
@@ -967,32 +900,7 @@ struct LiveTerminalScreen: View {
                     Button("知道了") { model.inputNotice = nil }.font(.caption)
                 }.padding(.horizontal, 12).padding(.vertical, 4)
             }
-            if showQuickCommands {
-                TerminalQuickCommandsBar(
-                    onRunCommand: { [model] cmd in
-                        let text = cmd.appendNewline ? cmd.command + "\r" : cmd.command
-                        if let write = model.send(text) {
-                            let delivered = await write.value
-                            if !delivered {
-                                model.inputNotice = "“\(cmd.label)”未确认送达。请检查终端内容后再决定是否重发。"
-                            }
-                            return delivered
-                        }
-                        // Never queue control sequences, append a return, or overwrite a draft.
-                        if model.draft.isEmpty, model.images.isEmpty, !model.isSendingDraft,
-                           !cmd.command.isEmpty, cmd.command.rangeOfCharacter(from: .controlCharacters) == nil {
-                            model.draft = cmd.command
-                            directInput = false
-                            model.inputNotice = "终端未连接，快捷命令已放入草稿。请在重连后确认发送。"
-                        } else {
-                            model.inputNotice = "终端未连接，“\(cmd.label)”未发送。请在重连后手动重试。"
-                        }
-                        return false
-                    },
-                    onOpenCopyMode: { showCopyLines = true }
-                )
-            }
-            if let scope = conversationScope, model.scratch.matches(scope), let client = store.macClient {
+            if let scope = conversationScope, model.scratch.matches(scope), let client = store.client(forSessionID: sessionID) {
                 LegacyDraftRecovery(keys: [.scoped(.terminal, scope.session),
                                            .sessionTerminal(sessionID: "\(client.credentials.fingerprint)|\(sessionID)"),
                                            .sessionTerminal(sessionID: sessionID)],
@@ -1019,11 +927,6 @@ struct LiveTerminalScreen: View {
                     RecentPhotoSheet(photos: photos, pick: { asset in photos.markUsed(asset); attachImage { try await RecentPhotos.file(for: asset) } },
                                      pickFile: { file in attachImage { file } })
                 }.presentationDetents([.medium, .large])
-            }
-            .sheet(isPresented: $showCopyLines) {
-                TerminalCopyLinesSheet(rawOutput: model.recentOutput)
-                    .environment(\.moshiPalette, palette)
-                    .tint(palette.link)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -1130,32 +1033,77 @@ struct SessionTitleView: View {
     let dot: Color
     let currentID: String
     let switcher: SessionSwitcher?
+    var maxWidth: CGFloat? = nil
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// Computes a symmetric width budget for centered `.principal` navigation bar titles
+    /// so long labels truncate with `…` instead of overlapping leading/trailing buttons.
+    static func maxTitleWidth(
+        containerWidth: CGFloat,
+        trailingButtonCount: Int,
+        leadingButtonCount: Int = 1
+    ) -> CGFloat {
+        let safeWidth = containerWidth > 0 ? containerWidth : 390
+        let leadingReserve = CGFloat(max(1, leadingButtonCount)) * 44 + 16
+        let trailingReserve = CGFloat(max(1, trailingButtonCount)) * 40 + 20
+        let sideReserve = max(leadingReserve, trailingReserve)
+        return min(440, max(0, safeWidth - sideReserve * 2))
+    }
+
+    private var resolvedMaxWidth: CGFloat {
+        maxWidth ?? Self.maxTitleWidth(containerWidth: HoldToTalkButton.screenSize.width, trailingButtonCount: 2)
+    }
 
     var body: some View {
-        if let switcher, !switcher.groups.isEmpty || switcher.showAll != nil {
-            Menu { items(switcher) } label: { label(showsChevron: true) }
-                .accessibilityLabel("切换会话，当前 \(name)")
-                .accessibilityIdentifier("terminal.switcher")
-        } else {
-            label(showsChevron: false).accessibilityElement(children: .combine)
+        Group {
+            if let switcher, !switcher.groups.isEmpty || switcher.showAll != nil {
+                Menu { items(switcher) } label: { label(showsChevron: true) }
+                    .accessibilityLabel("切换会话，当前 \(name)，\(subtitle)")
+                    .accessibilityIdentifier("terminal.switcher")
+            } else {
+                label(showsChevron: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(name)，\(subtitle)")
+            }
         }
+        .frame(minWidth: 0, maxWidth: resolvedMaxWidth)
+        .clipped()
     }
 
     private func label(showsChevron: Bool) -> some View {
         VStack(spacing: 1) {
             HStack(spacing: 4) {
-                Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if showsChevron {
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(palette.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.secondary)
+                        .fixedSize()
+                        .layoutPriority(1)
                         .accessibilityHidden(true)
                 }
             }
-            HStack(spacing: 5) {
-                Circle().fill(dot).frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(subtitle).font(.caption2).foregroundStyle(palette.secondary).lineLimit(1)
+            if typeSize < .accessibility2 {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 6, height: 6)
+                        .fixedSize()
+                        .layoutPriority(1)
+                        .accessibilityHidden(true)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
         }
+        .frame(minWidth: 0, maxWidth: resolvedMaxWidth)
         .foregroundStyle(palette.ink)
         .contentShape(Rectangle())
     }

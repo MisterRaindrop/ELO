@@ -10,6 +10,7 @@ use subtle::ConstantTimeEq;
 pub const VERSION: u32 = 1;
 pub const EPHEMERAL_PTY_CAPABILITY: &str = "ephemeral.pty.v1";
 pub const SCREEN_CAPABILITY: &str = "terminal.authoritative-screen.v1";
+pub const GUARDED_FOREGROUND_COMMAND_CAPABILITY: &str = "guarded-write.foreground-command.v1";
 #[cfg(unix)]
 pub const MCP_REVERSE_CAPABILITY: &str = "mcp.reverse.v1";
 #[cfg(unix)]
@@ -17,6 +18,7 @@ pub const AGENT_RELAY_CAPABILITY: &str = "agent_relay_v1";
 pub const CAPABILITIES: &[&str] = &[
     EPHEMERAL_PTY_CAPABILITY,
     "binary-write",
+    GUARDED_FOREGROUND_COMMAND_CAPABILITY,
     "terminal.program-status.v1",
     "history.owner-proof.v1",
     stream_v2::CAPABILITY,

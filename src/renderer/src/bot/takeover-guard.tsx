@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { executionChannels, isActiveExecution, type ExecutionRecord } from "../../../shared/execution-contracts";
+import { confirmAction } from "../components/ConfirmSheet";
 import { activeLanguage } from "../locale";
 
 /**
@@ -33,8 +34,14 @@ export interface TakeoverGuard {
   takeover(sessionId: string): ExecutionRecord | undefined;
   /** True when `data` may go to the terminal; false when the warning is shown instead. */
   allowInput(sessionId: string, data: string): boolean;
-  /** For Moshi features that write into a terminal (voice, review): asks first while a Bot drives it. */
+  /**
+   * Synchronous confirmation helper preserved for synchronous callers and unit tests.
+   * Async callers (such as App.tsx write paths) should use `confirmWriteAsync` so the
+   * non-blocking ConfirmSheet is presented instead of `window.confirm`.
+   */
   confirmWrite(sessionId: string): boolean;
+  /** Non-blocking ConfirmSheet-backed confirmation for async write paths while a Bot drives the session. */
+  confirmWriteAsync(sessionId: string): Promise<boolean>;
   warning(sessionId: string): ExecutionRecord | undefined;
   error(sessionId: string): string | undefined;
   pausing(sessionId: string): boolean;
@@ -98,6 +105,13 @@ export function useTakeoverGuard(): TakeoverGuard {
     });
   };
 
+  const confirmWriteMessage = (): string => {
+    const en = activeLanguage() === "en";
+    return en
+      ? "A Bot is driving this session. Writing to the terminal now may conflict with its commands. Send anyway?"
+      : "Bot 正在推进这个会话。现在写入终端可能和 Bot 的指令冲突，仍要发送吗？";
+  };
+
   return {
     takeover,
     allowInput: (sessionId, data) => {
@@ -116,10 +130,12 @@ export function useTakeoverGuard(): TakeoverGuard {
     confirmWrite: (sessionId) => {
       const execution = takeover(sessionId);
       if (!execution || !DRIVING.has(execution.state) || allowed.current.has(execution.id)) return true;
-      const en = activeLanguage() === "en";
-      return window.confirm(en
-        ? "A Bot is driving this session. Writing to the terminal now may conflict with its commands. Send anyway?"
-        : "Bot 正在推进这个会话。现在写入终端可能和 Bot 的指令冲突，仍要发送吗？");
+      return window.confirm(confirmWriteMessage());
+    },
+    confirmWriteAsync: async (sessionId) => {
+      const execution = takeover(sessionId);
+      if (!execution || !DRIVING.has(execution.state) || allowed.current.has(execution.id)) return true;
+      return confirmAction({ message: confirmWriteMessage(), danger: true });
     },
     warning: (sessionId) => {
       const id = warnings[sessionId];

@@ -1,11 +1,14 @@
-import { findDailyChatBinding } from "../../shared/daily-chat";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import {
+  ATTACHMENT_CONTEXT_END, ATTACHMENT_CONTEXT_START, formatAttachmentsContextBlock, stripAttachmentContextBlock,
+  type MessageAttachmentSummary,
+} from "../../shared/attachments";
 import { reasoningEfforts } from "../../shared/bot-contracts";
 import type { Language } from "../../shared/contracts";
 import {
-  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS,
-  isDailyChatPermission, isNativeDailyChatDriver, isValidDailyChatId,
+  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_INTERACTION_FRAME, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS,
+  findDailyChatBinding, isDailyChatPermission, isNativeDailyChatDriver, isValidDailyChatId, sameDailyChatAttachments,
   type DailyChatAdapterContract, type DailyChatAdapterOutcome, type DailyChatAdapterUpdate,
   type DailyChatCreateAndSendResponse, type DailyChatDriver, type DailyChatInvokeContract,
   type DailyChatModelsRequest, type DailyChatModelsResponse, type DailyChatPromotedTarget, type DailyChatRecord,
@@ -82,6 +85,9 @@ interface ActiveTurn {
   binding: DailyChatTargetBinding;
   attempt: number;
   rows: Map<string, ChatEvent>;
+  timing: NonNullable<ChatSnapshot["activeTurn"]>;
+  turnDiff?: ChatSnapshot["turnDiff"];
+  pendingPromptCount?: number;
   started: boolean;
   cancel?: "stopped" | "interrupted";
   nativeSessionId?: string;
@@ -109,6 +115,7 @@ interface Runtime {
   status: DailyChatStatus;
   prompt?: ChatPrompt;
   plan?: ChatSnapshot["plan"];
+  lastTurn?: ChatSnapshot["lastTurn"];
   model?: string;
   turn?: ActiveTurn;
   adapter?: AdapterSlot;
@@ -167,7 +174,7 @@ function sameBinding(a: DailyChatTargetBinding, b: DailyChatTargetBinding): bool
 }
 
 function isAutoTitleTarget(binding: DailyChatTargetBinding): binding is DailyChatAutoTitleTarget {
-  return binding.kind === "api" || isNativeDailyChatDriver(binding.provider);
+  return binding.kind === "api" || binding.provider === "codex" || binding.provider === "claude";
 }
 
 function conflictsWithTarget(activeBinding: DailyChatTargetBinding, target: DailyChatAutoTitleTarget): boolean {
@@ -197,12 +204,23 @@ function promptText(user: WorkspaceUserEntry): string {
   return user.draftId && !user.workspaceContext ? splitWorkspacePrompt(user.text).text : user.text;
 }
 
+function usesNativeHistory(driver: DailyChatDriver): boolean {
+  // ACP resumes its own session, but the UI always pages the local Antigravity transcript.
+  return driver === "codex" || driver === "claude";
+}
+
+function attachmentLabel(items?: readonly { name: string }[]): string {
+  if (!items?.length) return "";
+  return items.length === 1 ? items[0].name : `${items[0].name} +${items.length - 1}`;
+}
+
 function userEvent(user: DailyChatTranscriptUserEntry, includeImageCount = true, language?: Language): ChatEvent {
-  const count = includeImageCount ? user.images?.length ?? 0 : 0;
+  const summaries: MessageAttachmentSummary[] | undefined = user.attachments?.map(({ sampleEntries: _samples, ...item }) => item);
+  const count = includeImageCount && !summaries?.length ? user.images?.length ?? 0 : 0;
   const imageLabel = language === "en" ? `(images attached: ${count})` : `（附图 ${count} 张）`;
   const prompt = promptText(user);
   const text = count ? `${prompt}${prompt.trim() ? "\n\n" : ""}${imageLabel}` : prompt;
-  return { id: `user:${user.turnId}`, kind: "user", text, at: user.at };
+  return { id: `user:${user.turnId}`, kind: "user", text, at: user.at, ...(summaries?.length ? { attachments: summaries } : {}) };
 }
 
 function transcriptEvents(entries: readonly DailyChatTranscriptEntry[], includeImageCount = true, language?: Language): ChatEvent[] {
@@ -290,12 +308,13 @@ export class DailyChatService implements DailyChatOperations {
     const readNative = this.deps.readNativeHistory;
     const nativeRecord = readNative && (nativeCursor || (!cursor && !req.includeImages)) ? await this.serial(async () => {
       const chat = await this.requireChat(req.chatId);
-      if (isNativeDailyChatDriver(chat.record.driver) && chat.record.nativeSessionId && (nativeCursor || !chat.live)) return chat.record;
+      if (usesNativeHistory(chat.record.driver) && chat.record.nativeSessionId && (nativeCursor || !chat.live)) return chat.record;
     }) : undefined;
     let read: HistoryPage | undefined;
     if (nativeRecord && readNative) {
       try {
-        read = await readNative(nativeRecord, page);
+        const native = await readNative(nativeRecord, page);
+        if (native) read = { ...native, events: await this.restoreAttachmentRows(nativeRecord.id, native.events) };
       } catch {
         // The local transcript still provides the conversation when the native record is gone.
       }
@@ -303,12 +322,12 @@ export class DailyChatService implements DailyChatOperations {
 
     return this.serial(async () => {
       const chat = await this.requireChat(req.chatId);
-      if (nativeCursor && !isNativeDailyChatDriver(chat.record.driver)) throw new Error("历史游标无效。");
+      if (nativeCursor && !usesNativeHistory(chat.record.driver)) throw new Error("历史游标无效。");
       if (!cursor && !chat.turn && chat.patchTimer) this.flush(chat);
       // Native history can change outside this service. Stable local pages can use the
       // patch version together with the request shape and metadata outside the patch stream.
       const mayReadNative = readNative && !chat.live && !req.includeImages && chat.record.nativeSessionId &&
-        isNativeDailyChatDriver(chat.record.driver);
+        usesNativeHistory(chat.record.driver);
       const state = !cursor && !chat.turn && !chat.patchTimer && !nativeRecord && !mayReadNative
         ? JSON.stringify([chat.record.binding, chat.record.scratchCwd,
           chat.record.lastReplySeq, chat.recovery?.turnId, this.head(chat)])
@@ -389,28 +408,63 @@ export class DailyChatService implements DailyChatOperations {
     });
   }
 
+  private async restoreAttachmentRows(chatId: string, events: readonly ChatEvent[]): Promise<readonly ChatEvent[]> {
+    // Native logs can append image placeholders after the last text block. Match the actual
+    // prompt and paths, never just the filename or the user row's position on a native page.
+    const pending = new Map<string, number[]>();
+    const restored = events.map((event, index) => {
+      if (event.kind !== "user") return event;
+      const start = event.text.lastIndexOf(ATTACHMENT_CONTEXT_START);
+      if (start < 0) return event;
+      const end = event.text.lastIndexOf(ATTACHMENT_CONTEXT_END);
+      // The native history reader can clip a long row in the middle of the path list.
+      if (end < start) return { ...event, text: stripAttachmentContextBlock(event.text.slice(0, start)).trim() };
+      const wire = event.text.slice(0, end + ATTACHMENT_CONTEXT_END.length).trim();
+      const indices = pending.get(wire) ?? [];
+      indices.push(index);
+      pending.set(wire, indices);
+      return { ...event, text: stripAttachmentContextBlock(event.text).trim() };
+    });
+    let beforeCursor: string | undefined;
+    while (pending.size) {
+      const page = await this.store.readTranscript(chatId, { beforeCursor, limit: DEFAULT_PAGE });
+      for (const user of [...page.entries].reverse()) {
+        if (user.kind !== "user" || !user.attachments?.length) continue;
+        const wire = [adapterUser(user).text, formatAttachmentsContextBlock(user.attachments)].filter(Boolean).join("\n\n").trim();
+        const indices = pending.get(wire);
+        const index = indices?.pop();
+        if (index === undefined) continue;
+        const { text, attachments } = userEvent(user, false);
+        restored[index] = { ...events[index], text, attachments };
+        if (!indices?.length) pending.delete(wire);
+      }
+      beforeCursor = page.earlierCursor;
+      if (!beforeCursor) break;
+    }
+    return restored;
+  }
+
   createAndSend(req: Request<"createAndSend">): Promise<Response<"createAndSend">> {
     return this.serial(async () => {
       this.requireOpen();
       if (!validKey(req.draftId)) throw new Error("草稿标识无效。");
+      const message = checkChatMessage(req.text, req.images, req.attachments);
       const existing = await this.store.findByDraftId(req.draftId);
       if (existing && !this.tombstones.has(chatKey(existing.id))) {
         const first = await this.firstUser(existing.id);
-        const incoming = checkChatMessage(req.text, req.images);
-        const incomingPrompt = splitWorkspacePrompt(incoming.text);
+        const incomingPrompt = splitWorkspacePrompt(message.text);
         const existingImages = first.images ?? [];
-        const sameImages = existingImages.length === incoming.images.length
-          && existingImages.every((img, index) => img.mimeType === incoming.images[index]?.mimeType && img.data === incoming.images[index]?.data);
+        const sameImages = existingImages.length === message.images.length
+          && existingImages.every((img, index) => img.mimeType === message.images[index]?.mimeType && img.data === message.images[index]?.data);
         const existingContext = (first as WorkspaceUserEntry).workspaceContext;
         const sameText = first.text === incomingPrompt.text
           && existingContext === incomingPrompt.workspaceContext;
-        if (!sameText || !sameImages) {
+        if (!sameText || !sameImages || !sameDailyChatAttachments(first.attachments, message.attachments)) {
           throw new Error("草稿内容已修改，请重新发送。");
         }
         return this.turnResponse(this.adopt(existing), first.turnId);
       }
       if (!validKey(req.clientMessageId)) throw new Error("消息标识无效。");
-      const message = checkChatMessage(req.text, req.images);
       const binding = await this.selectBinding(req.binding, message.images.length > 0);
       if (req.permission !== undefined && !isDailyChatPermission(req.permission)) {
         throw new Error("日常 Chat 权限无效。");
@@ -420,8 +474,8 @@ export class DailyChatService implements DailyChatOperations {
       this.requireOpen();
       const at = this.now();
       const prompt = splitWorkspacePrompt(message.text);
-      const firstLine = prompt.text.split(/\r?\n/u).find((line) => line.trim())?.trim()
-        ?? (this.deps.getLanguage?.() === "en" ? "Image conversation" : "图片对话");
+      const firstLine = stripAttachmentContextBlock(prompt.text).split(/\r?\n/u).find((line) => line.trim())?.trim()
+        ?? (attachmentLabel(message.attachments) || (this.deps.getLanguage?.() === "en" ? "Image conversation" : "图片对话"));
       const record: DailyChatRecord = {
         id: randomUUID(), driver: binding.kind === "api" ? "api" : binding.provider, binding, draftId: req.draftId,
         title: firstLine.length <= 60 ? firstLine : firstLine.slice(0, 59) + "…", pinned: false,
@@ -448,7 +502,7 @@ export class DailyChatService implements DailyChatOperations {
         : (await this.store.findTurn(id, { clientMessageId: req.clientMessageId }))[0]?.turnId;
       if (priorId !== undefined) return this.turnResponse(chat, priorId);
       if (chat.turn) throw new Error("请先等待当前回合结束。");
-      const message = checkChatMessage(req.text, req.images);
+      const message = checkChatMessage(req.text, req.images, req.attachments);
       if (req.permission !== undefined && !isDailyChatPermission(req.permission)) {
         throw new Error("日常 Chat 权限无效。");
       }
@@ -551,8 +605,8 @@ export class DailyChatService implements DailyChatOperations {
         throw new Error("这个问题已结束。");
       }
       let answer = req.answer;
-      // Decode only the explicit preload frame. Direct service clients use the typed request.
-      if (!answer.structured && answer.optionIds?.length === 1 && answer.optionIds[0] === "elo:interaction:v2") {
+      // Both mobile and preload use the same V1 parser. Direct service clients use the typed request.
+      if (!answer.structured && answer.optionIds?.length === 1 && answer.optionIds[0] === DAILY_CHAT_INTERACTION_FRAME) {
         if (typeof answer.text !== "string" || answer.text.length > 100_000) throw new Error("这个回答无效。");
         try {
           answer = JSON.parse(answer.text);
@@ -743,6 +797,7 @@ export class DailyChatService implements DailyChatOperations {
     return {
       kind: "user", state: "accepted", clientMessageId, turnId: randomUUID(), attempt: 1, at, draftId,
       text: message.text, ...(message.images.length ? { images: message.images } : {}),
+      ...(message.attachments?.length ? { attachments: message.attachments } : {}),
     };
   }
 
@@ -763,8 +818,10 @@ export class DailyChatService implements DailyChatOperations {
     const turn: ActiveTurn = {
       user, binding: structuredClone(chat.record.binding), attempt, rows: new Map(), started: false,
       language: this.deps.getLanguage?.(),
+      timing: { id: user.turnId, userEventId: `user:${user.turnId}`, startedAt: Date.parse(this.now()), waitedMs: 0 },
     };
     chat.turn = turn;
+    chat.lastTurn = undefined;
     const titleJob = this.activeAutoTitleJob;
     if (titleJob && (conflictsWithTarget(turn.binding, titleJob.target) ||
         (titleJob.target.kind === "cli" && isNativeDailyChatDriver(chat.record.driver) && this.nativeProcessBudgetFull()))) {
@@ -787,7 +844,7 @@ export class DailyChatService implements DailyChatOperations {
   }
 
   private async adapterHistory(record: DailyChatRecord, current: DailyChatTranscriptUserEntry): Promise<DailyChatTranscriptEntry[]> {
-    if (isNativeDailyChatDriver(record.driver)) {
+    if (usesNativeHistory(record.driver)) {
       // Switching to a new native thread still supplies the complete local conversation.
       return (await this.store.readTranscript(record.id)).entries.filter((entry) => entry.turnId !== current.turnId);
     }
@@ -812,7 +869,8 @@ export class DailyChatService implements DailyChatOperations {
     let outcome: DailyChatAdapterOutcome;
     try {
       const slot = await this.acquireAdapter(chat, turn);
-      const history = slot && (useLocalHistory || !isNativeDailyChatDriver(chat.record.driver))
+      const history = slot && (useLocalHistory || !isNativeDailyChatDriver(chat.record.driver)
+        || (chat.record.driver === "antigravity" && !slot.adapter.isRunning()))
         ? await this.adapterHistory(chat.record, turn.user)
         : [];
       if (slot && !turn.cancel && !this.closing && chat.record.autoTitlePending && turn.user.draftId !== undefined &&
@@ -865,6 +923,10 @@ export class DailyChatService implements DailyChatOperations {
         chat.recovery = { turnId: turn.user.turnId, view: { kind: "failed", text: "本机未能保存这一轮。", action: "retry" } };
         outcome = { state: "failed", error: chat.recovery.view.text };
       }
+      chat.lastTurn = {
+        status: outcome.state === "completed" ? "done" : outcome.state === "failed" ? "failed" : "interrupted",
+        endedAt: entries.at(-1)!.at,
+      };
       chat.turn = undefined;
       chat.prompt = undefined;
       chat.plan = undefined;
@@ -884,7 +946,8 @@ export class DailyChatService implements DailyChatOperations {
 
   private enqueueAutoTitle(chatId: string, { user, binding, authFingerprint, language }: ActiveTurn, assistantText: string): void {
     if (this.closing || !this.deps.generateTitle || !isAutoTitleTarget(binding) || !this.isAutoNameEnabled()) return;
-    const input = prepareAutoTitleInput({ userText: promptText(user), userImageCount: user.images?.length ?? 0, assistantText, language });
+    const userText = stripAttachmentContextBlock(promptText(user)).trim() || attachmentLabel(user.attachments);
+    const input = prepareAutoTitleInput({ userText, userImageCount: user.images?.length ?? 0, assistantText, language });
     if (!input) return;
     const job: AutoTitleJob = {
       token: Symbol(), chatId, controller: new AbortController(), target: binding,
@@ -964,11 +1027,12 @@ export class DailyChatService implements DailyChatOperations {
     ];
   }
 
-  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate & { plan?: ChatSnapshot["plan"] }): void {
+  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate): void {
     if (!this.isCurrent(chat, turn)) return;
     switch (update.kind) {
       case "events":
-        if (update.plan) chat.plan = update.plan;
+        if ("plan" in update) chat.plan = update.plan;
+        if ("turnDiff" in update) turn.turnDiff = update.turnDiff;
         for (const id of update.remove ?? []) {
           if (turn.rows.delete(id)) {
             chat.dirty.delete(id);
@@ -976,13 +1040,16 @@ export class DailyChatService implements DailyChatOperations {
           }
         }
         for (const event of update.upsert) {
+          // Native events use the provider's turn ID. The user anchor and
+          // outer activeTurnId retain the durable Daily Chat turn ID.
+          if (event.turnId && turn.timing.id === turn.user.turnId) turn.timing = { ...turn.timing, id: event.turnId };
           turn.rows.set(event.id, event);
           this.putEvent(chat, event);
         }
         this.schedulePatch(chat);
         break;
       case "prompt":
-        if (!turn.cancel) this.setPrompt(chat, update.prompt);
+        if (!turn.cancel) this.setPrompt(chat, update.prompt, update.pendingPromptCount);
         break;
       case "native-session":
         if (!isNativeDailyChatDriver(chat.record.driver) || !/^[a-zA-Z0-9_-]{1,160}$/u.test(update.nativeSessionId) ||
@@ -1002,9 +1069,17 @@ export class DailyChatService implements DailyChatOperations {
     }
   }
 
-  private setPrompt(chat: Runtime, prompt: ChatPrompt | undefined): void {
-    if (chat.prompt?.id === prompt?.id) return;
+  private setPrompt(chat: Runtime, prompt: ChatPrompt | undefined, count = 1): void {
     const hadPrompt = !!chat.prompt;
+    const turn = chat.turn;
+    if (turn) {
+      turn.pendingPromptCount = prompt ? count : undefined;
+      const { waitingSince, ...timing } = turn.timing;
+      if (prompt && waitingSince === undefined) turn.timing = { ...timing, waitingSince: Date.parse(this.now()) };
+      if (!prompt && waitingSince !== undefined) {
+        turn.timing = { ...timing, waitedMs: (timing.waitedMs ?? 0) + Math.max(0, Date.parse(this.now()) - waitingSince) };
+      }
+    }
     chat.prompt = prompt;
     chat.status = prompt ? "waiting" : "working";
     if (hadPrompt !== !!prompt) this.publishSummary(chat);
@@ -1049,6 +1124,10 @@ export class DailyChatService implements DailyChatOperations {
       agent: chat.record.binding.provider, model: model ?? chat.model ?? chat.record.binding.model, status,
       ...(status === "stopped" ? { resumable: true } : {}), prompt: chat.prompt,
       ...(chat.plan?.length ? { plan: chat.plan } : {}),
+      ...(chat.turn ? { activeTurn: chat.turn.timing } : {}),
+      ...(chat.turn?.turnDiff ? { turnDiff: chat.turn.turnDiff } : {}),
+      ...(chat.turn?.pendingPromptCount ? { pendingPromptCount: chat.turn.pendingPromptCount } : {}),
+      ...(chat.lastTurn ? { lastTurn: chat.lastTurn } : {}),
       ...(recovery ? { recovery: recovery.view, reason: recovery.view.text } : {}),
     };
   }
@@ -1192,7 +1271,10 @@ export class DailyChatService implements DailyChatOperations {
         } while (beforeCursor);
         const events = new Map<string, ChatEvent>();
         for (const page of pages.reverse()) for (const event of page) events.set(event.id, event);
-        return [...events.values()];
+        return [...events.values()].map((event) => {
+          const clean = stripAttachmentContextBlock(event.text).trim();
+          return { ...event, text: clean || (event.kind === "user" ? attachmentLabel(event.attachments) : "") };
+        });
       }),
       recordPromotion: (id: string, target: DailyChatPromotedTarget) => this.serial(async () => {
         const chat = await this.requireChat(id);

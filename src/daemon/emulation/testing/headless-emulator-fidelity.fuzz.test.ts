@@ -182,7 +182,7 @@ async function minimizeFailure(testCase: FidelityCase): Promise<FidelityCase> {
 function formatFailure(minimized: FidelityCase, diff: FidelityDiff | null): string {
   return [
     `HeadlessEmulator fidelity divergence — stage: ${diff?.stage ?? 'unknown'}`,
-    `seed: ${minimized.seed} (re-run: FUZZ_SEED=${minimized.seed} npx vitest run --configLoader runner -c vitest.config.ts src/daemon/emulation/testing/headless-emulator-fidelity.fuzz.test.ts)`,
+    `seed: ${minimized.seed} (re-run: FUZZ_SEED=${minimized.seed} npx vitest run -c vitest.config.ts src/daemon/emulation/testing/headless-emulator-fidelity.fuzz.test.ts)`,
     `dims: ${minimized.dims.cols}x${minimized.dims.rows} chunked: ${minimized.chunked}`,
     `minimized ops (${minimized.ops.length}): ${JSON.stringify(minimized.ops)}`,
     `expected (always-visible renderer twin): ${JSON.stringify(diff?.expected)}`,

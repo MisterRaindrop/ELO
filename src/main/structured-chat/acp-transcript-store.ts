@@ -1,17 +1,44 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import type { ChatEvent } from "../../shared/structured-chat";
+import type { FileHandle } from "node:fs/promises";
+import type { ChatEvent, ChatPlanStep } from "../../shared/structured-chat";
 
 export interface LocalTranscriptEntry {
   v: 1;
+  rewind?: true;
   event: ChatEvent;
+  /** Last record of a finalized batch. Empty means the new turn has no plan. */
+  plan?: readonly ChatPlanStep[];
+}
+
+export interface ActiveTurnSnapshot {
+  generation: number;
+  turnSeq: number;
+  events: readonly ChatEvent[];
+  plan?: readonly ChatPlanStep[];
+}
+
+const ACTIVE_BYTES = 2 * 1024 * 1024;
+export const ACTIVE_EVENTS = 256;
+// Fixed prefix on the first retained event of a rewind segment. No additional JSONL rows.
+const REWIND_PREFIX = Buffer.from('{"v":1,"rewind":true,');
+
+function validPlan(value: unknown): value is ChatPlanStep[] {
+  return Array.isArray(value) && value.length <= 64 && value.every(step =>
+    step && typeof step.title === "string" && ["pending", "in_progress", "completed", "failed", "skipped"].includes(step.status)
+    && (step.id === undefined || typeof step.id === "string"));
 }
 
 export interface LocalTranscriptPage {
   events: ChatEvent[];
   startOffset: number;
   hasEarlier: boolean;
+  rewind?: boolean;
+  eventOffsets?: Map<string, number>;
+  plan?: readonly ChatPlanStep[];
+  /** Byte position of the last finalized batch, for recovery after fsync but before snapshot removal. */
+  finalizedOffset?: number;
 }
 
 const DEFAULT_PAGE_BYTES = 256 * 1024;
@@ -27,18 +54,45 @@ function isChatEvent(value: unknown): value is ChatEvent {
     && typeof rec.text === "string";
 }
 
-function parseEntryLine(line: string): ChatEvent | undefined {
+function parseEntryLine(line: string): LocalTranscriptEntry | undefined {
   const trimmed = line.trim();
   if (!trimmed) return undefined;
   try {
     const parsed = JSON.parse(trimmed) as Partial<LocalTranscriptEntry>;
     if (parsed && parsed.v === 1 && isChatEvent(parsed.event)) {
-      return parsed.event;
+      return { v: 1, event: parsed.event, ...(validPlan(parsed.plan) ? { plan: parsed.plan } : {}) };
     }
   } catch {
     return undefined;
   }
   return undefined;
+}
+
+/** Read at least one whole line. Exclude the final LF when looking for the preceding boundary. */
+async function readWindow(handle: FileHandle, end: number, window: number): Promise<{ start: number; data: Buffer }> {
+  let start = end;
+  const chunks: Buffer[] = [];
+  while (start > 0) {
+    const length = Math.min(start, chunks.length ? 64 * 1024 : window);
+    start -= length;
+    const buf = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await handle.read(buf, offset, length - offset, start + offset);
+      if (!bytesRead) throw new Error("ACP transcript changed while reading");
+      offset += bytesRead;
+    }
+    const limit = chunks.length === 0 && buf[length - 1] === 10 ? length - 1 : length;
+    const boundary = start === 0 && chunks.length === 0 ? -1 : chunks.length === 0
+      ? buf.subarray(0, limit).indexOf(10)
+      : buf.subarray(0, limit).lastIndexOf(10);
+    chunks.push(buf.subarray(boundary + 1));
+    if (boundary >= 0) {
+      start += boundary + 1;
+      break;
+    }
+  }
+  return { start, data: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks.reverse()) };
 }
 
 /**
@@ -70,15 +124,92 @@ export class AcpTranscriptStore {
     return next;
   }
 
+  activeFile(chatId: string, segmentSeq: number): string {
+    return this.segmentFile(chatId, segmentSeq).replace(/\.jsonl$/u, ".active.json");
+  }
+
+  writeActiveTurnSnapshot(chatId: string, segmentSeq: number, snapshot: ActiveTurnSnapshot,
+    current: () => boolean = () => true): Promise<void> {
+    return this.enqueue(chatId, async () => {
+      if (!current()) return;
+      const file = this.activeFile(chatId, segmentSeq);
+      await fs.mkdir(this.chatDirectory(chatId), { recursive: true, mode: 0o700 });
+      const baseOffset = await fs.stat(this.segmentFile(chatId, segmentSeq)).then(info => info.size, error => {
+        if (error.code === "ENOENT") return 0;
+        throw error;
+      });
+      const header = { v: 1, chatId, segmentSeq, generation: snapshot.generation, turnSeq: snapshot.turnSeq, baseOffset,
+        ...(validPlan(snapshot.plan) ? { plan: snapshot.plan } : {}) };
+      const items: ChatEvent[] = [];
+      let remaining = ACTIVE_BYTES - Buffer.byteLength(JSON.stringify({ ...header, events: [] }));
+      if (remaining < 0) throw new Error("ACP plan exceeds snapshot budget");
+      for (const event of snapshot.events.slice(-ACTIVE_EVENTS).reverse()) {
+        if (event.pending) continue;
+        const encoded = JSON.stringify(event);
+        remaining -= Buffer.byteLength(encoded) + 1;
+        if (remaining < 0) break;
+        items.push(event);
+      }
+      const data = JSON.stringify({ ...header, events: items.reverse() });
+      if (!current()) return;
+      const temp = file + "." + randomUUID() + ".tmp";
+      const handle = await fs.open(temp, "wx", 0o600);
+      try {
+        try {
+          await handle.writeFile(data);
+          await handle.sync();
+        } finally { await handle.close(); }
+        if (!current()) return;
+        await fs.rename(temp, file);
+        // No newer writer can run between the rename and this check (per-chat queue).
+        if (!current()) await fs.rm(file, { force: true });
+      } finally {
+        await fs.rm(temp, { force: true });
+      }
+    });
+  }
+
+  async readActiveTurnSnapshot(chatId: string, segmentSeq: number): Promise<(ActiveTurnSnapshot & { baseOffset: number }) | undefined> {
+    await this.writeQueues.get(chatId);
+    try {
+      const file = await fs.open(this.activeFile(chatId, segmentSeq), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > ACTIVE_BYTES) return;
+        const data = Buffer.alloc(stat.size);
+        const { bytesRead } = await file.read(data, 0, data.length, 0);
+        if (bytesRead !== data.length) return;
+        const value = JSON.parse(data.toString("utf8"));
+        if (value?.v !== 1 || value.chatId !== chatId || value.segmentSeq !== segmentSeq
+          || ![value.generation, value.turnSeq, value.baseOffset].every(n => Number.isSafeInteger(n) && n >= 0)
+          || !Array.isArray(value.events) || value.events.length > ACTIVE_EVENTS || !value.events.every(isChatEvent)
+          || (value.plan !== undefined && !validPlan(value.plan))) return;
+        return value;
+      } finally { await file.close(); }
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  clearActiveTurnSnapshot(chatId: string, segmentSeq: number, current: () => boolean = () => true): Promise<void> {
+    return this.enqueue(chatId, async () => {
+      if (current()) await fs.rm(this.activeFile(chatId, segmentSeq), { force: true });
+    });
+  }
+
   /** Appends finalized events atomically with 0600 permissions and fsync. */
-  append(chatId: string, segmentSeq: number, events: readonly ChatEvent[]): Promise<void> {
+  append(chatId: string, segmentSeq: number, events: readonly ChatEvent[], plan?: readonly ChatPlanStep[]): Promise<void> {
     if (!events.length) return Promise.resolve();
     return this.enqueue(chatId, async () => {
       const dir = this.chatDirectory(chatId);
       await fs.mkdir(dir, { recursive: true, mode: 0o700 });
       const file = this.segmentFile(chatId, segmentSeq);
       await this.repairTail(file);
-      const lines = events.map((event) => `${JSON.stringify({ v: 1, event } satisfies LocalTranscriptEntry)}\n`).join("");
+      const rewind = events.some(event => event.kind === "notice" && event.id.startsWith("rewind:"));
+      const lines = events.map((event, index) => JSON.stringify({
+        v: 1, ...(rewind && index === 0 ? { rewind: true } : {}), event, ...(index === events.length - 1 && validPlan(plan) ? { plan } : {}),
+      } satisfies LocalTranscriptEntry) + "\n").join("");
       const handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600);
       try {
         await handle.writeFile(lines, "utf8");
@@ -108,77 +239,57 @@ export class AcpTranscriptStore {
     }
     const end = options.beforeOffset !== undefined ? Math.max(0, Math.min(options.beforeOffset, stat.size)) : stat.size;
     if (end === 0) return { events: [], startOffset: 0, hasEarlier: false };
-    const maxBytes = Math.max(4_096, options.maxBytes ?? DEFAULT_PAGE_BYTES);
-    let start = Math.max(0, end - maxBytes);
-    const length = end - start;
-    const buffer = Buffer.alloc(length);
+    const maxBytes = Math.max(4_096, Math.trunc(options.maxBytes || DEFAULT_PAGE_BYTES));
     const handle = await fs.open(file, constants.O_RDONLY);
     try {
-      await handle.read(buffer, 0, length, start);
-    } finally {
-      await handle.close();
-    }
-    let slice = buffer;
-    if (start > 0) {
-      const nl = buffer.indexOf(0x0a);
-      if (nl === -1 || nl === buffer.length - 1) {
-        // A row with several thumbnails can exceed the page. Grow until the previous
-        // line boundary is visible instead of returning an empty page at the same offset.
-        return this.readPage(chatId, segmentSeq, { beforeOffset: end, maxBytes: Math.min(end, maxBytes * 2) });
+      // A row with several thumbnails can exceed the page. readWindow skips its
+      // trailing LF when finding the previous boundary so the cursor advances.
+      const { start, data } = await readWindow(handle, end, maxBytes);
+      const byId = new Map<string, ChatEvent>();
+      const page: LocalTranscriptPage = { events: [], startOffset: start, hasEarlier: start > 0 };
+      if (segmentSeq > 1 && start > 0) {
+        // The rewind notice itself can be many pages before the newest artifact.
+        const prefix = Buffer.alloc(REWIND_PREFIX.length);
+        await handle.read(prefix, 0, prefix.length, 0);
+        if (prefix.equals(REWIND_PREFIX)) page.rewind = true;
       }
-      start += nl + 1;
-      slice = buffer.subarray(nl + 1);
-    }
-    const text = slice.toString("utf8");
-    const byId = new Map<string, ChatEvent>();
-    const order: string[] = [];
-    for (const line of text.split("\n")) {
-      const event = parseEntryLine(line);
-      if (!event) continue;
-      if (!byId.has(event.id)) order.push(event.id);
-      byId.set(event.id, event);
-    }
-    return {
-      events: order.map((id) => byId.get(id)!),
-      startOffset: start,
-      hasEarlier: start > 0,
-    };
+      const offsets = new Map<string, number>();
+      let offset = start;
+      for (const line of data.toString("utf8").split("\n")) {
+        offset += Buffer.byteLength(line) + 1;
+        const entry = parseEntryLine(line);
+        if (!entry) continue;
+        byId.set(entry.event.id, entry.event);
+        offsets.set(entry.event.id, offset);
+        if (entry.event.kind === "notice" && entry.event.id.startsWith("rewind:")) page.rewind = true;
+        if (entry.plan) {
+          page.plan = entry.plan;
+          page.finalizedOffset = offset;
+        }
+      }
+      page.events = [...byId.values()];
+      page.eventOffsets = offsets;
+      return page;
+    } finally { await handle.close(); }
   }
 
-  /** Truncates any torn trailing partial JSON line left by an unexpected crash. */
+  /** Locate the previous complete record even for a torn multi-hundred-KiB artifact. */
   async repairTail(file: string): Promise<void> {
-    let stat;
+    const handle = await fs.open(file, constants.O_RDWR).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!handle) return;
     try {
-      stat = await fs.stat(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    if (stat.size === 0) return;
-    const inspectBytes = Math.min(stat.size, 64 * 1024);
-    const offset = stat.size - inspectBytes;
-    const buf = Buffer.alloc(inspectBytes);
-    const handle = await fs.open(file, constants.O_RDWR);
-    try {
-      await handle.read(buf, 0, inspectBytes, offset);
-      // Fast path: ends with newline and last line parses cleanly.
-      const lastNewline = buf.lastIndexOf(0x0a);
-      if (lastNewline === buf.length - 1) {
-        const prevNewline = buf.lastIndexOf(0x0a, lastNewline - 1);
-        const lastLine = buf.subarray(prevNewline + 1, lastNewline).toString("utf8");
-        if (parseEntryLine(lastLine)) return;
-        const truncateTo = prevNewline === -1 ? (offset === 0 ? 0 : stat.size) : offset + prevNewline + 1;
-        await handle.truncate(truncateTo);
-        await handle.sync();
-        return;
-      }
-      // Missing trailing newline: truncate back to the last complete newline.
-      const truncateTo = lastNewline === -1 ? (offset === 0 ? 0 : stat.size) : offset + lastNewline + 1;
-      await handle.truncate(truncateTo);
+      const { size } = await handle.stat();
+      if (!size) return;
+      const { start, data } = await readWindow(handle, size, 64 * 1024);
+      const terminated = data[data.length - 1] === 10;
+      const previous = data.subarray(0, terminated ? -1 : data.length).lastIndexOf(10);
+      if (terminated && parseEntryLine(data.subarray(previous + 1).toString("utf8"))) return;
+      await handle.truncate(start + previous + 1);
       await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    } finally { await handle.close(); }
   }
 
   removeChat(chatId: string): Promise<void> {

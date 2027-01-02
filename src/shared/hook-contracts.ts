@@ -96,6 +96,8 @@ export interface PaneHookState {
   active: boolean;
   /** The pane's window is the session's current window. */
   windowActive: boolean;
+  /** tmux is handling keystrokes in a pane mode such as copy mode. */
+  inCopyMode?: boolean;
   currentCommand: string;
   currentPath: string;
   state?: PaneAgentState;

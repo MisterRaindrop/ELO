@@ -16,6 +16,7 @@ import {
 import type { Language } from "../../../shared/contracts";
 import { WEBHOOK_WHERE_OPS, type WebhookFilters, type WebhookWhere, type WebhookWhereOp } from "../../../shared/webhook-matcher";
 import { WebhookIcon } from "../bot/settings/BotConnectorIcons";
+import { confirmAction } from "../components/ConfirmSheet";
 import { BotConnectorChannel } from "./BotConnectorChannel";
 import { connectorCopy, errorText, timeText, type ConnectorInvoke } from "./connector-copy";
 
@@ -187,12 +188,18 @@ function HookRow({ hook, invoke, language, onChanged, onSecret }: { hook: BotWeb
           <RecentCalls hook={hook} invoke={invoke} language={language} version={version} />
           <div className="connector-row-actions connector-hook__danger">
             <button type="button" className="settings-button settings-button--small settings-button--ghost" onClick={() => {
-              if (!window.confirm(t.hooks.rotateConfirm)) return;
-              setError(undefined);
-              void invoke<BotWebhookCreated>(connectorChannels.webhookRotate, { hookId: hook.id }).then((shown) => { onSecret(shown); onChanged(); }, (reason: unknown) => setError(errorText(reason)));
+              void (async () => {
+                if (!(await confirmAction({ message: t.hooks.rotateConfirm, danger: true }))) return;
+                setError(undefined);
+                void invoke<BotWebhookCreated>(connectorChannels.webhookRotate, { hookId: hook.id }).then((shown) => { onSecret(shown); onChanged(); }, (reason: unknown) => setError(errorText(reason)));
+              })();
             }}>{hook.kind === "generic" ? t.hooks.rotate : t.hooks.regenerate}</button>
             <button type="button" className="settings-button settings-button--small settings-button--ghost connector-danger-text" onClick={() => {
-              if (window.confirm(t.hooks.deleteConfirm(hook.name))) run(() => invoke(connectorChannels.webhookDelete, { hookId: hook.id }));
+              void (async () => {
+                if (await confirmAction({ message: t.hooks.deleteConfirm(hook.name), danger: true })) {
+                  run(() => invoke(connectorChannels.webhookDelete, { hookId: hook.id }));
+                }
+              })();
             }}>{t.hooks.delete}</button>
           </div>
         </div>

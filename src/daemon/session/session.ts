@@ -200,7 +200,7 @@ export function buildSessionEnv(
 
 // What one terminal tells its hooks; never inherited from the daemon's own environment (a daemon
 // started from another daemon's terminal would hand out that terminal's identity).
-const MOSHI_TERMINAL_KEYS = new Set(['MOSHI_PANE', 'MOSHI_DAEMON', 'MOSHI_NODE', 'MOSHI_PANE_TOOL'])
+const MOSHI_TERMINAL_KEYS = new Set(['MOSHI_PANE', 'MOSHI_DAEMON', 'MOSHI_NODE', 'MOSHI_PANE_TOOL', 'MOSHI_LAUNCH_ID'])
 
 export class Session {
   readonly id: string
@@ -375,7 +375,7 @@ export class Session {
     }
   }
 
-  private clearSubagents(): void {
+  clearSubagents(): void {
     const changed = this.subagents.clear()
     this.updateSubagentPruneTimer()
     if (changed) this.onSubagents?.([])

@@ -112,6 +112,41 @@ function requestBody(init: RequestInit | undefined) {
 }
 
 describe("ActivityAiSummaryService", () => {
+  it("imports a Core summary for one conversation and event, reuses it after restart, and refreshes on a new turn", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-core-summary-"));
+    try {
+      const cacheFile = join(dir, "cache.json");
+      const { service, apiKey, fetchImpl } = fixture({ cacheFile });
+      const current = { ...input, conversationId: "native" };
+      const updatedAt = "2026-12-29T10:00:00Z";
+      const remote = { title: "Core title", summary: "Core result from previous work", progress: "2/4" };
+      await service.importHostSummary(current, {
+        ...remote, titleSource: "llm", summarySource: "llm", summaryLanguage: "en", contentHash: "remote-hash", updatedAt,
+      });
+      expect(service.peekCached(input)).toEqual(remote);
+      await expect(service.cachedHostSummary(input)).resolves.toEqual(remote);
+      await expect(service.cachedHostSummary({ ...input, eventId: "unseen" })).resolves.toBeUndefined();
+      expect(service.peekTitle(current)).toBe(remote.title);
+      expect(service.hostSummary(current)).toMatchObject({ contentHash: "remote-hash", summaryLanguage: "en", updatedAt });
+      await expect(service.summarize(current)).resolves.toEqual(remote);
+      await expect(service.summarize(input)).resolves.toEqual(remote);
+      await expect(service.summarize({ ...current, eventId: undefined })).resolves.toEqual(remote);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(apiKey).not.toHaveBeenCalled();
+      const restarted = fixture({ cacheFile });
+      await expect(restarted.service.summarize(current)).resolves.toEqual(remote);
+      expect(restarted.fetchImpl).not.toHaveBeenCalled();
+      expect(restarted.service.peekCached({ ...current, conversationId: "different" })).toBeUndefined();
+      await restarted.service.importHostSummary({ ...current, eventId: "turn-2" }, {
+        ...remote, titleSource: "llm", summarySource: "llm", summaryLanguage: "en", contentHash: "remote-hash", updatedAt,
+      });
+      await restarted.service.summarize({ ...current, eventId: "turn-2" });
+      expect(restarted.fetchImpl).toHaveBeenCalledOnce();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("strips attachment blocks from direct auto-title requests before sending the prompt", async () => {
     const { service, fetchImpl } = fixture();
     await service.summarize({ ...input, events: [

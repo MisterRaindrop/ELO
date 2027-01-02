@@ -2,10 +2,11 @@
 //
 // Activity marks and view preferences kept across launches. One store for the sidebar,
 // the notification click and the Dock badge.
-import { useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
+import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import {
   activityCanArchive, activityCanUnarchive, activityInboxChannels, applyActivityMarks, noActivityMarks,
-  normalizeActivityMarks, reconcileActivityMarks, type ActivityMarks, type ActivityMarksUpdate,
+  normalizeActivityMarks, reconcileActivityMarks, structuredChatUnread, type ActivityMarks, type ActivityMarksUpdate,
   type ActivityTerminalObservations, type ActivityThread, type InboxMarkAction,
 } from "./activity-threads";
 
@@ -162,6 +163,16 @@ function subscribe(listener: () => void): () => void {
 
 export function useActivityState(): ActivityState {
   return useSyncExternalStore(subscribe, current, current);
+}
+
+/** Chats with an unread event. The set changes only when its members do, not with every other thread's marks. */
+export function useUnreadChatIds(chats: readonly StructuredChatSummary[]): ReadonlySet<string> {
+  const read = useCallback(() => {
+    const { marks } = current();
+    return chats.filter((chat) => structuredChatUnread(chat, marks)).map((chat) => chat.id).join("\0");
+  }, [chats]);
+  const ids = useSyncExternalStore(subscribe, read, read);
+  return useMemo(() => new Set(ids ? ids.split("\0") : []), [ids]);
 }
 
 export function readActivityState(): ActivityState {

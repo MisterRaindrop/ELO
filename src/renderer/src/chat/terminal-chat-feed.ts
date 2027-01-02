@@ -1,6 +1,7 @@
 // The ChatFeed of a chat view over an Agent running in a terminal (Orca's "terminal-backed chat"):
 // the rows come from the Agent's own record on its host, read through the desktop-only
 // `terminal-chat:*` channels; what is sent is typed into the terminal, which stays as it is.
+import type { ChatContextUsage } from "../../../shared/structured-chat";
 import { observeReviewMessage } from "../workbench/review-delivery";
 import type { ChatAttachmentPayload } from "../../../shared/attachments";
 import { ipcChannels, type Language } from "../../../shared/contracts";
@@ -33,7 +34,7 @@ type ReadReply =
       sequence: number;
       record:
         | { available: false; reason: string }
-        | { available: true; agent: string; identity: string; mode: "tail" | "forward"; start?: number; reset?: boolean; cursor: string; hasMore: boolean; events: RecordEvent[] };
+        | { available: true; agent: string; identity: string; model?: string; contextUsage?: ChatContextUsage; mode: "tail" | "forward"; start?: number; reset?: boolean; cursor: string; hasMore: boolean; events: RecordEvent[] };
     };
 
 /** The reply of `terminal-chat:prompt` (`TerminalChatPrompt`). */
@@ -157,7 +158,12 @@ function errorMessage(error: unknown): string {
 
 function sameSnapshot(a: ChatSnapshot, b: ChatSnapshot): boolean {
   return a.status === b.status && a.reason === b.reason && a.cannotSend === b.cannotSend && a.agent === b.agent && a.model === b.model
-    && a.hasEarlier === b.hasEarlier && a.events === b.events && JSON.stringify(a.prompt) === JSON.stringify(b.prompt);
+    && JSON.stringify(a.contextUsage) === JSON.stringify(b.contextUsage)
+    && a.hasEarlier === b.hasEarlier && a.events === b.events && JSON.stringify(a.prompt) === JSON.stringify(b.prompt)
+    && a.runningSummary?.revision === b.runningSummary?.revision
+    && a.runningSummary?.backgroundTaskCount === b.runningSummary?.backgroundTaskCount
+    && a.runningSummary?.subagentCount === b.runningSummary?.subagentCount
+    && a.runningSummary?.totalCount === b.runningSummary?.totalCount;
 }
 
 export function createTerminalChatFeed(source: TerminalChatSource, options: TerminalChatFeedOptions): ChatFeed {
@@ -179,6 +185,7 @@ class TerminalChatFeed implements ChatFeed {
   /** Where the rows begin in the record, for the page before them. */
   private start = 0;
   private agent = "";
+  private contextUsage?: ChatContextUsage;
   private model: string | undefined;
   private status: ChatStatus = "starting";
   private reason: string | undefined;
@@ -346,8 +353,13 @@ class TerminalChatFeed implements ChatFeed {
     } else {
       this.reason = undefined;
       if (record.agent) this.agent = record.agent === "agy" ? "antigravity" : record.agent;
-      if (record.mode === "tail") this.replaceRows(record.identity, record.start ?? 0, record.events);
-      else this.appendRows(record.events);
+      if (record.mode === "tail" || record.reset || record.identity !== this.identity) {
+        this.model = undefined;
+        this.contextUsage = undefined;
+        this.replaceRows(record.identity, record.start ?? 0, record.events);
+      } else this.appendRows(record.events);
+      if (record.model) this.model = record.model;
+      if (record.contextUsage) this.contextUsage = record.contextUsage;
       this.identity = record.identity;
       this.cursor = record.cursor;
       more = record.hasMore;
@@ -474,6 +486,7 @@ class TerminalChatFeed implements ChatFeed {
     const events = this.pending.length ? [...this.events, ...this.pending.map(({ sentAt: _sentAt, match: _match, ...event }) => event)] : this.events;
     this.snapshotCache = {
       agent: this.agent,
+      ...(this.contextUsage && { contextUsage: this.contextUsage }),
       ...(this.model ? { model: this.model } : {}),
       status: this.status,
       ...(this.reason ? { reason: this.reason } : {}),

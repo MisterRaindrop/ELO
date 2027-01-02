@@ -1,121 +1,211 @@
+import Foundation
 import MoshiCore
 import Observation
 
-/// The ordered descriptors and row lookup change together, outside SwiftUI's body pass.
+/// Keep grouped history independent of clock/status updates. Only descriptors
+/// whose content or accessories change are replaced in the UIKit data source.
 @Observable @MainActor final class DailyChatPresentationCache {
-    private(set) var blocks: [DailyChatFeedBlock] = []
+    // An active poll needs only the live projection. Build the idle grouping
+    // lazily, and reuse it across status changes with the same source events.
+    @ObservationIgnored private var grouped: [ChatDisplayRow]?
+    var blocks: [ChatDisplayRow] {
+        let source = events, directory = cwd
+        if let grouped { return grouped }
+        let idle = ChatRowsEngine.projectChatRows(events: source, cwd: directory)
+        grouped = idle
+        return idle
+    }
     private(set) var rows: [ChatFeedRowItem] = []
+    private(set) var turns: [ChatTurnNode] = []
     private(set) var activeBlockID: String?
+    private(set) var turnEndRowKeys = Set<String>()
     private(set) var eventsRevision = 0
+    private(set) var cwd: String?
+    private(set) var canProceed = false
+    var busy = false
+    let disclosures = ChatDisclosureStore()
+    let submissions = ChatArtifactSubmissions()
+    @ObservationIgnored private(set) var eventToRowKey: [String: String] = [:]
+    @ObservationIgnored private(set) var turnByRow: [String: Int] = [:]
+    @ObservationIgnored private(set) var remapped: [String: String] = [:]
+    @ObservationIgnored private(set) var imageOnly = Set<String>()
     @ObservationIgnored private var indexByID: [String: Int] = [:]
+    private var events: [ChatRowEvent] = []
+    @ObservationIgnored private var displayed: [ChatDisplayRow] = []
+    @ObservationIgnored private var status = "idle"
+    @ObservationIgnored private var activeTurn: ChatActiveTurnModel?
+    @ObservationIgnored private var lastTurn: ChatTurnResultModel?
+    @ObservationIgnored private var language: ResolvedAppLanguage = .zhHans
     @ObservationIgnored private(set) var images: [String: [DailyChatImage]] = [:]
     @ObservationIgnored private(set) var modelFallback: String?
     @ObservationIgnored private let warmed = ChatLRUCache<WarmKey, Bool>(capacity: 180, byteLimit: 24 * 1024) { _, _ in 96 }
 
-    func block(for id: String) -> DailyChatFeedBlock? { indexByID[id].map { blocks[$0] } }
+    func isFirst(_ id: String) -> Bool { indexByID[id] == 0 }
+
+    func block(for id: String) -> ChatDisplayRow? { indexByID[id].map { displayed[$0] } }
 
     func update(events: [DailyChatEvent], running: Bool) {
         update(events: events, running: running, images: images, modelFallback: modelFallback)
     }
 
     func update(events: [DailyChatEvent], running: Bool, images: [String: [DailyChatImage]], modelFallback: String?) {
-        apply(replacement(for: events), running: running, images: images, modelFallback: modelFallback)
+        update(events: events, status: running ? "working" : "idle", images: images, modelFallback: modelFallback)
     }
 
     func updateMetadata(running: Bool, modelFallback: String?) {
-        guard self.modelFallback != modelFallback || running != (activeBlockID != nil) else { return }
-        apply(nil, running: running, images: images, modelFallback: modelFallback)
+        canProceed = !running
+        apply(events, status: running ? "working" : "idle", activeTurn: activeTurn, lastTurn: lastTurn,
+              cwd: cwd, images: images, modelFallback: modelFallback, language: language)
     }
 
-    private func apply(_ change: (Range<Int>, [DailyChatFeedBlock])?, running: Bool,
-                       images: [String: [DailyChatImage]], modelFallback: String?) {
-        if let (old, new) = change {
-            for block in blocks[old] { indexByID[block.id] = nil }
-            blocks.replaceSubrange(old, with: new)
-            let end = old.count == new.count ? old.upperBound : blocks.endIndex
-            for index in old.lowerBound..<end { indexByID[blocks[index].id] = index }
-            eventsRevision += 1
-        }
-
-        var invalid = Set<String>()
-        if self.images != images {
-            for id in Set(self.images.keys).union(images.keys) where self.images[id] != images[id] {
-                invalid.insert(id)
+    func update(events: [DailyChatEvent], status: String, activeTurn: ChatActiveTurnModel? = nil,
+                lastTurn: ChatTurnResultModel? = nil, cwd: String? = nil,
+                images: [String: [DailyChatImage]] = [:], modelFallback: String? = nil,
+                language: ResolvedAppLanguage = .zhHans, allowsProceed: Bool = true) {
+        var imageIDs = Set<String>()
+        let proceed = status == "idle" && allowsProceed
+        if canProceed != proceed { canProceed = proceed }
+        let adapted = events.map { event -> ChatRowEvent in
+            if event.kind == "user", images[event.id]?.isEmpty == false,
+               event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // An image-only prompt still owns a turn. Only the rail needs a text label.
+                imageIDs.insert(event.id)
+                return ChatRowEvent(id: event.id, kind: "user", text: language.t("Image", zh: "图片"),
+                                    at: event.at, pending: event.pending, turnId: event.turnId)
             }
+            if event.kind == "assistant", event.text.isEmpty, event.turnActivity != nil,
+               event.artifacts?.isEmpty != false {
+                return ChatRowEvent(id: event.id, kind: "notice", turnActivity: event.turnActivity)
+            }
+            return ChatRowEvent(event)
+        }
+        let changedImages = imageOnly.symmetricDifference(imageIDs)
+        imageOnly = imageIDs
+        apply(adapted, status: status, activeTurn: activeTurn, lastTurn: lastTurn,
+              cwd: cwd, images: images, modelFallback: modelFallback, language: language, imageChanges: changedImages)
+    }
+
+    private func apply(_ next: [ChatRowEvent], status: String, activeTurn: ChatActiveTurnModel?,
+                       lastTurn: ChatTurnResultModel?, cwd: String?, images: [String: [DailyChatImage]],
+                       modelFallback: String?, language: ResolvedAppLanguage, imageChanges: Set<String> = []) {
+        let changed = events != next
+        let regroup = changed || self.cwd != cwd
+        let refresh = regroup || self.status != status || self.activeTurn != activeTurn || self.lastTurn != lastTurn
+        var invalid = imageChanges
+        if self.images != images {
+            for id in Set(self.images.keys).union(images.keys) where self.images[id] != images[id] { invalid.insert(id) }
             self.images = images
         }
         if self.modelFallback != modelFallback {
             self.modelFallback = modelFallback
-            for case .assistant(let event) in blocks { invalid.insert(event.id) }
+            invalid.formUnion(turnEndRowKeys)
         }
-        let active: String? = if running, case .workGroup(let id, _)? = blocks.last { id } else { nil }
-        if active != activeBlockID {
-            if let activeBlockID { invalid.insert(activeBlockID) }
-            if let active { invalid.insert(active) }
-            activeBlockID = active
+        if self.language != language || self.cwd != cwd {
+            invalid.formUnion(indexByID.keys)
+            self.language = language
+            self.cwd = cwd
         }
-        if let (old, new) = change {
-            rows.replaceSubrange(old, with: new.map(makeRow))
-            for block in new { invalid.remove(block.id) }
+        if refresh {
+            if changed {
+                eventsRevision += 1
+                events = next
+            }
+            if regroup { grouped = nil }
+            let idle = !["working", "waiting", "waiting_permission"].contains(status)
+            let projection = idle && activeTurn == nil && lastTurn == nil ? blocks :
+                ChatRowsEngine.projectChatRows(events: next, status: status, activeTurn: activeTurn, lastTurn: lastTurn, cwd: cwd)
+            self.status = status
+            self.activeTurn = activeTurn
+            self.lastTurn = lastTurn
+            let active = projection.last { row in
+                if case .process(let process) = row { return process.running || process.waiting }
+                return false
+            }?.id
+            if activeBlockID != active { activeBlockID = active }
+            let ends = ChatRowsEngine.computeTurnEndRowKeys(rows: projection, status: status)
+            if ends != turnEndRowKeys {
+                invalid.formUnion(ends.symmetricDifference(turnEndRowKeys))
+                turnEndRowKeys = ends
+            }
+            let map = ChatRowsEngine.buildEventToRowKeyMap(rows: projection)
+            let nodes = ChatRowsEngine.deriveChatTurns(events: next, eventToRowKey: map,
+                                                        activeTurnUserEventId: activeTurn?.userEventId, status: status)
+            if turns != nodes { turns = nodes }
+            remapped.removeAll(keepingCapacity: true)
+            for (event, old) in eventToRowKey where old.hasPrefix("process:") {
+                if let id = map[event], id != old, id.hasPrefix("process:") {
+                    disclosures.moveProcess(from: old, to: id)
+                    remapped[old] = id
+                }
+            }
+            eventToRowKey = map
+            splice(projection, invalid: &invalid)
         }
         for id in invalid {
-            if let index = indexByID[id] { rows[index] = makeRow(blocks[index]) }
+            if let index = indexByID[id] { rows[index] = makeRow(displayed[index]) }
         }
     }
 
-    /// Keep complete blocks on both sides. A boundary work group can absorb a tool/result
-    /// from the next poll or the previous page, so include it in the regrouped slice.
-    private func replacement(for events: [DailyChatEvent]) -> (Range<Int>, [DailyChatFeedBlock])? {
-        let blocks = self.blocks
-        var start = 0, end = blocks.count
-        var first = 0, last = events.count
-        while start < end, blocks[start].matches(events[first...].prefix(blocks[start].eventCount)) {
-            first += blocks[start].eventCount
-            start += 1
-        }
-        if start == end && first == last { return nil }
-        while start < end, blocks[end - 1].matches(events[first..<last].suffix(blocks[end - 1].eventCount)) {
-            last -= blocks[end - 1].eventCount
+    private func splice(_ projection: [ChatDisplayRow], invalid: inout Set<String>) {
+        var start = 0, oldEnd = displayed.count, end = projection.count
+        while start < min(oldEnd, end), displayed[start] == projection[start] { start += 1 }
+        guard start < max(oldEnd, end) else { return }
+        while oldEnd > start, end > start, displayed[oldEnd - 1] == projection[end - 1] {
+            oldEnd -= 1
             end -= 1
         }
-        if start > 0, case .workGroup = blocks[start - 1] {
-            start -= 1
-            first -= blocks[start].eventCount
+        for row in displayed[start..<oldEnd] {
+            indexByID[row.id] = nil
+            turnByRow[row.id] = nil
         }
-        if end < blocks.count, case .workGroup = blocks[end] {
-            last += blocks[end].eventCount
-            end += 1
+        if displayed.first?.id != projection.first?.id, let previous = displayed.first {
+            invalid.insert(previous.id)
         }
-        return (start..<end, DailyChatFeedBlock.group(Array(events[first..<last])))
+        displayed = projection
+        let added = projection[start..<end]
+        rows.replaceSubrange(start..<oldEnd, with: added.map(makeRow))
+        for row in added { invalid.remove(row.id) }
+        var turn = start > 0 ? (turnByRow[projection[start - 1].id] ?? -1) : -1
+        for index in start..<projection.endIndex {
+            let id = projection[index].id
+            indexByID[id] = index
+            if turns.indices.contains(turn + 1), turns[turn + 1].anchorRowKey == id { turn += 1 }
+            turnByRow[id] = turn
+        }
     }
 
-    private func makeRow(_ block: DailyChatFeedBlock) -> ChatFeedRowItem {
+    func modelLabel(_ event: ChatRowEvent) -> String {
+        let label = AgentTranscript.shortModelName(event.model ?? "")
+        return label.isEmpty ? AgentTranscript.shortModelName(modelFallback ?? "") : label
+    }
+
+    private func makeRow(_ block: ChatDisplayRow) -> ChatFeedRowItem {
         var hash = Hasher()
         hash.combine(block)
-        let text: String?
+        hash.combine(language)
         switch block {
-        case .user(let event):
+        case .message(let event) where event.kind == "user":
+            hash.combine(imageOnly.contains(event.id))
+            hash.combine(displayed.first?.id == event.id)
             for image in images[event.id] ?? [] {
                 hash.combine(image.name)
                 hash.combine(image.mimeType)
                 hash.combine(image.data)
             }
-            text = event.collapsesInDailyFeed ? nil : event.text
-        case .assistant(let event):
-            hash.combine(modelFallback)
-            if event.turnActivity == nil, !event.text.isEmpty {
-                let label = AgentTranscript.shortModelName(event.model ?? "")
-                let model = label.isEmpty ? AgentTranscript.shortModelName(modelFallback ?? "") : label
-                return .init(id: block.id, contentSignature: hash.finalize(), proseText: event.text,
-                             accessory: .dailyFooter(model))
-            }
-            text = event.text
-        case .notice(let event): text = event.failed == true ? nil : event.text
-        case .workGroup:
-            hash.combine(block.id == activeBlockID)
-            text = nil
+            return .init(id: event.id, contentSignature: hash.finalize(),
+                         prefetchText: event.collapsesInDailyFeed || imageOnly.contains(event.id) ? nil : event.text)
+        case .message(let event):
+            let end = turnEndRowKeys.contains(event.id)
+            let model = end ? modelLabel(event) : nil
+            hash.combine(model)
+            return .init(id: event.id, contentSignature: hash.finalize(),
+                         proseText: event.turnActivity == nil ? event.text : nil,
+                         accessory: end ? .turnEnd(id: event.id, at: event.at, language: language, model: model) : nil,
+                         copyText: event.text, prefetchText: event.text)
+        case .process, .artifact: hash.combine(cwd)
+        default: break
         }
-        return ChatFeedRowItem(id: block.id, contentSignature: hash.finalize(), prefetchText: text)
+        return .init(id: block.id, contentSignature: hash.finalize())
     }
 
     // Keep signatures only, never a second transcript or base64 payloads. The Markdown
@@ -128,7 +218,7 @@ import Observation
             // The collection already warms native rows at its actual width.
             if hybridOnly && row.proseText != nil { continue }
             guard let text = row.prefetchText, !text.isEmpty else { continue }
-            let key = WarmKey(signature: row.contentSignature, dark: dark)
+            let key = WarmKey(signature: text.hashValue, dark: dark)
             guard warmed.cachedValue(for: key) == nil else { continue }
             warmed.store(true, for: key)
             sources.append(text)
@@ -137,21 +227,7 @@ import Observation
     }
 }
 
-private extension DailyChatFeedBlock {
-    var eventCount: Int {
-        if case .workGroup(_, let events) = self { return events.count }
-        return 1
-    }
-
-    func matches(_ slice: ArraySlice<DailyChatEvent>) -> Bool {
-        switch self {
-        case .workGroup(_, let events): events.elementsEqual(slice)
-        case .user(let event), .assistant(let event), .notice(let event): slice.first == event
-        }
-    }
-}
-
-extension DailyChatEvent {
+extension ChatRowEvent {
     var collapsesInDailyFeed: Bool {
         text.prefix(421).count > 420 || text.split(separator: "\n", maxSplits: 8).count > 8
     }

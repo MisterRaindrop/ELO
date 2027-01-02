@@ -1,6 +1,6 @@
 import { x25519 } from "@noble/curves/ed25519.js";
 import {
-  createHash, createHmac, createPrivateKey, createPublicKey, hkdfSync, randomBytes, randomUUID,
+  createHash, createHmac, createPublicKey, randomBytes, randomUUID,
   sign, timingSafeEqual, verify, type KeyObject,
 } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -13,19 +13,21 @@ import {
   isSyntheticUplinkAddress, type HostBinding, type UplinkAcceptOobPairingInput, type UplinkAcceptOobPairingResult,
   type UplinkDeviceRevocationReport, type UplinkInitOwnerResult, type UplinkOobPairingSession, type UplinkOwnerStatus,
   type UplinkRecoverOwnerInput, type UplinkRecoverOwnerResult, type UplinkRosterDevice, type UplinkRosterHost,
+  type UplinkRecoveryKitBundle, type UplinkSavedRecoveryKitSummary,
   type UplinkSignedDeviceRoster, type UplinkSpaceConfig, type UplinkStartOobPairingInput,
 } from "../../shared/uplink/contracts";
 import { formatOobDevicePairingUri, normalizeRelayBaseUrl, parseOobDevicePairingUri } from "../../shared/uplink/pairing-uri";
 import { decodeRecoveryKitCode, encodeRecoveryKitCode } from "../../shared/uplink/recovery-kit";
 import {
-  buildDeviceRosterSigningInput, buildOobPairProofInput, buildOwnerAuthHkdfSalt, buildOwnerRecoverSigningInput,
-  OWNER_AUTH_HKDF_INFO, type UplinkDeviceRosterPayload, type UplinkPairProofInput,
+  buildDeviceRosterSigningInput, buildOobPairProofInput, buildOwnerRecoverSigningInput,
+  type UplinkDeviceRosterPayload, type UplinkPairProofInput,
 } from "../../shared/uplink/roster";
 import { targetSignature } from "./host-binding";
 import { desktopId, wireId, type HostUplinkStore, type StoredHostBinding } from "./host-uplink-store";
 import type { KeychainService } from "./keychain-service";
 import { parseHostKey, readUplinkKnownHosts, syntheticAddress, writeVerifiedKnownHosts } from "./known-hosts-writer";
 import { ensureUpSshKey } from "./pending-up-tickets";
+import { deriveOwner, ownerDigest } from "./uplink-owner-key";
 
 type Space = UplinkSpaceConfig & { clientId: string };
 type Anchor = { owner_pub: string; root_epoch: number };
@@ -117,19 +119,12 @@ function sha256(bytes: string | Buffer) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 function grantId() { return "grt_" + randomBytes(8).toString("hex"); }
-function ownerDigest(ownerPub: string) { return sha256(Buffer.from(ownerPub, "base64")).slice(0, 16); }
-
-function deriveOwner(seed: Uint8Array, spaceId: string, epoch: number) {
-  const raw = Buffer.from(hkdfSync("sha256", seed, buildOwnerAuthHkdfSalt(spaceId, epoch), OWNER_AUTH_HKDF_INFO, 32));
-  const der = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), raw]);
-  raw.fill(0);
-  try {
-    const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
-    const ownerPub = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
-    return { ownerPub, privateKey };
-  } finally {
-    der.fill(0);
-  }
+function recoveryKit(space: Space, state: State, seed: Uint8Array): UplinkRecoveryKitBundle {
+  return {
+    v: 1, code: encodeRecoveryKitCode(seed), spaceId: space.spaceId, relayUrl: origin(space.relayUrl),
+    rootEpoch: state.rootEpoch, ownerPub: state.ownerPub, ownerPubDigest: ownerDigest(state.ownerPub),
+    fingerprint: space.fingerprint, createdAt: new Date().toISOString(),
+  };
 }
 
 function proof(secret: string, fields: Omit<UplinkPairProofInput, "clientId">) {
@@ -175,6 +170,13 @@ function checkTrust(space: UplinkSpaceConfig) {
 }
 function sameSpace(a: Pick<UplinkSpaceConfig, "relayUrl" | "spaceId">, b: Pick<UplinkSpaceConfig, "relayUrl" | "spaceId">) {
   return a.spaceId === b.spaceId && origin(a.relayUrl) === origin(b.relayUrl);
+}
+
+function rosterName(...candidates: (string | undefined)[]): string | undefined {
+  for (const candidate of candidates) {
+    const value = candidate?.replace(/[\x00-\x1f\x7f]/gu, " ").trim();
+    if (value) return value.slice(0, 128).replace(/[\ud800-\udbff]$/u, "").trimEnd();
+  }
 }
 
 async function readJson<T>(path: string, schema: z.ZodType<T>) {
@@ -251,7 +253,7 @@ export class UplinkRosterManager {
     await writeJson(this.options.dataDirectory, stateFile, stateSchema.parse(state));
   }
 
-  private async signingKey(space: Space, state?: State) {
+  private async withOwnerSeed<T>(space: Space, state: State | undefined, use: (seed: Buffer, key: KeyObject) => T) {
     if (state?.primaryClientId !== space.clientId || state.ownerClientId !== space.clientId) {
       throw new Error("Primary Owner required");
     }
@@ -261,10 +263,14 @@ export class UplinkRosterManager {
     try {
       const owner = deriveOwner(seed, space.spaceId, state.rootEpoch);
       if (owner.ownerPub !== state.ownerPub) throw new Error("Uplink owner key mismatch");
-      return owner.privateKey;
+      return use(seed, owner.privateKey);
     } finally {
       seed.fill(0);
     }
+  }
+
+  private signingKey(space: Space, state?: State) {
+    return this.withOwnerSeed(space, state, (_, privateKey) => privateKey);
   }
 
   private async owner() {
@@ -328,9 +334,24 @@ export class UplinkRosterManager {
     return this.status(space, space && await this.state(space));
   }
 
-  acknowledgeRecoveryKit() {
+  exportRecoveryKit(): Promise<UplinkRecoveryKitBundle> {
     return this.run(async () => {
       const { space, state } = await this.owner();
+      await this.checkPrimary(space, state);
+      const bundle = await this.withOwnerSeed(space, state, (seed) => recoveryKit(space, state, seed));
+      await this.assertCurrent(space);
+      return bundle;
+    });
+  }
+
+  acknowledgeRecoveryKit(saved?: UplinkSavedRecoveryKitSummary) {
+    return this.run(async () => {
+      const { space, state } = await this.owner();
+      // Saving and acknowledging are separate queue entries. Never acknowledge a different root.
+      if (saved && (!sameSpace(space, saved) || saved.rootEpoch !== state.rootEpoch ||
+          saved.ownerPubDigest !== ownerDigest(state.ownerPub) || saved.fingerprint !== space.fingerprint)) {
+        throw new Error("Uplink Space changed");
+      }
       state.recoveryKitAcknowledged = true;
       await this.persist(space, state);
       return this.status(space, state);
@@ -403,11 +424,52 @@ export class UplinkRosterManager {
     });
   }
 
-  private rosterHost(binding: HostBinding, keys: string[], hostName?: string): UplinkRosterHost {
+  private async rosterHost(binding: HostBinding, keys: string[], hostName?: string): Promise<UplinkRosterHost> {
+    const host = await this.options.getHost(binding.localHostId);
+    if (host && targetSignature(host) !== targetSignature(binding.boundTarget)) throw new Error("Uplink target changed");
     return {
       host_id: wireId(binding.uplinkHostId), noise_pub_key: binding.noisePubKey, ssh_user: binding.boundTarget.username,
-      ssh_loopback_port: binding.sshLoopbackPort, ssh_host_keys: keys, host_key_revision: 1, always_on: true, hostname: hostName,
+      ssh_loopback_port: binding.sshLoopbackPort, ssh_host_keys: keys, host_key_revision: 1, always_on: true,
+      hostname: rosterName(host?.displayName, hostName, binding.boundTarget.address),
     };
+  }
+
+  /** Check the verified local cache before touching the relay or unlocking the signing key. */
+  syncHostDisplayNames(): Promise<boolean> {
+    return this.run(async () => {
+      const { store, getHost } = this.options;
+      const { space, bindings } = await store.read();
+      if (!space?.enabled || !space.clientId) return false;
+      const state = await this.state(space);
+      if (!state?.lastSignedRoster || !state.rosterVersion || state.pendingPreviousOwnerClientId ||
+          state.primaryClientId !== space.clientId || state.ownerClientId !== space.clientId) return false;
+      const local = new Map(bindings.filter((b) => sameSpace(b, space)).map((b) => [wireId(b.uplinkHostId), b]));
+      const edits = new Map<string, { binding: HostBinding; hostname: string }>();
+      for (const host of state.lastSignedRoster.roster.hosts) {
+        const binding = local.get(host.host_id);
+        if (!binding || binding.noisePubKey !== host.noise_pub_key) continue;
+        const saved = await getHost(binding.localHostId);
+        if (saved && targetSignature(saved) !== targetSignature(binding.boundTarget)) continue;
+        const hostname = rosterName(saved?.displayName, host.hostname, binding.boundTarget.address);
+        if (hostname && hostname !== host.hostname) edits.set(host.host_id, { binding, hostname });
+      }
+      if (!edits.size) return false;
+      const primary = { ...space, clientId: space.clientId };
+      await this.checkPrimary(primary, state);
+      let changed = false;
+      await this.publish(primary, state, await this.signingKey(primary, state), (draft) => {
+        changed = false;
+        draft.hosts = draft.hosts.map((host) => {
+          const edit = edits.get(host.host_id);
+          if (!edit || edit.hostname === host.hostname || edit.binding.noisePubKey !== host.noise_pub_key ||
+              store.registry.getRevision(edit.binding.localHostId) !== edit.binding.bindingRevision) return host;
+          changed = true;
+          return { ...host, hostname: edit.hostname };
+        });
+        return changed;
+      });
+      return changed;
+    });
   }
 
   private async migrateHosts(space: Space, state: State, bindings: StoredHostBinding[]): Promise<HostMigration> {
@@ -419,13 +481,12 @@ export class UplinkRosterManager {
       await this.assertCurrent(space);
       try {
         await this.options.anchorOwner(binding, { owner_pub: state.ownerPub, root_epoch: state.rootEpoch });
+        const keys = await this.hostKeys(binding).catch(() => []);
+        const host = await this.rosterHost(binding, keys);
+        if (this.options.store.registry.getRevision(localHostId) === binding.bindingRevision) hosts.push(host);
       } catch {
         failedHostMigrations.push({ localHostId, uplinkHostId, error: "Uplink anchor-owner failed" });
-        continue;
       }
-      const keys = await this.hostKeys(binding).catch(() => []);
-      if (this.options.store.registry.getRevision(localHostId) !== binding.bindingRevision) continue;
-      hosts.push(this.rosterHost(binding, keys));
     }
     return { hosts, failedHostMigrations };
   }
@@ -478,10 +539,7 @@ export class UplinkRosterManager {
         return {
           ownerStatus: await this.status(space, state), migratedHostIds: migration.hosts.map((h) => desktopId(h.host_id)),
           failedHostMigrations: migration.failedHostMigrations,
-          recoveryKit: {
-            v: 1, code: encodeRecoveryKitCode(seed), spaceId: space.spaceId, relayUrl: origin(space.relayUrl),
-            rootEpoch, ownerPub, ownerPubDigest: ownerDigest(ownerPub), fingerprint: space.fingerprint, createdAt: new Date().toISOString(),
-          },
+          recoveryKit: recoveryKit(space, state, seed),
         };
       } finally {
         seed.fill(0);
@@ -519,7 +577,9 @@ export class UplinkRosterManager {
         await this.assertCurrent(space);
         await this.options.anchorOwner(binding, { owner_pub: state.ownerPub, root_epoch: state.rootEpoch });
       }
-      const host = this.rosterHost(binding, binding.sshHostKeys ?? await this.hostKeys(binding), hostName);
+      const existing = state.lastSignedRoster.roster.hosts.find((h) => h.host_id === wireId(binding.uplinkHostId));
+      const host = await this.rosterHost(binding, binding.sshHostKeys ?? await this.hostKeys(binding),
+        rosterName(hostName, existing?.hostname));
       const privateKey = await this.signingKey(space, state);
       await this.publish(space, state, privateKey, (draft) => {
         if (this.options.store.registry.getRevision(binding.localHostId) !== binding.bindingRevision) {
@@ -532,7 +592,7 @@ export class UplinkRosterManager {
           if (old.noise_pub_key !== host.noise_pub_key) throw new Error("Uplink host identity conflict");
           const sameKeys = JSON.stringify([...old.ssh_host_keys].sort()) === JSON.stringify([...host.ssh_host_keys].sort());
           if (sameKeys && old.ssh_user === host.ssh_user && old.ssh_loopback_port === host.ssh_loopback_port &&
-              old.hostname === hostName) return false;
+              old.hostname === host.hostname) return false;
           draft.hosts[index] = { ...host, host_key_revision: old.host_key_revision + (sameKeys ? 0 : 1) };
         }
         return true;

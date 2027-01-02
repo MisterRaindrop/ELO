@@ -65,19 +65,7 @@ final class RelayWebSocketClient: @unchecked Sendable {
               url.fragment == nil else { throw RelayWebSocketError.invalidURL }
         let header = try authentication.header(token: token)
         let fingerprint = try fingerprint.map(Self.parseFingerprint)
-        let tls = NWProtocolTLS.Options()
-        let security = tls.securityProtocolOptions
-        sec_protocol_options_set_min_tls_protocol_version(security, .TLSv13)
-        sec_protocol_options_add_tls_application_protocol(security, "http/1.1")
-        sec_protocol_options_set_tls_resumption_enabled(security, false)
-        sec_protocol_options_set_tls_tickets_enabled(security, false)
-        if let fingerprint {
-            sec_protocol_options_set_verify_block(security, { _, wrapper, complete in
-                let trust = sec_trust_copy_ref(wrapper).takeRetainedValue()
-                complete(Self.matchesLeaf(trust, fingerprint: fingerprint))
-            }, queue)
-        }
-
+        let tls = Self.tlsOptions(fingerprint: fingerprint, queue: queue)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
@@ -318,6 +306,24 @@ final class RelayWebSocketClient: @unchecked Sendable {
         starting = nil
         connection.stateUpdateHandler = nil
         continuation.resume(with: result)
+    }
+
+    /// A relay pin is the trust anchor even for long-lived self-signed IP certificates.
+    /// Never resume a session without checking the leaf on this connection.
+    static func tlsOptions(fingerprint: Data?, queue: DispatchQueue) -> NWProtocolTLS.Options {
+        let tls = NWProtocolTLS.Options()
+        let security = tls.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(security, .TLSv13)
+        sec_protocol_options_add_tls_application_protocol(security, "http/1.1")
+        sec_protocol_options_set_tls_resumption_enabled(security, false)
+        sec_protocol_options_set_tls_tickets_enabled(security, false)
+        if let fingerprint {
+            sec_protocol_options_set_verify_block(security, { _, wrapper, complete in
+                let trust = sec_trust_copy_ref(wrapper).takeRetainedValue()
+                complete(Self.matchesLeaf(trust, fingerprint: fingerprint))
+            }, queue)
+        }
+        return tls
     }
 
     static func matchesLeaf(_ trust: SecTrust, fingerprint: Data) -> Bool {

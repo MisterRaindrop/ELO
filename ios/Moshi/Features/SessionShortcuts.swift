@@ -139,7 +139,7 @@ enum SessionNaming {
             guard cleanDir.hasPrefix("/") else {
                 throw Failure(message: "新建 Worktree 需要先选择或填写仓库的绝对路径（以 / 开头）。")
             }
-            if !store.isRemote || store.capabilities.contains("mobile:session-start") {
+            if !store.isRemote || store.supports(command: "mobile:session-start", forHostID: hostID) {
                 let (session, result) = try await store.startSession(
                     hostID: hostID,
                     directory: cleanDir,
@@ -201,7 +201,7 @@ enum SessionNaming {
             throw Failure(message: "当前 Mac 的手机连接服务不支持创建 Worktree，请更新 ELO。")
         }
 
-        if resolvedAgent != "shell", (!store.isRemote || store.capabilities.contains("mobile:session-start")) {
+        if resolvedAgent != "shell", (!store.isRemote || store.supports(command: "mobile:session-start", forHostID: hostID)) {
             let usesWorktreePath = worktree.map { $0.path.trimmingCharacters(in: .whitespacesAndNewlines) == cleanDir } ?? false
             guard cleanDir.isEmpty || cleanDir.hasPrefix("/") else {
                 throw Failure(message: "请输入以 / 开头的绝对目录路径。")
@@ -288,7 +288,8 @@ struct ApprovalScope: Equatable {
         }
         while !Task.isCancelled {
             for id in sessionIDs {
-                guard !Task.isCancelled, let session = store.session(id), session.kind == .tmux else { continue }
+                guard !Task.isCancelled, let session = store.session(id), session.kind == .tmux,
+                      store.supports(command: "mobile:session-approval", forSessionID: id) else { continue }
                 let current = generation
                 let next = try? await store.command("mobile:session-approval", input: ["hostId": .string(session.hostID), "sessionId": .string(id)])
                 // An answer given while this read was in flight wins over its stale result.
@@ -336,13 +337,16 @@ struct ApprovalScope: Equatable {
         deciding = sessionID
         defer { deciding = nil }
         let connection = store.connectionGeneration
+        let destination = store.client(forSessionID: sessionID)
         if allow {
             let verified = await BiometricSecurityManager.shared.authenticateForApproval(
                 reason: EloL10n.t("Authenticate to approve this remote session action", zh: "验证身份以批准远程会话操作")
             )
             guard verified else { return }
         }
-        guard !Task.isCancelled, store.connectionGeneration == connection, approvals[sessionID]?["permissionSeq"].number == seq else { return }
+        guard !Task.isCancelled, store.connectionGeneration == connection,
+              store.client(forSessionID: sessionID) === destination,
+              approvals[sessionID]?["permissionSeq"].number == seq else { return }
         generation += 1
         #if DEBUG
         if !store.isRemote {
@@ -396,7 +400,7 @@ struct ApprovalScope: Equatable {
             do {
                 let session: TerminalSession
                 let cleanDir = defaults.directory.trimmingCharacters(in: .whitespacesAndNewlines)
-                if defaults.kind == .tmux, store.capabilities.contains("mobile:session-start"),
+                if defaults.kind == .tmux, store.supports(command: "mobile:session-start", forHostID: defaults.hostID),
                    cleanDir.isEmpty || cleanDir.hasPrefix("/") {
                     // Use mobile:session-start so the host creates a fresh exclusive session with the right keeper.
                     let started = try await store.startSession(
@@ -590,7 +594,7 @@ struct NewSessionSheet: View {
     @State private var creating = false
     @State private var error: String?
     @State private var loaded = false
-    @State private var syncedAgentDefaults: MobileAgentDefaultsSnapshot? = AgentDefaultsLocalCache.snapshot
+    @State private var syncedAgentDefaults: MobileAgentDefaultsSnapshot?
 
     private let agentOptions: [(id: String, title: String)] = [
         ("shell", "仅终端 (Shell)"),
@@ -602,13 +606,13 @@ struct NewSessionSheet: View {
     ]
 
     private var supportsSessionStart: Bool {
-        !store.isRemote || store.capabilities.contains("mobile:session-start")
+        !store.isRemote || (hostID.map { store.supports(command: "mobile:session-start", forHostID: $0) }
+            ?? store.capabilities.contains("mobile:session-start"))
     }
 
     private var supportsWorktreeCreation: Bool {
-        !store.isRemote
-            || store.capabilities.contains("mobile:session-start")
-            || store.capabilities.contains("remote-git:worktree-create")
+        supportsSessionStart || (hostID.map { store.supports(command: "remote-git:worktree-create", forHostID: $0) }
+            ?? store.capabilities.contains("remote-git:worktree-create"))
     }
 
     var body: some View {
@@ -797,13 +801,15 @@ struct NewSessionSheet: View {
                 }
             }
         }
-        .task {
+        .task(id: store.connectionGeneration) {
+            let generation = store.connectionGeneration
+            syncedAgentDefaults = store.cachedAgentDefaults
             let originalHost = hostID
             let originalDirectory = directory
             let originalWorktree = worktreeID
             guard store.isRemote else { return }
-            if let fresh = try? await store.fetchMobileAgentDefaults() {
-                AgentDefaultsLocalCache.save(fresh)
+            if let fresh = try? await ModelCatalogCache.shared.fetchDefaults(store: store),
+               !Task.isCancelled, generation == store.connectionGeneration {
                 syncedAgentDefaults = fresh
                 if !defaultCreateWorktree, !worktreeTouched, fresh.defaultWorktreeMode, supportsWorktreeCreation,
                    hostID == originalHost, directory == originalDirectory, worktreeID == originalWorktree,

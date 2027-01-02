@@ -170,8 +170,15 @@ struct ChatMarkdownDocument {
     }
 }
 
+enum ChatMarkdownStyle: Sendable {
+    case body, compact, inherited
+}
+
 struct ChatMarkdownView: View {
     let source: String
+    // File previews, issues, knowledge entries and the terminal theme share this
+    // renderer. Only conversation rows opt in to the chat reading styles.
+    var style: ChatMarkdownStyle = .inherited
     var onOpenURL: ((URL) -> Void)? = nil
     var onOpenFile: ((String) -> Void)? = nil
     var onOpenCitation: ((FileCitation) -> Void)? = nil
@@ -201,9 +208,9 @@ struct ChatMarkdownView: View {
     }
 
     private func document(_ rendered: ChatRenderedDocument) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(rendered.segments.indices, id: \.self) { index in
-                segmentView(rendered.segments[index])
+        VStack(alignment: .leading, spacing: ChatTypography.paragraphSpacing) {
+            ForEach(rendered.blocks.indices, id: \.self) { index in
+                blockView(rendered, at: index)
             }
             if !rendered.mediaLinks.isEmpty {
                 let visibleMedia = ChatRenderBudget.inlineMedia(rendered.mediaLinks)
@@ -268,11 +275,21 @@ struct ChatMarkdownView: View {
         })
     }
 
-    @ViewBuilder private func segmentView(_ segment: ChatRenderedSegment) -> some View {
-        switch segment {
-        case .prose(let attributed):
-            Text(attributed)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder private func blockView(_ document: ChatRenderedDocument, at index: Int) -> some View {
+        switch document.blocks[index] {
+        case .prose(let blocks):
+            if style == .body {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(blocks.indices, id: \.self) { offset in
+                        ChatProseBlockView(block: blocks[offset], first: index == 0 && offset == 0,
+                                           last: offset == blocks.count - 1)
+                    }
+                }
+                .foregroundStyle(palette.ink)
+                .tint(palette.link)
+            } else if case .prose(let text) = document.segments[index] {
+                inheritedText(text).frame(maxWidth: .infinity, alignment: .leading)
+            }
         case .code(let language, let value):
             HighlightedCodeCard(language: language, value: value)
         case .table(let headers, let rows):
@@ -280,8 +297,116 @@ struct ChatMarkdownView: View {
         }
     }
 
+    private func inheritedText(_ text: AttributedString) -> Text {
+        guard style == .compact else { return Text(text) }
+        // Even a Markdown heading inside a thinking disclosure stays a footnote.
+        var compact = text
+        compact.swiftUI.font = nil
+        return Text(compact).font(.footnote).foregroundStyle(palette.secondary)
+    }
+
     static func linkified(_ source: String) -> AttributedString {
         ChatMarkdownCache.shared.linkified(for: source)
+    }
+}
+
+/// Keep cached inline Markdown independent of Dynamic Type and appearance. Assign
+/// the actual face for bold/italic/code, then let SwiftUI handle link interaction.
+struct ChatInlineText: View {
+    let text: AttributedString
+    let style: ChatTypography
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        Text(styledText)
+            .font(style.font(for: typeSize))
+            .tracking(style.tracking)
+            .lineSpacing(style.lineSpacing)
+    }
+
+    private var styledText: AttributedString {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        var output = text
+        for run in text.runs {
+            let intent = run.inlinePresentationIntent ?? []
+            if !intent.intersection([.code, .stronglyEmphasized, .emphasized]).isEmpty {
+                output[run.range].swiftUI.font = Font(style.uiFont(compatibleWith: traits, intent: intent))
+                output[run.range].inlinePresentationIntent = intent.subtracting([.code, .stronglyEmphasized, .emphasized])
+            }
+            if intent.contains(.code) {
+                output[run.range].swiftUI.backgroundColor = palette.fill
+                output[run.range].swiftUI.foregroundColor = palette.ink
+                output[run.range].swiftUI.tracking = 0
+            }
+            if run.link != nil {
+                output[run.range].swiftUI.foregroundColor = palette.link
+                output[run.range].swiftUI.underlineStyle = .init(color: palette.ink.opacity(0.32))
+            }
+        }
+        return output
+    }
+}
+
+private struct ChatProseBlockView: View {
+    let block: ChatRenderedProseBlock
+    let first: Bool
+    let last: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.moshiPalette) private var palette
+
+    private var style: ChatTypography { block.typography }
+
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // TextKit adds the incoming line spacing once across a paragraph break.
+            // Separate SwiftUI Text views only apply line spacing within each view.
+            .padding(.top, first ? 0 : style.before + style.lineSpacing)
+            .padding(.bottom, last ? 0 : style.after)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch block {
+        case .paragraph(let text):
+            ChatInlineText(text: text, style: style)
+        case .heading(_, let text):
+            ChatInlineText(text: text, style: style).accessibilityAddTraits(.isHeader)
+        case .list(let items):
+            VStack(alignment: .leading, spacing: style.lineSpacing + ChatTypography.listItemSpacing) {
+                ForEach(items.indices, id: \.self) { index in
+                    listRow(items[index])
+                }
+            }
+        case .quote(let lines):
+            VStack(alignment: .leading, spacing: style.lineSpacing) {
+                ForEach(lines.indices, id: \.self) { index in
+                    let line = lines[index]
+                    ChatInlineText(text: line.characters.isEmpty ? AttributedString("\u{200B}") : line,
+                                   style: style)
+                }
+            }
+            .foregroundStyle(palette.secondary)
+            .padding(.leading, ChatTypography.quoteIndent)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5).fill(palette.line).frame(width: 2.5)
+            }
+        case .rule:
+            Divider().frame(height: 0.5).overlay(palette.line)
+        }
+    }
+
+    private func listRow(_ item: ChatRenderedListItem) -> some View {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        let marker = ChatTypography.listMarker(item.marker, depth: item.depth, compatibleWith: traits)
+        return HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(item.marker)
+                .font(Font(marker.font))
+                .foregroundStyle(palette.secondary)
+                .frame(width: marker.width, alignment: .leading)
+            ChatInlineText(text: item.text, style: style)
+        }
+        .padding(.leading, marker.indent)
     }
 }
 
@@ -666,7 +791,7 @@ struct ChatMarkdownTestHost: View {
             ```mermaid
             A --> B
             ```
-            """)
+            """, style: .body)
             .padding()
         }
     }

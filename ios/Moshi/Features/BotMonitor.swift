@@ -16,6 +16,7 @@ import MoshiCore
     private(set) var diagnosticError: String?
     private(set) var isSyncing = false
     private(set) var lastSyncedAt: Date?
+    private(set) var hasSynced = false
     private(set) var consecutiveFailures = 0
 
     @ObservationIgnored private var polledClient: MacClient?
@@ -110,6 +111,7 @@ import MoshiCore
             diagnosticError = nil
             isSyncing = false
             lastSyncedAt = nil
+            if hasSynced { hasSynced = false }
             consecutiveFailures = 0
             baseline = false
             replying = []
@@ -136,6 +138,7 @@ import MoshiCore
                 diagnosticError = nil
                 consecutiveFailures = 0
                 lastSyncedAt = Date()
+                if !hasSynced { hasSynced = true }
                 lastEvent = event
                 guard !next["unchanged"].bool else { return }
                 snapshotVersion = next["snapshotVersion"].string

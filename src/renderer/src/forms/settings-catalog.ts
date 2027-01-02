@@ -168,8 +168,8 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
   },
   sidebar: {
     id: "sidebar", icon: "sidebar",
-    "zh-CN": { label: "侧边栏", hint: "侧栏里的「会话」和「Bot」两组。", terms: ["从别处打开时，在侧栏展开并定位", "终端会话", "Bot 对话"] },
-    en: { label: "Sidebar", hint: "The Sessions and Bot groups in the sidebar.", terms: ["Reveal in the sidebar", "Terminal sessions", "Bot conversations"] },
+    "zh-CN": { label: "侧边栏", hint: "会话与 Bot 定位、工作台停靠和删除确认。", terms: ["从别处打开时，在侧栏展开并定位", "终端会话", "Bot 对话", "工作台多方向停靠与窗口磁吸（旧版）", "浮动"] },
+    en: { label: "Sidebar", hint: "Reveal sessions and Bots, dock the workbench, and confirm deletions.", terms: ["Reveal in the sidebar", "Terminal sessions", "Bot conversations", "Multi-edge workbench docking & window snap (legacy)", "Floating panel"] },
   },
   notifications: {
     id: "notifications", icon: "bell",

@@ -51,8 +51,10 @@ import {
   type SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
+import { formatCompactionNotice } from "../../shared/model-context-window";
 import { needsRestartToApplyPermission } from "../../shared/structured-chat-capabilities";
 import type {
+  ChatContextUsage,
   ChatImage,
   ChatLiveModelOption,
   ChatOptionState,
@@ -69,6 +71,8 @@ import { AgentProcess, describeAgentExit, type AgentLaunch } from "./agent-proce
 import { clipText, MAX_TOOL_CHARS, type PendingPrompt } from "./chat-timeline";
 import {
   checkBacklog,
+  CompactionCompletion,
+  type ChatTurnOutcome,
   Inbox,
   messageBytes,
   promptId,
@@ -289,6 +293,13 @@ export class ClaudeChat implements ChatConnection {
   private working = false;
   private readonly pendingTurns: Array<{ uuid: string; seq?: number; accepted: boolean }> = [];
   private metadataLoaded = false;
+  private readonly terminalCommands = new Set<string>();
+  private compaction?: CompactionCompletion;
+  private mainUsage?: Record_;
+  private usageModel?: string;
+  private usageRevision = 0;
+  private boundaryTokens?: number;
+  private sawBoundary = false;
   /** This turn: the user stopped it, or the usage limit refused it (with its reset when told). */
   lastInterruptReceipt?: Awaited<ReturnType<Query["interrupt"]>>;
   private interrupted = false;
@@ -370,8 +381,22 @@ export class ClaudeChat implements ChatConnection {
     });
   }
 
+  async compact(instructions?: string): Promise<boolean> {
+    if (this.launch.dailyPolicy) return false; // This launch explicitly disables slash commands.
+    if (this.pendingTurns.length || this.compaction) throw new Error("请等待当前回合完成");
+    this.compaction = new CompactionCompletion();
+    try {
+      const focus = instructions?.trim();
+      await this.send(focus ? `/compact ${focus}` : "/compact", []);
+      return await this.compaction.wait();
+    } finally {
+      this.compaction = undefined;
+    }
+  }
+
   async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void> {
     if (this.finished || this.closing || this.inbox.isClosed) throw new Error("Claude Code 已停止");
+    this.usageRevision++;
     const bytes = messageBytes(text, images);
     checkBacklog(this.inbox.pendingBytes + (this.process?.bufferedBytes ?? 0), bytes, this.launch.maxPendingInputBytes);
     const content = images.length === 0 ? text : [
@@ -432,6 +457,8 @@ export class ClaudeChat implements ChatConnection {
       }
       const nextModel = options.model.trim();
       await withTimeout(this.query.setModel(nextModel || undefined), 15_000, "Claude Code 没有回应模型切换");
+      this.usageRevision++;
+      this.usageModel = nextModel;
       appliedModel = nextModel;
       optionState.model = "applied";
       if (isUsableModelName(nextModel)) this.sink.model(nextModel);
@@ -556,6 +583,7 @@ export class ClaudeChat implements ChatConnection {
   private finish(failure: unknown): void {
     if (this.finished) return;
     this.finished = true;
+    this.compaction?.finish(new Error("Claude Code 已停止"));
     this.inbox.close();
     this.sink.prompts.clear();
     for (const done of this.exitWaiters.splice(0)) done();
@@ -603,22 +631,20 @@ export class ClaudeChat implements ChatConnection {
     }
     if (typeof this.query.supportedCommands === "function") {
       void this.query.supportedCommands().then((rawCommands) => {
-        if (this.closing || this.finished || !Array.isArray(rawCommands) || rawCommands.length === 0) return;
+        if (this.closing || this.finished || !Array.isArray(rawCommands)) return;
         const commands: ChatSlashCommand[] = [];
         for (const cmd of rawCommands) {
           if (!cmd || typeof cmd.name !== "string") continue;
           const name = cmd.name.trim().replace(/^\/+/u, "");
-          if (!name) continue;
+          if (!name || this.terminalCommands.has(name)) continue;
           commands.push({
             name,
             ...(typeof cmd.description === "string" && cmd.description.trim() ? { description: cmd.description.trim() } : {}),
             ...(typeof cmd.argumentHint === "string" && cmd.argumentHint.trim() ? { inputHint: cmd.argumentHint.trim() } : {}),
           });
         }
-        if (commands.length > 0) {
-          this.sink.commands?.(commands);
-          this.sink.changed();
-        }
+        this.sink.commands?.(commands);
+        this.sink.changed();
       }).catch(() => undefined);
     }
   }
@@ -690,12 +716,27 @@ export class ClaudeChat implements ChatConnection {
     }
     if (message.subtype === "init") {
       if (typeof message.session_id === "string" && message.session_id) this.sink.session(message.session_id);
-      if (isUsableModelName(message.model)) this.sink.model(message.model);
+      if (isUsableModelName(message.model)) {
+        this.usageModel = message.model;
+        this.sink.model(message.model);
+      }
+      if (Array.isArray(message.terminal_slash_commands)) {
+        for (const name of message.terminal_slash_commands) {
+          if (typeof name === "string") this.terminalCommands.add(name.trim().replace(/^\/+/u, ""));
+        }
+      }
       this.refreshCapabilities();
       return;
     }
     if (message.subtype === "compact_boundary") {
-      this.sink.notice("上下文已压缩。");
+      if (message.parent_tool_use_id) return;
+      const { pre_tokens: pre, post_tokens: post } = message.compact_metadata ?? {};
+      this.sawBoundary = true;
+      this.mainUsage = undefined;
+      this.boundaryTokens = typeof post === "number" && post >= 0 ? post : undefined;
+      if (this.boundaryTokens !== undefined) this.sink.contextUsage?.({ usedTokens: this.boundaryTokens });
+      this.sink.notice(formatCompactionNotice(pre, this.boundaryTokens));
+      this.calibrateUsage();
       return;
     }
     if (message.subtype === "session_state_changed") {
@@ -727,8 +768,17 @@ export class ClaudeChat implements ChatConnection {
 
   private onStream(event: Record_): void {
     if (event.type === "message_start") {
+      this.trackUsage(event.message?.usage ?? event.usage, event.message?.model);
       this.streamMessage = typeof event.message?.id === "string" ? event.message.id : undefined;
       return;
+    }
+    if (event.type === "message_delta" && event.usage && this.mainUsage) {
+      // Deltas can carry null input/cache fields. Keep the counts from message_start.
+      const delta = Object.fromEntries(Object.entries(event.usage).filter(([, value]) => typeof value === "number"));
+      this.mainUsage = { ...this.mainUsage, ...delta };
+      this.usageRevision++;
+    } else if (event.type === "message_delta") {
+      this.trackUsage(event.usage);
     }
     const message = this.streamMessage;
     if (!message || typeof event.index !== "number") return;
@@ -773,6 +823,7 @@ export class ClaudeChat implements ChatConnection {
     const hasError = Boolean(message.error || inner.error);
     const model = !hasError && isUsableModelName(inner.model) ? inner.model : undefined;
     if (model) this.sink.model(model);
+    this.trackUsage(inner.usage ?? message.usage, model);
     const content = Array.isArray(inner.content) ? inner.content : typeof inner.content === "string" ? [{ type: "text", text: inner.content }] : [];
     const drafts = this.drafts.get(messageId) ?? [];
     content.forEach((block: Record_, index: number) => {
@@ -880,28 +931,51 @@ export class ClaudeChat implements ChatConnection {
     }
   }
 
+  private trackUsage(usage?: Record_, model?: string): void {
+    if (typeof model === "string") this.usageModel = model;
+    if (!usage || ![usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens]
+      .some((value) => typeof value === "number")) return;
+    this.mainUsage = usage;
+    this.usageRevision++;
+  }
+
+  private calibrateUsage(breakdown?: ChatContextUsage): void {
+    const revision = ++this.usageRevision;
+    if (typeof this.query.getContextUsage !== "function") return;
+    void Promise.resolve().then(() => this.query.getContextUsage({ detail: "summary" })).then((summary) => {
+      const wire = summary as Record_;
+      const usedTokens = summary.totalTokens ?? wire.total_tokens;
+      const maxTokens = summary.rawMaxTokens ?? wire.raw_max_tokens;
+      if (this.finished || this.closing || revision !== this.usageRevision) return;
+      if (Number.isFinite(usedTokens) && usedTokens >= 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
+        this.sink.contextUsage?.({ ...breakdown, usedTokens, maxTokens });
+      }
+    }).catch(() => undefined);
+  }
+
   private reportResultUsage(message: Record_): void {
-    const usage = message.usage && typeof message.usage === "object" ? message.usage as Record_ : undefined;
-    const modelUsage = message.modelUsage && typeof message.modelUsage === "object"
-      ? Object.values(message.modelUsage as Record<string, Record_>).find((entry) => entry && typeof entry === "object")
-      : undefined;
-    const inputTokens = typeof usage?.input_tokens === "number" ? usage.input_tokens : 0;
-    const cacheRead = typeof usage?.cache_read_input_tokens === "number" ? usage.cache_read_input_tokens : 0;
-    const cacheWrite = typeof usage?.cache_creation_input_tokens === "number" ? usage.cache_creation_input_tokens : 0;
-    const outputTokens = typeof usage?.output_tokens === "number" ? usage.output_tokens : 0;
-    const usedTokens = inputTokens + cacheRead + cacheWrite + outputTokens;
-    const maxTokens = typeof modelUsage?.contextWindow === "number" && modelUsage.contextWindow > 0
-      ? modelUsage.contextWindow
-      : undefined;
-    if (usedTokens > 0 || maxTokens !== undefined) {
-      this.sink.contextUsage?.({
-        usedTokens,
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-        ...(inputTokens > 0 ? { inputTokens } : {}),
-        ...(outputTokens > 0 ? { outputTokens } : {}),
-        ...(cacheRead > 0 ? { cachedInputTokens: cacheRead } : {}),
-      });
-    }
+    // result.usage sums tool sub-turns. Only use it when no main-chain sample was received.
+    const usage = this.mainUsage ?? (this.sawBoundary ? undefined : message.usage);
+    const byModel = (message.modelUsage ?? {}) as Record<string, Record_>;
+    const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+    const maxTokens = count(byModel[this.usageModel ?? this.launch.model ?? ""]?.contextWindow)
+      || Object.values(byModel).map((entry) => count(entry?.contextWindow)).find(Boolean);
+    const inputTokens = count(usage?.input_tokens);
+    const cachedInputTokens = count(usage?.cache_read_input_tokens) + count(usage?.cache_creation_input_tokens);
+    const outputTokens = count(usage?.output_tokens);
+    const usedTokens = usage ? inputTokens + cachedInputTokens + outputTokens : this.boundaryTokens;
+    const snapshot = usedTokens === undefined ? undefined : {
+      usedTokens,
+      ...(maxTokens ? { maxTokens } : {}),
+      ...(inputTokens ? { inputTokens } : {}),
+      ...(outputTokens ? { outputTokens } : {}),
+      ...(cachedInputTokens ? { cachedInputTokens } : {}),
+    };
+    if (snapshot && (snapshot.usedTokens > 0 || snapshot.maxTokens || this.sawBoundary)) this.sink.contextUsage?.(snapshot);
+    this.mainUsage = undefined;
+    this.sawBoundary = false;
+    this.boundaryTokens = undefined;
+    this.calibrateUsage(snapshot);
   }
 
   private onResult(message: Record_): void {
@@ -924,11 +998,14 @@ export class ClaudeChat implements ChatConnection {
       this.sink.notice(`这一轮没有完成（${why}）${errors ? `：${errors.slice(0, 1_000)}` : ""}`);
     }
     const turn = this.pendingTurns.shift();
-    this.sink.turnEnded?.(this.limit ? { kind: "usage_limit", message: "Claude 用量已达上限", ...(this.limit.resetsAt !== undefined ? { resetsAt: this.limit.resetsAt } : {}) }
+    const outcome: ChatTurnOutcome = this.limit ? { kind: "usage_limit", message: "Claude 用量已达上限", ...(this.limit.resetsAt !== undefined ? { resetsAt: this.limit.resetsAt } : {}) }
       : this.interrupted ? { kind: "interrupted" }
         : message.is_error === true || (subtype && subtype !== "success")
           ? { kind: "failed", message: (errors || (typeof message.result === "string" ? message.result : "") || (subtype !== "success" ? subtype : "") || "这一轮出错了").slice(0, 1_000) }
-          : { kind: "completed" }, turn?.seq);
+          : { kind: "completed" };
+    this.sink.turnEnded?.(outcome, turn?.seq);
+    this.compaction?.finish(outcome.kind === "completed" ? undefined
+      : new Error(outcome.kind === "interrupted" ? "上下文压缩已中断" : outcome.message));
     this.interrupted = false;
     this.limit = undefined;
     this.setWorking(this.pendingTurns.length > 0);

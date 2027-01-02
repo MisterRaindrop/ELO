@@ -143,6 +143,13 @@ function parseImagePaths(value: unknown, cloud?: CloudExecutionTarget): string[]
   return paths;
 }
 
+function normalizeWorktreeBaseRef(ref: string | undefined): string | undefined {
+  if (!ref || ref === "HEAD") return undefined;
+  // Older mobile clients send short local names. Leave other refs and invalid names for the worktree validator.
+  if (ref.startsWith("refs/") || checkBranchName(ref) !== undefined) return ref;
+  return `refs/heads/${ref}`;
+}
+
 /** Checks a request from the window; anything not as documented is refused before work starts. */
 export function parseStartSessionInput(value: unknown): StartSessionInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("新建会话的请求无效");
@@ -177,10 +184,11 @@ export function parseStartSessionInput(value: unknown): StartSessionInput {
   }
   const imagePaths = parseImagePaths(input.imagePaths, cloud);
   if (checkout === "worktree" && !directory) throw new Error("新 worktree 要先选一个仓库里的目录");
-  const baseRef = text("baseRef");
+  const rawBaseRef = text("baseRef")?.trim();
   const baseRemote = text("baseRemote");
   const baseCommit = text("baseCommit")?.trim().toLowerCase();
-  if ([baseRef, baseRemote, baseCommit].filter(Boolean).length > 1) throw new Error("新 worktree 只能有一个起点");
+  if ([rawBaseRef, baseRemote, baseCommit].filter(Boolean).length > 1) throw new Error("新 worktree 只能有一个起点");
+  const baseRef = normalizeWorktreeBaseRef(rawBaseRef);
   const taskName = text("taskName")?.trim();
   if (taskName !== undefined && taskName.length > 200) throw new Error("任务名太长（上限 200 个字）");
   const branchName = text("branchName")?.trim();

@@ -11,6 +11,7 @@ import {
 import { stripAttachmentContextBlock } from "../../shared/attachments";
 import { redactSecretLines } from "../../shared/bot-text-scan";
 import type { Language } from "../../shared/contracts";
+import type { HostSessionMetaEntryV1 } from "../../shared/uplink/contracts";
 import {
   DEEPSEEK_DEFAULT_PLUGIN_MODEL,
   normalizePluginModelBaseUrl,
@@ -107,6 +108,10 @@ interface ActivityAiSummary {
 interface CachedSummary {
   value: ActivityAiSummary;
   generation: number;
+  updatedAt?: string;
+  contentHash?: string;
+  remote?: boolean;
+  summaryLanguage?: "en" | "zh";
 }
 
 interface ActivityAiSummaryOptions {
@@ -117,6 +122,9 @@ interface ActivityAiSummaryOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   concurrency?: number;
+  beforeSummarize?(sessionId: string, conversationId?: string, eventId?: string): Promise<void>;
+  onSummary?(sessionId: string): void;
+  onSettingsChanged?(): void;
 }
 
 const summaryCopy = {
@@ -319,6 +327,7 @@ export class ActivityAiSummaryService {
 
   async saveSettings(input: unknown): Promise<ActivityAiSummarySettingsSnapshot> {
     this.options.settingsStore.save(input);
+    this.options.onSettingsChanged?.();
     return this.getSnapshot();
   }
 
@@ -347,6 +356,53 @@ export class ActivityAiSummaryService {
     const conversationId = input.conversationId?.trim();
     const scope = summaryScope(input.language ?? "en", input.sessionId, conversationId);
     return this.initialTitle(scope, !conversationId);
+  }
+
+  /** A host may publish a summary even when its transcript cannot be opened on the Mac. */
+  async cachedHostSummary(input: ActivityAiSummaryCacheInput): Promise<ActivityAiSummary | undefined> {
+    if (!this.isEnabled()) return;
+    await this.loadCachedSummaries();
+    await this.options.beforeSummarize?.(input.sessionId, input.conversationId, input.eventId);
+    const scope = summaryScope(input.language ?? "en", input.sessionId, input.conversationId);
+    const entry = this.latestEntry(scope, input.eventId, !input.conversationId);
+    if (entry?.remote && this.isEnabled()) return { ...entry.value };
+  }
+
+  hostSummary(input: ActivityAiSummaryCacheInput): HostSessionMetaEntryV1 | undefined {
+    const language = input.language ?? "en";
+    const scope = summaryScope(language, input.sessionId, input.conversationId);
+    const latest = this.latestEntry(scope, undefined, !input.conversationId);
+    if (!latest?.updatedAt || (!latest.value.summary && !latest.value.progress)) return;
+    const { summary, progress } = latest.value;
+    return {
+      summary, progress, summarySource: "llm", summaryLanguage: latest.summaryLanguage ?? (language === "en" ? "en" : "zh"),
+      contentHash: latest.contentHash, updatedAt: latest.updatedAt,
+    };
+  }
+
+  /** Bind Core's summary to the current Desktop event. Subsequent turns have different cache keys. */
+  async importHostSummary(input: ActivityAiSummaryCacheInput, meta: HostSessionMetaEntryV1) {
+    await this.loadCachedSummaries();
+    const title = meta.titleSource === "llm" ? sanitizeField(meta.title, 80) : undefined;
+    const summary = meta.summarySource === "llm" ? sanitizeField(meta.summary, 512) : undefined;
+    const progress = meta.summarySource === "llm" ? sanitizeField(meta.progress, 100) : undefined;
+    if (!title && !summary && !progress) return;
+    const scope = summaryScope(input.language ?? "en", input.sessionId, input.conversationId);
+    const key = `${scope}\u0000${input.eventId || meta.contentHash || "remote"}`;
+    const previous = this.cache.get(key);
+    // A new completion must not inherit an older event's unchanged summary.
+    if (!previous && input.eventId) {
+      const latest = this.latestEntry(scope);
+      if (latest?.remote && latest.contentHash === meta.contentHash &&
+          latest.value.summary === summary && latest.value.progress === progress &&
+          latest !== this.cache.get(`${scope}\u0000${meta.contentHash || "remote"}`)) return;
+    }
+    if (previous?.value.title === title && previous?.value.summary === summary && previous?.value.progress === progress &&
+        previous?.contentHash === meta.contentHash && previous?.updatedAt === meta.updatedAt) return;
+    const value = { ...(title && { title }), ...(summary && { summary }), ...(progress && { progress }) };
+    await this.remember(key, value, {
+      updatedAt: meta.updatedAt, contentHash: meta.contentHash, summaryLanguage: meta.summaryLanguage, remote: true,
+    });
   }
 
   summarize(input: ActivityAiSummaryInput): Promise<ActivityAiSummary | undefined> {
@@ -388,6 +444,9 @@ export class ActivityAiSummaryService {
 
   private async summarizeOnce(input: ActivityAiSummaryInput, language: Language, scope: string, key: string): Promise<ActivityAiSummary | undefined> {
     await this.loadCachedSummaries();
+    await this.options.beforeSummarize?.(input.sessionId, input.conversationId, input.eventId);
+    const imported = this.latestEntry(scope, input.eventId, !input.conversationId);
+    if (imported?.remote) return imported.value;
     const cached = this.cache.get(key);
     if (cached) {
       this.cache.delete(key);
@@ -415,7 +474,14 @@ export class ActivityAiSummaryService {
       const prompt = buildPrompt(input, copy, previous, lockedTitle, destination.apiKey);
       const generated = await this.requestWithTimeout(destination.target, destination.apiKey, system, prompt, Boolean(lockedTitle));
       const summary = generated ? (lockedTitle ? { ...generated, title: lockedTitle } : generated) : undefined;
-      if (summary) await this.remember(key, summary);
+      if (summary) {
+        const remote = this.cache.get(key);
+        if (remote?.remote) return remote.value;
+        await this.remember(key, summary, {
+          updatedAt: new Date().toISOString(), contentHash: createHash("sha256").update(input.fallbackText).digest("hex"),
+        });
+        this.options.onSummary?.(input.sessionId);
+      }
       return summary;
     } finally {
       this.releaseSlot();
@@ -443,16 +509,22 @@ export class ActivityAiSummaryService {
       targetScope = latestScope;
     }
     const prefix = `${targetScope}\u0000`;
+    let imported: CachedSummary | undefined;
     let earliest: CachedSummary | undefined;
     for (const [key, entry] of this.cache) {
       if (!key.startsWith(prefix)) continue;
       if (!entry.value.title) continue;
+      if (entry.remote && (!imported || entry.generation > imported.generation)) imported = entry;
       if (!earliest || entry.generation < earliest.generation) earliest = entry;
     }
-    return earliest?.value.title;
+    return imported?.value.title ?? earliest?.value.title;
   }
 
   private latestSummary(scope: string, eventId?: string, includeConversations = false): ActivityAiSummary | undefined {
+    return this.latestEntry(scope, eventId, includeConversations)?.value;
+  }
+
+  private latestEntry(scope: string, eventId?: string, includeConversations = false): CachedSummary | undefined {
     const prefix = `${scope}\u0000`;
     const conversationPrefix = `${scope}\u001f`;
     let latest: CachedSummary | undefined;
@@ -461,7 +533,7 @@ export class ActivityAiSummaryService {
       if (eventId !== undefined && key.slice(key.indexOf("\u0000", scope.length) + 1) !== eventId) continue;
       if (!latest || entry.generation > latest.generation) latest = entry;
     }
-    return latest?.value;
+    return latest;
   }
 
   private async loadCache(): Promise<void> {
@@ -478,20 +550,29 @@ export class ActivityAiSummaryService {
       const cached = entry[1] as Partial<CachedSummary> | null | undefined;
       const generation = cached?.generation;
       if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) continue;
-      const value = sanitizeSummary(cached?.value);
-      if (!value) continue;
-      this.cache.set(entry[0], { value, generation });
+      const remote = cached?.remote === true;
+      const value = remote ? {
+        title: sanitizeField(cached.value?.title, 80), summary: sanitizeField(cached.value?.summary, 512),
+        progress: sanitizeField(cached.value?.progress, 100),
+      } : sanitizeSummary(cached?.value);
+      if (!value || (!value.title && !value.progress && !value.summary)) continue;
+      this.cache.set(entry[0], {
+        value, generation, remote,
+        updatedAt: typeof cached?.updatedAt === "string" && Number.isFinite(Date.parse(cached.updatedAt)) ? cached.updatedAt : undefined,
+        contentHash: typeof cached?.contentHash === "string" ? cached.contentHash : undefined,
+        summaryLanguage: cached?.summaryLanguage === "zh" || cached?.summaryLanguage === "en" ? cached.summaryLanguage : undefined,
+      });
       this.generation = Math.max(this.generation, generation);
     }
   }
 
-  private remember(key: string, value: ActivityAiSummary): Promise<void> {
+  private remember(key: string, value: ActivityAiSummary, metadata: Omit<CachedSummary, "value" | "generation">): Promise<void> {
     const write = this.cacheWrite.then(async () => {
-      const entry = { value, generation: this.generation + 1 };
-      const oldest = this.cache.size >= CACHE_LIMIT ? this.cache.keys().next().value : undefined;
+      const entry = { value, generation: this.generation + 1, ...metadata };
+      const oldest = !this.cache.has(key) && this.cache.size >= CACHE_LIMIT ? this.cache.keys().next().value : undefined;
       const file = this.options.cacheFile;
       if (file) {
-        const entries = [...this.cache].filter(([cacheKey]) => cacheKey !== oldest);
+        const entries = [...this.cache].filter(([cacheKey]) => cacheKey !== oldest && cacheKey !== key);
         entries.push([key, entry]);
         const temporary = `${file}.${randomUUID()}.tmp`;
         try {
@@ -503,6 +584,7 @@ export class ActivityAiSummaryService {
         }
       }
       if (oldest !== undefined) this.cache.delete(oldest);
+      this.cache.delete(key);
       this.cache.set(key, entry);
       this.generation = entry.generation;
     });

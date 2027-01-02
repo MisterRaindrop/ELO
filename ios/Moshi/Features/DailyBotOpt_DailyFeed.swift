@@ -16,9 +16,6 @@ struct DailyChatMessageList: View {
         let fetchError: String?
         let provider: String
         let modelTitle: String
-        let recoveryTurn: String?
-        let reason: String?
-        let prompt: DailyChatPrompt?
         let acting: Bool
         let command: ChatFeedScrollCommand?
     }
@@ -32,17 +29,19 @@ struct DailyChatMessageList: View {
     let onRead: () -> Void
     let onPickModel: () -> Void
     let onSelectPrompt: (String) -> Void
-    let onRecover: (String, String, String) -> Void
-    let onAnswer: (String, String, JSONValue) -> Void
+    let onQuote: (String) -> Void
+    let onProceed: (ChatArtifactModel) async throws -> Void
+    @Environment(\.eloLanguage) private var lang
     @Environment(\.moshiPalette) private var palette
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         let config = configuration
         ChatFeedCollectionView(
-            items: items, dark: palette.dark, spacing: 13, horizontalInset: 14, verticalInset: 14,
-            leadingMargin: 0, trailingMargin: 0, startAtBottom: config.chatID != nil,
+            items: items, dark: palette.dark, spacing: 10, horizontalInset: 16, verticalInset: 22,
+            bottomExtraInset: 6, leadingMargin: 6, trailingMargin: 0, startAtBottom: config.chatID != nil,
             centersShortContent: config.chatID == nil && cache.rows.isEmpty && config.fetchError == nil,
+            latestTurnAnchorID: cache.turns.last?.anchorRowKey, enableLatestTurnReserve: config.chatID != nil,
             accessibilityID: "dailyChat.messages", scrollCommand: config.command, onVisibleIDsChanged: nil,
             onAtBottomChanged: { bottom in
                 let wasBottom = scrollHUD.atBottom
@@ -51,23 +50,35 @@ struct DailyChatMessageList: View {
             },
             onUserScrollingChanged: { scrollHUD.userScrolling = $0 },
             followsBottom: { config.chatID != nil && scrollHUD.following && !loading.paging },
-            onTapBackground: nil, onOpenURL: { openURL($0) }, onOpenFile: nil,
+            onRowResize: { scrollHUD.didResizeDisclosure(atBottom: $0) },
+            remapAnchor: { cache.remapped[$0] },
+            onReadingRowChanged: { scrollHUD.readingRowID = $0 },
+            onQuoteMessage: { id in
+                if case .message(let event) = cache.block(for: id) { onQuote(event.text) }
+            },
+            onTapBackground: nil, onOpenURL: { openURL($0) }, onOpenFile: { openFile($0, nil) },
             onCopyText: { UIPasteboard.general.string = $0 },
             onSpeakText: { VoiceSummarySpeaker.shared.speakSummary(of: $0) }
         ) { id in
             row(id)
                 .environment(\.moshiPalette, palette)
                 .environment(\.openURL, openURL)
+                .environment(\.eloLanguage, lang)
                 .tint(palette.link)
         }
     }
 
+    private func openFile(_ path: String, _ line: Int?) {
+        if let url = ChatLink.fileURL(path, line: line) { openURL(url) }
+    }
+
     private var items: [ChatFeedRowItem] {
         let config = configuration
+        if !config.hasEarlier && config.fetchError == nil && config.hasPage { return cache.rows }
         var items: [ChatFeedRowItem] = []
         items.reserveCapacity(cache.rows.count + 5)
         if config.hasEarlier {
-            items.append(.init(id: "dailyChat.earlier", contentSignature: 0))
+            items.append(.init(id: "dailyChat.earlier", contentSignature: 0, anchorsViewport: false))
         }
         if let error = config.fetchError {
             items.append(.init(id: "dailyChat.fetchError", contentSignature: error.hashValue))
@@ -81,20 +92,6 @@ struct DailyChatMessageList: View {
             items.append(.init(id: "dailyChat.empty", contentSignature: hash.finalize()))
         }
         items.append(contentsOf: cache.rows)
-        if let turn = config.recoveryTurn, config.chatID != nil {
-            var hash = Hasher()
-            hash.combine(turn)
-            hash.combine(config.reason)
-            hash.combine(config.acting)
-            items.append(.init(id: "dailyChat.recovery", contentSignature: hash.finalize()))
-        }
-        if let prompt = config.prompt {
-            var hash = Hasher()
-            hash.combine(prompt)
-            hash.combine(config.acting)
-            items.append(.init(id: prompt.id, contentSignature: hash.finalize()))
-        }
-        items.append(.init(id: "dailyChat.latest", contentSignature: 0))
         return items
     }
 
@@ -117,20 +114,10 @@ struct DailyChatMessageList: View {
                                            onPickModel: onPickModel, onSelectPrompt: onSelectPrompt)
                 .frame(maxWidth: .infinity)
                 .disabled(config.acting)
-        case "dailyChat.recovery":
-            if let turn = config.recoveryTurn, let chat = config.chatID {
-                DailyChatRecoveryCardV2(reason: config.reason, disabled: config.acting,
-                                        onRetry: { onRecover(chat, turn, "retry") },
-                                        onDismiss: { onRecover(chat, turn, "dismiss") })
-            }
-        case "dailyChat.latest":
-            Color.clear.frame(height: 1)
         default:
-            if let prompt = config.prompt, prompt.id == id, let chat = config.chatID {
-                DailyChatPromptCardV2(prompt: prompt, disabled: config.acting) { onAnswer(chat, prompt.id, $0) }
-            } else if let block = cache.block(for: id) {
-                DailyChatFeedBlockRow(block: block, imagesByEvent: cache.images,
-                                      isLastActiveWorkGroup: id == cache.activeBlockID, modelFallback: cache.modelFallback)
+            if let block = cache.block(for: id) {
+                DailyChatFeedBlockRow(block: block, cache: cache, onQuote: onQuote,
+                                      onOpenFile: openFile, onProceed: onProceed)
             }
         }
     }

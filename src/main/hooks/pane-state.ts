@@ -5,13 +5,18 @@ import type { PaneAgentState, PaneHookState } from "../../shared/hook-contracts"
 import { remotePathPreamble } from "../remote-environment";
 import type { RemoteCommandRunner } from "../remote";
 import { withoutGuessedTurnState } from "../../shared/session-turn-state";
-import { mergeSessionSubagents } from "../../shared/subagent-roster";
+import { mergeSessionSubagents, type SessionSubagent } from "../../shared/subagent-roster";
 import { isTmuxPaneId } from "../sessions/tmux-ids";
 import { programStatusHookYieldEndsAt, reportedTurnState, startsTurnAfterStop, type HookObservation } from "../../shared/program-status/state";
 
-// V2 adds pane_pid; V1 listings (older tests, fixtures) are still read.
-const BEGIN = "__MOSHI_PANES_BEGIN_V2__";
-const END = "__MOSHI_PANES_END_V2__";
+// V3 adds pane_in_mode after V2's pane_pid. The last field is always free text.
+// V4 adds a bounded child roster before the free-text detail.
+const BEGIN = "__MOSHI_PANES_BEGIN_V4__";
+const END = "__MOSHI_PANES_END_V4__";
+const BEGIN_V3 = "__MOSHI_PANES_BEGIN_V3__";
+const END_V3 = "__MOSHI_PANES_END_V3__";
+const BEGIN_V2 = "__MOSHI_PANES_BEGIN_V2__";
+const END_V2 = "__MOSHI_PANES_END_V2__";
 const BEGIN_V1 = "__MOSHI_PANES_BEGIN_V1__";
 const END_V1 = "__MOSHI_PANES_END_V1__";
 const FORMAT = [
@@ -31,6 +36,8 @@ const FORMAT = [
   "#{@moshi_permseq}",
   // The pane's process: unlike the pane id or session name, it changes when tmux or the host restarts.
   "#{pane_pid}",
+  "#{pane_in_mode}",
+  "#{@moshi_children}",
   // Free text goes last so stray separators cannot shift other fields.
   "#{@moshi_detail}",
 ].join("\t");
@@ -52,19 +59,36 @@ export async function readInputPane(runner: RemoteCommandRunner, host: HostRecor
   return paneForTarget(parsePaneStates(result.stdout), target);
 }
 
+function tmuxChildren(raw: string): SessionSubagent[] {
+  const children: SessionSubagent[] = [];
+  for (const record of raw.split(" ", 64)) {
+    const match = /^(antigravity|claude|codex):([\w.-]{1,80}):(working|waiting):(\d{1,12})$/u.exec(record);
+    if (!match) continue;
+    const [, agent, id, state, seconds] = match;
+    const updatedAtMs = Number(seconds) * 1000;
+    if (Date.now() - updatedAtMs >= 30 * 60_000) continue;
+    children.push({ id: 'subagent:' + agent + ':' + id, agent, source: "hook-subagent", updatedAtMs,
+      ...(state === "waiting" ? { state: "waiting", attention: "permission" } : { state: "working" }) });
+  }
+  return children;
+}
+
 export function parsePaneStates(stdout: string): PaneHookState[] {
-  const v2 = stdout.includes(BEGIN);
-  const [beginMarker, endMarker] = v2 ? [BEGIN, END] : [BEGIN_V1, END_V1];
+  const v4 = stdout.includes(BEGIN);
+  const v3 = stdout.includes(BEGIN_V3);
+  const v2 = stdout.includes(BEGIN_V2);
+  const [beginMarker, endMarker] = v4 ? [BEGIN, END] : v3 ? [BEGIN_V3, END_V3] : v2 ? [BEGIN_V2, END_V2] : [BEGIN_V1, END_V1];
   const begin = stdout.indexOf(beginMarker);
   const end = stdout.indexOf(endMarker, begin);
   if (begin < 0 || end < 0) throw new Error("tmux returned an incomplete pane list");
   const panes: PaneHookState[] = [];
-  const detailAt = v2 ? 15 : 14;
+  const detailAt = v4 ? 17 : v3 ? 16 : v2 ? 15 : 14;
   for (const line of stdout.slice(begin + beginMarker.length, end).split("\n")) {
     const fields = line.replace(/\r$/u, "").split("\t");
     if (fields.length < detailAt + 1 || !fields[0].startsWith("%")) continue;
     const [paneId, sessionName, windowIndex, paneIndex, active, windowActive, currentCommand, currentPath, state, agent, event, seq, ts, permSeq] = fields;
-    const panePid = v2 ? Number(fields[14]) : 0;
+    const panePid = v4 || v3 || v2 ? Number(fields[14]) : 0;
+    const subagents = v4 && state !== "ended" ? tmuxChildren(fields[16]) : [];
     const detail = fields.slice(detailAt).join(" ").trim();
     panes.push({
       paneId,
@@ -73,6 +97,8 @@ export function parsePaneStates(stdout: string): PaneHookState[] {
       paneIndex: Number(paneIndex) || 0,
       active: active === "1",
       windowActive: windowActive === "1",
+      ...(subagents.length ? { subagents } : {}),
+      ...(v4 || v3 ? { inCopyMode: Number(fields[15]) > 0 } : {}),
       currentCommand,
       currentPath,
       ...(isPaneState(state) ? { state } : {}),

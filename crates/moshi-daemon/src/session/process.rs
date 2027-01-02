@@ -1,13 +1,17 @@
 use crate::history::owner::pid_missing;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::io::{self, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod antigravity_tasks;
 
 #[cfg(target_os = "macos")]
 #[path = "process/macos.rs"]
@@ -26,7 +30,64 @@ pub struct Process {
 }
 
 type Rows = HashMap<u32, Process>;
-type Flights = HashMap<(u32, Option<u32>), Weak<OnceLock<Value>>>;
+type Flights = HashMap<(u32, Option<u32>, Option<TerminalBrain>), Weak<OnceLock<Value>>>;
+
+// Only coalesce Brain results for the same idle hook observation. Process rows
+// themselves remain shared across terminals and contain no transcript data.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct TerminalBrain {
+    home: PathBuf,
+    brain_root: PathBuf,
+    terminal_id: String,
+    created_at: u64,
+    hook_seq: Option<u64>,
+}
+
+impl TerminalBrain {
+    pub fn capture(home: &Path, session: &super::Session) -> Option<Self> {
+        Self::from_options(home, &session.id, session.created_at, &session.options)
+    }
+
+    fn from_options(
+        home: &Path,
+        id: &str,
+        created_at: u64,
+        options: &std::collections::BTreeMap<String, String>,
+    ) -> Option<Self> {
+        if !cfg!(any(target_os = "linux", target_os = "macos"))
+            || options.get("@moshi_agent")? != "antigravity"
+            || options.get("@moshi_state")? != "idle"
+            || !crate::protocol::named_id(id, false)
+        {
+            return None;
+        }
+        // Only daemon-owned configuration selects a root. Never trust hook payloads for this.
+        let env = |key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let brain_root = env("ANTIGRAVITY_HOME")
+            .unwrap_or_else(|| {
+                env("GEMINI_CLI_HOME")
+                    .or_else(|| env("GEMINI_CONFIG_DIR"))
+                    .unwrap_or_else(|| home.join(".gemini"))
+                    .join("antigravity-cli")
+            })
+            .join("brain");
+        Some(Self {
+            home: home.to_owned(),
+            brain_root,
+            terminal_id: id.to_owned(),
+            created_at,
+            hook_seq: options
+                .get("@moshi_seq")
+                .map(|v| v.parse())
+                .transpose()
+                .ok()?,
+        })
+    }
+}
 
 // Only observational processInfo calls may share a snapshot. Hook validation
 // and guarded writes must continue to use a fresh table.
@@ -40,10 +101,15 @@ impl InfoCache {
     // Queue entries share a flight, including on Linux where reading cmdline
     // and cwd can otherwise race the same process exiting. Never wait for I/O
     // under this lock: it is also used by the control reader.
-    pub fn flight(&self, pid: u32, group: Option<u32>) -> Arc<OnceLock<Value>> {
+    pub fn flight(
+        &self,
+        pid: u32,
+        group: Option<u32>,
+        brain: Option<&TerminalBrain>,
+    ) -> Arc<OnceLock<Value>> {
         let mut flights = self.flights.lock().unwrap();
         flights.retain(|_, flight| flight.strong_count() != 0);
-        let entry = flights.entry((pid, group)).or_default();
+        let entry = flights.entry((pid, group, brain.cloned())).or_default();
         if let Some(pending) = entry.upgrade() {
             return pending;
         }
@@ -69,13 +135,17 @@ impl InfoCache {
         rows
     }
 
-    pub fn read(&self, pid: u32, group: Option<u32>) -> Value {
+    pub fn read(&self, pid: u32, group: Option<u32>, brain: Option<&TerminalBrain>) -> Value {
         let rows = self.rows();
         // tcgetpgrp returns a process group ID. Read the executable live so
         // an exec or foreground switch is visible inside the snapshot TTL.
         let (foreground, name) = foreground_process(&rows, pid, group);
         let agent = is_agent_command(&name) || agent_in_tree(&rows, pid);
-        let nested = nested_agents(&rows, pid);
+        let nested = match brain {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(brain) => antigravity_tasks::terminal_agents(&rows, pid, brain),
+            _ => roster_hints(nested_agents(&rows, pid)),
+        };
         let mut info = json!({"foreground":name, "foregroundPid":foreground, "pid":pid,
             "cwd":cwd(foreground.unwrap_or(pid)), "agentInTree":agent});
         if !nested.is_empty() {
@@ -363,24 +433,58 @@ pub fn runs_agent(command: &str, agent: &str) -> bool {
     })
 }
 
-fn agent_name(command: &str) -> Option<&'static str> {
-    AGENTS.into_iter().find(|agent| runs_agent(command, agent))
+// Only the first subcommand can name a server. Later words may be an exec prompt.
+fn shared_codex_server<'a>(mut args: impl Iterator<Item = &'a str> + Clone) -> bool {
+    if args.clone().any(|word| word == "--stdio") {
+        return false;
+    }
+    while let Some(word) = args.next() {
+        match word {
+            "-c" | "--config" | "-p" | "--profile" | "-C" | "--cd" | "-m" | "--model" | "-s"
+            | "--sandbox" | "-a" | "--ask-for-approval" | "--enable" | "--disable" => {
+                args.next();
+            }
+            flag if flag.starts_with('-') => continue,
+            subcommand => return subcommand == "app-server",
+        }
+    }
+    false
 }
 
-fn launcher(command: &str) -> bool {
-    matches!(
-        base(command.split_whitespace().next().unwrap_or("")),
-        "node" | "nodejs" | "bun" | "deno" | "npm" | "npx"
-    )
-}
-
-fn served(row: &Process) -> bool {
-    runs_agent(&row.command, "codex")
-        && row
-            .command
-            .split_whitespace()
-            .skip(1)
-            .any(|part| part == "app-server")
+// Hook ownership also recognizes shell scripts and npm launchers. A router
+// is a process-tree hint only, never the owner of a hook.
+fn hook_process(command: &str) -> Option<AgentProcess> {
+    if let Some(identity) = identify_process(command)
+        && identity.hint.is_none()
+        && AGENTS.contains(&identity.agent)
+    {
+        return Some(identity);
+    }
+    let agent = AGENTS.into_iter().find(|agent| runs_agent(command, agent));
+    // A shell wrapper can pass the hook event before the server subcommand.
+    // Only inspect script arguments, never a shell -c body or an exec prompt.
+    let mut words = command.split_whitespace();
+    let mut served = false;
+    if matches!(agent, None | Some("codex"))
+        && words.next().is_some_and(|word| is_shell(base(word)))
+        && words.next().is_some_and(|word| !word.starts_with('-'))
+    {
+        if words
+            .clone()
+            .next()
+            .is_some_and(crate::agent::hook::known_event)
+        {
+            words.next();
+        }
+        served = shared_codex_server(words);
+    }
+    Some(AgentProcess {
+        agent: if served { "codex" } else { agent? },
+        wrapper: false,
+        package_runner: false,
+        served,
+        hint: None,
+    })
 }
 
 #[derive(Default)]
@@ -403,39 +507,47 @@ pub fn walk(rows: &HashMap<u32, Process>, mut pid: u32, root: Option<u32>, agent
         let Some(row) = rows.get(&pid) else {
             return Walk::default();
         };
-        if served(row) {
-            return Walk {
-                served: true,
-                ..Walk::default()
-            };
-        }
-        let active = agent_name(&row.command);
-        if let Some(active) = active {
-            nested |= active != agent
-                || (nearest.is_some() && (previous != Some(active) || !launcher(&row.command)));
-            if active == agent && nearest.is_none() {
+        let identity = hook_process(&row.command);
+        if let Some(found) = &identity {
+            if found.served {
+                return Walk {
+                    served: true,
+                    ..Walk::default()
+                };
+            }
+            nested |= found.agent != agent
+                || (nearest.is_some() && (previous != Some(found.agent) || !found.wrapper));
+            if found.agent == agent && nearest.is_none() {
                 nearest = Some(pid);
             }
         }
-        previous = active;
+        let package_shell = identity.is_none()
+            && is_shell(base(row.command.split_whitespace().next().unwrap_or("")))
+            && rows.get(&row.ppid).is_some_and(|parent| {
+                matches!(
+                    base(parent.command.split_whitespace().next().unwrap_or("")),
+                    "npm" | "npx"
+                )
+            });
+        if !package_shell {
+            previous = identity.map(|found| found.agent);
+        }
         below = Some(pid);
         pid = row.ppid;
     }
     if Some(pid) != root {
         return Walk::default();
     }
-    let root_agent = rows
-        .get(&pid)
-        .and_then(|row| agent_name(&row.command).map(|kind| (row, kind)));
-    if let Some((row, kind)) = root_agent {
-        if served(row) {
+    let root_agent = rows.get(&pid).and_then(|row| hook_process(&row.command));
+    if let Some(found) = root_agent {
+        if found.served {
             return Walk {
                 served: true,
                 ..Walk::default()
             };
         }
-        nested |= kind != agent || (nearest.is_some() && !launcher(&row.command));
-        if kind == agent && nearest.is_none() {
+        nested |= found.agent != agent || (nearest.is_some() && !found.wrapper);
+        if found.agent == agent && nearest.is_none() {
             nearest = Some(pid);
         }
     }
@@ -473,6 +585,7 @@ struct AgentProcess {
     wrapper: bool,
     package_runner: bool,
     served: bool,
+    hint: Option<&'static str>,
 }
 
 fn named_process(word: &str) -> Option<&'static str> {
@@ -510,9 +623,26 @@ fn named_process(word: &str) -> Option<&'static str> {
     }
 }
 
+fn router_target(args: &[&str]) -> Option<(&'static str, &'static str)> {
+    let ["run", args @ ..] = args else {
+        return None;
+    };
+    let mut args = args.iter().copied();
+    while let Some(word) = args.next() {
+        match word {
+            "--session" | "--cwd" | "-C" | "--config" | "--model" | "--profile" => {
+                args.next()?;
+            }
+            flag if flag.starts_with('-') => continue,
+            "codex" => return Some(("codex", "agent-router run codex")),
+            "claude" => return Some(("claude", "agent-router run claude")),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn identify_process(command: &str) -> Option<AgentProcess> {
-    use regex::Regex;
-    use std::sync::LazyLock;
     static WORDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#).unwrap());
     let words: Vec<_> = WORDS
@@ -527,42 +657,32 @@ fn identify_process(command: &str) -> Option<AgentProcess> {
         .collect();
     let program = base(*words.first()?);
     let package_runner = matches!(program, "npm" | "npx");
-    let identity = |index, wrapper| {
-        let agent = named_process(words[index])?;
-        let mut remaining = words[index + 1..].iter();
-        let mut subcommand = None;
-        while let Some(word) = remaining.next() {
-            if matches!(
-                *word,
-                "-c" | "--config"
-                    | "-p"
-                    | "--profile"
-                    | "-C"
-                    | "--cd"
-                    | "-m"
-                    | "--model"
-                    | "-s"
-                    | "--sandbox"
-                    | "-a"
-                    | "--ask-for-approval"
-                    | "--enable"
-                    | "--disable"
-            ) {
-                remaining.next();
-            } else if !word.starts_with('-') {
-                subcommand = Some(*word);
-                break;
-            }
+    let identity = |index: usize, wrapper| {
+        if base(words[index]) == "agent-router" {
+            let (agent, hint) = router_target(&words[index + 1..])?;
+            return Some(AgentProcess {
+                agent,
+                wrapper: true,
+                package_runner,
+                served: false,
+                hint: Some(hint),
+            });
         }
+        let agent = named_process(words[index])?;
         Some(AgentProcess {
             agent,
             wrapper,
             package_runner,
-            served: agent == "codex" && subcommand == Some("app-server"),
+            served: agent == "codex" && shared_codex_server(words[index + 1..].iter().copied()),
+            hint: None,
         })
     };
-    if named_process(words[0]).is_some() {
+    if program == "agent-router" || named_process(words[0]).is_some() {
         return identity(0, false);
+    }
+    if is_shell(program) && words.get(1).and_then(|word| named_process(word)) == Some("antigravity")
+    {
+        return identity(1, true);
     }
     if !matches!(program, "node" | "nodejs" | "bun" | "deno" | "npm" | "npx") {
         return None;
@@ -603,6 +723,38 @@ struct Ancestor {
 }
 
 pub fn nested_agents(rows: &HashMap<u32, Process>, root: u32) -> Vec<serde_json::Value> {
+    scan_agents(rows, root).nested
+}
+
+// argv may contain prompts or tokens even before the parent stops and Brain
+// probing is enabled. Only fixed launcher hints may leave the daemon.
+fn roster_hints(mut nested: Vec<Value>) -> Vec<Value> {
+    for item in &mut nested {
+        if !matches!(
+            item["command"].as_str(),
+            Some("codex app-server --stdio" | "agent-router run codex" | "agent-router run claude")
+        ) {
+            item["command"] = item["agent"].clone();
+        }
+    }
+    nested
+}
+
+struct AgentScan {
+    nested: Vec<Value>,
+    // Only direct children of a single top-level Antigravity launch are eligible for Brain matching.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    agy: Option<(u32, Vec<u32>)>,
+}
+
+fn antigravity_infrastructure(command: &str) -> bool {
+    static MCP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:\S*/)?(?:(?:node|nodejs|bun|deno|npx)\s+(?:-\S+\s+)*(?:\S*/)?)?(?:[\w.-]*mcp-stdio(?:\.js)?|daemon-entry\.js|gemini-api-docs)(?:\s|$)").unwrap()
+    });
+    MCP.is_match(command)
+}
+
+fn scan_agents(rows: &Rows, root: u32) -> AgentScan {
     let mut children = HashMap::<u32, Vec<u32>>::new();
     for (&pid, row) in rows {
         children.entry(row.ppid).or_default().push(pid);
@@ -610,30 +762,46 @@ pub fn nested_agents(rows: &HashMap<u32, Process>, root: u32) -> Vec<serde_json:
     let mut stack = vec![(root, None::<Ancestor>)];
     let mut seen = HashSet::new();
     let mut nested = std::collections::BTreeMap::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut agy = HashSet::new();
     while let Some((pid, mut ancestor)) = stack.pop() {
         if !seen.insert(pid) {
             continue;
         }
         if let Some(row) = rows.get(&pid) {
+            if ancestor.is_some_and(|a| a.agent == "antigravity")
+                && antigravity_infrastructure(&row.command)
+            {
+                continue;
+            }
             if let Some(found) = identify_process(&row.command) {
-                if found.served {
-                    continue;
-                }
                 let wrapper =
                     ancestor.filter(|a| a.chain == row.ppid && a.wrapper && a.agent == found.agent);
-                let is_nested = wrapper.map_or(ancestor.is_some(), |anchor| anchor.nested);
                 if let Some(wrapper) = wrapper {
                     nested.remove(&wrapper.pid);
                 }
+                // A shared server also disqualifies the launcher we tentatively displayed.
+                if found.served {
+                    continue;
+                }
+                let is_nested = wrapper.map_or(ancestor.is_some(), |anchor| anchor.nested);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if found.agent == "antigravity" && !is_nested {
+                    if let Some(wrapper) = wrapper {
+                        agy.remove(&wrapper.pid);
+                    }
+                    agy.insert(pid);
+                }
                 if is_nested {
-                    let command: String = row
-                        .command
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(80)
-                        .collect();
+                    let command = found.hint.map(str::to_owned).unwrap_or_else(|| {
+                        row.command
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(80)
+                            .collect()
+                    });
                     nested.insert(
                         pid,
                         serde_json::json!({"pid":pid, "agent":found.agent, "command":command}),
@@ -659,7 +827,14 @@ pub fn nested_agents(rows: &HashMap<u32, Process>, root: u32) -> Vec<serde_json:
             stack.extend(pids.iter().map(|pid| (*pid, ancestor)));
         }
     }
-    nested.into_values().collect()
+    AgentScan {
+        nested: nested.into_values().collect(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        agy: (agy.len() == 1).then(|| {
+            let pid = agy.into_iter().next().unwrap();
+            (pid, children.remove(&pid).unwrap_or_default())
+        }),
+    }
 }
 
 pub fn valid_cwd(cwd: Option<&str>, home: &Path) -> std::path::PathBuf {
@@ -668,6 +843,191 @@ pub fn valid_cwd(cwd: Option<&str>, home: &Path) -> std::path::PathBuf {
         .or_else(|| home.is_dir().then_some(home))
         .unwrap_or_else(|| Path::new("/"))
         .to_owned()
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    const ROUTER: &str = "node /opt/homebrew/bin/agent-router run codex --session 11111111-1111-4111-8111-111111111111";
+
+    fn chain(commands: &[&str]) -> Rows {
+        commands
+            .iter()
+            .enumerate()
+            .map(|(offset, command)| {
+                let pid = 100 + offset as u32;
+                (
+                    pid,
+                    Process {
+                        ppid: pid - 1,
+                        command: command.to_string(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn package_runner_shell_belongs_to_one_launch() {
+        for (package, command, agent) in [
+            ("npx -y antigravity-cli", "agy", "antigravity"),
+            ("npm exec -- codex", "codex", "codex"),
+        ] {
+            let rows = chain(&["zsh", package, "sh -c tool", command, "sh -c hook"]);
+            let hook = walk(&rows, 104, Some(100), agent);
+            assert!(hook.inside && !hook.nested);
+            assert_eq!(hook.agent, Some(103));
+            assert!(nested_agents(&rows, 100).is_empty());
+        }
+    }
+
+    #[test]
+    fn dedicated_stdio_hooks_belong_to_the_nested_codex() {
+        for command in [
+            "codex app-server --stdio",
+            "codex -c model=x app-server --stdio",
+        ] {
+            let rows = chain(&["zsh", "agy", ROUTER, command, "sh -c hook"]);
+            let hook = walk(&rows, 104, Some(100), "codex");
+            assert!(hook.inside && !hook.served && hook.nested);
+            assert_eq!(hook.agent, Some(103));
+            let root = walk(&rows, 104, Some(103), "codex");
+            assert!(root.inside && !root.served && !root.nested);
+            assert_eq!(root.agent, Some(103));
+            assert_eq!(
+                nested_agents(&rows, 100),
+                [json!({"pid":103, "agent":"codex", "command":command})]
+            );
+        }
+    }
+
+    #[test]
+    fn shell_server_hooks_follow_bindings_except_for_exec_and_dedicated_stdio() {
+        for command in [
+            "sh /tmp/codex SessionStart app-server",
+            "/bin/sh /tmp/codex UserPromptSubmit app-server",
+            "bash /tmp/codex Stop app-server",
+            "sh /tmp/codex -c model=x app-server --listen stdio://",
+            "sh /tmp/server-wrapper.sh app-server",
+            "sh /tmp/daemon-server.sh Stop app-server",
+        ] {
+            let rows = chain(&["zsh", command, "sh -c hook"]);
+            for root in [100, 101, 999] {
+                let hook = walk(&rows, 102, Some(root), "codex");
+                assert!(hook.served && !hook.inside, "{command}");
+            }
+        }
+        for command in [
+            "codex exec review app-server",
+            "sh /tmp/codex Stop app-server --stdio",
+            "sh /tmp/codex exec app-server",
+            "sh /tmp/codex -c model=x exec review app-server",
+            "sh /tmp/server.sh exec review app-server",
+            "sh -c echo app-server",
+            "echo app-server",
+        ] {
+            let rows = chain(&["zsh", command, "sh -c hook"]);
+            let hook = walk(&rows, 102, Some(100), "codex");
+            assert!(hook.inside && !hook.served, "{command}");
+        }
+    }
+
+    #[test]
+    fn shared_servers_exclude_their_wrappers_and_descendants() {
+        for command in [
+            "codex app-server",
+            "codex -c model=x app-server",
+            "codex app-server --listen ws://localhost:8000",
+            "node /opt/@openai/codex/bin/codex.js app-server",
+            "codex app-server --stdio-extra",
+        ] {
+            let rows = chain(&["zsh", "agy", ROUTER, command, "claude"]);
+            for root in [100, 103] {
+                let hook = walk(&rows, 104, Some(root), "codex");
+                assert!(!hook.inside && hook.served, "{command}");
+            }
+            assert!(nested_agents(&rows, 100).is_empty(), "{command}");
+            assert!(nested_agents(&chain(&["agy", command, "claude"]), 100).is_empty());
+        }
+        assert!(identify_process("codex exec app-server").is_some_and(|p| !p.served));
+        let rows = chain(&[
+            "zsh",
+            "node /pkg/antigravity-cli/dist/index.js",
+            "codex exec app-server",
+            "sh -c hook",
+        ]);
+        let hook = walk(&rows, 103, Some(100), "codex");
+        assert!(hook.inside && hook.nested && !hook.served);
+        assert_eq!(hook.agent, Some(102));
+    }
+
+    #[test]
+    fn router_targets_are_recognized_without_exposing_flags_or_prompts() {
+        for (router, agent) in [
+            (ROUTER, "codex"),
+            ("agent-router run claude --session abc", "claude"),
+            ("bun /opt/agent-router run --quiet claude", "claude"),
+            (
+                "deno run /opt/agent-router run --session abc claude",
+                "claude",
+            ),
+            ("npx -y agent-router run --model=x codex", "codex"),
+            (
+                "node --require /tools/init /bin/agent-router run -C /cwd --profile dev codex",
+                "codex",
+            ),
+        ] {
+            let found = identify_process(router).unwrap();
+            assert!(found.wrapper && !found.served);
+            let expected = format!("agent-router run {agent}");
+            assert_eq!(found.hint, Some(expected.as_str()));
+            assert_eq!(
+                nested_agents(&chain(&["zsh", "agy", router]), 100),
+                [json!({"pid":102, "agent":agent, "command":expected})]
+            );
+            assert_eq!(
+                nested_agents(&chain(&["agy", router, agent]), 100),
+                [json!({"pid":102, "agent":agent, "command":agent})]
+            );
+            assert!(nested_agents(&chain(&["zsh", router, agent]), 100).is_empty());
+        }
+        for unrelated in [
+            "node tool.js agent-router run codex",
+            "agent-router list codex",
+            "agent-router run other claude",
+            "agent-router run --session codex",
+            "node -e 'agent-router run codex'",
+        ] {
+            assert!(identify_process(unrelated).is_none(), "{unrelated}");
+        }
+    }
+
+    #[test]
+    fn antigravity_mcp_helpers_do_not_report_nested_agents() {
+        for helper in [
+            "node /tools/mcp-stdio",
+            "moshi-mcp-stdio",
+            "node /tools/daemon-entry.js",
+            "npx -y gemini-api-docs",
+        ] {
+            assert!(
+                nested_agents(&chain(&["agy", helper, "codex"]), 100).is_empty(),
+                "{helper}"
+            );
+        }
+        assert_eq!(
+            nested_agents(
+                &chain(&["agy", "sh -c tool", "codex app-server --stdio"]),
+                100
+            )
+            .len(),
+            1
+        );
+        let long = format!("claude   {}", "字".repeat(100));
+        let nested = nested_agents(&chain(&["agy", &long]), 100);
+        assert_eq!(nested[0]["command"], format!("claude {}", "字".repeat(73)));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -708,7 +1068,7 @@ mod info_tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let info = InfoCache::default().read(pid, Some(pid));
+        let info = InfoCache::default().read(pid, Some(pid), None);
         drop(child.stdin.take());
         child.wait().unwrap();
         assert_eq!(info["foregroundPid"], pid);
@@ -744,12 +1104,24 @@ mod info_tests {
         assert!(results.iter().all(|rows| Arc::ptr_eq(rows, &results[0])));
         cache.snapshot.lock().unwrap().as_mut().unwrap().0 -= Duration::from_secs(1);
         assert!(!Arc::ptr_eq(&results[0], &cache.rows()));
-        let running = cache.flight(1, Some(2));
-        assert!(Arc::ptr_eq(&running, &cache.flight(1, Some(2))));
-        assert!(!Arc::ptr_eq(&running, &cache.flight(1, Some(3))));
-        assert!(!Arc::ptr_eq(&running, &cache.flight(4, Some(2))));
+        let running = cache.flight(1, Some(2), None);
+        assert!(Arc::ptr_eq(&running, &cache.flight(1, Some(2), None)));
+        assert!(!Arc::ptr_eq(&running, &cache.flight(1, Some(3), None)));
+        assert!(!Arc::ptr_eq(&running, &cache.flight(4, Some(2), None)));
+        let mut brain = TerminalBrain {
+            home: "/home/test".into(),
+            brain_root: "/home/test/.gemini/antigravity-cli/brain".into(),
+            terminal_id: "term".into(),
+            created_at: 10,
+            hook_seq: Some(1),
+        };
+        let idle = cache.flight(1, Some(2), Some(&brain));
+        assert!(!Arc::ptr_eq(&running, &idle));
+        assert!(Arc::ptr_eq(&idle, &cache.flight(1, Some(2), Some(&brain))));
+        brain.hook_seq = Some(2);
+        assert!(!Arc::ptr_eq(&idle, &cache.flight(1, Some(2), Some(&brain))));
         running.set(Value::Null).unwrap();
         drop(running);
-        assert!(cache.flight(1, Some(2)).get().is_none());
+        assert!(cache.flight(1, Some(2), None).get().is_none());
     }
 }

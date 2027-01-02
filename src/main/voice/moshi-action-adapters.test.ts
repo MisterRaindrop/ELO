@@ -10,6 +10,7 @@ import type { AgentTerminal } from "../executions/AgentTerminal";
 import { BotMessageQueue } from "../executions/BotMessageQueue";
 import { BotSupervisor } from "../executions/BotSupervisor";
 import { ExecutionStore } from "../executions/ExecutionStore";
+import { CodexCloudInputBlockedError, type GuardTerminalAction } from "../sessions/codex-cloud-auto-reconnect";
 import { BoardStageStore } from "../tasks/BoardStageStore";
 import { TaskStore } from "../tasks/TaskStore";
 import { ActionBroker, type ActionIntent, type ActionProposal } from "./action-broker";
@@ -28,7 +29,7 @@ function answer(proposal: ActionProposal, actorId = "phone") {
   return { allowed: true, actorId, proposalId: proposal.id, paramsHash: proposal.paramsHash };
 }
 
-async function fixture() {
+async function fixture(guardTerminalAction?: GuardTerminalAction) {
   const dir = await mkdtemp(join(tmpdir(), "moshi-action-test-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const core = new CoreDatabase(":memory:");
@@ -68,7 +69,7 @@ async function fixture() {
   cleanups.push(() => bridge.close());
   const canAccessTarget = vi.fn((sessionId: string) => sessionId === origin.sessionId);
   const adapters = createMoshiActionAdapters({ boardId: "board", snapshot: () => snapshot, tasks, stages, reloadTasks,
-    bots, executions, supervisor, terminal, canAccessTarget, verifyApproval: bridge.verifyApproval });
+    bots, executions, supervisor, terminal, guardTerminalAction, canAccessTarget, verifyApproval: bridge.verifyApproval });
   const broker = new ActionBroker({ database: core.db, ...adapters, verifyApproval: bridge.verifyApproval,
     enabledL3Actions: ["send_to_session", "send_to_bot", "reply_bot_question"] });
   const desktop = (proposal: ActionProposal) => bridge.request(broker, proposal, {
@@ -135,6 +136,28 @@ describe("Moshi ActionBroker adapters", () => {
     expect(valid.targetAgentMode).toMatch(/Codex.*tmux/u);
     expect(await f.desktop(valid)).toMatchObject({ status: "executed", resultRef: send.target.id });
     expect(f.terminal.sendText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "host" }), "%1", send.params.text, 12, { mark: true });
+  });
+
+  it("reports a blocked voice send as rejected before dispatching terminal input", async () => {
+    const guard = vi.fn(async () => { throw new CodexCloudInputBlockedError("reconnecting"); });
+    const f = await fixture(guard);
+    const proposal = await f.broker.propose(origin, send);
+    expect(await f.desktop(proposal)).toMatchObject({ status: "rejected", reason: "execution_rejected" });
+    expect(guard).toHaveBeenCalledExactlyOnceWith(send.target.id, expect.any(Function), { submitted: expect.any(Function) });
+    expect(f.terminal.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["sent", "copy_mode"] as const)("counts a voice submission only after successful delivery (%s)", async (outcome) => {
+    const checked = vi.fn();
+    const f = await fixture(async (id, write, options) => {
+      const result = await write();
+      checked(id, options?.submitted?.(result));
+      return result;
+    });
+    f.terminal.sendText.mockResolvedValueOnce(outcome);
+    const proposal = await f.broker.propose(origin, send);
+    await f.desktop(proposal);
+    expect(checked).toHaveBeenCalledExactlyOnceWith(send.target.id, outcome === "sent");
   });
 
   it("checks device revocation and app target substitution after the Broker has claimed approval", async () => {

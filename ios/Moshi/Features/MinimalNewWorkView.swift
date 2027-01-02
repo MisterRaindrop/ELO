@@ -19,6 +19,10 @@ struct MinimalNewWorkView: View {
     @Environment(\.moshiPalette) private var palette
 
     @State private var flow = NewWorkFlowModel()
+    @State private var launch = NewWorkFlowModel.Launch()
+    @State private var pickingPhotos = false
+    @State private var modelRefreshID = 0
+    @State private var lastModelRefreshID = 0
     @State private var showDirPicker = false
     @State private var activeSheet: NewWorkSheet? = nil
     @State private var envSheetPage: EnvSheetPage = .root
@@ -38,6 +42,38 @@ struct MinimalNewWorkView: View {
     // MARK: Derived Choices
 
     private var isCloudAgent: Bool { flow.env.cloudProvider != nil }
+    private var chatting: Bool { launch.mode == .chat && flow.supportsChat(in: store) }
+
+    private struct ChatModelRequest: Equatable {
+        let chatting: Bool
+        let hostID: String
+        let owner: ObjectIdentifier?
+        let generation: UUID
+        let refresh: Int
+    }
+    private var chatModelRequest: ChatModelRequest {
+        ChatModelRequest(chatting: chatting, hostID: flow.env.hostID,
+                         owner: store.client(forHostID: flow.env.hostID).map(ObjectIdentifier.init),
+                         generation: store.connectionGeneration, refresh: modelRefreshID)
+    }
+
+    private var supportsPhotos: Bool {
+        if chatting { return true }
+        guard launch.mode == .terminal else { return false }
+        switch flow.env.cloudProvider {
+        case .agy: return false
+        case .codex: return store.supportsCloudSessionStart
+        case nil:
+            return flow.selectedAgent.agentCLI != "shell" &&
+                (!store.isRemote || store.supports(command: "mobile:session-start", forHostID: flow.env.hostID))
+        }
+    }
+
+    private var canSubmit: Bool {
+        guard !launch.importing, !flow.isSubmitting else { return false }
+        if launch.mode == .terminal { return flow.canSubmit || (supportsPhotos && !launch.images.isEmpty) }
+        return chatting && launch.selected != nil && (flow.canSubmit || !launch.images.isEmpty)
+    }
     private var cloudProject: CloudProjectRecord? { flow.selectedCloudProject(in: store) }
     private var contextName: String {
         if !isCloudAgent { return flow.dir.name }
@@ -100,15 +136,39 @@ struct MinimalNewWorkView: View {
             didBootstrap = true
             flow.bootstrap(store: store, prefill: prefill)
         }
+        .onChange(of: store.hostsRevision) { _, _ in
+            guard store.isFederated, !flow.isSubmitting,
+                  flow.env.hostID.isEmpty || (flow.env.kind == .local && prefill == nil && !isCloudAgent),
+                  let first = sshHostChoices.first(where: { store.supports(command: "mobile:session-start", forHostID: $0.id) })
+                    ?? sshHostChoices.first else { return }
+            flow.selectEnvironment(.init(kind: .ssh, label: first.name, hostID: first.id), store: store)
+        }
         .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
             if talkBar != newValue { talkBar = newValue }
         }
         .onChange(of: store.connectionGeneration) { _, _ in
+            launch.reset()
             flow.cloudProjectID = nil
+            flow.loadModels(store: store)
             guard let provider = flow.env.cloudProvider else { return }
             activeSheet = nil
             flow.selectCloudProvider(provider, store: store)
         }
+        .onChange(of: flow.env) { _, _ in launch.reset() }
+        .onChange(of: flow.supportsChat(in: store)) { _, supported in
+            if !supported { launch.resetChat() }
+        }
+        .onChange(of: flow.terminalSelectionKey) { _, _ in
+            if chatting { flow.syncChatSelection(launch) }
+        }
+        .task(id: chatModelRequest) {
+            guard chatting else { return }
+            let force = lastModelRefreshID != modelRefreshID
+            lastModelRefreshID = modelRefreshID
+            await flow.loadChatModels(launch, store: store, refresh: force)
+        }
+        .modifier(RemoteChatPhotos(isPresented: $pickingPhotos, images: $launch.images,
+                                   importing: $launch.importing, error: $flow.errorMessage))
         .onChange(of: store.supportsCloudSessionStart) { _, supported in
             guard let provider = flow.env.cloudProvider else { return }
             if supported {
@@ -165,14 +225,33 @@ struct MinimalNewWorkView: View {
                 .padding(.horizontal, 12)
 
             if let errorMessage = flow.errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(.system(.caption, weight: .regular))
-                    .foregroundStyle(palette.bad)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .accessibilityLabel("错误：\(errorMessage)")
-                    .accessibilityIdentifier("newWork.error")
+                VStack(spacing: 8) {
+                    Text(errorMessage)
+                        .font(.system(.caption, weight: .regular))
+                        .foregroundStyle(palette.bad)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .accessibilityLabel("错误：\(errorMessage)")
+                        .accessibilityIdentifier("newWork.error")
+
+                    if let createdSession = flow.createdSession {
+                        Button {
+                            Haptics.select()
+                            onCreated(createdSession)
+                        } label: {
+                            Text("打开已创建的会话")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.ink)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(palette.fill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(HoldToTalkButton.borderColor(for: palette), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("newWork.openCreatedSession")
+                    }
+                }
+                .padding(.top, 6)
             }
         }
         .padding(.horizontal, 16)
@@ -184,6 +263,7 @@ struct MinimalNewWorkView: View {
 
     private var bottomDockStack: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if supportsPhotos { RemoteChatThumbnails(images: $launch.images) }
             contextChipRow
             composerRow
         }
@@ -204,6 +284,21 @@ struct MinimalNewWorkView: View {
                     Haptics.tap()
                     envSheetPage = .root
                     activeSheet = .env
+                }
+
+                if !isCloudAgent && flow.supportsChat(in: store) {
+                    contextChip(
+                        icon: chatting ? .chatBubble : .terminalPrompt,
+                        iconLineWidth: 2.0,
+                        label: chatting ? "聊天" : "终端",
+                        accessibilityLabel: chatting ? "聊天，切换到终端" : "终端，切换到聊天",
+                        accessibilityID: "newWork.chip.mode"
+                    ) {
+                        Haptics.select()
+                        flow.errorMessage = nil
+                        launch.mode = chatting ? .terminal : .chat
+                        if launch.mode == .chat { flow.syncChatSelection(launch) }
+                    }
                 }
 
                 contextChip(
@@ -238,7 +333,7 @@ struct MinimalNewWorkView: View {
             }
             .padding(.horizontal, 6)
         }
-        .disabled(flow.isSubmitting)
+        .disabled(flow.isSubmitting || launch.importing)
         .animation(.easeOut(duration: 0.16), value: flow.showsBranchChip)
     }
 
@@ -279,13 +374,13 @@ struct MinimalNewWorkView: View {
         flow.draftText = SegmentedTranscript.join(flow.draftText, spoken)
         guard zone == .send,
               VoiceSettings.shared.preferences.afterRelease == .send,
-              flow.canSubmit else { return }
+              canSubmit else { return }
         submitWork()
     }
 
     private func submitWork() {
         Task {
-            if let session = await flow.submit(store: store) {
+            if let session = await flow.submit(store: store, launch: launch) {
                 Haptics.success()
                 onCreated(session)
             }
@@ -302,7 +397,7 @@ struct MinimalNewWorkView: View {
                         font: .subheadline,
                         foreground: palette.ink,
                         secondary: palette.secondary,
-                        background: palette.dark ? palette.fill : palette.card,
+                        background: palette.fill,
                         edit: {
                             talkBar = false
                             VoiceSettings.shared.preferences.talkBar = false
@@ -325,7 +420,7 @@ struct MinimalNewWorkView: View {
                     .accessibilityLabel("切换到键盘")
 
                     HoldToTalkButton(
-                        background: palette.dark ? palette.fill : palette.card,
+                        background: palette.fill,
                         foreground: palette.ink,
                         height: 40,
                         title: flow.draftText.isEmpty ? "按住 说话" : "按住 接着说",
@@ -335,7 +430,7 @@ struct MinimalNewWorkView: View {
                         finished: handleVoiceFinished
                     )
 
-                    if flow.canSubmit {
+                    if canSubmit {
                         Button(action: submitWork) {
                             Image(systemName: "arrow.up")
                                 .font(.subheadline.weight(.semibold))
@@ -354,13 +449,20 @@ struct MinimalNewWorkView: View {
                 text: $flow.draftText,
                 placeholder: "描述任务，直接开始…",
                 context: .work,
-                models: isCloudAgent ? [flow.selectedAgent] : MinimalAgentOption.defaults,
-                selectedModelID: $flow.selectedAgentID,
-                effort: $flow.effort,
+                models: chatting ? launch.models : flow.selectableModels,
+                selectedModelID: chatting ? $launch.modelID : $flow.selectedAgentID,
+                effort: chatting ? Binding(get: { launch.selected?.validEffort(launch.effort) ?? .auto },
+                                            set: { launch.effort = $0 }) : $flow.effort,
                 permissionLabel: isCloudAgent ? nil : flow.permission.rawValue,
+                hasAttachments: supportsPhotos && !launch.images.isEmpty,
                 playsSendHaptic: false,
-                canSend: flow.canSubmit,
+                canSend: canSubmit,
                 isSendingOrRunning: flow.isSubmitting,
+                isLoadingModels: chatting ? launch.loading : flow.isLoadingModels,
+                onRefreshModels: store.isRemote ? {
+                    if chatting { modelRefreshID += 1 }
+                    else { flow.loadModels(store: store, refresh: true) }
+                } : nil,
                 voice: MinimalCapsuleVoiceConfig(
                     canEdit: true,
                     releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
@@ -372,6 +474,8 @@ struct MinimalNewWorkView: View {
                     }
                 ),
                 callbacks: MinimalCapsuleComposerCallbacks(
+                    onPhotos: supportsPhotos && !launch.importing && launch.images.count < RemoteChatPhotos.limit
+                        ? { pickingPhotos = true } : nil,
                     onVoice: {
                         talkBar = true
                         VoiceSettings.shared.preferences.talkBar = true
@@ -439,7 +543,7 @@ struct MinimalNewWorkView: View {
         ) {
             switch envSheetPage {
             case .root:
-                envRootRows
+                if store.isFederated { envSSHRows } else { envRootRows }
             case .cloud:
                 envCloudRows
             case .ssh:
@@ -596,10 +700,10 @@ struct MinimalNewWorkView: View {
         return NewWorkInsetGroup {
             if hosts.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("暂无远端 SSH 主机")
+                    Text(store.isFederated ? "暂无在线直连主机" : "暂无远端 SSH 主机")
                         .font(.system(.subheadline, weight: .medium))
                         .foregroundStyle(palette.secondary)
-                    Text("可在设置 › 主机与 Mosh 连接中配置远端主机。")
+                    Text(store.isFederated ? "可在连接与设备中查看主机状态。" : "可在设置 › 主机与 Mosh 连接中配置远端主机。")
                         .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
@@ -632,7 +736,7 @@ struct MinimalNewWorkView: View {
                         }
                         Spacer(minLength: 8)
                         HStack(spacing: 6) {
-                            Text(host.online ? sshHostMeta(host) : "离线")
+                            Text(store.isFederated ? "中继直连" : host.online ? sshHostMeta(host) : "离线")
                                 .font(.system(.caption, weight: .regular))
                                 .foregroundStyle(palette.secondary)
                                 .lineLimit(1)

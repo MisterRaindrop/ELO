@@ -267,18 +267,7 @@ private final class SpaceEventsSocket: @unchecked Sendable {
     init(url: URL, fingerprint: String?, clientToken: String) throws {
         guard RelayEndpointConfig.validAccessToken(clientToken) else { throw RelayWebSocketError.invalidToken }
         let pin = try fingerprint.map(RelayWebSocketClient.parseFingerprint)
-        let tls = NWProtocolTLS.Options()
-        let security = tls.securityProtocolOptions
-        sec_protocol_options_set_min_tls_protocol_version(security, .TLSv13)
-        sec_protocol_options_add_tls_application_protocol(security, "http/1.1")
-        sec_protocol_options_set_tls_resumption_enabled(security, false)
-        sec_protocol_options_set_tls_tickets_enabled(security, false)
-        if let pin {
-            sec_protocol_options_set_verify_block(security, { _, wrapper, complete in
-                let trust = sec_trust_copy_ref(wrapper).takeRetainedValue()
-                complete(RelayWebSocketClient.matchesLeaf(trust, fingerprint: pin))
-            }, queue)
-        }
+        let tls = RelayWebSocketClient.tlsOptions(fingerprint: pin, queue: queue)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true

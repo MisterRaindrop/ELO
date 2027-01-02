@@ -14,15 +14,42 @@ function items(menu: HTMLElement): HTMLElement[] {
     && !item.closest('[inert], [hidden], [aria-hidden="true"]') && !item.matches(':disabled, [aria-disabled="true"]'));
 }
 
+const TYPEAHEAD_WINDOW_MS = 450;
+
+function matchByPrefix(list: readonly HTMLElement[], prefix: string, startIndex: number): HTMLElement | undefined {
+  for (let offset = 0; offset < list.length; offset += 1) {
+    const candidate = list[(startIndex + offset) % list.length];
+    const label = (candidate.textContent ?? "").trim().toLocaleLowerCase();
+    if (label.startsWith(prefix)) return candidate;
+  }
+  return undefined;
+}
+
 /**
- * Arrow keys in menus, as on macOS: ↓/↑ move between items (wrapping), Home/End jump to the ends;
+ * Arrow keys and rolling prefix typeahead in menus, as on macOS: ↓/↑ move between items
+ * (wrapping), Home/End jump to the ends, printable keys jump by prefix within 450ms;
  * ⏎ and Space press the item as a button does, and each menu already closes on Esc. Works when
- * focus is in the menu or still on the button that opened it, so text fields keep their arrows.
+ * focus is in the menu or still on the button that opened it, so text fields keep their keys.
  */
 export function installMenuKeys(): () => void {
+  let typeaheadBuffer = "";
+  let typeaheadAt = 0;
+  let typeaheadMenu: HTMLElement | null = null;
+
+  const resetTypeahead = (): void => {
+    typeaheadBuffer = "";
+    typeaheadAt = 0;
+    typeaheadMenu = null;
+  };
+
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
+    const isNav = ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
+    const isTypeahead = !isNav && event.key.length === 1 && !/^\s$/u.test(event.key);
+    if (!isNav && !isTypeahead) {
+      if (event.key === "Escape" || event.key === "Enter" || event.key === " ") resetTypeahead();
+      return;
+    }
     const menu = focusedMenu() ?? openMenu();
     if (!menu) return;
     const focused = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
@@ -33,14 +60,45 @@ export function installMenuKeys(): () => void {
     if (!inMenu && !onOpener) return;
     const list = items(menu);
     if (!list.length) return;
-    event.preventDefault();
     const at = inMenu ? list.indexOf(focused!) : -1;
-    const next = event.key === "Home" ? 0
-      : event.key === "End" ? list.length - 1
-        : event.key === "ArrowDown" ? (at + 1) % list.length
-          : at <= 0 ? list.length - 1 : at - 1;
-    list[next].focus();
+
+    if (isNav) {
+      resetTypeahead();
+      event.preventDefault();
+      const next = event.key === "Home" ? 0
+        : event.key === "End" ? list.length - 1
+          : event.key === "ArrowDown" ? (at + 1) % list.length
+            : at <= 0 ? list.length - 1 : at - 1;
+      list[next].focus();
+      return;
+    }
+
+    const now = Date.now();
+    const char = event.key.toLocaleLowerCase();
+    if (typeaheadMenu !== menu || now - typeaheadAt > TYPEAHEAD_WINDOW_MS) {
+      typeaheadBuffer = "";
+    }
+    typeaheadMenu = menu;
+    typeaheadAt = now;
+
+    const hadPrefix = typeaheadBuffer.length > 0;
+    const nextPrefix = typeaheadBuffer + char;
+    const start = at >= 0 ? (hadPrefix ? at : (at + 1) % list.length) : 0;
+    let match = matchByPrefix(list, nextPrefix, start);
+    if (match) {
+      typeaheadBuffer = nextPrefix;
+    } else if (hadPrefix) {
+      typeaheadBuffer = char;
+      match = matchByPrefix(list, char, (at + 1) % list.length);
+    }
+    if (match) {
+      event.preventDefault();
+      match.focus();
+    }
   };
   window.addEventListener("keydown", onKeyDown);
-  return () => window.removeEventListener("keydown", onKeyDown);
+  return () => {
+    resetTypeahead();
+    window.removeEventListener("keydown", onKeyDown);
+  };
 }

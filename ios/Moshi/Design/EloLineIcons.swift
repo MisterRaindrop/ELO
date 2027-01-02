@@ -361,6 +361,9 @@ enum EloLineIconKind: String, CaseIterable, Hashable, Sendable {
     case book
     case refresh
     case folderUp
+    case copy
+    case quote
+    case speak
 }
 
 private struct EloMoreDotsShape: Shape {
@@ -753,6 +756,61 @@ private struct EloLineIconShape: Shape {
             c.move(6, 11)
             c.relLine(6, -6)
             c.relLine(6, 6)
+
+        case .copy:
+            // Two identical 12.25 cards, 4.75 apart. The rear one uses the front card's continuous
+            // corner curve and stops inside its two hidden corners, leaving a clear gap.
+            c.roundedRect(x: 3.5, y: 8.25, width: 12.25, height: 12.25, rx: 3)
+            c.move(8.99, 4.53)
+            c.cubic(9.59, 3.81, 10.59, 3.5, 12.09, 3.5)
+            c.h(16.66)
+            c.cubic(19.44, 3.5, 20.5, 4.56, 20.5, 7.34)
+            c.v(11.91)
+            c.cubic(20.5, 13.41, 20.19, 14.41, 19.47, 15.01)
+
+        case .quote:
+            // Message card holding two opening marks. Bare outlined marks read as the digits
+            // "66" / "99" at 17pt; the card keeps the meaning and echoes `.copy`.
+            c.move(3.9, 8.04)
+            c.cubic(3.9, 5.27, 4.97, 4.2, 7.74, 4.2)
+            c.h(16.26)
+            c.cubic(19.03, 4.2, 20.1, 5.27, 20.1, 8.04)
+            c.v(12.76)
+            c.cubic(20.1, 15.53, 19.03, 16.6, 16.26, 16.6)
+            c.h(10.2)
+            c.cubic(9.4, 16.6, 8.75, 16.85, 8.15, 17.35)
+            c.line(5.92, 19.23)
+            c.cubic(5.1, 19.92, 3.9, 19.4, 3.9, 18.3)
+            c.close()
+            // Each mark: a small round head with a tail curling up and right.
+            c.circle(cx: 8.9, cy: 11.85, r: 0.42)
+            c.move(8.5, 11.7)
+            c.relCubic(-0.25, -1.78, 0.81, -2.84, 2.1, -3.2)
+            c.circle(cx: 13.85, cy: 11.85, r: 0.42)
+            c.move(13.45, 11.7)
+            c.relCubic(-0.25, -1.78, 0.81, -2.84, 2.1, -3.2)
+
+        case .speak:
+            // Speaker body drawn only with tangent arcs and lines, so no corner comes to a point.
+            c.move(5.4, 8.8)
+            c.h(6)
+            c.arc(rx: 1.5, ry: 1.5, largeArc: false, sweep: false, to: 7.25, 8.14)
+            c.line(9.26, 5.16)
+            c.arc(rx: 1.5, ry: 1.5, largeArc: false, sweep: true, to: 12, 6)
+            c.v(18)
+            c.arc(rx: 1.5, ry: 1.5, largeArc: false, sweep: true, to: 9.26, 18.84)
+            c.line(7.25, 15.86)
+            c.arc(rx: 1.5, ry: 1.5, largeArc: false, sweep: false, to: 6, 15.2)
+            c.h(5.4)
+            c.arc(rx: 1.8, ry: 1.8, largeArc: false, sweep: true, to: 3.6, 13.4)
+            c.v(10.6)
+            c.arc(rx: 1.8, ry: 1.8, largeArc: false, sweep: true, to: 5.4, 8.8)
+            c.close()
+            // Sound arcs, both centred on (10.9, 12).
+            c.move(15.08, 8.74)
+            c.arc(rx: 5.3, ry: 5.3, largeArc: false, sweep: true, to: 15.08, 15.26)
+            c.move(17.77, 5.59)
+            c.arc(rx: 9.4, ry: 9.4, largeArc: false, sweep: true, to: 17.77, 18.41)
         }
         return c.path
     }

@@ -313,7 +313,7 @@ struct ComposerFilePickerPopover: View {
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.line, lineWidth: 0.75))
         .task(id: query) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !directory.isEmpty, RemoteGitActionsClient.canSearchFiles(store: store) else {
+            guard !directory.isEmpty, RemoteGitActionsClient.canSearchFiles(store: store, hostID: hostID) else {
                 hits = []
                 return
             }

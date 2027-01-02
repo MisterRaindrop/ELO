@@ -1,16 +1,23 @@
-import { resolveDailyChatModel } from "../../../shared/daily-chat";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { terminalAgentLabel } from "../../../shared/agent-catalog";
+import type { ComposerAttachment } from "../../../shared/attachments";
 import type { ReasoningEffort } from "../../../shared/bot-contracts";
-import type { Language, SidebarProjectDirectory } from "../../../shared/contracts";
+import { ipcChannels, type ClipboardImageData, type Language, type SidebarProjectDirectory } from "../../../shared/contracts";
 import {
-  DAILY_CHAT_MAX_TITLE_CHARS, isNativeDailyChatDriver, type DailyChatCreateAndSendResponse, type DailyChatModelOption,
+  DAILY_CHAT_MAX_TITLE_CHARS, isNativeDailyChatDriver, resolveDailyChatModel, type DailyChatCreateAndSendResponse, type DailyChatModelOption,
   type DailyChatPermission, type DailyChatPromotedTarget, type DailyChatSummary, type DailyChatTargetBinding,
 } from "../../../shared/daily-chat";
+import { coreHostId } from "../../../shared/execution-contracts";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
+import {
+  AttachmentDropOverlay, AttachmentStrip, buildOutgoingAttachments, getPathForDroppedFile, isNativeOsFileDrag,
+  useComposerAttachments, type UseComposerAttachmentsOptions,
+} from "../attachments";
+import { SendIcon } from "../bot/workspace/workspace-icons";
 import { ChatView, ComposerTools, type ChatViewProps } from "../chat/ChatView";
+import { confirmAction } from "../components/ConfirmSheet";
 import { ComposerIdleScene } from "../composer-idle-scene";
 import { SnapShotCaptureChip } from "../chat/SnapShotCaptureChip";
 import { chatDraft } from "../chat/chat-draft";
@@ -18,8 +25,9 @@ import type { ChatImage } from "../chat/chat-feed";
 import { fitStructuredChatImage } from "../chat/structured-chat-feed";
 import type { SettingsPage } from "../forms/settings-catalog";
 import { InlineTextEdit } from "../InlineTextEdit";
+import { reducedMotion } from "../motion";
 import { MenuItem, PermissionIcon } from "../session/new-session-menu";
-import { ChevronIcon, CloseIcon, MoreIcon } from "../shell/icons";
+import { ChevronIcon, MoreIcon } from "../shell/icons";
 import { createDailyChatFeed } from "./daily-chat-feed";
 import { dailyChatAccountLabels, dailyChatModelLabel, DailyChatModelPicker, DailyChatPopover, isSelectableDailyChatModel } from "./DailyChatModelPicker";
 import { PromoteDailyChatDialog, type DailyChatPromoteHost } from "./PromoteDailyChatDialog";
@@ -28,6 +36,60 @@ import "./daily-chat.css";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
+const FIRST_SEND_HANDOFF_TTL_MS = 1500;
+const FIRST_SEND_HANDOFF_PENDING_MS = 120;
+const FIRST_SEND_HANDOFF_DURATION_MS = 190;
+const FIRST_SEND_HANDOFF_EASING = "cubic-bezier(0.23, 1, 0.32, 1)";
+const FIRST_SEND_HANDOFF_MIN_DELTA_PX = 4;
+
+interface FirstSendHandoff {
+  chatId: string;
+  fromBottom: number;
+  capturedAt: number;
+}
+
+let pendingFirstSendHandoff: FirstSendHandoff | null = null;
+
+function clearFirstSendHandoff(): void {
+  pendingFirstSendHandoff = null;
+}
+
+function handoffMotionAllowed(): boolean {
+  return !reducedMotion() && document.documentElement.dataset.reduceEffects !== "true";
+}
+
+function isValidFirstSendHandoff(record: FirstSendHandoff | null, chatId: string): record is FirstSendHandoff {
+  if (!record || record.chatId !== chatId) return false;
+  if (!handoffMotionAllowed()) return false;
+  return Date.now() - record.capturedAt <= FIRST_SEND_HANDOFF_TTL_MS;
+}
+
+function captureFirstSendHandoff(chatId: string, composer: HTMLElement | null): void {
+  if (!composer || !composer.isConnected || !handoffMotionAllowed()) {
+    clearFirstSendHandoff();
+    return;
+  }
+  const { bottom } = composer.getBoundingClientRect();
+  if (!Number.isFinite(bottom)) {
+    clearFirstSendHandoff();
+    return;
+  }
+  pendingFirstSendHandoff = {
+    chatId,
+    fromBottom: bottom,
+    capturedAt: Date.now(),
+  };
+}
+
+function consumeFirstSendHandoff(chatId: string): FirstSendHandoff | null {
+  const record = pendingFirstSendHandoff;
+  pendingFirstSendHandoff = null;
+  return isValidFirstSendHandoff(record, chatId) ? record : null;
+}
+
+export function resetDailyChatHandoffForTests(): void {
+  clearFirstSendHandoff();
+}
 
 const copy = {
   "zh-CN": {
@@ -43,7 +105,8 @@ const copy = {
     },
     apiChat: "API 对话", sendTitle: "发送（⏎）",
     send: "发送", sending: "发送中…", newline: "⏎ 发送 · ⇧⏎ 换行", dismiss: "忽略中断回合",
-    removeImage: "移除图片", image: "图片", imageFailed: "无法读取图片", imageLarge: "每张图片最多 20 MB",
+    image: "图片", imageFailed: "无法读取图片", imageLarge: "每张图片最多 20 MB",
+    attachmentFailed: "附件未准备好，请重试或移除后再发送。",
     imageLimit: `一次最多 ${MAX_ATTACHED_IMAGES} 张图片`, imagesUnsupported: "当前模型不支持图片，请移除图片或选择其他模型。",
   },
   en: {
@@ -59,7 +122,8 @@ const copy = {
     },
     apiChat: "API chat", sendTitle: "Send (⏎)",
     send: "Send", sending: "Sending…", newline: "⏎ send · ⇧⏎ new line", dismiss: "Dismiss interrupted turn",
-    removeImage: "Remove image", image: "Image", imageFailed: "Could not read the image", imageLarge: "Each image must be 20 MB or smaller",
+    image: "Image", imageFailed: "Could not read the image", imageLarge: "Each image must be 20 MB or smaller",
+    attachmentFailed: "An attachment is not ready. Retry or remove it before sending.",
     imageLimit: `Attach up to ${MAX_ATTACHED_IMAGES} images`, imagesUnsupported: "Choose a model that supports images or remove the attachments.",
   },
 };
@@ -128,7 +192,7 @@ function unavailableModel(binding: DailyChatTargetBinding, effort: ReasoningEffo
   const native = isNativeDailyChatDriver(driver);
   const provider = terminalAgentLabel(binding.provider) ?? binding.provider;
   const model = binding.model ?? "";
-  const supportsEffort = native || driver === "antigravity" || effort !== "auto";
+  const supportsEffort = native || effort !== "auto";
   const id = JSON.stringify(binding.kind === "cli"
     ? [binding.provider, binding.accountId, model]
     : [binding.kind, binding.provider, binding.endpointFingerprint, model]);
@@ -154,21 +218,12 @@ function readImage(file: File, fallbackName: string, errorMessage: string): Prom
   });
 }
 
-function DraftImage({ file, name, remove, disabled, onRemove }: {
-  file: File; name: string; remove: string; disabled: boolean; onRemove(): void;
-}): React.JSX.Element {
-  const [url, setUrl] = useState("");
-  useEffect(() => {
-    const preview = URL.createObjectURL(file);
-    setUrl(preview);
-    return () => URL.revokeObjectURL(preview);
-  }, [file]);
-  return (
-    <span className="daily-chat-draft__image">
-      {url ? <img src={url} alt={name} /> : null}
-      <button type="button" aria-label={`${remove} · ${name}`} title={remove} disabled={disabled} onClick={onRemove}><CloseIcon size={12} /></button>
-    </span>
-  );
+async function readClipboardFallback(): Promise<ClipboardImageData | null> {
+  try {
+    return await window.moshi?.invoke<ClipboardImageData | null>(ipcChannels.clipboardReadImage) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function PermissionPicker({ language, permission, disabled, onSelect }: {
@@ -205,13 +260,58 @@ function Draft({
 }: DraftProps): React.JSX.Element {
   const t = copy[language];
   const { drafts, defaults, models, modelsLoading, modelsError, loadModels, createAndSend, updateDefaults } = dailyChats;
+  const composerRef = useRef<HTMLFormElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [initialDraft] = useState<DailyChatDraft>(() => ({
-    draftText: "", images: [], modelId: defaults.modelId, effort: defaults.effort, permission: "read-only", sending: false,
+    draftText: "", images: [], attachments: [], modelId: defaults.modelId, effort: defaults.effort, permission: "read-only", sending: false,
   }));
   const getDraft = (): ComposerDraft => drafts.get(draftId) ?? initialDraft;
   const draft = useSyncExternalStore(drafts.subscribe, getDraft);
   const [toolError, setToolError] = useState("");
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragging = isDraggingFiles && visible && !draft.sending;
+  const resetDrag = useCallback(() => {
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+  }, []);
+  const onItemsChange = useCallback<NonNullable<UseComposerAttachmentsOptions["onItemsChange"]>>((updater) => {
+    const latest = drafts.get(draftId);
+    if (!latest) return;
+    const attachments = typeof updater === "function" ? updater([...latest.attachments]) : updater;
+    // Staging may finish after Send was pressed. Keep the ready items even if delivery fails.
+    drafts.set(draftId, { ...latest, attachments, error: undefined, clientMessageId: latest.sending ? latest.clientMessageId : undefined });
+  }, [drafts, draftId]);
+  const attachmentsCtrl = useComposerAttachments({
+    hostId: coreHostId, disabled: draft.sending || !visible, language,
+    items: draft.attachments, onItemsChange, externalCount: draft.images.length,
+    onReadClipboardImage: readClipboardFallback, onError: setToolError,
+  });
+  const { retryAttachment } = attachmentsCtrl;
+  useEffect(() => {
+    // The previous composer cancelled its active jobs on unmount.
+    for (const item of drafts.get(draftId)?.attachments ?? []) {
+      if (item.status === "uploading") retryAttachment(item.id);
+    }
+  }, [draftId, drafts, retryAttachment]);
+  const stripItems = useMemo<ComposerAttachment[]>(() => [
+    ...draft.images.map(({ id, file, previewUrl }): ComposerAttachment => ({
+      id, kind: "image", category: "image", name: file.name || t.image, sizeBytes: file.size,
+      mimeType: file.type, status: "ready", previewUrl,
+    })),
+    ...attachmentsCtrl.attachments,
+  ], [draft.images, attachmentsCtrl.attachments, t.image]);
+
+  useEffect(() => {
+    clearFirstSendHandoff();
+  }, [draftId]);
+
+  useEffect(() => {
+    if (!visible) clearFirstSendHandoff();
+    if (!visible || draft.sending) resetDrag();
+  }, [visible, draft.sending, resetDrag]);
 
   useLayoutEffect(() => {
     if (!drafts.get(draftId)) drafts.set(draftId, initialDraft);
@@ -228,19 +328,26 @@ function Draft({
   const native = model && isNativeDailyChatDriver(model.driver);
   const accountLabels = useMemo(() => dailyChatAccountLabels(models, language), [models, language]);
   const account = model && accountLabels.get(model.id);
-  const imagesUnsupported = Boolean(model && draft.images.length && !model.capabilities.supportsImages);
-  const canSend = Boolean(model && isSelectableDailyChatModel(model) && !draft.sending && !imagesUnsupported
-    && (draft.draftText.trim() || draft.images.length || draft.snapshots?.length));
+  const hasImageAttachments = draft.images.length > 0 || attachmentsCtrl.attachments.some((item) => item.kind === "image");
+  const imagesUnsupported = Boolean(model && hasImageAttachments && !model.capabilities.supportsImages);
+  const canSend = Boolean(model && isSelectableDailyChatModel(model) && visible && !draft.sending && !imagesUnsupported
+    && (draft.draftText.trim() || stripItems.length || attachmentsCtrl.hasPendingTasks() || draft.snapshots?.length));
   const update = (changes: Partial<ComposerDraft>): void => {
     const latest = getDraft();
     if (!latest.sending) drafts.set(draftId, { ...latest, clientMessageId: undefined, error: undefined, ...changes });
   };
   const attach = (files: File[]): void => {
+    if (getDraft().sending || !visible) return;
+    setToolError("");
+    if (files.some((file) => getPathForDroppedFile(file))) {
+      void attachmentsCtrl.addDroppedFiles(files).catch((reason) => setToolError(dailyChatError(reason)));
+      return;
+    }
     const { images } = getDraft();
     const fitting = files.filter((file) => file.size <= MAX_IMAGE_BYTES);
-    const room = MAX_ATTACHED_IMAGES - images.length;
+    const room = Math.max(0, MAX_ATTACHED_IMAGES - images.length - attachmentsCtrl.attachments.length);
     setToolError(fitting.length > room ? t.imageLimit : fitting.length < files.length ? t.imageLarge : "");
-    const added = fitting.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file }));
+    const added = fitting.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file, previewUrl: URL.createObjectURL?.(file) }));
     if (added.length) update({ images: [...images, ...added] });
     textarea.current?.focus({ preventScroll: true });
   };
@@ -251,7 +358,7 @@ function Draft({
   };
 
   const send = async (): Promise<void> => {
-    if (!canSend || !model) return;
+    if (!model || !isSelectableDailyChatModel(model) || !visible || imagesUnsupported || (!canSend && !attachmentsCtrl.hasPendingTasks())) return;
     const current = getDraft();
     if (current.sending) return;
     const clientMessageId = current.clientMessageId ?? crypto.randomUUID();
@@ -260,18 +367,39 @@ function Draft({
     drafts.set(draftId, { ...current, sending: true, error: undefined, clientMessageId });
     let result: DailyChatCreateAndSendResponse;
     try {
-      const images = await Promise.all(current.images.map(async ({ file }) => (
-        fitStructuredChatImage(await readImage(file, t.image, t.imageFailed))
-      )));
+      let outgoing: Awaited<ReturnType<typeof buildOutgoingAttachments>> = { images: [], attachments: [] };
+      if (attachmentsCtrl.attachments.length || attachmentsCtrl.hasPendingTasks() || attachmentsCtrl.hasUploading) {
+        const uploadCheck = await attachmentsCtrl.waitForPendingUploads();
+        if (!uploadCheck.ok || uploadCheck.items.some((item) => item.status !== "ready")) {
+          throw new Error(uploadCheck.error || t.attachmentFailed);
+        }
+        if (!model.capabilities.supportsImages && uploadCheck.items.some((item) => item.kind === "image")) {
+          throw new Error(t.imagesUnsupported);
+        }
+        outgoing = await buildOutgoingAttachments(uploadCheck.items);
+      }
+      const images = await Promise.all([
+        ...current.images.map(async ({ file }) => fitStructuredChatImage(await readImage(file, t.image, t.imageFailed))),
+        ...outgoing.images.map((image) => fitStructuredChatImage(image)),
+      ]);
       const snapshots = current.snapshots?.map((snapshot) => formatSnapShotForPrompt(snapshot)) ?? [];
+      const text = [current.draftText, ...snapshots].filter(Boolean).join("\n\n");
+      if (!text.trim() && !images.length && !outgoing.attachments.length) throw new Error(t.attachmentFailed);
       result = await createAndSend({
-        draftId, clientMessageId, binding, text: [current.draftText, ...snapshots].filter(Boolean).join("\n\n"),
+        draftId, clientMessageId, binding, text,
         ...(native ? { permission: current.permission } : {}),
         ...(images.length ? { images } : {}),
+        ...(outgoing.attachments.length ? { attachments: outgoing.attachments } : {}),
       });
     } catch (reason) {
-      drafts.set(draftId, { ...current, sending: false, clientMessageId, error: dailyChatError(reason) });
+      clearFirstSendHandoff();
+      drafts.set(draftId, { ...getDraft(), sending: false, clientMessageId, error: dailyChatError(reason) });
       return;
+    }
+    if (visibleRef.current && composerRef.current?.isConnected) {
+      captureFirstSendHandoff(result.chat.id, composerRef.current);
+    } else {
+      clearFirstSendHandoff();
     }
     drafts.set(draftId);
     onDraftSent(draftId, result);
@@ -283,7 +411,46 @@ function Draft({
       <div className="new-session__page daily-chat-draft">
         <div className="daily-chat-draft__content">
           <h2 className="new-session__heading">{t.welcome}</h2>
-          <form className="new-session__composer daily-chat-draft__composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+          <form
+            ref={composerRef}
+            className="new-session__composer daily-chat-draft__composer"
+            data-drop={dragging ? "true" : undefined}
+            onDragEnter={(event) => {
+              if (!isNativeOsFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (draft.sending || !visible) return;
+              dragDepthRef.current++;
+              setIsDraggingFiles(true);
+            }}
+            onDragOver={(event) => {
+              if (!isNativeOsFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.dataTransfer.dropEffect = draft.sending || !visible ? "none" : "copy";
+              if (!draft.sending && visible && !dragDepthRef.current) {
+                dragDepthRef.current = 1;
+                setIsDraggingFiles(true);
+              }
+            }}
+            onDragLeave={(event) => {
+              if (!dragDepthRef.current) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const related = event.relatedTarget;
+              if (--dragDepthRef.current === 0 || !related || (related instanceof Node && !event.currentTarget.contains(related))) resetDrag();
+            }}
+            onDrop={(event) => {
+              if (!isNativeOsFileDrag(event.dataTransfer)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              resetDrag();
+              if (draft.sending || !visible) return;
+              setToolError("");
+              void attachmentsCtrl.addDroppedFiles(Array.from(event.dataTransfer.files)).catch((reason) => setToolError(dailyChatError(reason)));
+            }}
+            onSubmit={(event) => { event.preventDefault(); void send(); }}>
+            <AttachmentDropOverlay active={dragging} language={language} isRemoteHost={false} />
             {draft.snapshots?.length ? (
               <div className="chat-composer__snapshots">
                 {draft.snapshots.map((snapshot) => (
@@ -292,23 +459,31 @@ function Draft({
                 ))}
               </div>
             ) : null}
-            {draft.images.length ? (
-              <div className="daily-chat-draft__images">
-                {draft.images.map(({ id, file }) => (
-                  <DraftImage key={id} file={file} name={file.name || t.image} remove={t.removeImage} disabled={draft.sending}
-                    onRemove={() => { setToolError(""); update({ images: draft.images.filter((image) => image.id !== id) }); }} />
-                ))}
-              </div>
+            {stripItems.length ? (
+              <AttachmentStrip items={stripItems} language={language} visible={visible} disabled={draft.sending || !visible}
+                maxItems={MAX_ATTACHED_IMAGES} getLocalFile={attachmentsCtrl.getLocalFile}
+                onRemove={(id) => {
+                  setToolError("");
+                  if (draft.images.some((item) => item.id === id)) update({ images: draft.images.filter((item) => item.id !== id) });
+                  else attachmentsCtrl.removeAttachment(id);
+                }}
+                onCancel={attachmentsCtrl.cancelAttachment} onRetry={retryAttachment} />
             ) : null}
             <textarea ref={textarea} aria-label={t.message} placeholder={model ? t.firstMessage(dailyChatModelLabel(model, language)) : t.message}
               rows={3} value={draft.draftText}
               disabled={draft.sending} spellCheck={appearance?.composerSpellcheck ?? true}
               onChange={(event) => update({ draftText: event.target.value })}
               onPaste={(event) => {
-                const files = Array.from(event.clipboardData.files).filter((file) => IMAGE_TYPES.test(file.type));
-                if (!files.length) return;
-                event.preventDefault();
-                attach(files);
+                const files = Array.from(event.clipboardData?.files ?? []);
+                const hasNativePath = files.some((file) => getPathForDroppedFile(file));
+                const supportedImages = files.filter((file) => IMAGE_TYPES.test(file.type));
+                if (!hasNativePath && supportedImages.length > 0 && supportedImages.length === files.length) {
+                  event.preventDefault();
+                  attach(supportedImages);
+                  return;
+                }
+                setToolError("");
+                attachmentsCtrl.pasteFromClipboard(event.clipboardData, () => event.preventDefault());
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
@@ -317,6 +492,8 @@ function Draft({
               }} />
             <div className="new-session__composer-bar daily-chat-draft__toolbar">
               <ComposerTools language={language} disabled={draft.sending || !visible} onAttach={attach}
+                onPickFiles={() => { setToolError(""); return attachmentsCtrl.pickFiles(); }}
+                onPickFolders={() => { setToolError(""); return attachmentsCtrl.pickFolders(); }}
                 onCaptured={(snapshot) => {
                   if (!drafts.get(draftId)) return;
                   const snapshots = getDraft().snapshots ?? [];
@@ -336,10 +513,7 @@ function Draft({
                 onEffort={(next) => { if (model) selectModel(model, next); }} />
               <button type="submit" className="new-session__send" disabled={!canSend}
                 aria-label={t.send} title={t.sendTitle} aria-busy={draft.sending}>
-                {draft.sending ? <span className="new-session__spinner" aria-hidden="true" /> : (
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
-                )}
+                {draft.sending ? <span className="new-session__spinner" aria-hidden="true" /> : <SendIcon />}
               </button>
               <span className="daily-chat-draft__send-status" role="status">{draft.sending ? t.sending : ""}</span>
             </div>
@@ -351,8 +525,10 @@ function Draft({
                 visible
                 && !draft.sending
                 && !draft.draftText.trim()
-                && draft.images.length === 0
+                && stripItems.length === 0
+                && !attachmentsCtrl.hasPendingTasks()
                 && !(draft.snapshots?.length)
+                && !dragging
               }
             />
           </form>
@@ -406,6 +582,64 @@ function Conversation({
   const [dismissing, setDismissing] = useState(false);
   const [error, setError] = useState("");
   const title = useRef<HTMLButtonElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const consumedForChatRef = useRef<{ chatId: string; handoff: FirstSendHandoff | null } | null>(null);
+  const handoffAnimationRef = useRef<Animation | null>(null);
+  const [handoffPending, setHandoffPending] = useState<boolean>(
+    () => visible && isValidFirstSendHandoff(pendingFirstSendHandoff, summary.id),
+  );
+
+  useLayoutEffect(() => {
+    if (consumedForChatRef.current?.chatId !== summary.id) {
+      const handoff = visibleRef.current
+        ? consumeFirstSendHandoff(summary.id)
+        : (clearFirstSendHandoff(), null);
+      consumedForChatRef.current = { chatId: summary.id, handoff };
+    }
+    const handoff = consumedForChatRef.current.handoff;
+    if (!visibleRef.current || !handoff || !handoffMotionAllowed()) {
+      setHandoffPending(false);
+      return;
+    }
+    setHandoffPending(true);
+    const composer = sectionRef.current?.querySelector<HTMLElement>(".chat-composer");
+    let animation: Animation | null = null;
+    if (composer) {
+      const nextRect = composer.getBoundingClientRect();
+      const deltaY = handoff.fromBottom - nextRect.bottom;
+      if (Math.abs(deltaY) > FIRST_SEND_HANDOFF_MIN_DELTA_PX && typeof composer.animate === "function") {
+        animation = composer.animate(
+          [{ transform: `translateY(${deltaY}px)` }, { transform: "translateY(0)" }],
+          { duration: FIRST_SEND_HANDOFF_DURATION_MS, easing: FIRST_SEND_HANDOFF_EASING },
+        );
+        handoffAnimationRef.current = animation;
+      }
+    }
+    return () => {
+      animation?.cancel?.();
+      if (handoffAnimationRef.current === animation) handoffAnimationRef.current = null;
+    };
+  }, [summary.id]);
+
+  useEffect(() => {
+    if (!visible) {
+      handoffAnimationRef.current?.cancel?.();
+      handoffAnimationRef.current = null;
+      setHandoffPending(false);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!handoffPending) return;
+    if (error || !visible) {
+      setHandoffPending(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setHandoffPending(false), FIRST_SEND_HANDOFF_PENDING_MS);
+    return () => window.clearTimeout(timer);
+  }, [handoffPending, error, visible]);
 
   useEffect(() => {
     if (visible) void loadModels().catch(() => {});
@@ -419,6 +653,9 @@ function Conversation({
     return feed.subscribe((snapshot) => {
       setWorking(snapshot.status === "working");
       setDismissible(Boolean(snapshot.recovery && !snapshot.recovery.continueAt));
+      if (snapshot.events.length > 0 || snapshot.status === "unavailable" || snapshot.status === "stopped" || Boolean(snapshot.reason)) {
+        setHandoffPending(false);
+      }
     });
   }, [feed, visible]);
 
@@ -456,13 +693,22 @@ function Conversation({
   };
 
   return (
-    <section className="daily-chat" hidden={!visible} style={chatWidthStyle(appearance)}>
+    <section
+      ref={sectionRef}
+      className="daily-chat"
+      data-handoff-pending={handoffPending ? "true" : undefined}
+      hidden={!visible}
+      style={chatWidthStyle(appearance)}
+    >
       <Header sidebarToggle={sidebarToggle} action={visible ? (
         <ConversationMenu language={language} pinned={summary.pinned}
           onPromote={() => onPromote ? onPromote(summary.id) : setPromoteOpen(true)}
           onRename={() => setRenaming(true)} onPin={() => void run(() => pin(summary.id, !summary.pinned))}
           onRemove={() => {
-            if (window.confirm(t.confirmRemove(summary.title))) void run(() => remove(summary.id));
+            void confirmAction({ message: t.confirmRemove(summary.title), confirmLabel: t.remove, danger: true })
+              .then((confirmed) => {
+                if (confirmed) void run(() => remove(summary.id));
+              });
           }} />
       ) : null}>
         {renaming ? (
@@ -488,7 +734,7 @@ function Conversation({
           ))}
         </div>
       ) : null}
-      <ChatView key={feed.draftKey} feed={feed} language={language} visible={visible} takeFocus={takeFocus}
+      <ChatView key={feed.draftKey} feed={feed} hostId={coreHostId} isRemoteHost={false} language={language} visible={visible} takeFocus={takeFocus}
         appearance={appearance} revealPromptRequest={revealPromptRequest} onPromptRevealed={onPromptRevealed} onSideAsk={onSideAsk}
         composerControls={<>
           {native ? (
@@ -540,6 +786,7 @@ function ConversationMenu({ language, pinned, onPromote, onRename, onPin, onRemo
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event): void => {
+      if (event.type === "scroll" && event.target instanceof HTMLElement && event.target.dataset.eloAutoPin === "true") return;
       if (event.target instanceof Node && (menu.current?.contains(event.target) || opener.current?.contains(event.target))) return;
       setOpen(false);
     };

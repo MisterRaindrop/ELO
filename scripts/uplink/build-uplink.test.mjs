@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import afterPack from "../after-pack.cjs";
@@ -436,3 +436,121 @@ done
     assert.match(run(), /verified archives/u);
   }));
 }
+
+function mockUplinkDocker(root) {
+  const seed = join(root, "seed");
+  mkdirSync(seed);
+  fixture(seed);
+  writeFileSync(join(root, "docker"), `#!/bin/sh
+set -eu
+if [ "$1" = build ]; then echo image; exit 0; fi
+echo run >> "$TEST_ROOT/docker-log"
+for arg do
+  case "$arg" in *:/out) cp "$TEST_ROOT"/seed/*.tar.gz "\${arg%:/out}/" ;; esac
+done
+`, { mode: 0o755 });
+  return { TEST_ROOT: root, PATH: `${root}:${process.env.PATH}`, ELO_DOCKER_CARGO_CACHE_DIR: join(root, "docker-cargo") };
+}
+
+test("reuses a verified musl pair across versions and worktrees but invalidates build inputs and corruption", isolated((root) => {
+  const cache = join(root, "cache");
+  const docker = mockUplinkDocker(root);
+  const log = join(root, "docker-log");
+  function checkout(name, version) {
+    const dir = join(root, name);
+    for (const file of ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+      "scripts/build-artifact-cache.mjs", "scripts/remote-daemon/cargo-inputs.mjs",
+      "scripts/uplink/Dockerfile", "scripts/uplink/build-in-container.sh", "scripts/uplink/build-uplink.mjs",
+      "crates/elo-uplink/Cargo.toml", "crates/elo-relay-transport/Cargo.toml"]) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true });
+      copyFileSync(new URL(`../../${file}`, import.meta.url), join(dir, file));
+    }
+    symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(dir, "node_modules"), "dir");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
+    return dir;
+  }
+
+  const run = (cwd, ...args) => {
+    execFileSync(process.execPath, ["scripts/uplink/build-uplink.mjs", ...args], {
+      cwd, stdio: "pipe", env: { ...process.env, ...docker, ELO_BUILD_CACHE_DIR: cache },
+    });
+    const out = join(cwd, "out/uplink");
+    const json = readFileSync(join(out, manifestName));
+    const manifest = JSON.parse(json);
+    assert.equal(manifest.sourceHash, computeUplinkSourceHash(cwd));
+    assert.equal(readFileSync(join(out, "SHA256SUMS"), "utf8"), checksums(manifest, json));
+    return manifest;
+  };
+  const calls = () => readFileSync(log, "utf8").trim().split("\n").length;
+  const first = checkout("first", "1.0.0");
+  const second = checkout("second", "1.0.1");
+  const a = run(first);
+  const b = run(second);
+  assert.equal(b.appVersion, "1.0.1");
+  assert.notEqual(b.sourceHash, a.sourceHash);
+  assert.deepEqual(b.artifacts, a.artifacts);
+  assert.equal(calls(), 1);
+  writeFileSync(join(second, "crates/unrelated.rs"), "unrelated");
+  run(second);
+  assert.equal(calls(), 1);
+  const entries = join(cache, "artifacts-v1");
+  const file = join(entries, readdirSync(entries)[0], "0.tar.gz");
+  writeFileSync(file, Buffer.alloc(readFileSync(file).length));
+  rmSync(join(second, "out"), { recursive: true });
+  run(second);
+  assert.equal(calls(), 2);
+  writeFileSync(join(second, "crates/elo-relay-transport/schema.sql"), "shared input");
+  run(second);
+  assert.equal(calls(), 3);
+  run(second, "--force");
+  assert.equal(calls(), 4);
+}));
+
+if (process.platform === "darwin") test("one local Darwin build feeds both signers, then both archive caches", { timeout: 30_000 }, isolated((root) => {
+  const cargo = join(root, "cargo");
+  const dir = join(root, "native");
+  const cache = join(root, "cache");
+  const target = join(root, "target");
+  const env = { ...process.env, CARGO: cargo, CARGO_TARGET_DIR: target, ELO_DARWIN_PREBUILT_DIR: dir,
+    ELO_BUILD_CACHE_DIR: cache, MOSHI_SIGNED: "0", ELO_SKIP_UPLINK_BUILD: "0", SOURCE_DATE_EPOCH: "0", CARGO_NET_OFFLINE: "0",
+    TMPDIR: root, CLANG_MODULE_CACHE_PATH: join(root, "modules"), ...mockUplinkDocker(root) };
+  writeFileSync(cargo, `#!/bin/sh
+set -eu
+test "$CARGO_PROFILE_RELEASE_STRIP" = symbols
+case "$CARGO_ENCODED_RUSTFLAGS" in *"--remap-path-prefix=$PWD=/src"*) ;; *) exit 1 ;; esac
+echo "$*" >> "$TEST_ROOT/calls"
+test "$4" = --target
+out="$CARGO_TARGET_DIR/$5/release"
+mkdir -p "$out"
+echo 'int main(void) {return 0;}' | /usr/bin/cc -x c - -o "$out/fixture"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --bin ]; then shift; cp "$out/fixture" "$out/$1"; fi
+  shift
+done
+`, { mode: 0o755 });
+  const binaries = buildLocalRustBinaries({ cargo, env, outDir: join(root, "app") });
+  assert.equal(binaries.length, 4);
+  const run = (name) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { join } from "node:path";
+    import { buildAndPublish, parseArgs } from "./scripts/remote-daemon/build-remote-daemon.mjs";
+    import { buildUplink, parseUplinkArgs } from "./scripts/uplink/build-uplink.mjs";
+    const [root, name] = process.argv.slice(1);
+    const options = parseArgs(["--release", "--darwin-only", "--out", join(root, name, "daemon")]);
+    await buildAndPublish(options, join(root, "remote-cache"));
+    buildUplink(join(root, name, "uplink"), undefined, parseUplinkArgs(["--darwin"]));
+  `, root, name], { cwd: fileURLToPath(new URL("../../", import.meta.url)), encoding: "utf8", stdio: "pipe", env });
+  run("first");
+  assert.match(run("first"), /up-to-date, reusing verified archives/u);
+  const output = run("second");
+  assert.match(output, /reusing verified darwin-.* rust archives/u);
+  assert.match(output, /reusing verified darwin .* archives/u);
+  assert.match(output, /reusing verified linux .* archives/u);
+  assert.equal(readFileSync(join(root, "docker-log"), "utf8"), "run\n");
+  assert.equal(readFileSync(join(root, "calls"), "utf8").trim().split("\n").length, 1);
+  const record = join(dir, "moshi-daemon.json");
+  const expected = JSON.parse(readFileSync(record));
+  writeFileSync(record, JSON.stringify({ ...expected, sourceHash: "stale" }));
+  assert.throws(() => run("stale"), /Changed Darwin input/u);
+  writeFileSync(record, JSON.stringify({ ...expected, sha256: "changed" }));
+  assert.throws(() => run("third"), /Changed Darwin input/u);
+}));

@@ -12,6 +12,7 @@ import { effectCopy, seasonCopy } from "./skin-copy";
 import { skinErrorMessage } from "./skin-errors";
 import type { SkinController } from "./useSkinLibrary";
 import { useFocusScope } from "../focus-scope";
+import { confirmAction } from "../components/ConfirmSheet";
 import { defaultDisplaySettings, type DisplaySettings } from "../display-settings";
 import { SkinTerminalPreview } from "./SkinTerminalPreview";
 import { animationBytes } from "../../../shared/skin-media";
@@ -72,8 +73,18 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
   const label = (chinese: string, english: string): string => zh ? chinese : english;
   const discard = (): void => {
     if (lock.current) return;
-    if (dirty && !window.confirm(label("放弃未应用的外观修改？", "Discard skin changes you haven’t applied?"))) return;
-    onClose();
+    if (!dirty) {
+      onClose();
+      return;
+    }
+    void confirmAction({
+      title: label("放弃未应用的修改", "Discard changes"),
+      message: label("放弃未应用的外观修改？", "Discard skin changes you haven’t applied?"),
+      confirmLabel: label("放弃", "Discard"),
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed && mounted.current) onClose();
+    });
   };
   useFocusScope(panel, { kind: "modal", initialFocus: "first", onEscape: discard });
   const previewTerminalSkin = draftTerminalFollowSkin && !original && !compare;
@@ -181,7 +192,22 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
           draftEdited.current = true;
           setDraft({ ...tuning, id: next.custom[next.custom.length - 1].id }); setName(""); setNotice(label("副本已保存，应用后生效。", "Copy saved. Apply to activate."));
         })}>{label("存为副本", "Save copy")}</button><button type="button" disabled={busy} onClick={() => void run(async () => { const { id: _id, ...tuning } = draft; if (await controller.exportSkin(packSkin(skin, tuning))) setNotice(label("皮肤包已导出。", "Skin package exported.")); })}>{label("导出", "Export")}</button>
-          {skin.id.startsWith("custom-") && <button type="button" disabled={busy} onClick={() => { if (window.confirm(label(`删除“${skin.name}”？如果正在使用，会恢复原生外观。`, `Delete “${skin.name}”? An active skin will reset to Original.`))) void run(async () => { const next = await controller.remove(skin.id); draftEdited.current = true; setDraft({ ...next.settings }); setNotice(label("已从本地皮肤库删除。", "Removed from your local library.")); }); }}>{label("删除", "Delete")}</button>}
+          {skin.id.startsWith("custom-") && <button type="button" disabled={busy} onClick={() => {
+            void confirmAction({
+              title: label("删除外观", "Delete skin"),
+              message: label(`删除“${skin.name}”？如果正在使用，会恢复原生外观。`, `Delete “${skin.name}”? An active skin will reset to Original.`),
+              confirmLabel: label("删除", "Delete"),
+              danger: true,
+            }).then((confirmed) => {
+              if (!confirmed || !mounted.current) return;
+              void run(async () => {
+                const next = await controller.remove(skin.id);
+                draftEdited.current = true;
+                setDraft({ ...next.settings });
+                setNotice(label("已从本地皮肤库删除。", "Removed from your local library."));
+              });
+            });
+          }}>{label("删除", "Delete")}</button>}
         </div>
         <div className="skin-studio__actions"><button type="button" disabled={busy} onClick={() => { draftEdited.current = true; setDraft({ ...defaultSkinSettings }); }}>{label("恢复原生", "Reset")}</button><button type="button" className="skin-apply" disabled={busy || !controller.ready || Boolean(controller.error)} onClick={() => void run(async () => { await controller.apply(draft); if (draftTerminalFollowSkin !== terminalSettings.terminalFollowSkin) onTerminalFollowSkinChange?.(draftTerminalFollowSkin); onClose(true); })}>{busy ? label("处理中…", "Working…") : label(dirty ? "应用皮肤" : "应用并关闭", dirty ? "Apply skin" : "Apply & close")}</button></div>
       </footer>}

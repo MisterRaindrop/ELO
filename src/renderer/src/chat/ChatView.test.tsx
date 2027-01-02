@@ -9,6 +9,8 @@ import { ipcChannels } from "../../../shared/contracts";
 import { chatSettings, setChatSettings } from "./chat-settings";
 import { ChatView } from "./ChatView";
 import { ChatDraft } from "./chat-draft";
+import { applyRows } from "./chat-rows";
+import { PromptStashStore } from "./prompt-stash";
 import { MCP_APP_MIME_TYPE, MCP_APP_SANDBOX_ATTR } from "../../../shared/mcp-apps";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
 
@@ -35,6 +37,69 @@ function fakeFeed(initial: Partial<ChatSnapshot> = {}) {
 }
 
 describe("ChatView", () => {
+  it("opens Work Chat file links against the chat cwd with their line and cancels browser navigation", () => {
+    const { feed } = fakeFeed({ events: [
+      { id: "u", kind: "user", text: "[README.md](/repo/README.md)" },
+      { id: "a", kind: "assistant", text: [
+        "[plan.md](docs/plan.md#L12)", "[spec.md](file:///repo/spec.md#L8)", "[notes.md](notes.md:5)",
+        "[**nested**](./docs/../src/a%20b.ts:7:2)", "[web](https://example.com)", "[unsafe](javascript:alert(1))", "[section](#anchor)",
+      ].join(" ") },
+    ] });
+    const open = vi.fn();
+    const bubble = vi.fn();
+    render(<div onClick={bubble}><ChatView feed={feed} language="en" cwd="/work/project" onOpenFile={open} /></div>);
+    for (const name of ["README.md", "plan.md", "spec.md", "notes.md", "nested", "unsafe", "section"]) {
+      expect(fireEvent.click(screen.getByText(name))).toBe(false);
+    }
+    expect(bubble).not.toHaveBeenCalled();
+    expect(open.mock.calls).toEqual([
+      ["/repo/README.md", undefined], ["/work/project/docs/plan.md", 12], ["/repo/spec.md", 8],
+      ["/work/project/notes.md", 5], ["/work/project/src/a b.ts", 7],
+    ]);
+    const web = screen.getByRole("link", { name: "web" });
+    expect(web).toHaveAttribute("target", "_blank");
+    expect(fireEvent.click(web)).toBe(true);
+    expect(open).toHaveBeenCalledTimes(5);
+  });
+
+  it("routes links in folded reasoning and the artifact review through the same chat", () => {
+    const { feed } = fakeFeed({
+      events: [
+        { id: "u", kind: "user", text: "Check the design" },
+        { id: "k", kind: "thinking", text: "[reasoning](../design.md#L4)" },
+        { id: "a", kind: "assistant", text: "Please review." },
+      ],
+      prompt: { id: "p", title: "Review", kind: "question", options: [], interaction: {
+        id: "review", kind: "review", revision: 1, title: "Review", source: { agent: "codex", transport: "codex" },
+        artifact: { id: "doc", title: "Plan", revision: "1", kind: "markdown", mimeType: "text/markdown",
+          summary: "[summary](./summary.md)", inlineContent: "[draft](file:///tmp/plan.md#L3)" },
+        decisions: [{ id: "ok", label: "Approve", effect: "continue", comment: "none" }],
+      } },
+    });
+    const open = vi.fn();
+    render(<ChatView feed={feed} language="zh-CN" cwd="/repo/docs" onOpenFile={open} />);
+    fireEvent.click(screen.getByRole("button", { name: "已思考" }));
+    fireEvent.click(screen.getByRole("button", { name: /思考过程/u }));
+    expect(fireEvent.click(screen.getByText("reasoning"))).toBe(false);
+    expect(fireEvent.click(screen.getByText("summary"))).toBe(false);
+    fireEvent.click(screen.getByText("预览"));
+    expect(fireEvent.click(screen.getByText("draft"))).toBe(false);
+    expect(open.mock.calls).toEqual([["/repo/design.md", 4], ["/repo/docs/summary.md", undefined], ["/tmp/plan.md", 3]]);
+  });
+
+  it("resolves cached messages in the current workspace and leaves home and drive paths absolute", () => {
+    const { feed } = fakeFeed({ events: [{ id: "a", kind: "assistant",
+      text: "[same](same.md) [home](~/notes.md) [drive](D:/docs/Hello.md#L2)" }] });
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = render(<ChatView feed={feed} language="en" cwd="/first" onOpenFile={first} />);
+    fireEvent.click(screen.getByText("same"));
+    rerender(<ChatView feed={feed} language="en" cwd="/other" onOpenFile={second} />);
+    for (const name of ["same", "home", "drive"]) fireEvent.click(screen.getByText(name));
+    expect(first.mock.calls).toEqual([["/first/same.md", undefined]]);
+    expect(second.mock.calls).toEqual([["/other/same.md", undefined], ["~/notes.md", undefined], ["D:/docs/Hello.md", 2]]);
+  });
+
   it("shows a timestamp only on the last assistant row of each settled turn", () => {
     const at = new Date().toISOString();
     const events: ChatSnapshot["events"] = [
@@ -496,15 +561,19 @@ describe("ChatView", () => {
       expect(process).toHaveTextContent("16s");
       push({ status: "working", prompt: undefined, activeTurn: { ...activeTurn, waitedMs: 5000 }, permissionPendingRestart: true });
       expect(container.querySelector(".chat-view__dock .chat-view__status--warning")).toBeTruthy();
-      expect(process).toHaveTextContent("正在探索16s›");
+      expect(process).toHaveTextContent("正在探索16s");
+      expect(process.querySelector(".chat-process__arrow svg")).toBeTruthy();
       expect(process.querySelector("[data-run-item]")).toBeNull();
       fireEvent.click(process.querySelector("button")!);
       expect(process.querySelector("[data-run-item='read']")).toBeTruthy();
+      expect(process.querySelector(".chat-process__meta")).toHaveTextContent("1 步");
       fireEvent.click(process.querySelector("button")!);
       push({ status: "idle", activeTurn: undefined, events: [user, { ...events[1]!, endedAt: Date.now() },
         { id: "reply", kind: "assistant", text: "Done" }] });
       act(() => vi.advanceTimersByTime(5000));
       expect(process).toHaveTextContent("已探索16s");
+      expect(process.querySelector(".chat-process__detail")).toBeNull();
+      expect(process.querySelector("button")).toHaveAttribute("aria-label", "已探索 · 1 步");
       expect(process.querySelector("button")).toHaveAttribute("aria-expanded", "false");
       expect(container.querySelectorAll(".chat-row--process")).toHaveLength(1);
       push({ events: [user] });
@@ -1048,6 +1117,19 @@ describe("ChatView", () => {
     }
   });
 
+  it("keeps only account quota in the tools menu when the model pill displays context", () => {
+    const { feed } = fakeFeed({ contextUsage: { usedTokens: 50000, maxTokens: 200000 } });
+    render(<ChatView feed={feed} language="zh-CN" composerControls={<span>模型</span>} accountQuota={{
+      provider: "claude", status: "ok", plan: "Pro", updatedAt: new Date().toISOString(),
+      windows: [{ id: "5h", label: "5h", detailLabel: "5 小时窗口", usedPercent: 32 }],
+    }} />);
+    fireEvent.click(screen.getByRole("button", { name: "附件与工具" }));
+    expect(screen.queryByText(/25%/u)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /32%/u }));
+    expect(screen.getByText("当前账号额度")).toBeInTheDocument();
+    expect(screen.queryByText("上下文窗口")).toBeNull();
+  });
+
   it("renders Composer permission picker, switches permission, shows Stop during waiting, and displays context/quota ring", async () => {
     const setPermission = vi.fn().mockResolvedValue(undefined);
     const onOpenQuota = vi.fn();
@@ -1259,6 +1341,144 @@ describe("ChatView", () => {
     expect(container.querySelector(".chat-process__summary .chat-process__recovered")).toBeNull();
   });
 
+  it("integrates StepPlanChip toggle, hidden update_steps with ChatFindBar compatibility, and RunningItems popover-to-drawer flow", async () => {
+    const listRunningItems = vi.fn(async () => ({
+      chatId: "chat-agy",
+      revision: 1,
+      items: [
+        {
+          id: "bg-1",
+          kind: "background_task" as const,
+          title: "npm run release:oneclick",
+          status: "running" as const,
+          detail: "Building dmg...",
+          startedAt: Date.now() - 5_000,
+          inspectId: "insp-bg-1",
+        },
+      ],
+    }));
+    const inspectRunningItem = vi.fn(async () => ({
+      chatId: "chat-agy",
+      inspectId: "insp-bg-1",
+      kind: "background_task" as const,
+      title: "npm run release:oneclick",
+      status: "running" as const,
+      logTail: "Packaging app...\nDone 40%",
+    }));
+    const { feed } = fakeFeed({
+      agent: "antigravity",
+      status: "working",
+      activeTurn: { id: "turn-1", userEventId: "u1", startedAt: Date.now() - 8_000 },
+      plan: [
+        { id: "s1", title: "Compile renderer", status: "completed" },
+        { id: "s2", title: "Package installer", status: "in_progress" },
+      ],
+      runningSummary: { revision: 1, backgroundTaskCount: 1, subagentCount: 0, totalCount: 1 },
+      events: [
+        { id: "u1", kind: "user", text: "Build release" },
+        { id: "p1", kind: "tool", name: "Run update_steps", text: '{"steps":[{"title":"SECRET_PLAN_ONLY"}]}', callID: "cp1", metaTool: "plan", toolStatus: "completed" },
+        { id: "pr1", kind: "result", text: "ok", callID: "cp1" },
+        { id: "t1", kind: "tool", name: "execute", text: '{"CommandLine":"npm run release:oneclick"}', callID: "c1", toolStatus: "running" },
+        { id: "a1", kind: "assistant", text: "Release script is running now." },
+      ],
+    });
+    const extendedFeed: ChatFeed = { ...feed, listRunningItems, inspectRunningItem };
+
+    render(<ChatView feed={extendedFeed} language="zh-CN" />);
+
+    // StepPlanChip toggles ChatPlanDock cleanly.
+    const chip = screen.getByTestId("step-plan-chip");
+    expect(chip).toHaveTextContent("1/2 步");
+    expect(screen.getByTestId("step-plan")).toBeVisible();
+    fireEvent.click(chip);
+    expect(screen.queryByTestId("step-plan")).toBeNull();
+    fireEvent.click(chip);
+    expect(screen.getByTestId("step-plan")).toBeVisible();
+
+    // Open Find bar (Cmd+F) and confirm hidden update_steps payload does not produce broken ghost matches.
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const searchBox = screen.getByRole("searchbox");
+    fireEvent.change(searchBox, { target: { value: "SECRET_PLAN_ONLY" } });
+    expect(screen.getByText("无匹配")).toBeVisible();
+    fireEvent.keyDown(searchBox, { key: "Escape" });
+
+    // Open RunningItemsPopover on demand -> click item -> open read-only ChatRunningItemDrawer.
+    fireEvent.click(screen.getByTestId("running-items-trigger"));
+    expect(await screen.findByTestId("running-items-card")).toBeVisible();
+    expect(listRunningItems).toHaveBeenCalledOnce();
+    fireEvent.click(await screen.findByTestId("running-item-bg-1"));
+    expect(await screen.findByTestId("running-item-drawer")).toBeVisible();
+    expect(await screen.findByTestId("running-item-log")).toHaveTextContent("Packaging app...");
+  });
+
+  it("moves completed step plan from the bottom dock inline beside the settled ProcessRow", () => {
+    const { feed, push } = fakeFeed({
+      agent: "antigravity",
+      status: "working",
+      activeTurn: { id: "turn-1", userEventId: "u1", startedAt: Date.now() - 4_000 },
+      plan: [
+        { id: "s1", title: "Inspect layout", status: "completed" },
+        { id: "s2", title: "Summarize findings", status: "in_progress" },
+      ],
+      events: [
+        { id: "u1", kind: "user", text: "Summarize README" },
+        { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000 },
+        {
+          id: "p1", kind: "tool", name: "update_steps", callID: "cp1", metaTool: "plan", toolStatus: "completed",
+          text: JSON.stringify({
+            steps: [
+              { title: "Inspect layout", status: "done" },
+              { title: "Summarize findings", status: "in_progress" },
+            ],
+          }),
+        },
+        { id: "pr1", kind: "result", text: "OK", callID: "cp1" },
+      ],
+    });
+
+    render(<ChatView feed={feed} language="zh-CN" />);
+    // While working, the plan stays in the bottom dock and does not duplicate inline.
+    expect(screen.getByTestId("step-plan-chip")).toHaveTextContent("1/2 步");
+    expect(screen.queryByTestId("inline-step-plan-chip")).toBeNull();
+
+    // Once the turn finishes, the bottom dock vacates and the completed plan attaches inline beside the settled ProcessRow.
+    push({
+      status: "idle",
+      activeTurn: undefined,
+      lastTurn: { status: "done", endedAt: new Date().toISOString() },
+      plan: [
+        { id: "s1", title: "Inspect layout", status: "completed" },
+        { id: "s2", title: "Summarize findings", status: "completed" },
+      ],
+      events: [
+        { id: "u1", kind: "user", text: "Summarize README" },
+        { id: "th1", kind: "thinking", text: "Planning steps", startedAt: Date.now() - 4_000, endedAt: Date.now() - 1_000 },
+        {
+          id: "p2", kind: "tool", name: "update_steps", callID: "cp2", metaTool: "plan", toolStatus: "completed",
+          text: JSON.stringify({
+            steps: [
+              { title: "Inspect layout", status: "done" },
+              { title: "Summarize findings", status: "done" },
+            ],
+          }),
+        },
+        { id: "pr2", kind: "result", text: "OK", callID: "cp2" },
+        { id: "a1", kind: "assistant", text: "Summary ready." },
+      ],
+    });
+
+    expect(screen.queryByTestId("step-plan-chip")).toBeNull();
+    expect(screen.queryByTestId("step-plan")).toBeNull();
+    const inlineChip = screen.getByTestId("inline-step-plan-chip");
+    expect(inlineChip).toHaveTextContent("2/2 步");
+    expect(screen.queryByTestId("inline-step-plan")).toBeNull();
+
+    fireEvent.click(inlineChip);
+    expect(screen.getByTestId("inline-step-plan")).toHaveTextContent("Summarize findings");
+    fireEvent.click(inlineChip);
+    expect(screen.queryByTestId("inline-step-plan")).toBeNull();
+  });
+
   it("supports drag-and-drop files/folders, ignores internal drags, and renders sent bubble attachment cards", async () => {
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === "attachment:inspect") {
@@ -1366,5 +1586,357 @@ describe("ChatView", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("releases auto-follow on pointerdown over message text when scrollable, ignores interactive controls and non-overflowing scrollers, and sets eloAutoPin during pinToBottom", async () => {
+    const { feed, push } = fakeFeed({
+      status: "working",
+      events: [
+        { id: "u1", kind: "user", text: "Explain" },
+        { id: "a1", kind: "assistant", text: "Streaming answer text" },
+      ],
+    });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    let scrollHeight = 400;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+    });
+
+    // Without overflow, neither upward wheel nor pointerdown detaches follow.
+    fireEvent.wheel(scroll, { deltaY: -10 });
+    expect(scroll.style.overflowAnchor).toBe("none");
+    const assistantText = screen.getByText("Streaming answer text");
+    fireEvent.pointerDown(assistantText, { button: 0 });
+    expect(scroll.style.overflowAnchor).toBe("none");
+
+    // Once overflow exists, pinToBottom marks data-elo-auto-pin synchronously and clears it afterward.
+    scrollHeight = 1400;
+    scroll.scrollTop = 900;
+    push({ events: [
+      { id: "u1", kind: "user", text: "Explain" },
+      { id: "a1", kind: "assistant", text: "Streaming answer text" },
+      { id: "a2", kind: "assistant", text: "Second streaming paragraph" },
+    ] });
+    expect(scroll.dataset.eloAutoPin).toBe("true");
+    await waitFor(() => expect(scroll.dataset.eloAutoPin).toBeUndefined());
+
+    // Clicking an interactive button inside a row does NOT release follow.
+    const rowButton = container.querySelector<HTMLButtonElement>(".chat-row--user button")!;
+    fireEvent.pointerDown(rowButton, { button: 0 });
+    expect(scroll.style.overflowAnchor).toBe("none");
+
+    // Pointerdown on non-interactive message text releases follow so drag-selecting never yanks text.
+    fireEvent.pointerDown(screen.getByText("Second streaming paragraph"), { button: 0 });
+    expect(scroll.style.overflowAnchor).toBe("auto");
+    expect(container.querySelector(".chat-view__latest")).toBeTruthy();
+  });
+
+  it("pins the earliest visible step while an expanded running process grows past 12 steps and keeps failure badges visible", () => {
+    const user = { id: "u1", kind: "user" as const, text: "Run checks" };
+    const makeTools = (count: number, failLast = false) => Array.from({ length: count }, (_, i) => ({
+      id: `t${i}`,
+      kind: "tool" as const,
+      name: "Read",
+      text: `file-${i}.ts`,
+      callID: `c${i}`,
+      ...(failLast && i === count - 1 ? { toolStatus: "failed" as const } : {}),
+    }));
+
+    const { feed, push } = fakeFeed({
+      status: "working",
+      activeTurn: { id: "turn1", userEventId: "u1", startedAt: Date.now() },
+      events: [user, ...makeTools(10)],
+    });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const summaryBtn = container.querySelector<HTMLButtonElement>(".chat-process__summary")!;
+    fireEvent.click(summaryBtn);
+    expect(container.querySelector('[data-run-item="t0"]')).toBeTruthy();
+
+    // Grow to 15 steps while expanded: step t0 stays pinned instead of being evicted!
+    push({ events: [user, ...makeTools(15)] });
+    expect(container.querySelector('[data-run-item="t0"]')).toBeTruthy();
+    expect(container.querySelector('[data-run-item="t14"]')).toBeTruthy();
+
+    // Collapse with a failure: failure badge and detail remain visible.
+    fireEvent.click(summaryBtn);
+    push({ status: "idle", activeTurn: undefined, events: [user, ...makeTools(15, true)] });
+    expect(container.querySelector(".chat-line__failed")).toHaveTextContent("1 failed");
+    expect(container.querySelector(".chat-process__detail")).toHaveTextContent("15 steps");
+  });
+
+  it("shows the unified drop overlay and attaches dropped image files from the composer into the attachment strip", async () => {
+    const { feed } = fakeFeed();
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:dropped");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    try {
+      const { container } = render(<ChatView feed={feed} language="en" />);
+      const composer = container.querySelector<HTMLElement>(".chat-composer")!;
+      const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "dropped.png", { type: "image/png" });
+      fireEvent.dragEnter(composer, { dataTransfer: { types: ["Files"], items: [{ kind: "file", type: "image/png" }] } });
+      expect(screen.getByTestId("attachment-drop-overlay")).toBeInTheDocument();
+
+      fireEvent.drop(composer, { dataTransfer: { types: ["Files"], files: [image] } });
+      expect(screen.queryByTestId("attachment-drop-overlay")).toBeNull();
+      expect(await screen.findByAltText("dropped.png")).toBeInTheDocument();
+
+      const removeBtn = screen.getByRole("button", { name: "Remove image" });
+      fireEvent.click(removeBtn);
+      expect(screen.queryByAltText("dropped.png")).toBeNull();
+    } finally {
+      create.mockRestore();
+      revoke.mockRestore();
+    }
+  });
+
+  it("shows a readable status hint when clicking Stop during the post-send guard window and stops on the second click", async () => {
+    const { feed, push } = fakeFeed({ status: "idle" });
+    render(<ChatView feed={feed} language="en" />);
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Start task" } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    push({ status: "working", events: [{ id: "u1", kind: "user", text: "Start task" }] });
+
+    const stopBtn = screen.getByRole("button", { name: "Stop" });
+    fireEvent.click(stopBtn);
+    expect(feed.stop).not.toHaveBeenCalled();
+    expect(screen.getByText("Starting — click again to stop")).toHaveAttribute("role", "status");
+
+    fireEvent.click(stopBtn);
+    await waitFor(() => expect(feed.stop).toHaveBeenCalledOnce());
+  });
+
+  it("uses WAAPI flash without forced reflow and respects reduced motion on citation jump", () => {
+    const { feed } = fakeFeed({
+      events: [{ id: "a1", kind: "assistant", text: "Important guidance for retries." }],
+    });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const row = container.querySelector<HTMLElement>('.chat-row--assistant[data-row="a1"]')!;
+    const scrollIntoView = vi.fn();
+    const cancel = vi.fn();
+    const animate = vi.fn(() => ({ cancel }));
+    row.scrollIntoView = scrollIntoView;
+    Object.defineProperty(row, "animate", { value: animate, configurable: true });
+
+    const textNode = row.querySelector("p")?.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 18);
+    range.getClientRects = () => ({ length: 1, 0: new DOMRect(60, 120, 140, 20), item: () => new DOMRect(60, 120, 140, 20), [Symbol.iterator]: function* () { yield new DOMRect(60, 120, 140, 20); } }) as unknown as DOMRectList;
+    const selSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "Important guidance",
+      getRangeAt: () => range,
+      removeAllRanges: vi.fn(),
+    } as unknown as Selection);
+    try {
+      fireEvent(document, new Event("selectionchange"));
+      fireEvent.click(screen.getByRole("button", { name: "Cite" }));
+    } finally {
+      selSpy.mockRestore();
+    }
+
+    // Normal motion: smooth scroll + WAAPI flash.
+    const jumpBtn = screen.getByRole("button", { name: /Jump to source message/i });
+    fireEvent.click(jumpBtn);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "smooth", block: "center" });
+    expect(animate).toHaveBeenCalledTimes(1);
+
+    // Reduced motion: instant scroll + skips WAAPI flash.
+    const root = document.documentElement;
+    const prev = root.dataset.reduceEffects;
+    root.dataset.reduceEffects = "true";
+    try {
+      fireEvent.click(jumpBtn);
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "instant", block: "center" });
+      expect(animate).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prev === undefined) delete root.dataset.reduceEffects;
+      else root.dataset.reduceEffects = prev;
+    }
+  });
+
+  it("defers CitationSelectionBar until pointerup during drag selection and re-syncs on scrollend", () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      callbacks.push(cb);
+      return callbacks.length;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
+    const { feed } = fakeFeed({
+      events: [{ id: "a-drag", kind: "assistant", text: "Drag across this sentence cleanly." }],
+    });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    const row = container.querySelector<HTMLElement>('.chat-row--assistant[data-row="a-drag"]')!;
+    const textNode = row.querySelector("p")?.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 11);
+    const firstLineRect = new DOMRect(90, 140, 100, 18);
+    range.getClientRects = () => ({ length: 1, 0: firstLineRect, item: () => firstLineRect, [Symbol.iterator]: function* () { yield firstLineRect; } }) as unknown as DOMRectList;
+    const selSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "Drag across",
+      getRangeAt: () => range,
+      removeAllRanges: vi.fn(),
+    } as unknown as Selection);
+    try {
+      // Mid-drag selectionchange does NOT show toolbar until pointerup + rAF.
+      fireEvent.pointerDown(scroll, { button: 0 });
+      fireEvent(document, new Event("selectionchange"));
+      expect(screen.queryByRole("toolbar", { name: "Cite selected text" })).toBeNull();
+
+      fireEvent.pointerUp(window);
+      expect(callbacks.length).toBeGreaterThan(0);
+      act(() => { callbacks.pop()!(0); });
+      const toolbar = screen.getByRole("toolbar", { name: "Cite selected text" });
+      expect(toolbar).toBeVisible();
+      expect(toolbar.style.top).toBe("100px");
+
+      // Scroll hides toolbar; scrollend re-syncs it back into view.
+      fireEvent.scroll(scroll);
+      expect(screen.queryByRole("toolbar", { name: "Cite selected text" })).toBeNull();
+      fireEvent(scroll, new Event("scrollend"));
+      expect(screen.getByRole("toolbar", { name: "Cite selected text" })).toBeVisible();
+    } finally {
+      selSpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("offers a 5s inline Undo toast on queue removal that restores live without polluting PromptStashStore and falls back cleanly to composer draft", async () => {
+    const stashStore = new PromptStashStore(undefined);
+    const queueRemove = vi.fn(async () => undefined);
+    const queueReorder = vi.fn(async () => undefined);
+    const initialQueue = [
+      { id: "q1", text: "First follow-up", imageCount: 0, createdAt: "2026-01-01T00:00:00Z" },
+      { id: "q2", text: "Second follow-up", imageCount: 0, createdAt: "2026-01-01T00:00:01Z" },
+    ];
+    const { feed, push } = fakeFeed({ status: "working", queuedMessages: initialQueue });
+    const fullFeed = { ...feed, queueRemove, queueReorder };
+
+    render(<ChatView feed={fullFeed} language="en" stashStore={stashStore} />);
+
+    // Remove first queued item while working -> inline Undo toast appears, PromptStashStore untouched.
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]!);
+    await waitFor(() => expect(queueRemove).toHaveBeenCalledWith("q1"));
+    push({ queuedMessages: [initialQueue[1]!] });
+
+    expect(stashStore.list()).toHaveLength(0);
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    expect(undoBtn.closest('[role="status"]')).toHaveTextContent("Removed from queue · First follow-up");
+
+    // Clicking Undo re-enqueues via feed.send(..., { mode: "queue" }) and restores original index on arrival.
+    fireEvent.click(undoBtn);
+    await waitFor(() => expect(feed.send).toHaveBeenCalledWith("First follow-up", [], { mode: "queue" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    push({
+      queuedMessages: [
+        initialQueue[1]!,
+        { id: "q3", text: "First follow-up", imageCount: 0, createdAt: "2026-01-01T00:00:02Z" },
+      ],
+    });
+    await waitFor(() => expect(queueReorder).toHaveBeenCalledWith("q3", 0));
+
+    // When idle/paused, Undo falls back to restoring into the composer draft without losing existing typed text.
+    push({ status: "idle", queuePaused: true, queuedMessages: [initialQueue[1]!] });
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Typed in composer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(queueRemove).toHaveBeenCalledWith("q2"));
+    push({ queuedMessages: [] });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(feed.send).toHaveBeenCalledTimes(1);
+    expect(box).toHaveValue("Typed in composer\nSecond follow-up");
+    expect(stashStore.list()).toHaveLength(0);
+  });
+
+  it("auto-dismisses the queue removal Undo toast after 5 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const queueRemove = vi.fn(async () => undefined);
+      const { feed } = fakeFeed({
+        status: "working",
+        queuedMessages: [{ id: "q-exp", text: "Temporary queued item", imageCount: 0, createdAt: "2026-01-01T00:00:00Z" }],
+      });
+      render(<ChatView feed={{ ...feed, queueRemove }} language="zh-CN" />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "删除" }));
+      });
+      expect(screen.getByRole("button", { name: "撤销" })).toBeInTheDocument();
+
+      act(() => { vi.advanceTimersByTime(4999); });
+      expect(screen.getByRole("button", { name: "撤销" })).toBeInTheDocument();
+
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders Jump-to-Latest with an inline SVG arrow and a live indicator dot while working", () => {
+    const { feed, push } = fakeFeed({
+      status: "working",
+      events: [
+        { id: "u1", kind: "user", text: "Stream response" },
+        { id: "a1", kind: "assistant", text: "Streaming..." },
+      ],
+    });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    Object.defineProperties(scroll, { clientHeight: { value: 500 }, scrollHeight: { value: 1500 } });
+    scroll.scrollTop = 1000;
+    fireEvent.wheel(scroll, { deltaY: -1 });
+
+    const latestBtn = container.querySelector<HTMLButtonElement>(".chat-view__latest")!;
+    expect(latestBtn).toBeTruthy();
+    expect(latestBtn).toHaveAttribute("data-live", "true");
+    expect(latestBtn.textContent).not.toContain("↓");
+    expect(latestBtn.querySelector(".chat-view__latest-dot")).toBeTruthy();
+    const arrow = latestBtn.querySelector("svg.chat-view__latest-arrow");
+    expect(arrow).toBeTruthy();
+    expect(arrow).toHaveAttribute("aria-hidden", "true");
+
+    push({ status: "idle" });
+    expect(latestBtn).not.toHaveAttribute("data-live");
+    expect(latestBtn.querySelector(".chat-view__latest-dot")).toBeNull();
+    expect(latestBtn.querySelector("svg.chat-view__latest-arrow")).toBeTruthy();
+  });
+
+  it("keeps historical turn-end markers and turn rail stable across tail token streaming and updates on turn settlement", () => {
+    const at = new Date().toISOString();
+    let events: ChatSnapshot["events"] = [
+      { id: "u1", kind: "user", text: "First question" },
+      { id: "a1", kind: "assistant", text: "First answer", at },
+      { id: "u2", kind: "user", text: "Second question" },
+      { id: "a2", kind: "assistant", text: "Part 1", at },
+    ];
+    const { feed, push } = fakeFeed({ status: "working", events });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+
+    const turnEnds = () => [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
+    expect(turnEnds()).toEqual(["a1"]);
+    expect(container.querySelectorAll(".chat-turn-rail__track button")).toHaveLength(2);
+
+    // Stream tokens in place via applyRows so history reference stays stable.
+    events = applyRows(events, { upsert: [{ id: "a2", kind: "assistant", text: "Part 1 Part 2", at }] });
+    push({ events, status: "working" });
+    events = applyRows(events, { upsert: [{ id: "a2", kind: "assistant", text: "Part 1 Part 2 Part 3", at }] });
+    push({ events, status: "working" });
+    expect(turnEnds()).toEqual(["a1"]);
+    expect(container.querySelectorAll(".chat-turn-rail__track button")).toHaveLength(2);
+
+    // Settling the turn promotes a2 to a turn-end footer row.
+    push({ events, status: "idle" });
+    expect(turnEnds()).toEqual(["a1", "a2"]);
   });
 });

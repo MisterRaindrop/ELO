@@ -189,7 +189,7 @@
 
 .profile-settings__input:focus {
   outline: none;
-  border-color: var(--mac-accent, var(--mac-blue));
+  border-color: var(--mac-focus-color);
   box-shadow: var(--mac-focus-ring);
 }
 

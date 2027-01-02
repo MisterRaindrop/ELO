@@ -115,8 +115,16 @@ impl Peer {
 
     #[allow(dead_code)]
     pub async fn websocket(&mut self, connection: &str, cursor: u64) -> (u32, Vec<u8>) {
+        self.websocket_path(&format!(
+            "/v1/terminal/stream?connectionID={connection}&cursor={cursor}&resync=1"
+        ))
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn websocket_path(&mut self, path: &str) -> (u32, Vec<u8>) {
         let request = format!(
-            "GET /v1/terminal/stream?connectionID={connection}&cursor={cursor}&resync=1 HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         let id = self.start(request.as_bytes()).await;
         let mut bytes = Vec::new();

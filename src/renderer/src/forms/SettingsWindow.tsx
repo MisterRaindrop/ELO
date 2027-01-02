@@ -314,6 +314,7 @@ export function SettingsWindow({
   const nestedDialog = (): HTMLElement | null => root.current?.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]') ?? null;
   useFocusScope(root, {
     kind: "modal",
+    initialFocus: "first",
     allowCommandPalette: !worktreeDeleting,
     onEscape: () => {
       if (worktreeDeleting) return;
@@ -570,6 +571,7 @@ export function SettingsWindow({
       role="dialog"
       aria-modal="true"
       aria-label={t.title}
+      data-no-swipe-navigation=""
       tabIndex={-1}
       ref={root}
     >

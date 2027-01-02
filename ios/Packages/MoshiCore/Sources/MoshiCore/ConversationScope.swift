@@ -52,7 +52,7 @@ public struct ConversationScope: Hashable, Codable, Sendable {
 
 @MainActor public extension WorkspaceStore {
     func conversationScope(_ sessionID: String, transcriptIdentity: String? = nil, agentSessionID: String? = nil) -> ConversationScope? {
-        guard let client = macClient, let session = session(sessionID) else { return nil }
+        guard let client = client(forSessionID: sessionID), let session = session(sessionID) else { return nil }
         return ConversationScope(pairingKey: client.pairingCacheKey, hostID: session.hostID,
                                  sessionID: sessionID, transcriptIdentity: transcriptIdentity, agentSessionID: agentSessionID)
     }

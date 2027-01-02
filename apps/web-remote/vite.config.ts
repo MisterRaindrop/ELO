@@ -3,21 +3,16 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  root: resolve(__dirname),
+  root: import.meta.dirname,
   base: "/",
-  publicDir: resolve(__dirname, "public"),
+  publicDir: resolve(import.meta.dirname, "public"),
   plugins: [react()],
   build: {
-    outDir: resolve(__dirname, "../../out/web-remote"),
+    outDir: resolve(import.meta.dirname, "../../out/web-remote"),
     emptyOutDir: true,
     target: "es2022",
     sourcemap: false,
     cssCodeSplit: false,
-    rollupOptions: {
-      output: {
-        manualChunks: undefined,
-      },
-    },
   },
   server: {
     port: 5178,

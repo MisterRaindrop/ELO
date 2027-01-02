@@ -41,6 +41,7 @@ describe("paired iPhone: a Bot's sharing and computer", () => {
   it("keeps reads out of replay and lets the phone change only the computer", () => {
     for (const command of ["mobile:bot-sharing", "mobile:bot-computer"]) expect(mobileCommands.has(command) && mobileReadCommands.has(command)).toBe(true);
     expect(mobileCommands.has("mobile:bot-computer-set") && !mobileReadCommands.has("mobile:bot-computer-set")).toBe(true);
-    expect([...mobileCommands].some((command) => /export|import/u.test(command))).toBe(false);
+    // Core's private chat import is classified here for Rust firewall parity.
+    expect([...mobileCommands].filter((command) => /export|import/iu.test(command))).toEqual(["remote-chat:import"]);
   });
 });

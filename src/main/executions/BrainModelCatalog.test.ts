@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushCatalogCaches } from "../catalog-cache-file";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -63,7 +64,7 @@ describe("unified brain model catalog", () => {
       readAntigravityModels: async () => [option("antigravity", "gemini-4-neon-high")],
     };
   });
-  afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
+  afterEach(async () => { vi.restoreAllMocks(); await flushCatalogCaches(); await rm(directory, { recursive: true, force: true }); });
 
   it("aggregates all providers in contract order, independent of the selected API provider", async () => {
     const snapshot = accounts();
@@ -336,6 +337,163 @@ describe("unified brain model catalog", () => {
   });
 
   const agyOptions = (result: BrainModelOption[]) => result.filter((model) => model.provider === "antigravity");
+
+  describe("service snapshots", () => {
+    function fixture() {
+      const finish: ((rows: BrainModelOption[]) => void)[] = [];
+      const readAntigravityModels = vi.fn(() => new Promise<BrainModelOption[]>((resolve) => finish.push(resolve)));
+      const findCli = vi.fn(async (name: string) => `/bin/${name}`);
+      const hasSecret = vi.fn(async () => false);
+      const onUpdated = vi.fn();
+      const clock = { value: 100 };
+      const options = { ...deps, readAntigravityModels, findCli, hasSecret, now: () => clock.value, onUpdated };
+      return { options, finish, readAntigravityModels, findCli, hasSecret, onUpdated, clock };
+    }
+    const ids = (rows: BrainModelOption[]) => agyOptions(rows).map((row) => row.id);
+
+    it("returns local models while cold discovery is unresolved, coalesces requests, and pushes only material changes", async () => {
+      const { options, finish, findCli, hasSecret, readAntigravityModels, onUpdated, clock } = fixture();
+      const service = new BrainModelCatalogService({ ...options, nonBlockingAntigravity: true });
+      const [first, second] = await Promise.all([service.get(), service.get()]);
+      expect(first.map((row) => row.id)).toEqual(expect.arrayContaining(["codex-model", "claude-model"]));
+      expect(ids(first)).toEqual([""]);
+      expect(second).toEqual(first);
+      first[0].supportedEfforts.push("max");
+      expect((await service.get())[0].supportedEfforts).toEqual([]);
+      expect(findCli).toHaveBeenCalledTimes(4);
+      expect(hasSecret).toHaveBeenCalledTimes(2);
+      expect(readAntigravityModels).toHaveBeenCalledOnce();
+      expect(onUpdated).not.toHaveBeenCalled();
+      expect((await service.mobileOptions()).filter((row) => row.discoveryPending)).toMatchObject([
+        { provider: "antigravity", id: "" },
+      ]);
+      expect(JSON.stringify(await service.get())).not.toContain("discoveryPending");
+      finish[0]([option("antigravity", "neon")]);
+      await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledOnce());
+      expect((await service.mobileOptions()).some((row) => row.discoveryPending)).toBe(false);
+      expect(ids(onUpdated.mock.calls[0][0])).toEqual(["", "neon"]);
+      expect(ids(await service.get())).toEqual(["", "neon"]);
+      expect(findCli).toHaveBeenCalledTimes(4);
+      clock.value += 15_000;
+      await service.get();
+      expect(findCli).toHaveBeenCalledTimes(8);
+      expect(readAntigravityModels).toHaveBeenCalledOnce();
+      clock.value += 10 * 60_000;
+      expect(ids(await service.get())).toEqual(["", "neon"]);
+      expect(ids(await service.get({ refresh: true }))).toEqual(["", "neon"]);
+      expect(readAntigravityModels).toHaveBeenCalledTimes(2);
+      finish[1]([option("antigravity", "neon")]);
+      await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setImmediate(resolve));
+      service.invalidate();
+      expect(ids(await service.get())).toEqual(["", "neon"]);
+      expect(readAntigravityModels).toHaveBeenCalledTimes(3);
+      finish[2]([option("antigravity", "carbon")]);
+      await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(2));
+      expect(ids(await service.get())).toEqual(["", "carbon"]);
+      expect(ids(await service.get({ refresh: true }))).toEqual(["", "carbon"]);
+      expect(readAntigravityModels).toHaveBeenCalledTimes(4);
+      finish[3]([]);
+      expect(ids(await service.get())).toEqual(["", "carbon"]);
+    }, 3000);
+
+    it("prewarms, persists per executable, restores fresh and stale entries, and tolerates failed probes", async () => {
+      const { options, clock, readAntigravityModels, finish, onUpdated } = fixture();
+      const cacheFile = join(directory, "catalog.json");
+      await write(cacheFile, "{bad");
+      const first = new BrainModelCatalogService({ ...options, cacheFile, onUpdated: undefined });
+      await first.warmup();
+      expect(ids(await first.get())).toEqual([""]);
+      finish[0]([option("antigravity", "cached")]);
+      await vi.waitFor(async () => {
+        const saved = JSON.parse(await readFile(cacheFile, "utf8"));
+        expect(saved).toMatchObject({ version: 1, updatedAt: 100 });
+        expect(Object.values(saved.antigravityByExecutable)).toMatchObject([{ fetchedAt: 100, models: [{ id: "cached" }] }]);
+        expect(JSON.stringify(saved)).not.toContain("/bin/agy");
+        expect(ids(saved.catalog)).toEqual(["", "cached"]);
+      });
+      const second = new BrainModelCatalogService({ ...options, cacheFile });
+      expect(ids(await second.get())).toEqual(["", "cached"]);
+      expect(readAntigravityModels).toHaveBeenCalledOnce();
+      clock.value += 600_000;
+      const third = new BrainModelCatalogService({ ...options, cacheFile });
+      expect(ids(await third.get())).toEqual(["", "cached"]);
+      expect(readAntigravityModels).toHaveBeenCalledTimes(2);
+      finish[1]([option("antigravity", "fresh")]);
+      await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledOnce());
+      await vi.waitFor(async () => expect(ids(JSON.parse(await readFile(cacheFile, "utf8")).catalog)).toEqual(["", "fresh"]));
+      const offline = new BrainModelCatalogService({ ...options, cacheFile, readAntigravityModels: async () => { throw Error("offline"); } });
+      offline.invalidate();
+      expect(ids(await offline.get())).toEqual(["", "fresh"]);
+      // Reopening after a failed forced check keeps the old rows but retries immediately.
+      expect(ids(await new BrainModelCatalogService({ ...options, cacheFile }).get())).toEqual(["", "fresh"]);
+      expect(readAntigravityModels).toHaveBeenCalledTimes(3);
+      expect(ids(await new BrainModelCatalogService(options).get())).toEqual([""]);
+      const moved = new BrainModelCatalogService({ ...options, cacheFile, findCli: async (name) => `/other/${name}` });
+      expect(ids(await moved.get())).toEqual([""]);
+      await vi.waitFor(async () => expect(ids(JSON.parse(await readFile(cacheFile, "utf8")).catalog)).toEqual([""]));
+    }, 3000);
+
+    it.each([true, false])("detaches an invalidated probe even when the old one finishes first=%s", async (oldFirst) => {
+      const { options, finish, onUpdated } = fixture();
+      const cacheFile = join(directory, "generation.json");
+      const service = new BrainModelCatalogService({ ...options, cacheFile });
+      await service.get();
+      service.invalidate();
+      await service.warmup();
+      expect(finish).toHaveLength(2);
+      if (oldFirst) {
+        finish[0]([option("antigravity", "obsolete")]);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(ids(await service.get())).toEqual([""]);
+        expect(finish).toHaveLength(2);
+      }
+      finish[1]([option("antigravity", "current")]);
+      await vi.waitFor(() => expect(onUpdated).toHaveBeenCalledOnce());
+      if (!oldFirst) finish[0]([option("antigravity", "obsolete")]);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(ids(await service.get())).toEqual(["", "current"]);
+      await flushCatalogCaches();
+      expect(await readFile(cacheFile, "utf8")).not.toContain("obsolete");
+      expect(ids(await new BrainModelCatalogService({ ...options, cacheFile }).get())).toEqual(["", "current"]);
+    });
+
+    it("rejects credential-bearing CLI rows before they reach a push or disk", async () => {
+      const { options, finish, onUpdated } = fixture();
+      const cacheFile = join(directory, "private.json");
+      const service = new BrainModelCatalogService({ ...options, cacheFile,
+        readCodexModels: async () => [{ ...option("codex", "invalid"), env: { TOKEN: "private" } }],
+      });
+      expect(await service.get()).not.toContainEqual(expect.objectContaining({ id: "invalid" }));
+      finish[0]([{ ...option("antigravity", "unsafe"), label: "API_KEY=private" }]);
+      await new Promise((resolve) => setImmediate(resolve));
+      await flushCatalogCaches();
+      expect(await readFile(cacheFile, "utf8")).not.toMatch(/private|unsafe|TOKEN/u);
+      expect(onUpdated).not.toHaveBeenCalled();
+    });
+
+    it("keeps a late configuration read from replacing a newer one", async () => {
+      let release!: () => void;
+      const loginEnv = vi.fn(deps.loginEnv!).mockImplementationOnce(() => new Promise((resolve) => {
+        release = () => resolve({ HOME: directory });
+      }));
+      let configured = "before";
+      const get = vi.fn(async (): Promise<PluginModelCatalog> => ({ models: [], fetchedAt: null, status: "unavailable" }));
+      const service = new BrainModelCatalogService({ ...deps, loginEnv, hasSecret: async () => true, pluginModelCatalog: { get },
+        pluginModelSettings: () => settings({ openai: configured }, `https://${configured}.example/v1`) });
+      const old = service.get();
+      configured = "after";
+      const latest = await service.get();
+      release();
+      expect(await old).toEqual(latest);
+      expect(latest.find((row) => row.provider === "openai")?.id).toBe("after");
+      expect(await service.get()).toEqual(latest);
+      expect(loginEnv).toHaveBeenCalledTimes(2);
+      expect(get).toHaveBeenCalledWith(expect.objectContaining({ customBaseUrl: "https://after.example/v1" }));
+      expect(get).not.toHaveBeenCalledWith(expect.objectContaining({ customBaseUrl: "https://before.example/v1" }));
+    });
+  });
+
   async function agyFixture(script: string, location = ".local/bin") {
     const executable = join(directory, location, "agy");
     await write(executable, `#!${process.execPath}\n${script}`);
