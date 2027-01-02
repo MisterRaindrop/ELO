@@ -403,7 +403,8 @@ describe.concurrent("WorktreeCleanupJobs with git", () => {
     ["moved and switched to another branch", [["checkout", "-q", "-b", "later"]]],
     ["moved and gone on with on no branch", [["checkout", "-q", "--detach"], ["commit", "-q", "--allow-empty", "-m", "later"]]],
     ["moved, with its repository copied to another disk,", [], "copied"],
-  ] as const)("keeps the chats of a worktree %s before its deletion got to the host", async ([, after, copied], { fixture, repository: { repo, wt } }) => {
+    ["moved, with a pointer left where its repository was,", [], "pointer"],
+  ] as const)("keeps the chats of a worktree %s before its deletion got to the host", async ([, after, repository], { fixture, repository: { repo, wt } }) => {
     const chat: StructuredChatSummary = { id: "c1", hostId: "h1", cwd: wt("wt-merged"), agent: "claude", title: "t", createdAt: "2026-11-01T00:00:00Z", status: "stopped" };
     // Nothing is asked of the host while it is being moved.
     let away = false;
@@ -413,11 +414,12 @@ describe.concurrent("WorktreeCleanupJobs with git", () => {
     const moved = join(fixture.root, "moved");
     await fixture.git(repo, "worktree", "move", wt("wt-merged"), moved);
     for (const args of after) await fixture.git(moved, ...args);
-    if (copied) {
+    if (repository === "copied") {
       renameSync(join(repo, ".git"), join(fixture.root, "old.git"));
       cpSync(join(fixture.root, "old.git"), join(repo, ".git"), { recursive: true });
-      expect(await fixture.git(repo, "worktree", "list")).toContain(moved);
     }
+    if (repository === "pointer") await fixture.git(repo, "init", "-q", "--separate-git-dir", join(fixture.root, "new.git"));
+    expect(await fixture.git(repo, "worktree", "list")).toContain(moved);
     away = true;
     await vi.waitFor(async () => { await jobs["settle"](); expect(jobs.active).toBe(0); }, 20_000);
     expect(jobs.list()).toMatchObject([{ state: "failed", result: { ok: false, error: expect.stringContaining("移到了别的位置") } }]);

@@ -1134,9 +1134,10 @@ def op_settle():
         return refuse("quarantined",u(left[0])) if left else refuse("git",str(error))
     here=any(entry["path"]==path for entry in entries)
     if ended is None and (here or os.path.lexists(path)): return out({"v":1,"ok":True,"removed":False,"listed":here})
-    # Gone from its path only: git still has its record, so it was moved. Without one to look for, that cannot be told.
+    # Gone from its path only: git still has its record, so it was moved. That cannot be told without a record
+    # to look for, or when the repository has left only a pointer to where it is now.
     record=req.get("record")
-    if ended is None and (not isinstance(record,str) or "/" in record or inode(os.path.join(common,b"worktrees",fsb(record))) is not None):
+    if ended is None and (not isinstance(record,str) or "/" in record or not os.path.isdir(common) or inode(os.path.join(common,b"worktrees",fsb(record))) is not None):
         return out({"v":1,"ok":True,"removed":False,"listed":False,"elsewhere":True})
     result={"v":1,"ok":True,"removed":True}
     if ended=="moved": result["moved"]=True
