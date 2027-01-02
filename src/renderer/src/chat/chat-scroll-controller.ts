@@ -48,6 +48,9 @@ export class ChatScrollController {
     scroller.addEventListener("touchstart", this.onTouchStart, { passive: true });
     scroller.addEventListener("touchmove", this.onTouchMove, { passive: true });
     scroller.addEventListener("scroll", this.onScroll, { passive: true });
+    scroller.addEventListener("scrollend", this.onScroll, { passive: true });
+    document.addEventListener("pointerdown", this.snapshotBeforeSwitch, true);
+    document.addEventListener("keydown", this.snapshotBeforeSwitch, true);
     latest?.addEventListener("click", this.jumpToLatest);
     document.addEventListener("selectionchange", this.onSelection);
     document.addEventListener("visibilitychange", this.wake);
@@ -109,6 +112,11 @@ export class ChatScrollController {
     const y = event.touches[0]?.clientY;
     if (this.touchY != null && y > this.touchY) this.detach();
     this.touchY = y;
+  };
+  private snapshotBeforeSwitch = () => {
+    // Capture the live scroll position before a click/keypress can synchronously
+    // switch sessions and replace DOM children prior to layout cleanup.
+    this.note();
   };
   private onScroll = () => {
     const { scrollTop, scrollHeight, clientHeight } = this.scroller;
@@ -201,12 +209,16 @@ export class ChatScrollController {
   leave(id = this.sessionId) {
     this.halt();
     if (id == null) return;
-    // Read the last recorded layout. React may already have replaced the
-    // children and clamped scrollTop by the time layout cleanup runs.
+    // Read the live scrollTop if DOM geometry hasn't been swapped yet; otherwise fall back
+    // to the last recorded layout before React replaced children and clamped scrollTop.
+    const intact =
+      this.scroller.scrollHeight === this.lastHeight && this.scroller.clientHeight === this.lastView;
+    const scrollTop = intact ? this.scroller.scrollTop : this.lastTop;
+    const anchorOffset = this.lastHeight - this.lastView - scrollTop;
     this.places.set(id, {
       following: this.follow,
-      scrollTop: this.lastTop,
-      anchorOffset: this.lastHeight - this.lastView - this.lastTop,
+      scrollTop,
+      anchorOffset,
       runway: !!this.runway,
     });
     this.sessionId = undefined;
@@ -244,6 +256,9 @@ export class ChatScrollController {
     this.scroller.removeEventListener("touchstart", this.onTouchStart);
     this.scroller.removeEventListener("touchmove", this.onTouchMove);
     this.scroller.removeEventListener("scroll", this.onScroll);
+    this.scroller.removeEventListener("scrollend", this.onScroll);
+    document.removeEventListener("pointerdown", this.snapshotBeforeSwitch, true);
+    document.removeEventListener("keydown", this.snapshotBeforeSwitch, true);
     this.latest?.removeEventListener("click", this.jumpToLatest);
     document.removeEventListener("selectionchange", this.onSelection);
     document.removeEventListener("visibilitychange", this.wake);

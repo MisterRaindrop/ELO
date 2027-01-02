@@ -889,13 +889,12 @@ describe("TerminalView context menu", () => {
   }
 
   it.each([undefined, false])(
-    "opens by default or when right-click paste is %s, with Copy disabled without selection",
+    "opens by default or when right-click paste is %s, hiding unavailable Copy without selection",
     (terminalRightClickPaste) => {
       const { open } = setup({ terminalSettings: { terminalRightClickPaste } });
       open();
       expect(screen.getByRole("menu", { name: "Terminal menu" })).toBeInTheDocument();
-      expect(screen.getByRole("menuitem", { name: "Copy" })).toBeDisabled();
-      fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).not.toBeInTheDocument();
       expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.clipboardWriteText, expect.anything());
       expect(screen.queryByRole("menuitem", { name: "Split Right" })).not.toBeInTheDocument();
     },

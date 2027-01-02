@@ -3244,9 +3244,10 @@
   line-height: 18px;
 }
 
-/* P1-3: Off-screen chat rows skip layout & paint work; spacer holds virtualized height.
-   Prompts opt out: the containment would clip the bubble's shade and the actions beside it. */
-.chat-row:where(:not(.chat-row--user)) {
+/* A14: Only virtualized long transcripts skip off-screen row layout; normal conversations keep exact
+   first-frame heights so switching sessions restores scrollTop with zero drift [A13].
+   Prompts opt out: containment would clip the bubble's shade and the actions beside it. */
+.chat-view--virtual .chat-row:where(:not(.chat-row--user)) {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 72px;
 }
