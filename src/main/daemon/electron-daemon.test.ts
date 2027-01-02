@@ -204,7 +204,7 @@ describe.skipIf(process.platform !== "darwin")("createDaemonManager macOS isolat
     const manager = createDaemonManager(app, { execPath: bundle.execPath });
     const options = optionsOf(manager);
 
-    await vi.waitFor(() => expect(options.daemonHostRootDir).toBe(expectedPlan!.hostRootDir));
+    await vi.waitFor(() => expect(options.daemonHostRootDir).toBe(expectedPlan!.hostRootDir), { timeout: 10_000 });
     expect(options.ownHostDir).toBe(expectedPlan!.ownHostDir);
     expect(typeof options.prepareLaunch).toBe("function");
     // Materialization must be lazy: nothing is copied during createDaemonManager().
@@ -234,7 +234,7 @@ describe.skipIf(process.platform !== "darwin")("createDaemonManager macOS isolat
     const options = optionsOf(manager);
     expect(typeof options.prepareLaunch).toBe("function");
 
-    await vi.waitFor(() => expect(options.ownHostDir).toBeDefined());
+    await vi.waitFor(() => expect(options.ownHostDir).toBeDefined(), { timeout: 10_000 });
     // Break the source bundle before launch so materializeMacosDaemonHost throws.
     rmSync(bundle.daemonAppPath, { recursive: true, force: true });
 
@@ -602,6 +602,8 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
     const binary = join(root, "moshi-daemon");
     // The signed Mach-O fixture runs the script named by the launcher's `daemon` argument.
     signMacosFixture(binary, nativeFixture, "com.moshihub.wp14.launch-fixture");
+    // macOS scans a new program before its first run, for longer than this startup limit.
+    spawnSync(binary);
     const newer = new Date(Date.now() + 60_000);
     utimesSync(binary, newer, newer);
     mkdirSync(runtimeDir, { recursive: true });
@@ -824,7 +826,7 @@ it.skipIf(!canTestRustUpgrade)("keeps real PTYs through a ZIP app replacement an
     let live = "";
     await upgraded.attach(original.id, { onData: (data) => { live += data; } });
     await upgraded.request("write", { id: original.id, data: "still-the-same-cat\n" });
-    await vi.waitFor(() => expect(live).toContain("still-the-same-cat"));
+    await vi.waitFor(() => expect(live).toContain("still-the-same-cat"), { timeout: 10_000 });
 
     // Returning to a retired engine on the same build must allocate a different endpoint.
     upgraded.stop();
@@ -908,7 +910,7 @@ describe("detached Electron-as-Node launcher", () => {
     `);
     await expect(launchDaemon(options)).rejects.toThrow(/does not match the launched child/);
     const pid = Number(readFileSync(join(options.runtimeDir, "child.pid"), "utf8"));
-    await vi.waitFor(() => expect(processIsGone(pid)).toBe(true));
+    await vi.waitFor(() => expect(processIsGone(pid)).toBe(true), { timeout: 10_000 });
   });
 
   it("reports an occupied endpoint if the child exits before it can be adopted", async () => {

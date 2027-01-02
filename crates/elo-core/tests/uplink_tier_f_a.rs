@@ -742,7 +742,7 @@ esac
 "#,
         )
         .unwrap();
-        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+        make_program(&tmux);
         let result = tokio::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .env("HOME", home.path())
@@ -1394,7 +1394,7 @@ esac
 "#,
         )
         .unwrap();
-        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+        make_program(&tmux);
         let out = tokio::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .env("HOME", &home)
@@ -1626,6 +1626,12 @@ esac
     .await;
 }
 
+/// Runs it once: macOS scans a new program before its first run, for longer than the core waits for tmux.
+fn make_program(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    Command::new(path).output().unwrap();
+}
+
 // Run the current test with live, explicitly bound tmux sessions. Keep PATH
 // isolated from the other tests and never query the developer's tmux server.
 fn run_with_live_sessions() -> bool {
@@ -1642,7 +1648,7 @@ printf 'one\t~\tclaude\tone\tidle\ntwo\t~\tcodex\ttwo\tidle\n'
 "#,
     )
     .unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+    make_program(&tmux);
     let result = Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env("HOME", tmp.path())

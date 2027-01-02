@@ -105,7 +105,7 @@ async function fixture(platform = "linux", listen = true, supportsDisplayName = 
       await vi.waitFor(async () => expect((await stat(path(".moshi/run/" + argv[4] + "/ok"))).isFile()).toBe(true));
       return "ready";
     }
-    const result = spawnSync(argv[0], argv.slice(1), { cwd: home, env, input, encoding: "utf8", timeout: Math.min(5000, timeoutMs) });
+    const result = spawnSync(argv[0], argv.slice(1), { cwd: home, env, input, encoding: "utf8", timeout: Math.max(20_000, timeoutMs) });
     if (result.status !== 0) throw new Error("private SSH error " + result.stderr);
     return result.stdout.trim();
   });
