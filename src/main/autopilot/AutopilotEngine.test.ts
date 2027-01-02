@@ -238,21 +238,35 @@ describe("AutopilotEngine", () => {
   it("keeps a deletion out of its directories while a run is going, and starts none that waited in one being deleted", async () => {
     const store = new InMemoryAutopilotStore();
     store.projects.set("proj-1", makeProject({ path: "/w/project", verifyCommands: [] }));
-    let finish!: () => void;
-    const run = vi.fn(async () => { await new Promise<void>((resolve) => { finish = resolve; }); return { sessionId: "s", text: "" }; });
+    const finish: Array<() => void> = [];
+    const run = vi.fn(async () => { await new Promise<void>((resolve) => { finish.push(resolve); }); return { sessionId: "s", text: "" }; });
     const agent = { id: "codex", label: "Codex", capabilities: { enforcesReadOnly: true, resume: true, approvals: true, questions: true, locations: ["local"] }, availability: async () => ({ ok: true }), run } as unknown as AgentBackend;
     const worktrees = makeWorktreeStub({
-      prepare: vi.fn(async () => ({ mode: "worktree" as const, location: { kind: "local" as const }, repoPath: "/w/project", workPath: "/w/run/app", rootPath: "/w/run", ownerRef: "refs/moshi/autopilot/x", branch: "moshi/ap-1", baseCommit: "a".repeat(40) })),
+      prepare: vi.fn(async (_project, id, _readOnly, checkpoint) => {
+        const root = id === store.listRuns()[0]?.id ? "/w/run" : "/w/sub";
+        const worktree = { mode: "worktree" as const, location: { kind: "local" as const }, repoPath: "/w/project", workPath: `${root}/app`, rootPath: root, ownerRef: "refs/moshi/autopilot/x", branch: "moshi/ap-1", baseCommit: "a".repeat(40) };
+        checkpoint?.(worktree);
+        duringSetup.push(held.includes(root));
+        return worktree;
+      }),
     });
     const engine = new AutopilotEngine({
       store, worktrees, backends: new AgentBackendRegistry([agent]), verifier: { runSuite: vi.fn(async () => ({ passed: true, results: [] })), runCrossReview: vi.fn() } as never, control: makeControlStub(),
     });
     const held = heldWorktrees();
+    const duringSetup: boolean[] = [];
     engine.start();
-    engine.enqueue({ projectId: "proj-1", goal: "First" });
-    await waitFor(() => finish !== undefined);
-    expect([...held].sort()).toEqual(["/w/project", "/w/run/app"]);
-    finish();
+    const first = engine.enqueue({ projectId: "proj-1", goal: "First" });
+    await waitFor(() => finish.length === 1);
+    expect([...held].sort()).toEqual(["/w/project", "/w/run", "/w/run/app"]);
+    const worker = await engine.spawnSubWorker(first.id, 0, { prompt: "Aside", worktree: true });
+    await waitFor(() => finish.length === 2);
+    expect(held).toContain("/w/sub");
+    expect(duringSetup).toEqual([true, true]);
+    finish[1]!();
+    await engine.waitSubWorker(worker.id, 5_000);
+    expect(held).not.toContain("/w/sub");
+    finish[0]!();
     await waitFor(() => held.length === 0);
 
     // Queued before the deletion was asked for, taken up after.
@@ -262,8 +276,8 @@ describe("AutopilotEngine", () => {
     engine.start();
     await waitFor(() => store.getRun(waiting.id)?.state === "failed");
     expect(store.getRun(waiting.id)?.failure).toMatch(/正在删除|being deleted/u);
-    expect(run).toHaveBeenCalledOnce();
-    expect(worktrees.prepare).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(worktrees.prepare).toHaveBeenCalledTimes(2);
     await engine.stop();
   });
 

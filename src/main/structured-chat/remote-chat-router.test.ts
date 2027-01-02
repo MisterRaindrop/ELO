@@ -443,6 +443,26 @@ describe("RemoteChatRouter", () => {
     expect(call.mock.calls.slice(before).map(([, method]) => method)).toEqual(["send", "snapshot", "stop", "delete"]);
   });
 
+  it("waits until a remote chat's turn is over before its worktree may go, and says so when it goes on", async () => {
+    const { make, call, remote } = await fixture();
+    remote.set(b.host.id, [row("busy", { status: "starting" })]);
+    const router = make();
+    await router.observeHosts([b]);
+    const before = call.mock.calls.length;
+    for (const status of ["starting", "working", "idle"] as const) {
+      call.mockImplementationOnce(async () => ({ ok: true, chat: row("busy", { status }) }));
+    }
+    await router.close({ chatId: "busy", waitExit: true });
+    expect(call.mock.calls.slice(before).map(([, method]) => method)).toEqual(["stop", "stop", "stop"]);
+
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    remote.set(b.host.id, [row("busy", { status: "working" })]);
+    const refused = expect(router.close({ chatId: "busy", waitExit: true })).rejects.toThrow("还没有停下来");
+    await vi.advanceTimersByTimeAsync(11_000);
+    await refused;
+  });
+
   it("keeps a deletion out of a remote chat's directory until the host has answered", async () => {
     const { make, call } = await fixture();
     const router = make();

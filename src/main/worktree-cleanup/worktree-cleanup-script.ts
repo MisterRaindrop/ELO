@@ -424,7 +424,15 @@ def own_commits(d):
     if rc!=0: return None
     if not tagged: return n
     rc,seen,e=git(*(at+[b"--no-walk",b"--reflog"]),timeout=30)
-    return None if rc!=0 else n+len(set(tagged.split())&set(seen.split()))
+    if rc!=0 or not whole_reflog(d): return None
+    return n+len(set(tagged.split())&set(seen.split()))
+
+def whole_reflog(d):
+    """Whether the log of HEAD still goes back to the repository's first day. Entries expire oldest first,
+    and the first of all is the one that begins at no commit."""
+    try:
+        with open(os.path.join(d,b"logs",b"HEAD"),"rb") as log: return re.match(b"0+ ",log.readline()) is not None
+    except OSError: return False
 
 def submodule_commits(admin):
     """How many commits only the worktree's submodule repositories have, whose git directories go with it;

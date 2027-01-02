@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it as plain, onTestFinished, vi } from "vitest";
@@ -110,6 +110,17 @@ describe("WorktreeCleanupJobs", () => {
     runs.get("a")!.end({ ok: false });
     await vi.waitFor(() => expect(jobs.active).toBe(0));
     jobs.hold(host, "/home/dev/w/a")();
+
+    // A name may end in a space; some callers start in the one without.
+    await jobs.start({ id: "s", path: "/home/dev/w/s " }, actions);
+    for (const [directory, deleting] of [["/home/dev/w/s ", true], ["/home/dev/w/s /src", true], ["/home/dev/w/s", false]] as const) {
+      expect(jobs.deleting(host, directory), `"${directory}"`).toBe(deleting);
+    }
+    runs.get("s")!.end({ ok: false });
+    await vi.waitFor(() => expect(jobs.active).toBe(0));
+    const spaced = jobs.hold(host, "/home/dev/w/b ");
+    expect(await jobs.start({ id: "b", path: "/home/dev/w/b " }, actions)).toMatchObject({ ok: false });
+    spaced();
 
     const release = jobs.hold(host, "~/w/b/src");
     expect(await jobs.start({ id: "b", path: "/home/dev/w/b" }, actions)).toMatchObject({ ok: false, error: expect.stringContaining("正在用这个 worktree") });
@@ -478,6 +489,15 @@ describe.concurrent("WorktreeCleanupJobs.discard", () => {
     await fixture.git(sub, "tag", "mine");
     await fixture.git(sub, "checkout", "-q", "main");
     expect(await discard(late.jobs, repo, wt("wt-sub"), true)).toContain("没推送的提交");
+    // So long ago that the log of where HEAD was has dropped it, with all before it.
+    const log = join((await fixture.git(sub, "rev-parse", "--absolute-git-dir")).trim(), "logs", "HEAD");
+    await fixture.git(sub, "checkout", "-q", "--detach");
+    await fixture.git(sub, "checkout", "-q", "main");
+    const whole = readFileSync(log, "utf8");
+    writeFileSync(log, whole.split("\n").slice(-3).join("\n"));
+    expect((await fixture.git(sub, "rev-list", "--no-walk", "--reflog")).split("\n")).not.toContain((await fixture.git(sub, "rev-parse", "mine")).trim());
+    expect(await discard(late.jobs, repo, wt("wt-sub"), true)).toContain("没推送的提交");
+    writeFileSync(log, whole);
     await fixture.git(sub, "tag", "-d", "mine");
     // A tag fetched along names a commit on no branch: not the worktree's own work.
     await fixture.git(sub, "tag", "v1", (await fixture.git(sub, "commit-tree", "-m", "tagged", "HEAD^{tree}")).trim());

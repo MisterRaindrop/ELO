@@ -83,6 +83,8 @@ function summaryChange(previous: RemoteChatSummary | undefined, chat: RemoteChat
     previous.agent !== chat.agent || previous.model !== chat.model || previous.permission !== chat.permission);
 }
 
+const SETTLE_MS = 10_000;
+
 /** What can start an Agent on the host, and so not in a worktree that is being deleted. */
 const startsAgent: ReadonlySet<string> = new Set(["send", "answer", "compact", "clear", "rewind", "options", "recover"]);
 
@@ -585,13 +587,27 @@ export class RemoteChatRouter extends StructuredChatService {
   }
 
   override async close(value: unknown) {
-    const forget = input(value).forget === true;
-    if (await this.remoteCommand(forget ? "delete" : "stop", value)) return;
+    const { forget: forgotten, waitExit } = input(value);
+    const forget = forgotten === true;
+    if (!forget && waitExit === true ? await this.settle(value) : await this.remoteCommand(forget ? "delete" : "stop", value)) return;
     await super.close(value);
     if (forget) {
       const id = requireChatId(value);
       this.localOwners.delete(id);
       if (this.localFlags.delete(id)) saveMap(this.flagsPath, this.localFlags);
+    }
+  }
+
+  /** The host's "stop" only interrupts, and misses an Agent that is still starting: asked again until no
+   *  turn runs, which the worktree's deletion relies on. Undefined: a local or legacy chat. */
+  private async settle(value: unknown): Promise<true | undefined> {
+    const chatId = requireChatId(value);
+    for (const deadline = Date.now() + SETTLE_MS; ;) {
+      if (!await this.remoteCommand("stop", value)) return;
+      const status = this.rows.get(chatId)?.status;
+      if (status !== "starting" && status !== "working" && status !== "waiting") return true;
+      if (Date.now() > deadline) throw new Error("远程主机上的这段聊天还没有停下来，请稍后再试");
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
 

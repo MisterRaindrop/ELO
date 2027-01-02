@@ -311,7 +311,11 @@ export class MobileCheckpoints {
   async restore(value: unknown): Promise<{ restored: MobileCheckpoint; safetyBackup: MobileCheckpoint }> {
     const forward = this.forwarder();
     if (forward) {
-      return forward(checkpointChannels.restore, value) as ReturnType<MobileCheckpoints["restore"]>;
+      // Core does the work, and does not know of the deletions that run here.
+      const known = await this.lookup(value).catch(() => undefined);
+      const at = known && this.findHost(known.hostId);
+      return startInWorktree(at, at && known.repositoryRoot, () =>
+        forward(checkpointChannels.restore, value) as ReturnType<MobileCheckpoints["restore"]>);
     }
     const { hostId, repositoryRoot: directory } = await this.lookup(value);
     const host = this.host(hostId);

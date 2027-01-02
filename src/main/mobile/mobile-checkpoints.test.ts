@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
+import { deletingWorktree, heldWorktrees } from "../worktrees/worktree-guard-fixture";
 import { LocalCommandRunner } from "../remote/local-runner";
 import { MobileCheckpoints } from "./mobile-checkpoints";
 
@@ -145,6 +146,22 @@ describe.skipIf(process.platform === "win32")("mobile shadow checkpoints", () =>
     expect(forward).toHaveBeenCalledWith("checkpoint:create", f.input);
     expect(hostLookup).not.toHaveBeenCalled();
     await expect(readFile(join(f.store, "checkpoints.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps a deletion out of the worktree while Rust restores a checkpoint in it", async () => {
+    const f = await repository();
+    const { checkpoint } = await f.checkpoints.create(f.input);
+    const held = heldWorktrees();
+    const during: string[][] = [];
+    const forward = vi.fn(async () => { during.push([...held]); return {}; });
+    const lookup = vi.fn((id: string) => id === host.id ? host : undefined);
+    const service = new MobileCheckpoints(new LocalCommandRunner(), lookup, f.store, Date.now, forward);
+    await service.restore({ checkpointId: checkpoint.id });
+    expect(during).toEqual([[checkpoint.repositoryRoot]]);
+    expect(held).toEqual([]);
+    deletingWorktree(checkpoint.repositoryRoot);
+    await expect(service.restore({ checkpointId: checkpoint.id })).rejects.toThrow("正在删除");
+    expect(forward).toHaveBeenCalledOnce();
   });
 
   it("moves legacy checkpoint refs to the private store while preserving their history", async () => {

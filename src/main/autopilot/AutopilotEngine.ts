@@ -1219,6 +1219,7 @@ export class AutopilotEngine {
 
     const promise = (async () => {
       let subWorktree: ManagedRunWorktree | undefined;
+      let releaseWorktree: (() => void) | undefined;
       let workspaceSucceeded = false;
       let childGrant: AutopilotControlGrant | undefined;
       try {
@@ -1232,6 +1233,8 @@ export class AutopilotEngine {
         let effectiveCwd = initialCwd;
         if (req.worktree && !readOnly) {
           subWorktree = await this.deps.worktrees.prepare({ ...project, isolation: "worktree" }, workerId, false, (pending) => {
+            const host = this.workspaceHost(project);
+            if (host !== "gone") releaseWorktree = holdWorktree(host, pending.rootPath ?? pending.workPath);
             subWorktree = pending;
           });
           effectiveCwd = subWorktree.workPath;
@@ -1314,6 +1317,7 @@ export class AutopilotEngine {
         if (subWorktree?.ownerRef && !workspaceSucceeded) {
           await this.rollbackWorkspace(parentRunId, project, subWorktree);
         }
+        releaseWorktree?.();
         this.activeSubWorkers.delete(workerId);
         this.emitChanged([parentRunId], "sub_worker_finished");
       }
@@ -2068,6 +2072,8 @@ export class AutopilotEngine {
 
         const prepared = await this.deps.worktrees.prepare(project, run.id, run.readOnly, (pending) => {
           if (controller.signal.aborted) throw controller.signal.reason;
+          // Git lists it before its setup is done.
+          hold(project!, pending.rootPath ?? pending.workPath);
           this.deps.store.updateRun(runId, { worktree: pending, updatedAt: this.isoNow() });
         });
         if (this.stopTimedOut) return;

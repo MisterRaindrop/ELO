@@ -365,9 +365,13 @@ export class WorktreeCleanupJobs implements WorktreeGuard {
       && paths.some((path) => job.paths.some((root) => mayLieIn(path, root))));
   }
 
-  /** The names a directory goes by, as far as they can be told from here. */
+  /** The names a directory goes by, as far as they can be told from here: as written, and as trimmed, which some callers start in. */
   private names(place: string, directory: string): string[] {
-    const written = directory.trim().replace(/(?!^)\/+$/u, "");
+    return [...new Set([directory, directory.trim()].flatMap((name) => this.namesOf(place, name)))];
+  }
+
+  private namesOf(place: string, directory: string): string[] {
+    const written = directory.replace(/(?!^)\/+$/u, "");
     const path = posix.normalize(written);
     if (place !== "local") return [path];
     // As written, not normalized: ".." after a link is the parent of what it points at.

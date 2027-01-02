@@ -97,9 +97,23 @@ struct RemoteHubDiagnostics: Decodable, Equatable, Sendable {
     static func removeWorktree(
         store: WorkspaceStore, hostID: String, repoPath: String, worktreePath: String, force: Bool = false
     ) async throws {
-        _ = try await command(.worktreeRemove, store: store, input: [
-            "hostId": .string(hostID), "repoPath": .string(repoPath), "worktreePath": .string(worktreePath), "force": .bool(force)
-        ])
+        try require(.worktreeRemove, store: store, hostID: hostID)
+        let client = store.macClient
+        let instance = store.remoteInstanceID
+        let requestID = UUID().uuidString
+        for attempt in 0..<4 {
+            guard client === store.macClient, instance == store.remoteInstanceID else { throw MacError.disconnected }
+            try Task.checkCancellation()
+            do {
+                _ = try await store.command(Command.worktreeRemove.rawValue, input: [
+                    "hostId": .string(hostID), "repoPath": .string(repoPath), "worktreePath": .string(worktreePath), "force": .bool(force)
+                ], requestID: requestID)
+                return
+            } catch let error as MacError where error.code == "operation_pending" && attempt < 3 {
+                // The Mac answers after two minutes at the latest; the deletion goes on, and the same request ID asks for its result.
+                continue
+            }
+        }
     }
 
     static func listIssues(
