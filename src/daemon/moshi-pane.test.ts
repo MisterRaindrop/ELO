@@ -322,6 +322,26 @@ describe("moshi-pane control connection", () => {
     expect(exit).toHaveBeenCalledExactlyOnceWith(EXIT_NOT_PLACED);
   });
 
+  it.each([
+    { name: "an event", argv: ["hook", "claude", "Stop", "120"], limit: 4_000 },
+    { name: "an event placed by its binding", argv: ["hook", "codex", "Stop", "120", "--bound", "d1", "100"], limit: 3_000 },
+    { name: "a lookup", argv: ["find-bind", "123456abcdef"], limit: 1_500 },
+  ])("gives $name $limit ms when the daemon does not answer", async ({ argv, limit }) => {
+    vi.useFakeTimers();
+    const t = hookHarness("{}");
+    vi.mocked(connect).mockImplementation(() => Object.assign(new EventEmitter(), {
+      setEncoding: vi.fn(), setNoDelay: vi.fn(), write: vi.fn(), destroy: vi.fn(), end: vi.fn(), unref: vi.fn(),
+    }) as unknown as Socket);
+    for (const [name, value] of Object.entries(t.env)) vi.stubEnv(name, value);
+    vi.stubEnv("MOSHI_HOOK_ANY_PROCESS", "1");
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+    main(argv);
+    await vi.advanceTimersByTimeAsync(limit - 1);
+    expect(exit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exit).toHaveBeenCalledWith(0);
+  });
+
   it("exits successfully when the daemon refuses a hook event, keeping its local payload", async () => {
     vi.useFakeTimers();
     const raw = '{"tool_name":"Read"}';

@@ -31,7 +31,17 @@ import { subagentOriginFromPayload } from './agent/subagent-state'
 export { runsAgent, walkToRoot } from './agent/hook-owner'
 export { openControl } from './endpoint/daemon-control-client'
 
-const DEADLINE_MS = 1_500
+/**
+ * An event that runs out of time is lost: the Agent looks busy after it stopped, or cannot be resumed.
+ * On a busy machine 1.5 s was too short. Claude Code and Antigravity end a hook after 5 s, so stay below
+ * that, together with the lookup that comes before a `--bound` event. Codex ignores the `timeoutSec` in
+ * its hooks file. Keep in step with `time_limit` in crates/moshi-daemon/src/pane_cli.rs.
+ */
+export function timeLimitMs(argv: readonly string[]): number {
+  // The hook script asks one daemon after another. One that hangs must leave time for the rest.
+  if (argv[0] !== 'hook') return 1_500
+  return argv.includes('--bound') ? 3_000 : 4_000
+}
 const PAYLOAD_TO_DAEMON_MAX_CHARS = 4 * 1024 * 1024
 
 const STATES: Record<string, string> = {
@@ -236,8 +246,8 @@ export async function findBind(argv: readonly string[], env: NodeJS.ProcessEnv):
 }
 
 export function main(argv: readonly string[]): void {
-  // Never outlive the Agent's hook timeout (Codex: 2 s), whatever hangs.
-  setTimeout(() => process.exit(0), DEADLINE_MS).unref()
+  // Never outlive the Agent's hook timeout, whatever hangs.
+  setTimeout(() => process.exit(0), timeLimitMs(argv)).unref()
   const [command, ...rest] = argv
   if (command === 'find-bind') {
     findBind(rest, process.env)

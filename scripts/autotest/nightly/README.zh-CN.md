@@ -22,7 +22,7 @@ node scripts/autotest/nightly/nightly.mjs uninstall
 
 ## 夜里做什么
 
-1. `~/.elo-nightly/checkout` 里的代码副本更新到最新的 `main` 并构建。不碰你自己的代码，也不碰你正在用的 ELO。
+1. `~/Library/elo-nightly/checkout` 里的代码副本更新到最新的 `main` 并构建。不碰你自己的代码，也不碰你正在用的 ELO。
 2. 跑测试。会抢资源的测试排队跑。
 3. 失败的文件单独重跑三遍。每遍都败，是真问题；每遍都过，多半只是电脑忙，报告会列出来，并写明最近出现过几次。
 4. 加了 `--act` 时，Claude Code 尝试修真问题。它只能读文件、改文件，不能运行任何命令。
@@ -49,4 +49,4 @@ node scripts/autotest/nightly/nightly.mjs uninstall
 - 定时任务会沿用运行 `install` 时终端里的代理设置。代理变了，重新运行一次 `install`。
 - 用 `--act` 时：`gh`、`claude`、`codex` 都已登录。
 
-结果留在 `~/.elo-nightly/runs`，保留最近 30 轮：`report.md`、`run.json` 和日志。
+结果留在 `~/Library/elo-nightly/runs`，保留最近 30 轮：`report.md`、`run.json` 和日志。

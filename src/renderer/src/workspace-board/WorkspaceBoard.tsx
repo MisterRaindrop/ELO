@@ -63,7 +63,7 @@ import {
   type SidebarWorktreeView,
 } from "../session/worktree-groups";
 import { createFolder, freshFolderName } from "../session/folders";
-import { projectKey } from "../session/projects";
+import { normalizeDirectory, projectKey } from "../session/projects";
 import { hasSessionDrag } from "../terminal/session-drag";
 import { PinIcon, WorktreeContextMenu } from "../session/WorktreeContextMenu";
 import { WorktreeDeleteDialog, type WorktreeDeleteTarget } from "../session/WorktreeDeleteDialog";
@@ -923,14 +923,23 @@ export function WorkspaceBoard({
   }, []);
 
   const handleCreateWorktreeForStatus = useCallback((status: WorkspaceStatusDefinition) => {
-    const gitRepo = projection.allItems.find((item) => item.isWorktree);
+    // Until a computer's repositories are read, a repository looks like a plain folder here, and so does
+    // a worktree with a session in it. Start from a project the user added then: the new session page
+    // checks it itself, but does not pick one later.
+    const unread = (hostId: string): boolean => {
+      const overview = overviews[hostId];
+      return !overview || Boolean(overview.error) || overview.checkedAt <= 0;
+    };
+    const project = projection.allItems.find((item) => item.isWorktree)
+      ?? projection.allItems.find((item) => item.itemKind === "workspace" && unread(item.hostId)
+        && projects.directories.some(({ hostId, path }) => path && projectKey(hostId, normalizeDirectory(path)) === item.repoKey));
     onNewSession({
-      ...(gitRepo ? { hostId: gitRepo.hostId, directory: gitRepo.repoPath } : {}),
+      ...(project ? { hostId: project.hostId, directory: project.repoPath } : {}),
       initialWorktreeStatus: status.id,
       initialWorktreeStatusLabel: status.label,
       forceWorktree: true,
     });
-  }, [onNewSession, projection.allItems]);
+  }, [onNewSession, overviews, projection.allItems, projects.directories]);
 
   const nativeGeometry = useRef<BoardDropGeometry | null>(null);
   const clearNativeDropTarget = useCallback(() => {

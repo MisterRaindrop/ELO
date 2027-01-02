@@ -22,7 +22,7 @@ In Claude Code, Codex or Agy, ask "how did last night go?". The skill `elo-night
 
 ## What happens at night
 
-1. A copy of the repository in `~/.elo-nightly/checkout` moves to the newest `main` and is built. Your own
+1. A copy of the repository in `~/Library/elo-nightly/checkout` moves to the newest `main` and is built. Your own
    checkout and the ELO app you use are not touched.
 2. The suites run. What needs the same resources runs one after another.
 3. Each failed file runs again three times, alone. Failing every time is a problem. Passing every time
@@ -53,4 +53,4 @@ Only the owner merges.
 - The timer keeps the proxy settings of the shell that runs `install`. If they change, run `install` again.
 - For `--act`: `gh`, `claude` and `codex`, all logged in.
 
-Results stay in `~/.elo-nightly/runs` for 30 runs: `report.md`, `run.json` and the logs.
+Results stay in `~/Library/elo-nightly/runs` for 30 runs: `report.md`, `run.json` and the logs.

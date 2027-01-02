@@ -915,6 +915,48 @@ fn terminal_hook_tool_is_exported_when_registry_publication_fails() {
 }
 
 #[test]
+fn hook_events_survive_a_daemon_that_stalls_for_two_seconds() {
+    let root = sandbox();
+    let daemon = Daemon::start(root.path(), "stalled", true);
+    let mut ctl = daemon.control("view");
+    ctl.ok(
+        "create",
+        json!({"id":"busy","cols":80,"rows":24,"command":"exec /bin/sleep 60"}),
+    );
+    // A Mac under load does the same to the daemon: it does not get to answer for a while.
+    let signal = |signal| {
+        // SAFETY: the child is ours and has not been waited for.
+        assert_eq!(unsafe { libc::kill(daemon.child.0.id() as i32, signal) }, 0);
+    };
+    signal(libc::SIGSTOP);
+    let mut hook = Command::new(BIN)
+        .args(["pane", "hook", "claude", "Stop", "0"])
+        .env("HOME", &daemon.home)
+        .env("MOSHI_PANE", "busy")
+        .env("MOSHI_HOOK_ANY_PROCESS", "1")
+        .env("MOSHI_DAEMON", daemon.ready["socketPath"].as_str().unwrap())
+        .env(
+            "MOSHI_DAEMON_TOKEN_FILE",
+            daemon.ready["tokenPath"].as_str().unwrap(),
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"message":"finished"}"#)
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    signal(libc::SIGCONT);
+    assert!(hook.wait().unwrap().success());
+    assert_eq!(
+        ctl.ok("readPayload", json!({"id":"busy","kind":"stop"}))["payload"],
+        r#"{"message":"finished"}"#
+    );
+}
+
+#[test]
 fn antigravity_crash_restores_only_the_running_root_conversation() {
     // Each launch runs six hook processes serially, which can exceed six seconds on busy CI hosts.
     const RECOVERY_TIMEOUT: Duration = Duration::from_secs(20);
