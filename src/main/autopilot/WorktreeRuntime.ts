@@ -1016,6 +1016,14 @@ export class WorktreeRuntime {
     return { commitSha };
   }
 
+  /** A setup script or the Agent may have left the run's branch: what was committed since is not on it, and git would say all went well without it. */
+  private async requireCommitsOn(project: AutopilotProject, cwd: string, branch: string): Promise<void> {
+    const outside = (await this.runGit(project, cwd, ["rev-list", "--count", "HEAD", "--not", `refs/heads/${branch}`])).stdout.trim();
+    if (outside === "0") return;
+    const current = (await this.runGit(project, cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
+    throw new Error(`The worktree has ${outside} commit(s) on ${current === "HEAD" ? "a detached HEAD" : `"${current}"`} that the run's branch "${branch}" does not have; bring them to "${branch}" first`);
+  }
+
   async pushBranch(project: AutopilotProject, worktree: RunWorktreeInfo): Promise<{ branch: string }> {
     const cwd = worktree.workPath;
     const branch =
@@ -1025,6 +1033,7 @@ export class WorktreeRuntime {
     if (!branch || branch === "HEAD") {
       throw new Error("Cannot push from a detached HEAD");
     }
+    await this.requireCommitsOn(project, cwd, branch);
 
     await this.runGit(project, cwd, ["push", "-u", "origin", branch]);
     return { branch };
@@ -1047,6 +1056,7 @@ export class WorktreeRuntime {
     if (workStatus.trim()) {
       throw new Error("Worktree has uncommitted changes; commit them before merging");
     }
+    await this.requireCommitsOn(project, worktree.workPath, sourceBranch);
 
     const repoPath = worktree.repoPath;
     const currentRepoBranch = (

@@ -467,6 +467,31 @@ describe("WorktreeRuntime (local)", () => {
     expect(existsSync(repo)).toBe(true);
   });
 
+  it("does not merge or push without the commits made on another branch or a detached HEAD", async () => {
+    for (const [name, leave, where] of [["switched", "git checkout -q -b elsewhere", "elsewhere"], ["detached", "git checkout -q --detach", "detached HEAD"]] as const) {
+      const repo = await initGitRepo();
+      const remote = await makeTempDir("moshi-wt-bare-");
+      gitSync(remote, ["init", "-q", "--bare"]);
+      gitSync(repo, ["remote", "add", "origin", remote]);
+      const base = gitSync(repo, ["rev-parse", "main"]);
+      const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+      const project = makeProject({ path: repo, baseBranch: "main", setupCommands: [leave] });
+      const wt = await runtime.prepare(project, name, false);
+      await writeFile(join(wt.workPath, "feature.txt"), "x\n");
+      const { commitSha } = await runtime.commit(project, wt, "feat: x");
+
+      await expect(runtime.mergeToBase(project, wt, "main")).rejects.toThrow(where);
+      await expect(runtime.pushBranch(project, wt)).rejects.toThrow(where);
+      expect(gitSync(repo, ["rev-parse", "main"])).toBe(base);
+      expect(gitSync(remote, ["for-each-ref"])).toBe("");
+
+      // Once the run's branch has them, it does not matter what is checked out.
+      gitSync(repo, ["branch", "-f", wt.branch!, commitSha]);
+      await runtime.pushBranch(project, wt);
+      expect(await runtime.mergeToBase(project, wt, "main")).toEqual({ commitSha });
+    }
+  });
+
   it("times creation by stage, also when setup fails", async () => {
     const timings: WorktreeTiming[] = [];
     setWorktreeTimingSink((timing) => timings.push(timing));
@@ -633,6 +658,9 @@ describe("WorktreeRuntime (SSH)", () => {
       }
       if (argv[0] === "git" && argv[3] === "rev-parse" && argv[4] === "--abbrev-ref") {
         return { stdout: "main\n", stderr: "", exitCode: 0 };
+      }
+      if (argv[0] === "git" && argv[3] === "rev-list" && argv[4] === "--count") {
+        return { stdout: "0\n", stderr: "", exitCode: 0 };
       }
       if (argv[0] === "git" && argv[3] === "rev-parse" && argv[4] === "--show-toplevel") {
         return { stdout: `${argv[2]}\n`, stderr: "", exitCode: 0 };
