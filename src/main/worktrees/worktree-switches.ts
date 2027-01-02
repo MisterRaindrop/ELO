@@ -1,4 +1,4 @@
-import { isWorktreeDeletionMode, type WorktreeDeletionMode } from "../../shared/worktree-cleanup";
+import { isWorktreeDeletionMode, worktreeDeletionModes, type WorktreeDeletionMode } from "../../shared/worktree-cleanup";
 import type { CoreDatabase } from "../core/database";
 
 /** Ways to turn a step of the worktree plan back off without a new release. */
@@ -20,20 +20,21 @@ export function worktreeSwitch(core: CoreDatabase, name: keyof typeof DEFAULTS):
   return DEFAULTS[name];
 }
 
-/** 设置 › Worktree 清理 › 删除方式. A change counts from the next deletion on. */
+/** 设置 › Worktree 清理 › 删除方式. A change counts from the next deletion on. Kept as JSON, like every
+ *  row of this table: ExecutionStore.settings() parses them all, and one that is not fails the app's start. */
 export class WorktreeDeletionSetting {
   constructor(private readonly core: CoreDatabase) {}
 
   get(): WorktreeDeletionMode {
-    const value = read(this.core, "worktree.deletion");
-    return isWorktreeDeletionMode(value) ? value : "background";
+    const mode = worktreeDeletionModes.find((known) => JSON.stringify(known) === read(this.core, "worktree.deletion"));
+    return mode ?? "background";
   }
 
   /** As the window asks for it: { mode }. */
   set(value: unknown): WorktreeDeletionMode {
     const mode: unknown = typeof value === "object" && value !== null ? (value as { mode?: unknown }).mode : undefined;
     if (!isWorktreeDeletionMode(mode)) throw new Error("Invalid worktree deletion mode");
-    this.core.db.prepare("INSERT INTO settings (key, value) VALUES ('worktree.deletion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(mode);
+    this.core.db.prepare("INSERT INTO settings (key, value) VALUES ('worktree.deletion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(mode));
     return mode;
   }
 }

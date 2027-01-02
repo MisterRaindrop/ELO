@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { worktreeDeletionModes } from "../../shared/worktree-cleanup";
 import { CoreDatabase } from "../core/database";
+import { ExecutionStore } from "../executions/ExecutionStore";
 import { WorktreeDeletionSetting, worktreeSwitch } from "./worktree-switches";
 
 afterEach(() => { vi.unstubAllEnvs(); });
@@ -25,6 +27,16 @@ it("keeps the chosen way to delete, and deletes in the background until there is
   }
   for (const value of ["fast", { mode: "instant" }, null, undefined]) expect(() => deletion.set(value)).toThrow("Invalid");
   expect(deletion.get()).toBe("wait");
-  core.db.prepare("UPDATE settings SET value = 'from a newer version' WHERE key = 'worktree.deletion'").run();
+  core.db.prepare("UPDATE settings SET value = '\"from a newer version\"' WHERE key = 'worktree.deletion'").run();
   expect(deletion.get()).toBe("background");
+});
+
+it("leaves the other settings readable, which share its table and read every row as JSON", () => {
+  const core = new CoreDatabase(":memory:");
+  const store = new ExecutionStore(core);
+  const before = store.settings();
+  for (const mode of worktreeDeletionModes) {
+    new WorktreeDeletionSetting(core).set({ mode });
+    expect(store.settings()).toEqual(before);
+  }
 });
