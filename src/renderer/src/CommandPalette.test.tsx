@@ -178,4 +178,57 @@ describe("CommandPalette", () => {
     expect(matchCommands(commands, "pxf 229")).toEqual([]);
     expect(matchCommands(commands, "  ")).toHaveLength(3);
   });
+
+  it("matches by English command id and Chinese pinyin initials via command registry (M22)", () => {
+    const commands: PaletteCommand[] = [
+      { id: "settings", label: "打开设置", shortcut: "⌘,", run: vi.fn() },
+      { id: "set.appearance", label: "设置 · 外观", run: vi.fn() },
+      { id: "view:board", label: "工作区看板", shortcut: "⇧⌘B", run: vi.fn() },
+      { id: "custom.note", label: "笔记", find: "bj", run: vi.fn() },
+    ];
+    expect(matchCommands(commands, "settings")[0].id).toBe("settings");
+    expect(matchCommands(commands, "set.appearance").map((c) => c.id)).toEqual(["set.appearance"]);
+    expect(matchCommands(commands, "sz").map((c) => c.id)).toEqual(["settings"]);
+    expect(matchCommands(commands, "wg").map((c) => c.id)).toEqual(["set.appearance"]);
+    expect(matchCommands(commands, "gzqkb").map((c) => c.id)).toEqual(["view:board"]);
+    expect(matchCommands(commands, "bj").map((c) => c.id)).toEqual(["custom.note"]);
+  });
+
+  it("promotes up to 5 recent commands on reopen when query is empty (M22)", () => {
+    const ran = vi.fn();
+    const commands: PaletteCommand[] = Array.from({ length: 7 }, (_, i) => ({
+      id: `cmd-${i + 1}`,
+      label: `命令 ${i + 1}`,
+      run: () => ran(`cmd-${i + 1}`),
+    }));
+    render(<Harness commands={commands} />);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    for (const index of [5, 3, 6, 1, 4, 2]) {
+      open();
+      fireEvent.click(screen.getByRole("option", { name: `命令 ${index}` }));
+    }
+    open();
+    const ids = screen.getAllByRole("option").map((option) => option.textContent);
+    // Latest 5 unique recents first (cmd-2, cmd-4, cmd-1, cmd-6, cmd-3), oldest cmd-5 dropped back to list order.
+    expect(ids.slice(0, 5)).toEqual(["命令 2", "命令 4", "命令 1", "命令 6", "命令 3"]);
+  });
+
+  it("guards Enter and Escape during IME composition (F22) and opens with 0ms instant transition via keyboard (F11)", () => {
+    const ran = vi.fn();
+    render(<Harness commands={commandsWith(ran)} />);
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("data-instant", "");
+    const input = screen.getByRole("combobox");
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(ran).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 });

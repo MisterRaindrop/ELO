@@ -52,3 +52,21 @@ it("applies scope, grouping, sorting, path depth, inactivity and reset independe
   fireEvent.mouseDown(document.body);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("hides redundant host scope with a single host (M8) and opens with 0ms via keyboard (F11)", () => {
+  render(
+    <SidebarViewSettingsPopover
+      language="en"
+      value={{}}
+      hosts={[hosts[0]]}
+      projects={[{ key: "one\0/a", label: "Project A" }]}
+      onChange={vi.fn()}
+    />,
+  );
+  const trigger = screen.getByRole("button", { name: "Sidebar view settings" });
+  fireEvent.keyDown(trigger, { key: "Enter" });
+  const dialog = screen.getByRole("dialog", { name: "Sidebar view settings" });
+  expect(dialog).toHaveAttribute("data-instant", "");
+  expect(within(dialog).queryByText("Hosts", { selector: "summary" })).toBeNull();
+  expect(within(dialog).getByText("Projects", { selector: "summary" })).toBeInTheDocument();
+});

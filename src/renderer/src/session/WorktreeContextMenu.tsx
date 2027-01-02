@@ -1,12 +1,23 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 //
-// Full Orca-style cascading context menu for a sidebar worktree row:
-// Group 1: Sleep/Wake (+ Sleep all descendants), Mark Read/Unread, Mute/Unmute, Delete Worktree, Remove Project
-// Group 2: Edit Details…, Pin/Unpin, Add to/Remove from Board, Move to Status ▸
-// Group 3: Hand off to Bot…
-// Group 4: Open In ▸, Copy ▸, Parent & Children ▸, Project Group ▸
-import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
-import { useFocusScope } from "../focus-scope";
+// Unified 3-zone worktree context menu (menu-kit M6/M7/M8/M10/M11/M16/M17):
+// Zone 1 (edit): Edit Details, Pin/Unpin, Mark Read/Unread, Mute/Unmute, Board, Move to Status ▸, Project Group (▸ if >=3)
+// Zone 2 (open): Open In (▸ if >=3), Copy (▸ if >=3), Parent & Children (▸ if >=3), Hand off to Bot…
+// Zone 3 (end):  Wake / Sleep (+ Sleep all descendants), Hide, Delete Worktree / Remove Project (danger last)
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type Dispatch,
+  type MutableRefObject,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { createPortal } from "react-dom";
 import type { Language, SidebarFolder } from "../../../shared/contracts";
 import {
@@ -19,10 +30,14 @@ import {
   type WorktreeOpenInTarget,
   type WorktreeWorkflowStatus,
 } from "../../../shared/worktrees";
+import { isImeComposing } from "../feel/feel-primitives";
+import { useFocusScope } from "../focus-scope";
+import { computeMenuPosition, createSubmenuIntentTracker, type MenuPoint, type MenuRect } from "../menu/menu-engine";
 import { WorktreeBoardIcon } from "../shell/icons";
 import { getWorkspaceStatusVisual, WorkspaceStatusIcon } from "../workspace-board/status-visuals";
 import type { WorktreeInvoke } from "./useWorktreeOverviews";
 import type { SidebarWorktreeView } from "./worktree-groups";
+import "../menu/uk-menu.css";
 
 const copy = {
   "zh-CN": {
@@ -30,21 +45,19 @@ const copy = {
     sleepHint: "结束此工作树中活跃的终端会话与聊天以释放资源，保留工作树与恢复记录",
     wake: "唤醒",
     wakeHint: "清除此工作树的休眠状态",
-    sleepThis: "休眠此工作树",
     sleepAllChildren: (count: number) => `休眠所有子工作树 (${count})`,
     sleepAllChildrenHint: "同时休眠此工作树及其所有活跃子工作树",
-    markUnread: "标记为未读",
-    markRead: "标记为已读",
+    markUnread: "标为未读",
+    markRead: "标为已读",
     mute: "静音通知",
     unmute: "取消静音",
     deleteWorktree: "删除工作树",
-    deleteWorktreeMainTip: "主工作树无法删除，请改用「从 ELO 中移除项目」",
     deleteWorktreeHint: "删除这个工作树和它的分支，删除前会列出会丢失的内容",
     removeProject: "从 ELO 中移除项目",
     removeProjectHint: "仅从侧栏移除此项目，不会删除磁盘上的任何文件",
     hide: "隐藏",
     hideHint: "从侧栏收起；里面有会话时仍会显示",
-    editDetails: "编辑详情…",
+    editDetails: "编辑详情",
     pin: "固定",
     unpin: "取消固定",
     addToBoard: "加入工作区看板",
@@ -60,22 +73,19 @@ const copy = {
     } as Record<WorktreeWorkflowStatus, string>,
     handToBot: "交给 Bot…",
     openIn: "打开于",
-    openInRemoteHint: "远程主机仅支持本机以外操作",
-    openInCopyPath: "复制远程路径",
     openInNewTerminal: "在此目录新建会话",
-    appUnavailable: "未安装",
     copy: "复制",
     copyPath: "复制路径",
     copyBranch: "复制分支名",
     copyName: "复制工作树名称",
     lineage: "父级与子级",
-    newChild: "新建子工作树…",
-    setParent: "设为子项…",
-    changeParent: "更改父工作树…",
+    newChild: "新建子工作树",
+    setParent: "设为子项",
+    changeParent: "更改父工作树",
     openParent: "打开父工作树",
     removeParent: "解除父级关联",
     projectGroup: "项目组",
-    newProjectGroup: "新建项目组…",
+    newProjectGroup: "新建项目组",
     removeFromGroup: "从项目组移出",
     moveToGroup: "移至项目组",
   },
@@ -84,7 +94,6 @@ const copy = {
     sleepHint: "Terminate active terminals and chats in this worktree to release resources while keeping resume records",
     wake: "Wake",
     wakeHint: "Clear the sleeping state of this worktree",
-    sleepThis: "Sleep This Worktree",
     sleepAllChildren: (count: number) => `Sleep All Child Worktrees (${count})`,
     sleepAllChildrenHint: "Hibernate this worktree and all active child worktrees",
     markUnread: "Mark as Unread",
@@ -92,7 +101,6 @@ const copy = {
     mute: "Mute Notifications",
     unmute: "Unmute Notifications",
     deleteWorktree: "Delete Worktree",
-    deleteWorktreeMainTip: "Primary checkout cannot be deleted. Use “Remove Project from ELO” instead.",
     deleteWorktreeHint: "Delete this worktree and its branch; what would be lost is listed first",
     removeProject: "Remove Project from ELO",
     removeProjectHint: "Removes the project from ELO's sidebar without deleting any files on disk",
@@ -114,10 +122,7 @@ const copy = {
     } as Record<WorktreeWorkflowStatus, string>,
     handToBot: "Hand off to Bot…",
     openIn: "Open In",
-    openInRemoteHint: "Local apps unavailable for remote host",
-    openInCopyPath: "Copy Remote Path",
     openInNewTerminal: "New Session Here",
-    appUnavailable: "Not installed",
     copy: "Copy",
     copyPath: "Copy Path",
     copyBranch: "Copy Branch Name",
@@ -164,7 +169,7 @@ export function worktreeStatusLabel(
   return status;
 }
 
-// 14px crisp line SVG icons matching Orca's worktree context menu
+// 14px crisp line SVG icons matching menu-kit M12
 const iconProps = {
   className: "sidebar-menu__icon",
   "aria-hidden": true as const,
@@ -243,45 +248,53 @@ const DEFAULT_LOCAL_APPS: readonly WorktreeOpenInAppInfo[] = [
   { id: "antigravity", label: "Antigravity", labelZh: "Antigravity", available: true },
 ];
 
+type IntentTracker = ReturnType<typeof createSubmenuIntentTracker>;
+
 interface SubMenuProps {
   id: string;
   activeSub: string | undefined;
+  activeSubInstant: boolean;
   onActiveSub: Dispatch<SetStateAction<string | undefined>>;
+  onOpenSub(id: string, instant: boolean): void;
+  tracker: IntentTracker;
+  activeSubRectRef: MutableRefObject<MenuRect | undefined>;
   icon: ReactNode;
   label: string;
   disabled?: boolean;
   children: ReactNode;
 }
 
-function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }: SubMenuProps): React.JSX.Element {
+/**
+ * M16/M17 submenu: 100ms hover intent, diagonal safe triangle (300ms dwell), aligned first item,
+ * auto left/right flip via computeMenuPosition, and 0ms instant open on keyboard ArrowRight.
+ */
+function SubMenu({
+  id,
+  activeSub,
+  activeSubInstant,
+  onActiveSub,
+  onOpenSub,
+  tracker,
+  activeSubRectRef,
+  icon,
+  label,
+  disabled,
+  children,
+}: SubMenuProps): React.JSX.Element {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const closeTimer = useRef<number | undefined>(undefined);
+  const subMenuId = useId();
   const open = !disabled && activeSub === id;
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
-
-  useEffect(() => () => {
-    if (closeTimer.current !== undefined) window.clearTimeout(closeTimer.current);
-  }, []);
-
-  const cancelClose = (): void => {
-    if (closeTimer.current !== undefined) {
-      window.clearTimeout(closeTimer.current);
-      closeTimer.current = undefined;
-    }
-  };
+  const [placed, setPlaced] = useState<{ left: number; top: number; maxHeight: number; from: string }>({
+    left: 0,
+    top: 0,
+    maxHeight: 480,
+    from: "-8px 0",
+  });
 
   const closeSubmenu = (): void => {
-    cancelClose();
+    tracker.cancel();
     onActiveSub((current) => (current === id ? undefined : current));
-  };
-
-  const scheduleClose = (): void => {
-    cancelClose();
-    closeTimer.current = window.setTimeout(() => {
-      closeTimer.current = undefined;
-      onActiveSub((current) => (current === id ? undefined : current));
-    }, 160);
   };
 
   const focusFirstEnabledItem = (): void => {
@@ -291,43 +304,73 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
     first?.focus();
   };
 
-  const positionPanel = (): void => {
-    const trigger = triggerRef.current;
-    if (!trigger) return;
-    const tr = trigger.getBoundingClientRect();
-    const panel = panelRef.current;
-    const width = panel?.getBoundingClientRect().width || 210;
-    const height = panel?.getBoundingClientRect().height || 180;
-    let left = tr.right + 4;
-    if (left + width > window.innerWidth - 8) {
-      left = Math.max(8, tr.left - width - 4);
-    }
-    const top = Math.max(8, Math.min(tr.top - 4, window.innerHeight - height - 8));
-    setPos((current) => (current.left === left && current.top === top ? current : { left, top }));
-  };
-
   useLayoutEffect(() => {
     if (!open) return;
+    const positionPanel = (): void => {
+      const trigger = triggerRef.current;
+      const panel = panelRef.current;
+      if (!trigger || !panel) return;
+      const tr = trigger.getBoundingClientRect();
+      const parentRect = trigger.closest<HTMLElement>('[role="menu"]')?.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const width = panel.offsetWidth || panelRect.width || 210;
+      const height = panel.offsetHeight || panelRect.height || 180;
+      const anchor: MenuRect = {
+        left: parentRect ? parentRect.left : tr.left,
+        right: parentRect ? parentRect.right : tr.right,
+        top: tr.top,
+        bottom: tr.bottom,
+      };
+      const next = computeMenuPosition(
+        anchor,
+        { width, height },
+        { width: window.innerWidth || 1024, height: window.innerHeight || 768 },
+        { mode: "submenu" },
+      );
+      const from = next.side === "left" ? "8px 0" : "-8px 0";
+      setPlaced((current) =>
+        current.left === Math.round(next.left) && current.top === Math.round(next.top) && current.maxHeight === Math.round(next.maxHeight)
+          ? current
+          : { left: Math.round(next.left), top: Math.round(next.top), maxHeight: Math.round(next.maxHeight), from },
+      );
+      activeSubRectRef.current = panelRect.width > 0 && panelRect.height > 0
+        ? {
+            left: next.left,
+            right: next.left + width,
+            top: next.top,
+            bottom: next.top + Math.min(height, next.maxHeight),
+          }
+        : undefined;
+    };
     positionPanel();
-    const onResize = (): void => positionPanel();
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [open, id]);
+    window.addEventListener("resize", positionPanel);
+    return () => {
+      window.removeEventListener("resize", positionPanel);
+      if (activeSubRectRef.current) activeSubRectRef.current = undefined;
+    };
+  }, [open, id, activeSubRectRef]);
 
   useFocusScope(panelRef, {
-    kind: "submenu", enabled: open, initialFocus: "first",
-    returnFocus: triggerRef, onEscape: closeSubmenu,
+    kind: "submenu",
+    enabled: open,
+    initialFocus: "first",
+    returnFocus: triggerRef,
+    onEscape: closeSubmenu,
   });
+
+  const handleHover = (point: MenuPoint): void => {
+    if (disabled) return;
+    const activeRect = activeSub && activeSub !== id ? activeSubRectRef.current : undefined;
+    tracker.hover(id, point, () => onOpenSub(id, false), activeRect);
+  };
 
   return (
     <div
       className="sidebar-menu__sub"
-      onMouseEnter={() => {
-        if (disabled) return;
-        cancelClose();
-        onActiveSub(id);
+      onMouseEnter={(event) => handleHover({ x: event.clientX, y: event.clientY })}
+      onPointerMove={(event) => {
+        if (event.pointerType !== "touch") handleHover({ x: event.clientX, y: event.clientY });
       }}
-      onMouseLeave={scheduleClose}
     >
       <button
         ref={triggerRef}
@@ -335,25 +378,24 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
         role="menuitem"
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-controls={open ? subMenuId : undefined}
         disabled={disabled}
-        className={`sidebar-menu__subtrigger${open ? " sidebar-menu__subtrigger--open" : ""}`}
+        className={`sidebar-menu__subtrigger uk-menu__item${open ? " sidebar-menu__subtrigger--open" : ""}`}
         onClick={(event) => {
           event.stopPropagation();
           if (disabled) return;
-          cancelClose();
-          onActiveSub((current) => (current === id ? undefined : id));
+          tracker.cancel();
+          if (open) closeSubmenu();
+          else onOpenSub(id, event.detail === 0);
         }}
         onKeyDown={(event) => {
-          if (disabled) return;
+          if (disabled || isImeComposing(event)) return;
           if (event.key === "ArrowRight") {
             event.preventDefault();
             event.stopPropagation();
-            cancelClose();
-            if (open) {
-              focusFirstEnabledItem();
-            } else {
-              onActiveSub(id);
-            }
+            tracker.cancel();
+            if (open) focusFirstEnabledItem();
+            else onOpenSub(id, true);
           } else if (event.key === "ArrowLeft" && open) {
             event.preventDefault();
             event.stopPropagation();
@@ -367,18 +409,26 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
       </button>
       {open ? createPortal(
         <div
+          id={subMenuId}
           ref={panelRef}
           tabIndex={-1}
-          className="sidebar-menu sidebar-menu--submenu"
+          data-uk-submenu=""
+          data-instant={activeSubInstant ? "" : undefined}
+          className="sidebar-menu sidebar-menu--submenu uk-menu uk-menu--submenu"
           role="menu"
           aria-label={label}
-          style={{ left: pos.left, top: pos.top }}
+          style={{
+            left: placed.left,
+            top: placed.top,
+            maxHeight: placed.maxHeight,
+            ["--from" as string]: placed.from,
+          } as CSSProperties}
           onMouseEnter={() => {
-            cancelClose();
+            tracker.cancel();
             onActiveSub(id);
           }}
-          onMouseLeave={scheduleClose}
           onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
             if (event.key === "ArrowLeft") {
               event.preventDefault();
               event.stopPropagation();
@@ -473,7 +523,12 @@ export function WorktreeContextMenu({
   const { entry } = worktree;
   const boardAction = inBoard ? actions.onRemoveFromBoard : actions.onAddToBoard;
   const [activeSub, setActiveSub] = useState<string>();
+  const [activeSubInstant, setActiveSubInstant] = useState(false);
   const [localApps, setLocalApps] = useState<readonly WorktreeOpenInAppInfo[]>(DEFAULT_LOCAL_APPS);
+  const tracker = useMemo(createSubmenuIntentTracker, []);
+  const activeSubRectRef = useRef<MenuRect | undefined>(undefined);
+
+  useEffect(() => () => tracker.cancel(), [tracker]);
 
   useEffect(() => {
     if (!isLocal || !invoke) return;
@@ -486,6 +541,17 @@ export function WorktreeContextMenu({
     return () => { active = false; };
   }, [isLocal, invoke]);
 
+  const openSub = (id: string, instant: boolean): void => {
+    setActiveSubInstant(instant);
+    setActiveSub(id);
+  };
+
+  // M16: hovering a plain item while a submenu is open respects the 300ms safe triangle.
+  const hoverPlainItem = (itemId: string) => (event: React.MouseEvent): void => {
+    if (!activeSub) return;
+    tracker.hover(itemId, { x: event.clientX, y: event.clientY }, () => setActiveSub(undefined), activeSubRectRef.current);
+  };
+
   const currentStatus: WorktreeWorkflowStatus = worktree.workflowStatus ?? "none";
   const resolvedCustomStatus = workspaceStatuses && workspaceStatuses.length > 0 && currentStatus !== "none"
     ? resolveWorkspaceStatusId(currentStatus, workspaceStatuses)
@@ -493,302 +559,315 @@ export function WorktreeContextMenu({
   const resolvedLegacyStatus: WorktreeWorkflowStatus = BOARD_TO_LEGACY_STATUS[currentStatus] ?? currentStatus;
   const worktreeName = entry.path.split("/").filter(Boolean).at(-1) ?? entry.path;
   const canSleepSelf = hasActiveWork && !worktree.sleeping;
-  const showSleepSubmenu = !worktree.sleeping && descendantCount > 0 && hasActiveDescendants;
+  const canSleepDescendants = !worktree.sleeping && descendantCount > 0 && hasActiveDescendants;
 
-  return (
-    <>
-      {/* Group 1: Lifecycle & Cleanup */}
-      {worktree.sleeping ? (
-        <button type="button" role="menuitem" title={t.wakeHint} onClick={run(actions.onWake)}>
-          <MoonIcon />
-          <span className="sidebar-menu__label">{t.wake}</span>
-        </button>
-      ) : showSleepSubmenu ? (
-        <SubMenu
-          id="sleep"
-          activeSub={activeSub}
-          onActiveSub={setActiveSub}
-          icon={<MoonIcon />}
-          label={t.sleep}
-        >
-          <button type="button" role="menuitem" disabled={!canSleepSelf} title={t.sleepHint} onClick={run(actions.onSleep)}>
-            <MoonIcon />
-            <span className="sidebar-menu__label">{t.sleepThis}</span>
+  // M8: hide uninstalled local apps instead of showing disabled rows.
+  const availableLocalApps = localApps.filter((app) => app.available);
+  // M10: flatten Copy when <3 items (no branch).
+  const copyNodes: ReactNode[] = [
+    <button key="copy-path" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("copy-path")} onClick={run(() => actions.onCopy(entry.path))}>
+      <CopyIcon />
+      <span className="sidebar-menu__label">{t.copyPath}</span>
+    </button>,
+    ...(entry.branch ? [
+      <button key="copy-branch" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("copy-branch")} onClick={run(() => actions.onCopy(entry.branch!))}>
+        <CopyIcon />
+        <span className="sidebar-menu__label">{t.copyBranch}</span>
+      </button>,
+    ] : []),
+    <button key="copy-name" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("copy-name")} onClick={run(() => actions.onCopy(worktreeName))}>
+      <CopyIcon />
+      <span className="sidebar-menu__label">{t.copyName}</span>
+    </button>,
+  ];
+
+  // M8: hide Set as Child when no eligible parent exists.
+  const lineageNodes: ReactNode[] = [
+    <button key="lineage-new" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("lineage-new")} onClick={run(actions.onNewChildWorktree)}>
+      <GitForkIcon />
+      <span className="sidebar-menu__label">{t.newChild}</span>
+    </button>,
+    ...(eligibleParentCount > 0 ? [
+      <button key="lineage-parent" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("lineage-parent")} onClick={run(actions.onOpenParentPicker)}>
+        <GitForkIcon />
+        <span className="sidebar-menu__label">{hasValidParent ? t.changeParent : t.setParent}</span>
+      </button>,
+    ] : []),
+    ...(hasValidParent ? [
+      <button key="lineage-open-parent" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("lineage-open-parent")} onClick={run(actions.onOpenParent)}>
+        <FolderOpenLineIcon />
+        <span className="sidebar-menu__label">{t.openParent}</span>
+      </button>,
+    ] : []),
+    ...(worktree.parentKey ? [
+      <button key="lineage-remove-parent" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("lineage-remove-parent")} onClick={run(actions.onRemoveParentLink)}>
+        <TrashIcon />
+        <span className="sidebar-menu__label">{t.removeParent}</span>
+      </button>,
+    ] : []),
+  ];
+
+  const statusChoices = workspaceStatuses && workspaceStatuses.length > 0
+    ? workspaceStatuses.map((status) => {
+        const visual = getWorkspaceStatusVisual(status);
+        const active = resolvedCustomStatus === status.id;
+        return (
+          <button
+            key={status.id}
+            type="button"
+            role="menuitemradio"
+            className="uk-menu__item"
+            aria-checked={active}
+            onClick={run(() => actions.onSetStatus(status.id))}
+          >
+            <span className="sidebar-menu__check" aria-hidden="true">{active ? "✓" : ""}</span>
+            <span style={{ color: visual.color.accent, display: "inline-flex" }} aria-hidden="true">
+              <WorkspaceStatusIcon iconId={visual.iconId} size={13} />
+            </span>
+            <span className="sidebar-menu__label">{status.label}</span>
           </button>
-          <button type="button" role="menuitem" title={t.sleepAllChildrenHint} onClick={run(actions.onSleepSubtree)}>
-            <TreeSleepIcon />
-            <span className="sidebar-menu__label">{t.sleepAllChildren(descendantCount)}</span>
-          </button>
-        </SubMenu>
-      ) : (
-        <button type="button" role="menuitem" disabled={!canSleepSelf} title={t.sleepHint} onClick={run(actions.onSleep)}>
-          <MoonIcon />
-          <span className="sidebar-menu__label">{t.sleep}</span>
+        );
+      })
+    : worktreeWorkflowStatuses.map((status) => (
+        <button
+          key={status}
+          type="button"
+          role="menuitemradio"
+          className="uk-menu__item"
+          aria-checked={resolvedLegacyStatus === status}
+          onClick={run(() => actions.onSetStatus(status))}
+        >
+          <span className="sidebar-menu__check" aria-hidden="true">{resolvedLegacyStatus === status ? "✓" : ""}</span>
+          <span className={`sidebar-worktree-status-dot sidebar-worktree-status-dot--${status}`} aria-hidden="true" />
+          <span className="sidebar-menu__label">{t.statuses[status]}</span>
         </button>
-      )}
+      ));
 
-      <button type="button" role="menuitem" onClick={run(actions.onToggleUnread)}>
-        {isUnread ? <BellOffLineIcon /> : <BellLineIcon />}
-        <span className="sidebar-menu__label">{isUnread ? t.markRead : t.markUnread}</span>
+  // Zone 1 (edit): metadata, pin, read, mute, board, status, project group.
+  const editZone: ReactNode[] = [
+    <button key="edit-details" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("edit-details")} onClick={run(actions.onEditDetails)}>
+      <PencilIcon />
+      <span className="sidebar-menu__label">{t.editDetails}</span>
+    </button>,
+    <button key="pin" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("pin")} onClick={run(actions.onTogglePin)}>
+      {worktree.pinned ? <PinOffIcon /> : <PinIcon />}
+      <span className="sidebar-menu__label">{worktree.pinned ? t.unpin : t.pin}</span>
+    </button>,
+    <button key="unread" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("unread")} onClick={run(actions.onToggleUnread)}>
+      {isUnread ? <BellOffLineIcon /> : <BellLineIcon />}
+      <span className="sidebar-menu__label">{isUnread ? t.markRead : t.markUnread}</span>
+    </button>,
+    <button key="mute" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("mute")} onClick={run(actions.onToggleMute)}>
+      {worktree.muted ? <BellRingIcon /> : <BellMinusIcon />}
+      <span className="sidebar-menu__label">{worktree.muted ? t.unmute : t.mute}</span>
+    </button>,
+    ...(boardAction ? [
+      <button key="board" type="button" role="menuitem" className="uk-menu__item" title={inBoard ? t.removeFromBoardHint : undefined} onMouseEnter={hoverPlainItem("board")} onClick={run(boardAction)}>
+        <WorktreeBoardIcon size={14} />
+        <span className="sidebar-menu__label">{inBoard ? t.removeFromBoard : t.addToBoard}</span>
+      </button>,
+    ] : []),
+    <SubMenu
+      key="status"
+      id="status"
+      activeSub={activeSub}
+      activeSubInstant={activeSubInstant}
+      onActiveSub={setActiveSub}
+      onOpenSub={openSub}
+      tracker={tracker}
+      activeSubRectRef={activeSubRectRef}
+      icon={<ColumnsIcon />}
+      label={t.moveToStatus}
+    >
+      {statusChoices}
+    </SubMenu>,
+    <SubMenu
+      key="project-group"
+      id="project-group"
+      activeSub={activeSub}
+      activeSubInstant={activeSubInstant}
+      onActiveSub={setActiveSub}
+      onOpenSub={openSub}
+      tracker={tracker}
+      activeSubRectRef={activeSubRectRef}
+      icon={<FoldersLineIcon />}
+      label={t.projectGroup}
+    >
+      <button type="button" role="menuitem" className="uk-menu__item" onClick={run(actions.onCreateProjectGroup)}>
+        <FoldersLineIcon />
+        <span className="sidebar-menu__label">{t.newProjectGroup}</span>
       </button>
-
-      <button type="button" role="menuitem" onClick={run(actions.onToggleMute)}>
-        {worktree.muted ? <BellRingIcon /> : <BellMinusIcon />}
-        <span className="sidebar-menu__label">{worktree.muted ? t.unmute : t.mute}</span>
-      </button>
-
-      {entry.main ? (
-        <button
-          type="button"
-          role="menuitem"
-          disabled
-          className="sidebar-menu__danger sidebar-menu__danger--disabled"
-          title={t.deleteWorktreeMainTip}
-        >
+      {currentGroupId ? (
+        <button type="button" role="menuitem" className="uk-menu__item" onClick={run(actions.onRemoveFromProjectGroup)}>
           <TrashIcon />
-          <span className="sidebar-menu__label">{t.deleteWorktree}</span>
-        </button>
-      ) : (
-        <button
-          type="button"
-          role="menuitem"
-          className="sidebar-menu__danger"
-          title={t.deleteWorktreeHint}
-          onClick={run(actions.onDeleteWorktree)}
-        >
-          <TrashIcon />
-          <span className="sidebar-menu__label">{t.deleteWorktree}</span>
-        </button>
-      )}
-
-      {entry.main ? (
-        <button
-          type="button"
-          role="menuitem"
-          className="sidebar-menu__danger"
-          title={t.removeProjectHint}
-          onClick={run(actions.onRemoveProject)}
-        >
-          <TrashIcon />
-          <span className="sidebar-menu__label">{t.removeProject}</span>
+          <span className="sidebar-menu__label">{t.removeFromGroup}</span>
         </button>
       ) : null}
-
-      {worktree.shownByUser ? (
-        <button type="button" role="menuitem" title={t.hideHint} onClick={run(actions.onHide)}>
-          <EyeOffIcon />
-          <span className="sidebar-menu__label">{t.hide}</span>
-        </button>
-      ) : null}
-
-      <hr />
-
-      {/* Group 2: Metadata & Organization */}
-      <button type="button" role="menuitem" onClick={run(actions.onEditDetails)}>
-        <PencilIcon />
-        <span className="sidebar-menu__label">{t.editDetails}</span>
-      </button>
-
-      <button type="button" role="menuitem" onClick={run(actions.onTogglePin)}>
-        {worktree.pinned ? <PinOffIcon /> : <PinIcon />}
-        <span className="sidebar-menu__label">{worktree.pinned ? t.unpin : t.pin}</span>
-      </button>
-
-      {boardAction ? (
-        <button type="button" role="menuitem" title={inBoard ? t.removeFromBoardHint : undefined} onClick={run(boardAction)}>
-          <WorktreeBoardIcon size={14} />
-          <span className="sidebar-menu__label">{inBoard ? t.removeFromBoard : t.addToBoard}</span>
-        </button>
-      ) : null}
-
-      <SubMenu
-        id="status"
-        activeSub={activeSub}
-        onActiveSub={setActiveSub}
-        icon={<ColumnsIcon />}
-        label={t.moveToStatus}
-      >
-        {workspaceStatuses && workspaceStatuses.length > 0 ? (
-          workspaceStatuses.map((status) => {
-            const visual = getWorkspaceStatusVisual(status);
-            const active = resolvedCustomStatus === status.id;
-            return (
-              <button
-                key={status.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                onClick={run(() => actions.onSetStatus(status.id))}
-              >
-                <span className="sidebar-menu__check" aria-hidden="true">{active ? "✓" : ""}</span>
-                <span style={{ color: visual.color.accent, display: "inline-flex" }} aria-hidden="true">
-                  <WorkspaceStatusIcon iconId={visual.iconId} size={13} />
-                </span>
-                <span className="sidebar-menu__label">{status.label}</span>
-              </button>
-            );
-          })
-        ) : (
-          worktreeWorkflowStatuses.map((status) => (
+      {projectGroups.length > 0 ? (
+        <>
+          <div className="uk-menu__sep" role="separator" />
+          <div className="sidebar-menu__heading uk-menu__label">{t.moveToGroup}</div>
+          {projectGroups.map((group) => (
             <button
-              key={status}
+              key={group.id}
               type="button"
               role="menuitemradio"
-              aria-checked={resolvedLegacyStatus === status}
-              onClick={run(() => actions.onSetStatus(status))}
+              className="uk-menu__item"
+              aria-checked={currentGroupId === group.id}
+              disabled={currentGroupId === group.id}
+              onClick={run(() => actions.onMoveToProjectGroup(group.id))}
             >
-              <span className="sidebar-menu__check" aria-hidden="true">{resolvedLegacyStatus === status ? "✓" : ""}</span>
-              <span className={`sidebar-worktree-status-dot sidebar-worktree-status-dot--${status}`} aria-hidden="true" />
-              <span className="sidebar-menu__label">{t.statuses[status]}</span>
+              <span className="sidebar-menu__check" aria-hidden="true">{currentGroupId === group.id ? "✓" : ""}</span>
+              <span className="sidebar-menu__label">{group.name}</span>
             </button>
-          ))
-        )}
-      </SubMenu>
-
-      {/* Group 3: Bot */}
-      {actions.onHandToBot ? (
-        <>
-          <hr />
-          <button type="button" role="menuitem" onClick={run(actions.onHandToBot)}>
-            <BotLineIcon />
-            <span className="sidebar-menu__label">{t.handToBot}</span>
-          </button>
+          ))}
         </>
       ) : null}
+    </SubMenu>,
+  ];
 
-      <hr />
-
-      {/* Group 4: External, Copy, Hierarchy, Groups */}
-      <SubMenu
-        id="open-in"
-        activeSub={activeSub}
-        onActiveSub={setActiveSub}
-        icon={<FolderOpenLineIcon />}
-        label={t.openIn}
-      >
-        {isLocal ? (
-          localApps.map((app) => (
-            <button
-              key={app.id}
-              type="button"
-              role="menuitem"
-              disabled={!app.available}
-              onClick={run(() => actions.onOpenIn(app.id))}
+  // Zone 2 (open): open in apps / new session, copy, parent & children, hand off to Bot.
+  const openZone: ReactNode[] = [
+    ...(isLocal
+      ? availableLocalApps.length > 0
+        ? [
+            <SubMenu
+              key="open-in"
+              id="open-in"
+              activeSub={activeSub}
+              activeSubInstant={activeSubInstant}
+              onActiveSub={setActiveSub}
+              onOpenSub={openSub}
+              tracker={tracker}
+              activeSubRectRef={activeSubRectRef}
+              icon={<FolderOpenLineIcon />}
+              label={t.openIn}
             >
-              <FolderOpenLineIcon />
-              <span className="sidebar-menu__label">{language === "zh-CN" ? app.labelZh : app.label}</span>
-              {!app.available ? <span className="sidebar-menu__meta">{t.appUnavailable}</span> : null}
-            </button>
-          ))
-        ) : (
-          <>
-            <button type="button" role="menuitem" onClick={run(actions.onNewSession)}>
-              <FolderOpenLineIcon />
-              <span className="sidebar-menu__label">{t.openInNewTerminal}</span>
-            </button>
-            <button type="button" role="menuitem" onClick={run(() => actions.onCopy(entry.path))}>
-              <CopyIcon />
-              <span className="sidebar-menu__label">{t.openInCopyPath}</span>
-            </button>
-            <div className="sidebar-menu__heading">{t.openInRemoteHint}</div>
-          </>
-        )}
-      </SubMenu>
-
+              {availableLocalApps.map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  role="menuitem"
+                  className="uk-menu__item"
+                  onClick={run(() => actions.onOpenIn(app.id))}
+                >
+                  <FolderOpenLineIcon />
+                  <span className="sidebar-menu__label">{language === "zh-CN" ? app.labelZh : app.label}</span>
+                </button>
+              ))}
+            </SubMenu>,
+          ]
+        : []
+      : [
+          // M10 & M5: remote host has no local apps; expose New Session directly without a 2-item submenu or hint banner.
+          <button key="open-new-session" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("open-new-session")} onClick={run(actions.onNewSession)}>
+            <FolderOpenLineIcon />
+            <span className="sidebar-menu__label">{t.openInNewTerminal}</span>
+          </button>,
+        ]),
+    ...(copyNodes.length >= 3 ? [
       <SubMenu
+        key="copy"
         id="copy"
         activeSub={activeSub}
+        activeSubInstant={activeSubInstant}
         onActiveSub={setActiveSub}
+        onOpenSub={openSub}
+        tracker={tracker}
+        activeSubRectRef={activeSubRectRef}
         icon={<CopyIcon />}
         label={t.copy}
       >
-        <button type="button" role="menuitem" onClick={run(() => actions.onCopy(entry.path))}>
-          <CopyIcon />
-          <span className="sidebar-menu__label">{t.copyPath}</span>
-        </button>
-        {entry.branch ? (
-          <button type="button" role="menuitem" onClick={run(() => actions.onCopy(entry.branch!))}>
-            <CopyIcon />
-            <span className="sidebar-menu__label">{t.copyBranch}</span>
-          </button>
-        ) : null}
-        <button type="button" role="menuitem" onClick={run(() => actions.onCopy(worktreeName))}>
-          <CopyIcon />
-          <span className="sidebar-menu__label">{t.copyName}</span>
-        </button>
-      </SubMenu>
+        {copyNodes}
+      </SubMenu>,
+    ] : copyNodes),
+    <SubMenu
+      key="lineage"
+      id="lineage"
+      activeSub={activeSub}
+      activeSubInstant={activeSubInstant}
+      onActiveSub={setActiveSub}
+      onOpenSub={openSub}
+      tracker={tracker}
+      activeSubRectRef={activeSubRectRef}
+      icon={<GitForkIcon />}
+      label={t.lineage}
+    >
+      {lineageNodes}
+    </SubMenu>,
+    ...(actions.onHandToBot ? [
+      <button key="hand-to-bot" type="button" role="menuitem" className="uk-menu__item" onMouseEnter={hoverPlainItem("hand-to-bot")} onClick={run(actions.onHandToBot)}>
+        <BotLineIcon />
+        <span className="sidebar-menu__label">{t.handToBot}</span>
+      </button>,
+    ] : []),
+  ];
 
-      <SubMenu
-        id="lineage"
-        activeSub={activeSub}
-        onActiveSub={setActiveSub}
-        icon={<GitForkIcon />}
-        label={t.lineage}
+  // Zone 3 (end): recoverable lifecycle actions first (wake/sleep/hide), destructive danger action ALWAYS last (M6/M7/M8/M10).
+  const endZone: ReactNode[] = [
+    ...(worktree.sleeping ? [
+      <button key="wake" type="button" role="menuitem" className="uk-menu__item" title={t.wakeHint} onMouseEnter={hoverPlainItem("wake")} onClick={run(actions.onWake)}>
+        <MoonIcon />
+        <span className="sidebar-menu__label">{t.wake}</span>
+      </button>,
+    ] : [
+      <button key="sleep" type="button" role="menuitem" className="uk-menu__item" disabled={!canSleepSelf} title={t.sleepHint} onMouseEnter={hoverPlainItem("sleep")} onClick={run(actions.onSleep)}>
+        <MoonIcon />
+        <span className="sidebar-menu__label">{t.sleep}</span>
+      </button>,
+      ...(canSleepDescendants ? [
+        <button key="sleep-subtree" type="button" role="menuitem" className="uk-menu__item" title={t.sleepAllChildrenHint} onMouseEnter={hoverPlainItem("sleep-subtree")} onClick={run(actions.onSleepSubtree)}>
+          <TreeSleepIcon />
+          <span className="sidebar-menu__label">{t.sleepAllChildren(descendantCount)}</span>
+        </button>,
+      ] : []),
+    ]),
+    ...(worktree.shownByUser ? [
+      <button key="hide" type="button" role="menuitem" className="uk-menu__item" title={t.hideHint} onMouseEnter={hoverPlainItem("hide")} onClick={run(actions.onHide)}>
+        <EyeOffIcon />
+        <span className="sidebar-menu__label">{t.hide}</span>
+      </button>,
+    ] : []),
+    // M7/M8: main checkout exposes Remove Project (hiding unavailable Delete Worktree); linked worktree exposes Delete Worktree last in red.
+    entry.main ? (
+      <button
+        key="remove-project"
+        type="button"
+        role="menuitem"
+        className="sidebar-menu__danger uk-menu__item uk-menu__item--danger"
+        title={t.removeProjectHint}
+        onMouseEnter={hoverPlainItem("remove-project")}
+        onClick={run(actions.onRemoveProject)}
       >
-        <button type="button" role="menuitem" onClick={run(actions.onNewChildWorktree)}>
-          <GitForkIcon />
-          <span className="sidebar-menu__label">{t.newChild}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          disabled={eligibleParentCount === 0}
-          onClick={run(actions.onOpenParentPicker)}
-        >
-          <GitForkIcon />
-          <span className="sidebar-menu__label">{hasValidParent ? t.changeParent : t.setParent}</span>
-        </button>
-        {hasValidParent ? (
-          <button type="button" role="menuitem" onClick={run(actions.onOpenParent)}>
-            <FolderOpenLineIcon />
-            <span className="sidebar-menu__label">{t.openParent}</span>
-          </button>
-        ) : null}
-        {worktree.parentKey ? (
-          <button type="button" role="menuitem" onClick={run(actions.onRemoveParentLink)}>
-            <TrashIcon />
-            <span className="sidebar-menu__label">{t.removeParent}</span>
-          </button>
-        ) : null}
-      </SubMenu>
+        <TrashIcon />
+        <span className="sidebar-menu__label">{t.removeProject}</span>
+      </button>
+    ) : (
+      <button
+        key="delete-worktree"
+        type="button"
+        role="menuitem"
+        className="sidebar-menu__danger uk-menu__item uk-menu__item--danger"
+        title={t.deleteWorktreeHint}
+        onMouseEnter={hoverPlainItem("delete-worktree")}
+        onClick={run(actions.onDeleteWorktree)}
+      >
+        <TrashIcon />
+        <span className="sidebar-menu__label">{t.deleteWorktree}</span>
+      </button>
+    ),
+  ];
 
-      <SubMenu
-        id="project-group"
-        activeSub={activeSub}
-        onActiveSub={setActiveSub}
-        icon={<FoldersLineIcon />}
-        label={t.projectGroup}
-      >
-        <button type="button" role="menuitem" onClick={run(actions.onCreateProjectGroup)}>
-          <FoldersLineIcon />
-          <span className="sidebar-menu__label">{t.newProjectGroup}</span>
-        </button>
-        {currentGroupId ? (
-          <button type="button" role="menuitem" onClick={run(actions.onRemoveFromProjectGroup)}>
-            <TrashIcon />
-            <span className="sidebar-menu__label">{t.removeFromGroup}</span>
-          </button>
-        ) : null}
-        {projectGroups.length > 0 ? (
-          <>
-            <hr />
-            <div className="sidebar-menu__heading">{t.moveToGroup}</div>
-            {projectGroups.map((group) => (
-              <button
-                key={group.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={currentGroupId === group.id}
-                disabled={currentGroupId === group.id}
-                onClick={run(() => actions.onMoveToProjectGroup(group.id))}
-              >
-                <span className="sidebar-menu__check" aria-hidden="true">{currentGroupId === group.id ? "✓" : ""}</span>
-                <span className="sidebar-menu__label">{group.name}</span>
-              </button>
-            ))}
-          </>
-        ) : null}
-      </SubMenu>
+  const zones = [editZone, openZone, endZone].filter((zone) => zone.length > 0);
+
+  return (
+    <>
+      {zones.map((zone, index) => (
+        <Fragment key={index}>
+          {index > 0 ? <div className="uk-menu__sep" role="separator" /> : null}
+          {zone}
+        </Fragment>
+      ))}
     </>
   );
 }
