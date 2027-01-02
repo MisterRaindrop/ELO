@@ -1,15 +1,37 @@
-// Local-only page. Start with npx vite src/renderer and open /kit-preview.html.
+// Local-only fixture. Start with npx vite src/renderer --host 127.0.0.1 --port 5187 --strictPort
+// Run the checks in another shell with the four kits installed together.
+// kits="$HOME/.gemini/config/skills"
+// url=http://127.0.0.1:5187/kit-preview.html
+// node "$kits/chat-kit/scripts/probe.mjs" "$url"
+// node "$kits/menu-kit/scripts/probe.mjs" "$url" --open "click:[data-probe='more-trigger']"
+// node "$kits/menu-kit/scripts/probe.mjs" "$url" --open "right:[data-chat='session']"
+// node "$kits/ui-kit/scripts/shot.mjs" --out "${TMPDIR:-/tmp}/elo-3b-shots" --theme light,dark "$url"
+// for cpu in 1 4; do
+//   node "$kits/feel-kit/scripts/measure.mjs" "$url" --cpu "$cpu" \
+//     --do "click:[data-probe='more-trigger']" --budget menu --do key:Escape --budget close \
+//     --do "click:[data-chat='session']:not([aria-current])" --budget switch \
+//     --do "click:[data-probe='dialog-trigger']" --budget dialog --do key:Escape --budget close
+// done
 import * as React from "react";
 import { createRoot } from "react-dom/client";
 import Markdown from "react-markdown";
 import "../ui-kit/tokens.css";
 import "../styles.css";
 import "../chat/chat-view.css";
+import "../forms/dialogs.css";
 import { useChatScrollController } from "../chat/chat-scroll-controller";
 import { type ChatStep, type ChatViewInput, groups, lines, turnLabel, view } from "../chat/chat-state-view";
-import { createEnterSubmitHandler, isImeComposing } from "../feel/feel-primitives";
-import { type CommandId, computeMenuPosition, resolveMenu } from "../menu";
-import { installMenuKeys } from "../menu-keys";
+import { createEnterSubmitHandler, isImeComposing, usePointerPauseSort } from "../feel/feel-primitives";
+import { useFocusScope } from "../focus-scope";
+import {
+  type CommandId,
+  type MenuPoint,
+  resolveMenu,
+  sectionsFromResolved,
+  UkMenu,
+  type UkMenuOpenMethod,
+  useUkMenuTrigger,
+} from "../menu";
 
 const titles = ["梳理终端恢复流程", "工作区快捷键", "整理项目笔记"];
 const paragraphs = [
@@ -100,6 +122,12 @@ function advance(s: Session): Session {
   return { ...s, tick, turns: [...s.turns.slice(0, -1), turn] };
 }
 
+// Each simulated chunk is a complete paragraph. Keep prior Markdown nodes intact
+// as output arrives, including while a menu is open or the composer is edited.
+const MarkdownParagraph = React.memo(function MarkdownParagraph({ text }: { text: string }) {
+  return text.startsWith("**") ? <Markdown>{text}</Markdown> : <p>{text}</p>;
+});
+
 const TranscriptTurn = React.memo(function TranscriptTurn({ turn, input }: { turn: Turn; input?: ChatViewInput }) {
   const state = view(input);
   const steps = turn.steps ?? [];
@@ -119,7 +147,9 @@ const TranscriptTurn = React.memo(function TranscriptTurn({ turn, input }: { tur
           )}
       {turn.reply && (
         <div className="chat-row chat-row--assistant bot-markdown">
-          <Markdown>{turn.reply}</Markdown>
+          {turn.reply.split("\n\n").map((text, index) => (
+            <MarkdownParagraph key={index} text={text} />
+          ))}
         </div>
       )}
       {state.tail && (
@@ -140,8 +170,147 @@ const TranscriptTurn = React.memo(function TranscriptTurn({ turn, input }: { tur
 
 interface Popup {
   id: string;
-  anchor: Parameters<typeof computeMenuPosition>[0];
-  opener: HTMLElement;
+  opener: React.RefObject<HTMLElement | null>;
+  point?: MenuPoint;
+  method: UkMenuOpenMethod;
+}
+
+function SessionRow({
+  session,
+  selected,
+  open,
+  editing,
+  select,
+  showMenu,
+  cancelEdit,
+  rename,
+}: {
+  session: Session;
+  selected: boolean;
+  open: boolean;
+  editing: boolean;
+  select(): void;
+  showMenu(popup?: Popup): void;
+  cancelEdit(): void;
+  rename(title: string): void;
+}) {
+  const row = React.useRef<HTMLDivElement>(null);
+  const more = React.useRef<HTMLButtonElement>(null);
+  const id = session.id;
+  const trigger = useUkMenuTrigger({
+    open,
+    onOpen: (method) => showMenu({ id, method, opener: more }),
+    onClose: () => showMenu(),
+  });
+  return (
+    <div
+      ref={row}
+      role="button"
+      tabIndex={0}
+      data-chat="session"
+      data-probe={id === "1" ? "switch-target" : undefined}
+      aria-current={selected ? "page" : undefined}
+      onClick={select}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || isImeComposing(event)) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          select();
+        }
+        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+          event.preventDefault();
+          showMenu({ id, method: "keyboard", opener: row });
+        }
+      }}
+      onContextMenu={(event) => {
+        if (editing) return;
+        event.preventDefault();
+        showMenu({ id, method: "pointer", point: { x: event.clientX, y: event.clientY }, opener: row });
+      }}
+    >
+      {editing ? (
+        <input
+          aria-label="对话名称"
+          autoFocus
+          defaultValue={session.title}
+          onFocus={(event) => event.currentTarget.select()}
+          onClick={(event) => event.stopPropagation()}
+          onBlur={(event) => rename(event.currentTarget.value.trim())}
+          onKeyDown={createEnterSubmitHandler({
+            onSubmit: () => row.current?.focus(),
+            onCancel: cancelEdit,
+          })}
+        />
+      ) : (
+        <span>{session.title}</span>
+      )}
+      <button
+        type="button"
+        ref={more}
+        aria-label="更多"
+        data-probe={id === "0" ? "more-trigger" : undefined}
+        aria-controls={open ? "preview-menu" : undefined}
+        {...trigger}
+      >
+        ⋯
+      </button>
+    </div>
+  );
+}
+
+function ForkDialog({
+  open,
+  opener,
+  title,
+  cancel,
+  confirm,
+}: {
+  open: boolean;
+  opener: React.RefObject<HTMLButtonElement | null>;
+  title: string;
+  cancel(): void;
+  confirm(): void;
+}) {
+  const dialog = React.useRef<HTMLDivElement>(null);
+  useFocusScope(dialog, { enabled: open, kind: "modal", initialFocus: "first", returnFocus: opener, onEscape: cancel });
+  if (!open) return null;
+  return (
+    <div
+      className="dialog-uk-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) cancel();
+      }}
+    >
+      <div
+        ref={dialog}
+        className="uk-dialog uk-dialog--confirm dialog-card dialog-card--confirm"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="fork-title"
+        aria-describedby="fork-body"
+        tabIndex={-1}
+      >
+        <header className="uk-dialog__head">
+          <h2 id="fork-title">分叉对话</h2>
+        </header>
+        <p className="uk-dialog__body" id="fork-body">
+          在新对话中继续「{title}」，保留原对话和草稿。
+        </p>
+        <footer className="uk-dialog__foot">
+          <button type="button" className="button-secondary" onClick={cancel}>
+            取消
+          </button>
+          <button type="button" className="button-primary" onClick={confirm}>
+            确认
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function groupSessions(sessions: Session[]) {
+  return groups(sessions.map((s) => ({ id: s.id, pinned: s.pinned, ...project(s) })));
 }
 
 function Harness() {
@@ -150,14 +319,22 @@ function Harness() {
   const [sidebar, setSidebar] = React.useState(true);
   const [popup, setPopup] = React.useState<Popup>();
   const [editing, setEditing] = React.useState<string>();
-  const menu = React.useRef<HTMLDivElement>(null);
+  const [dialog, setDialog] = React.useState(false);
+  const dialogButton = React.useRef<HTMLButtonElement>(null);
+  const sort = usePointerPauseSort(!!popup || !!editing);
+  const [rows, setRows] = React.useState(() => groupSessions(sessions));
+  // Freeze only automatic ordering. Content, badges and the active row stay live.
+  const order = sessions.map((s) => [s.id, s.pinned, view(project(s)).status].join("/")).join(",");
+  React.useLayoutEffect(() => {
+    sort.requestSort(() => setRows(groupSessions(sessions)));
+  }, [order, sort]);
   const composer = React.useRef<HTMLTextAreaElement>(null);
   const scroller = React.useRef<HTMLDivElement>(null);
   const content = React.useRef<HTMLDivElement>(null);
   const latest = React.useRef<HTMLButtonElement>(null);
   const controller = useChatScrollController(selected, scroller, content, latest);
   const session = sessions.find((s) => s.id === selected)!;
-  const input = project(session);
+  const input = React.useMemo(() => project(session), [session]);
   const state = view(input);
   const previous = React.useRef({ selected, count: session.turns.length });
 
@@ -199,305 +376,232 @@ function Harness() {
   function stop() {
     update((s) => (s.tick != null ? finish(s, true) : s));
   }
-  function dismiss() {
-    setPopup(undefined);
-    popup?.opener.focus({ preventScroll: true });
-  }
-  React.useLayoutEffect(() => {
-    const element = menu.current;
-    if (!popup || !element) return;
-    const { left, top, maxHeight, maxWidth } = computeMenuPosition(popup.anchor, element.getBoundingClientRect(), {
-      width: innerWidth,
-      height: innerHeight,
-    });
-    Object.assign(element.style, {
-      left: `${left}px`,
-      top: `${top}px`,
-      maxWidth: `${maxWidth}px`,
-      maxHeight: `${maxHeight}px`,
-    });
-    element.querySelector("button")?.focus({ preventScroll: true });
-    return installMenuKeys({ onClose: dismiss, onCloseAll: dismiss });
-  }, [popup]);
   React.useEffect(() => {
-    if (popup || editing || !input.running) return;
+    if (dialog || popup || editing || !input.running) return;
     const cancel = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !isImeComposing(event) && !event.defaultPrevented) stop();
     };
     window.addEventListener("keydown", cancel);
     return () => window.removeEventListener("keydown", cancel);
-  }, [popup, editing, input.running, selected]);
+  }, [dialog, popup, editing, input.running, selected]);
 
-  function run(id: CommandId) {
-    if (!popup) return;
-    dismiss();
-    if (id === "chat.pin") update((s) => ({ ...s, pinned: !s.pinned }), popup.id);
-    if (id === "chat.rename") setEditing(popup.id);
-    if (id === "chat.stop") update((s) => finish(s, true), popup.id);
-    if (id === "chat.fork") {
-      const source = sessions.find((s) => s.id === popup.id)!;
-      const next = String(sessions.length);
-      setSessions([
-        ...sessions,
-        { ...source, id: next, title: source.title + " · 分叉", tick: undefined, queue: [], draft: "" },
-      ]);
-      select(next);
-    }
+  function fork(source: Session) {
+    setDialog(false);
+    const id = String(sessions.length);
+    const copy = source.tick == null ? source : finish(source, true);
+    setSessions([...sessions, { ...copy, id, title: source.title + " · 分叉", pinned: false, queue: [], draft: "" }]);
+    select(id);
   }
+
   const target = popup && sessions.find((s) => s.id === popup.id);
+  function run(id: CommandId) {
+    if (!target) return;
+    if (id === "chat.pin") update((s) => ({ ...s, pinned: !s.pinned }), target.id);
+    if (id === "chat.rename") setEditing(target.id);
+    if (id === "chat.stop") update((s) => finish(s, true), target.id);
+    if (id === "chat.fork") fork(target);
+  }
   const sections = target
-    ? resolveMenu("conversation", {
-        flags: { pinned: !!target.pinned, canFork: true, running: target.tick != null },
-        disabled: ["chat.delete"],
-      })
+    ? sectionsFromResolved(
+        resolveMenu("conversation", {
+          flags: { pinned: !!target.pinned, canFork: true, running: target.tick != null },
+          disabled: ["chat.delete"],
+        }),
+        { onSelect: (command) => run(command.id) },
+      )
     : [];
-  const rows = groups(sessions.map((s) => ({ id: s.id, pinned: s.pinned, ...project(s), session: s })));
+
   return (
-    <div className="preview">
-      <aside hidden={!sidebar}>
-        <header>ELO</header>
-        {rows.map((group) => (
-          <React.Fragment key={group.id}>
-            <small>{group.label}</small>
-            {group.items.map(({ session: s }) => (
-              <div
-                key={s.id}
-                role="button"
-                tabIndex={0}
-                data-chat="session"
-                aria-current={s.id === selected ? "page" : undefined}
-                onClick={() => select(s.id)}
-                onKeyDown={(event) => {
-                  if (event.target !== event.currentTarget) return;
-                  if (event.key === "Enter" || event.key === " ") select(s.id);
-                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                    event.preventDefault();
-                    setPopup({
-                      id: s.id,
-                      anchor: event.currentTarget.getBoundingClientRect(),
-                      opener: event.currentTarget,
-                    });
-                  }
-                }}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  setPopup({ id: s.id, anchor: { x: event.clientX, y: event.clientY }, opener: event.currentTarget });
-                }}
-              >
-                {editing === s.id ? (
-                  <input
-                    aria-label="对话名称"
-                    autoFocus
-                    defaultValue={s.title}
-                    onBlur={(event) => {
-                      const title = event.currentTarget.value.trim();
-                      if (title) update((row) => ({ ...row, title }), s.id);
-                      setEditing(undefined);
-                    }}
-                    onKeyDown={(event) => {
-                      if (isImeComposing(event)) return;
-                      if (event.key === "Enter") event.currentTarget.blur();
-                      if (event.key === "Escape") setEditing(undefined);
-                    }}
-                  />
-                ) : (
-                  <span>{s.title}</span>
-                )}
-                <button
-                  type="button"
-                  aria-label="更多"
-                  aria-haspopup="menu"
-                  aria-expanded={popup?.id === s.id}
-                  aria-controls="preview-menu"
-                  onPointerDown={(event) => {
-                    if (event.button !== 0) return;
-                    event.preventDefault();
-                    setPopup({
-                      id: s.id,
-                      opener: event.currentTarget,
-                      anchor: event.currentTarget.getBoundingClientRect(),
-                    });
+    <>
+      <div className="preview" inert={dialog}>
+        <aside
+          aria-label="对话列表"
+          hidden={!sidebar}
+          onPointerEnter={sort.onPointerEnter}
+          onPointerLeave={sort.onPointerLeave}
+        >
+          <header>ELO</header>
+          {rows.map((group) => (
+            <React.Fragment key={group.id}>
+              <small>{group.label}</small>
+              {group.items.map(({ id }) => (
+                <SessionRow
+                  key={id}
+                  session={sessions.find((s) => s.id === id)!}
+                  selected={id === selected}
+                  open={id === popup?.id}
+                  editing={id === editing}
+                  select={() => select(id)}
+                  showMenu={setPopup}
+                  cancelEdit={() => setEditing(undefined)}
+                  rename={(title) => {
+                    if (title) update((s) => ({ ...s, title }), id);
+                    setEditing(undefined);
                   }}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (!event.detail)
-                      setPopup({
-                        id: s.id,
-                        opener: event.currentTarget,
-                        anchor: event.currentTarget.getBoundingClientRect(),
-                      });
-                  }}
-                >
-                  ⋯
-                </button>
-              </div>
-            ))}
-          </React.Fragment>
-        ))}
-      </aside>
-      <main>
-        <header>
-          <button type="button" aria-label={sidebar ? "收起侧边栏" : "展开侧边栏"} onClick={() => setSidebar(!sidebar)}>
-            ☰
-          </button>
-          <strong>{session.title}</strong>
-          <small>本地预览</small>
-        </header>
-        <div className="chat-view">
-          <div ref={scroller} className="chat-view__scroll" data-chat="scroller">
-            <div ref={content} className="chat-view__column">
-              {session.turns.map((turn, i) => (
-                <TranscriptTurn
-                  key={`${selected}-${i}`}
-                  turn={turn}
-                  input={i === session.turns.length - 1 ? input : undefined}
                 />
               ))}
-            </div>
-          </div>
-          <div className="chat-view__dock">
-            <button ref={latest} type="button" className="chat-view__latest" data-chat="latest" aria-label="回到底部">
-              ↓
+            </React.Fragment>
+          ))}
+        </aside>
+        <main>
+          <header>
+            <button
+              type="button"
+              aria-label={sidebar ? "收起侧边栏" : "展开侧边栏"}
+              onClick={() => setSidebar(!sidebar)}
+            >
+              ☰
             </button>
-            {state.queue && (
-              <div className="chat-view__status">
-                排队 {session.queue.length} · {state.queue}
+            <strong>{session.title}</strong>
+            <small>本地预览</small>
+            <button
+              ref={dialogButton}
+              type="button"
+              data-probe="dialog-trigger"
+              aria-haspopup="dialog"
+              onClick={() => setDialog(true)}
+            >
+              分叉对话
+            </button>
+          </header>
+          <div className="chat-view">
+            <div ref={scroller} className="chat-view__scroll" data-chat="scroller">
+              <div ref={content} className="chat-view__column">
+                {session.turns.map((turn, i) => (
+                  <TranscriptTurn
+                    key={`${selected}-${i}`}
+                    turn={turn}
+                    input={i === session.turns.length - 1 ? input : undefined}
+                  />
+                ))}
               </div>
-            )}
-            {session.queue.map((message, i) => (
-              <div
-                data-chat="queue"
-                key={i}
-                draggable={session.queue.length > 1}
-                onDragStart={(event) => event.dataTransfer.setData("application/x-elo-queue", String(i))}
-                onDragOver={(event) => event.preventDefault()}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  const from = Number.parseInt(event.dataTransfer.getData("application/x-elo-queue"), 10);
-                  if (!Number.isInteger(from) || from < 0 || from >= session.queue.length || from === i) return;
-                  update((s) => {
-                    const queue = [...s.queue];
-                    queue.splice(i, 0, ...queue.splice(from, 1));
-                    return { ...s, queue };
-                  });
-                }}
-              >
-                <span>{message}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    update((s) => {
-                      const idle = s.tick == null ? s : finish(s, true);
-                      return start({ ...idle, queue: idle.queue.filter((_, n) => n !== i) }, message);
-                    })
-                  }
-                >
-                  立即发送
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
+            </div>
+            <div className="chat-view__dock">
+              <button ref={latest} type="button" className="chat-view__latest" data-chat="latest" aria-label="回到底部">
+                ↓
+              </button>
+              {state.queue && (
+                <div className="chat-view__status">
+                  排队 {session.queue.length} · {state.queue}
+                </div>
+              )}
+              {session.queue.map((message, i) => (
+                <div
+                  data-chat="queue"
+                  key={i}
+                  draggable={session.queue.length > 1}
+                  onDragStart={(event) => event.dataTransfer.setData("application/x-elo-queue", String(i))}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const from = Number.parseInt(event.dataTransfer.getData("application/x-elo-queue"), 10);
+                    if (!Number.isInteger(from) || from < 0 || from >= session.queue.length || from === i) return;
                     update((s) => {
                       const queue = [...s.queue];
-                      queue.splice(i, 1, ...(s.draft.trim() ? [s.draft] : []));
-                      return { ...s, queue, draft: message };
+                      queue.splice(i, 0, ...queue.splice(from, 1));
+                      return { ...s, queue };
                     });
-                    composer.current?.focus();
                   }}
                 >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => update((s) => ({ ...s, queue: s.queue.filter((_, n) => n !== i) }))}
-                >
-                  删除
-                </button>
-              </div>
-            ))}
-            <div className="input-box">
-              <textarea
-                ref={composer}
-                rows={2}
-                aria-label="消息"
-                data-chat="composer"
-                placeholder={state.placeholder}
-                value={session.draft}
-                onChange={(event) => {
-                  const draft = event.currentTarget.value;
-                  update((s) => ({ ...s, draft }));
-                }}
-                onKeyDown={createEnterSubmitHandler({ multiline: true, onSubmit: submit, onCancel: stop })}
-              />
-              <div className="controls">
-                {state.slots.map((slot) =>
-                  slot === "stop" ? (
-                    <button type="button" key={slot} data-chat="stop" aria-label="停止" onClick={stop}>
-                      ■
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      key={slot}
-                      data-chat="send"
-                      aria-label="发送"
-                      disabled={slot === "send-off"}
-                      onClick={submit}
-                    >
-                      ↑
-                    </button>
-                  ),
-                )}
+                  <span>{message}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update((s) => {
+                        const idle = s.tick == null ? s : finish(s, true);
+                        return start({ ...idle, queue: idle.queue.filter((_, n) => n !== i) }, message);
+                      })
+                    }
+                  >
+                    立即发送
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      update((s) => {
+                        const queue = [...s.queue];
+                        queue.splice(i, 1, ...(s.draft.trim() ? [s.draft] : []));
+                        return { ...s, queue, draft: message };
+                      });
+                      composer.current?.focus();
+                    }}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => update((s) => ({ ...s, queue: s.queue.filter((_, n) => n !== i) }))}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+              <div className="input-box">
+                <textarea
+                  ref={composer}
+                  rows={2}
+                  aria-label="消息"
+                  data-chat="composer"
+                  placeholder={state.placeholder}
+                  value={session.draft}
+                  onChange={(event) => {
+                    const draft = event.currentTarget.value;
+                    update((s) => ({ ...s, draft }));
+                  }}
+                  onKeyDown={createEnterSubmitHandler({ multiline: true, onSubmit: submit, onCancel: stop })}
+                />
+                <div className="controls">
+                  {state.slots.map((slot) =>
+                    slot === "stop" ? (
+                      <button type="button" key={slot} data-chat="stop" aria-label="停止" onClick={stop}>
+                        ■
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        key={slot}
+                        data-chat="send"
+                        aria-label="发送"
+                        disabled={slot === "send-off"}
+                        onClick={submit}
+                      >
+                        ↑
+                      </button>
+                    ),
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </main>
-      {popup && (
-        <>
-          <div
-            className="menu-shield"
-            onClick={(event) => {
-              event.stopPropagation();
-              dismiss();
-            }}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              dismiss();
-            }}
-          />
-          <div id="preview-menu" role="menu" aria-label="对话" ref={menu}>
-            {sections.map((section) => (
-              <React.Fragment key={section.zone}>
-                {section.separatorBefore && <div role="separator" />}
-                {section.items.map((item) => (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    key={item.id}
-                    tabIndex={-1}
-                    onPointerUp={(event) => {
-                      if (event.button === 0) run(item.id);
-                    }}
-                    onClick={(event) => {
-                      if (!event.detail) run(item.id);
-                    }}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </React.Fragment>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
+        </main>
+      </div>
+      <UkMenu
+        open={!!popup}
+        id="preview-menu"
+        label="对话"
+        anchor={popup?.point ? undefined : popup?.opener}
+        point={popup?.point}
+        openedBy={popup?.method}
+        returnFocus={popup?.opener}
+        sections={sections}
+        onClose={() => setPopup(undefined)}
+      />
+      <ForkDialog
+        open={dialog}
+        opener={dialogButton}
+        title={session.title}
+        cancel={() => setDialog(false)}
+        confirm={() => fork(session)}
+      />
+    </>
   );
 }
 
+const requestedTheme = new URLSearchParams(location.search).get("theme");
 const scheme = window.matchMedia("(prefers-color-scheme: dark)");
 function setTheme() {
-  const theme = scheme.matches ? "dark" : "light";
+  const theme =
+    requestedTheme === "light" || requestedTheme === "dark" ? requestedTheme : scheme.matches ? "dark" : "light";
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
 }

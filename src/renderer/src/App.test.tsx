@@ -68,9 +68,20 @@ vi.hoisted(() => {
 const terminalMock = vi.hoisted(() => ({ contextReader: undefined as (() => string) | undefined, pasteCapability: true }));
 
 const terminalProbe = vi.hoisted(() => ({
+  workspace: undefined as (() => void) | undefined,
   rendered: undefined as ((connectionId: string | null) => void) | undefined,
   received: undefined as ((connectionId: string | null, chunk: TerminalChunk) => void) | undefined,
 }));
+
+vi.mock("./app/TerminalWorkspacePane", async (load) => {
+  const { TerminalWorkspacePane } = await load<typeof import("./app/TerminalWorkspacePane")>();
+  return {
+    TerminalWorkspacePane: (props: Parameters<typeof TerminalWorkspacePane>[0]) => {
+      terminalProbe.workspace?.();
+      return <TerminalWorkspacePane {...props} />;
+    },
+  };
+});
 
 vi.mock("./terminal", async () => {
   const React = await import("react");
@@ -335,6 +346,7 @@ if (typeof window.localStorage?.getItem !== "function") {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  terminalProbe.workspace = undefined;
   terminalProbe.received = undefined;
   terminalProbe.rendered = undefined;
   terminalMock.contextReader = undefined;
@@ -3344,6 +3356,109 @@ describe("App daily chat workflow", () => {
     return { invoke, publish };
   }
 
+  it("keeps the terminal workspace out of unrelated daily chat updates", async () => {
+    const { publish } = stubDaily([recent], (channel) => {
+      if (channel === ipcChannels.terminalOpen) return { connectionId: "connection-session-a", transport: "mosh" };
+    });
+    const renders = vi.fn();
+    terminalProbe.workspace = renders;
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    await screen.findByText("connection-session-a");
+    expect(renders).toHaveBeenCalled();
+    renders.mockClear();
+    act(() => publish([{ ...recent, unread: true, lastReplySeq: 1 }]));
+    expect(renders).not.toHaveBeenCalled();
+  });
+
+  it("holds daily chat order through hover and an open menu, then flushes the latest order", async () => {
+    const older = { ...recent, id: "daily-older", title: "其他笔记", updatedAt: "2026-11-01T00:00:00Z" };
+    const { publish } = stubDaily([recent, older]);
+    render(<App />);
+    switchMode("Chat");
+    const target = await sidebar().findByRole("button", { name: recent.title });
+    const list = screen.getByRole("region", { name: "日常聊天" });
+    const first = () => list.querySelector(".daily-chat-sidebar__name")?.textContent;
+    fireEvent.pointerEnter(list, { pointerType: "mouse" });
+    act(() => publish([recent, { ...older, updatedAt: "2026-12-02T00:00:00Z" }]));
+    expect(first()).toBe(recent.title);
+    fireEvent.contextMenu(target);
+    const menu = screen.getByRole("menuitem", { name: "固定" });
+    fireEvent.pointerLeave(list);
+    act(() => publish([recent, { ...older, updatedAt: "2026-12-03T00:00:00Z" }]));
+    expect(first()).toBe(recent.title);
+    expect(screen.getByRole("menuitem", { name: "固定" })).toBe(menu);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(first()).toBe(older.title));
+  });
+
+  it("pins daily chats in the same event, ignores stale failures and rolls back only the failed edit", async () => {
+    const previous = { ...pinned, pinnedAt: "2000-01-01T00:00:00Z" };
+    const failures: ((error: Error) => void)[] = [];
+    const { publish } = stubDaily([recent, previous], (channel) => {
+      if (channel === dailyChatChannels.pin) return new Promise((_, reject) => failures.push(reject));
+    });
+    render(<App />);
+    switchMode("Chat");
+    await sidebar().findByRole("button", { name: recent.title });
+    const change = (name: string) => {
+      fireEvent.contextMenu(sidebar().getByRole("button", { name: recent.title }));
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+    };
+    const firstRow = () => document.querySelector(".daily-chat-sidebar__name")?.textContent;
+    try {
+      change("固定");
+      expect(firstRow()).toBe(recent.title);
+      change("取消固定");
+      expect(firstRow()).toBe(pinned.title);
+      await act(async () => failures[0]!(new Error("stale pin")));
+      expect(screen.queryByText("stale pin")).toBeNull();
+      change("固定");
+      act(() => publish([{ ...recent, title: "新标题" }, previous]));
+      expect(firstRow()).toBe("新标题");
+      await act(async () => failures[1]!(new Error("stale unpin")));
+      expect(firstRow()).toBe("新标题");
+      await act(async () => failures[2]!(new Error("pin offline")));
+      expect(firstRow()).toBe(pinned.title);
+      expect(sidebar().getByRole("button", { name: "新标题" })).toBeTruthy();
+      const toast = (await screen.findByText("pin offline")).closest<HTMLElement>('[data-tone="error"]')!;
+      fireEvent.click(within(toast).getByRole("button", { name: "重试" }));
+      expect(firstRow()).toBe("新标题");
+      expect(failures).toHaveLength(4);
+    } finally {
+      act(() => resetToasts());
+    }
+  });
+
+  it("marks a visible reply read before IPC, then restores its badge on failure without retrying in a loop", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const { invoke, publish } = stubDaily();
+    const normal = invoke.getMockImplementation()!;
+    let fail!: (error: Error) => void;
+    invoke.mockImplementation((channel, payload) =>
+      channel === dailyChatChannels.markRead
+        ? new Promise((_, reject) => {
+            fail = reject;
+          })
+        : normal(channel, payload),
+    );
+    render(<App />);
+    switchMode("Chat");
+    fireEvent.click(await sidebar().findByRole("button", { name: recent.title }));
+    await within(workspace()).findByRole("heading", { name: recent.title });
+    try {
+      act(() => publish([{ ...recent, unread: true, lastReplySeq: 1 }]));
+      expect(invoke).toHaveBeenCalledWith(dailyChatChannels.markRead, { chatId: recent.id, readReplySeq: 1 });
+      expect(sidebar().queryByRole("img", { name: "未读" })).toBeNull();
+      await act(async () => fail(new Error("read offline")));
+      expect(sidebar().getByRole("img", { name: "未读" })).toBeTruthy();
+      expect(await screen.findByText("read offline")).toBeTruthy();
+      expect(invoke.mock.calls.filter(([channel]) => channel === dailyChatChannels.markRead)).toHaveLength(1);
+    } finally {
+      act(() => resetToasts());
+    }
+  });
+
   it("keeps voice in the footer and follows daily chat and board focus without leaving either page", async () => {
     const { invoke } = stubDaily();
     render(<App />);
@@ -5159,6 +5274,74 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     switchMode("Work");
     expect(screen.queryByRole("region", { name: "对话搜索" })).toBeNull();
     expect(sidebarSession("alpha").getAttribute("aria-current")).toBe("true");
+  });
+
+  it("coalesces pending sidebar writes without rolling back a newer change on an old failure", async () => {
+    let fail!: (error: Error) => void;
+    const writes: unknown[] = [];
+    stubBridge((channel, payload) => {
+      if (channel === ipcChannels.sidebarProjectsGet)
+        return {
+          directories: [],
+          expanded: [],
+          folders: [{ id: "f1", name: "Moshi", items: ["session-a"] }],
+        };
+      if (channel === ipcChannels.sidebarProjectsSave) {
+        writes.push(payload);
+        if (writes.length === 1)
+          return new Promise((_, reject) => {
+            fail = reject;
+          });
+        return payload;
+      }
+    });
+    render(<App />);
+    await findSidebarSession("alpha");
+    const folder = await sidebar().findByText("Moshi");
+    fireEvent.click(folder);
+    fireEvent.click(folder);
+    expect(writes).toHaveLength(1);
+    expect(await findSidebarSession("alpha")).toBeTruthy();
+    await act(async () => fail(new Error("old folder error")));
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).not.toHaveProperty("collapsed");
+    expect(screen.queryByText("old folder error")).toBeNull();
+  });
+
+  it("restores saved sidebar folders on failure and retries the last complete snapshot", async () => {
+    let fail!: (error: Error) => void;
+    const state = {
+      directories: [],
+      expanded: ["folder:f1"],
+      folders: [{ id: "f1", name: "Moshi", items: ["session-a"] }],
+    };
+    const writes: unknown[] = [];
+    stubBridge((channel, payload) => {
+      if (channel === ipcChannels.sidebarProjectsGet) return state;
+      if (channel === ipcChannels.sidebarProjectsSave) {
+        writes.push(payload);
+        if (writes.length === 1)
+          return new Promise((_, reject) => {
+            fail = reject;
+          });
+        return payload;
+      }
+    });
+    render(<App />);
+    try {
+      await findSidebarSession("alpha");
+      const folder = await sidebar().findByText("Moshi");
+      fireEvent.click(folder);
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toMatchObject({ collapsed: ["folder:f1"] });
+      await act(async () => fail(new Error("folder offline")));
+      expect(await findSidebarSession("alpha")).toBeTruthy();
+      const toast = (await screen.findByText("folder offline")).closest<HTMLElement>('[data-tone="error"]')!;
+      fireEvent.click(within(toast).getByRole("button", { name: "重试" }));
+      expect(writes).toEqual([writes[0], writes[0]]);
+    } finally {
+      act(() => resetToasts());
+    }
   });
 
   it("files a launch from the saved folder menu and leaves the next generic launch in its project", async () => {
