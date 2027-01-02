@@ -451,7 +451,7 @@ describe("DevicePanel", () => {
     expect(ripple).toHaveStyle({ left: "400px", top: "300px" });
   });
 
-  it("createDefaultDeviceClient invokes devices:* IPC channels via moshi/electronAPI and handles unavailable channels gracefully", async () => {
+  it("createDefaultDeviceClient invokes device:* IPC channels via moshi/electronAPI and handles unavailable channels gracefully", async () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === DEVICE_IPC_CHANNELS.list) return { devices: SAMPLE_DEVICES };
       if (channel === DEVICE_IPC_CHANNELS.screenshot) {
@@ -480,24 +480,24 @@ describe("DevicePanel", () => {
     await client.setAgentControlEnabled?.(false);
 
     expect(invoke.mock.calls.map(([ch]) => ch)).toEqual([
-      "devices:list",
-      "devices:screenshot",
-      "devices:tap",
-      "devices:swipe",
-      "devices:type",
-      "devices:key",
-      "devices:ui-tree",
-      "devices:open",
-      "devices:set-appearance",
-      "devices:pair-wireless",
-      "devices:connect-wireless",
-      "devices:agent-control-get",
-      "devices:agent-control-set",
+      "device:list",
+      "device:screenshot",
+      "device:tap",
+      "device:swipe",
+      "device:type",
+      "device:key",
+      "device:ui-tree",
+      "device:open",
+      "device:set-appearance",
+      "device:pair-wireless",
+      "device:connect-wireless",
+      "device:get-agent-control",
+      "device:set-agent-control",
     ]);
 
     // Gracefully handles unavailable channel without throwing on list/get/set
     const unavailableInvoke = vi.fn(async () => {
-      throw new Error("No handler registered for 'devices:list'");
+      throw new Error("No handler registered for 'device:list'");
     });
     vi.stubGlobal("electronAPI", { invoke: unavailableInvoke });
     await expect(client.listDevices()).resolves.toEqual({ devices: [] });

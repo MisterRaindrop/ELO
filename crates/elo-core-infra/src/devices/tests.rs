@@ -101,14 +101,28 @@ impl DeviceCommandRunner for MockRunner<'_> {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> CoreResult<CommandOutput> {
+        // A screenshot goes to a new file each time; the steps know it by its name only.
+        let picture = args
+            .last()
+            .map(std::path::Path::new)
+            .filter(|path| path.is_absolute() && path.ends_with("screen.png"));
+        let mut known = args.to_vec();
+        if picture.is_some() {
+            known.pop();
+            known.push("screen.png");
+        }
         let mut steps = self.0.lock().unwrap();
         let index = steps
             .iter()
             .position(|step| {
-                step.executable == executable && step.args == args && step.input == stdin
+                step.executable == executable && step.args == known && step.input == stdin
             })
             .unwrap_or_else(|| panic!("unexpected device command {executable} {args:?}"));
-        steps.remove(index).result
+        let mut result = steps.remove(index).result;
+        if let (Some(picture), Ok(output)) = (picture, &mut result) {
+            std::fs::write(picture, std::mem::take(&mut output.stdout)).unwrap();
+        }
+        result
     }
 }
 
@@ -349,7 +363,7 @@ async fn approved_device_commands_send_exact_arguments_and_return_binary_output(
         step("adb", &["-s", ID, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "'https://example.com/path?a=b&c=d'"], b"Status: ok\n"),
         step("xcrun", &["simctl", "boot", UDID], b""),
         step("xcrun", &["simctl", "shutdown", UDID], b""),
-        step("xcrun", &["simctl", "io", UDID, "screenshot", "--type=png", "-"], PNG),
+        step("xcrun", &["simctl", "io", UDID, "screenshot", "--type=png", "screen.png"], PNG),
         step("xcrun", &["simctl", "openurl", UDID, URL], b""),
         step("xcrun", &["simctl", "ui", UDID, "appearance", "light"], b""),
         Step {
@@ -424,7 +438,14 @@ async fn registry_routes_json_calls_and_reports_unavailable_backends() {
         },
         step(
             "xcrun",
-            &["simctl", "io", UDID, "screenshot", "--type=png", "-"],
+            &[
+                "simctl",
+                "io",
+                UDID,
+                "screenshot",
+                "--type=png",
+                "screen.png",
+            ],
             PNG,
         ),
         step(

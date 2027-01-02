@@ -76,20 +76,20 @@ export interface DeviceClient {
 }
 
 export const DEVICE_IPC_CHANNELS = {
-  list: "devices:list",
-  open: "devices:open",
-  shutdown: "devices:shutdown",
-  screenshot: "devices:screenshot",
-  tap: "devices:tap",
-  swipe: "devices:swipe",
-  type: "devices:type",
-  key: "devices:key",
-  uiTree: "devices:ui-tree",
-  setAppearance: "devices:set-appearance",
-  pairWireless: "devices:pair-wireless",
-  connectWireless: "devices:connect-wireless",
-  agentControlGet: "devices:agent-control-get",
-  agentControlSet: "devices:agent-control-set",
+  list: "device:list",
+  open: "device:open",
+  shutdown: "device:shutdown",
+  screenshot: "device:screenshot",
+  tap: "device:tap",
+  swipe: "device:swipe",
+  type: "device:type",
+  key: "device:key",
+  uiTree: "device:ui-tree",
+  setAppearance: "device:set-appearance",
+  pairWireless: "device:pair-wireless",
+  connectWireless: "device:connect-wireless",
+  agentControlGet: "device:get-agent-control",
+  agentControlSet: "device:set-agent-control",
 } as const;
 
 export interface DevicePanelProps {

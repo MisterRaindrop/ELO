@@ -112,7 +112,22 @@ pub async fn shutdown(runner: &dyn DeviceCommandRunner, udid: &str) -> CoreResul
 
 pub async fn screenshot_png(runner: &dyn DeviceCommandRunner, udid: &str) -> CoreResult<Vec<u8>> {
     validate_udid(udid)?;
-    check_png(simctl(runner, &["io", udid, "screenshot", "--type=png", "-"], None).await?)
+    // simctl documents "-" as standard output, but Xcode 26 takes it for a file name.
+    let unsaved = |error: std::io::Error| {
+        CoreError::new(ErrorCode::IoError, format!("Simulator screenshot: {error}"))
+    };
+    let directory = tempfile::tempdir().map_err(unsaved)?;
+    let file = directory.path().join("screen.png");
+    let path = file
+        .to_str()
+        .ok_or_else(|| CoreError::internal("The temporary folder has an unreadable name"))?;
+    simctl(
+        runner,
+        &["io", udid, "screenshot", "--type=png", path],
+        None,
+    )
+    .await?;
+    check_png(tokio::fs::read(&file).await.map_err(unsaved)?)
 }
 
 pub async fn open_url(runner: &dyn DeviceCommandRunner, udid: &str, url: &str) -> CoreResult<()> {

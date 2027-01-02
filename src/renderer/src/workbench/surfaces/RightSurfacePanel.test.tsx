@@ -780,7 +780,7 @@ it("routes HTML previews and interactive web tabs through WebContentsView with r
 it("opens DevicePanel as a workbench surface tab from the launcher and via intent", async () => {
   const invoke = vi.fn(async (channel: string) => {
     if (channel === ch.codePopoutState) return { open: false };
-    if (channel === "devices:list") {
+    if (channel === "device:list") {
       return {
         devices: [
           {
@@ -794,7 +794,7 @@ it("opens DevicePanel as a workbench surface tab from the launcher and via inten
         ],
       };
     }
-    if (channel === "devices:agent-control-get") return { enabled: false };
+    if (channel === "device:get-agent-control") return { enabled: false };
     return undefined;
   });
   vi.stubGlobal("moshi", { invoke });
@@ -804,8 +804,8 @@ it("opens DevicePanel as a workbench surface tab from the launcher and via inten
 
   expect(screen.getByRole("tab", { name: /^Devices/ })).toHaveAttribute("aria-selected", "true");
   expect(await screen.findByText("iPhone 17 Pro")).toBeInTheDocument();
-  expect(invoke).toHaveBeenCalledWith("devices:list", {});
-  expect(invoke).toHaveBeenCalledWith("devices:agent-control-get", {});
+  expect(invoke).toHaveBeenCalledWith("device:list", {});
+  expect(invoke).toHaveBeenCalledWith("device:get-agent-control", {});
 });
 
 it("shows one localized launcher and opens the local workspace without requiring Enter", async () => {
