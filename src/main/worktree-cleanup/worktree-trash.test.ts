@@ -45,7 +45,7 @@ async function removal(fixture: CleanupFixture, repo: string, path: string, extr
       const { stdout } = await runPython(["-I", "-B", "-c", script], JSON.stringify({ v: 1, ...request }), fixture.home, fixture.env);
       return JSON.parse(stdout) as Answer;
     },
-    settle: (): Promise<Answer> => fixture.run({ op: "settle", ...common, branch: row.branch ?? null, deleteBranch: true }),
+    settle: (): Promise<Answer> => fixture.run({ op: "settle", ...common, record: row.record, branch: row.branch ?? null, deleteBranch: true }),
     empty: (): Promise<Answer> => fixture.run({ op: "gc", trash }),
     record: async (at = path) => (await fixture.git(repo, "worktree", "list", "--porcelain")).split("\n\n").find((entry) => entry.startsWith(`worktree ${at}\n`)),
   };

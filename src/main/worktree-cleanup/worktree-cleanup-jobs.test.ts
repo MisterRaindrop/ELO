@@ -398,38 +398,39 @@ describe.concurrent("WorktreeCleanupJobs with git", () => {
     expect(await fixture.git(repo, "branch", "--list", "merged")).toContain("merged");
   });
 
-  it("keeps the chats of a worktree that was moved away before its deletion got to the host", async ({ fixture, repository: { repo, wt } }) => {
-    const chat = (path: string): StructuredChatSummary => ({ id: path, hostId: "h1", cwd: path, agent: "claude", title: "t", createdAt: "2026-11-01T00:00:00Z", status: "stopped" });
-    const { jobs, start, forgetChat } = real(fixture, ({ op }) => op === "remove" ? "before" : undefined, { chats: [chat(wt("wt-merged")), chat(wt("wt-sub"))] });
+  it.for([
+    ["moved", []],
+    ["moved and switched to another branch", [["checkout", "-q", "-b", "later"]]],
+    ["moved and gone on with on no branch", [["checkout", "-q", "--detach"], ["commit", "-q", "--allow-empty", "-m", "later"]]],
+  ] as const)("keeps the chats of a worktree %s before its deletion got to the host", async ([, after], { fixture, repository: { repo, wt } }) => {
+    const chat: StructuredChatSummary = { id: "c1", hostId: "h1", cwd: wt("wt-merged"), agent: "claude", title: "t", createdAt: "2026-11-01T00:00:00Z", status: "stopped" };
+    const { jobs, start, forgetChat } = real(fixture, ({ op }) => op === "remove" ? "before" : undefined, { chats: [chat] });
     await start(repo, "wt-merged");
     await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe("unknown"), 20_000);
-    await fixture.git(repo, "worktree", "move", wt("wt-merged"), join(fixture.root, "moved"));
+    const moved = join(fixture.root, "moved");
+    await fixture.git(repo, "worktree", "move", wt("wt-merged"), moved);
+    for (const args of after) await fixture.git(moved, ...args);
     await vi.waitFor(async () => { await jobs["settle"](); expect(jobs.active).toBe(0); }, 20_000);
-    expect(jobs.list()).toMatchObject([{ state: "failed", result: { ok: false, error: expect.stringContaining("移走") } }]);
+    expect(jobs.list()).toMatchObject([{ state: "failed", result: { ok: false, error: expect.stringContaining("移到了别的位置") } }]);
     expect(forgetChat).not.toHaveBeenCalled();
-
-    // On no branch, it is known by its commit.
-    await fixture.git(join(fixture.root, "moved"), "checkout", "-q", "--detach");
-    const head = (await fixture.git(join(fixture.root, "moved"), "rev-parse", "HEAD")).trim();
-    const gone = { op: "settle", common: join(repo, ".git"), path: wt("wt-merged"), branch: null, deleteBranch: false };
-    expect(await fixture.run({ ...gone, head })).toMatchObject({ removed: false, elsewhere: true });
-    expect(await fixture.run({ ...gone, head: "0".repeat(40) })).toMatchObject({ removed: true });
   });
 
   it("settles only what is gone from git and from disk", async ({ fixture, repository: { repo, wt } }) => {
     const common = join(repo, ".git");
-    const settle = async (name: string, branch: string) => fixture.run({
-      op: "settle", common, path: wt(name), branch, head: (await fixture.git(repo, "rev-parse", branch)).trim(), deleteBranch: true,
-    });
-    expect(await settle("wt-merged", "merged")).toMatchObject({ ok: true, removed: false, listed: true });
+    const { worktrees } = await fixture.run({ op: "scan", dirs: [repo] }) as { worktrees: Array<{ path: string; record: unknown }> };
+    const { record } = worktrees.find(({ path }) => path === wt("wt-merged"))!;
+    const settle = (known: unknown = record) => fixture.run({ op: "settle", common, path: wt("wt-merged"), branch: "merged", record: known, deleteBranch: true });
+    expect(await settle()).toMatchObject({ ok: true, removed: false, listed: true });
     rmSync(wt("wt-merged"), { recursive: true });
-    expect(await settle("wt-merged", "merged")).toMatchObject({ ok: true, removed: false, listed: true });
+    expect(await settle()).toMatchObject({ ok: true, removed: false, listed: true });
     await fixture.git(repo, "worktree", "remove", wt("wt-merged"));
     // A branch of that name may be a new one by now: it is never deleted here.
-    expect(await settle("wt-merged", "merged")).toMatchObject({ ok: true, removed: true, branch: { outcome: "kept", reason: "interrupted" } });
+    expect(await settle()).toMatchObject({ ok: true, removed: true, branch: { outcome: "kept", reason: "interrupted" } });
     expect(await fixture.git(repo, "branch", "--list", "merged")).toContain("merged");
+    // Without its record, one that was moved would look the same.
+    expect(await settle(null)).toMatchObject({ ok: true, removed: false, elsewhere: true });
     await fixture.git(repo, "branch", "-D", "merged");
-    expect(await fixture.run({ op: "settle", common, path: wt("wt-merged"), branch: "merged", deleteBranch: true })).toMatchObject({ removed: true, branch: { outcome: "deleted" } });
+    expect(await settle()).toMatchObject({ removed: true, branch: { outcome: "deleted" } });
   });
 });
 

@@ -52,7 +52,7 @@ import {
 import { MOSHI_WORKTREE_ROOT } from "../../shared/worktrees";
 import { WorktreeTimer, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
-import { parseRemoveAnswer, parseScanAnswer, parseSettleAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptSettle, type ScriptWorktree } from "./worktree-cleanup-protocol";
+import { parseRemoveAnswer, parseScanAnswer, parseSettleAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptSettle, type ScriptWorktree, type WorktreeRecord } from "./worktree-cleanup-protocol";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import type { WorktreeCleanupStore } from "./worktree-cleanup-store";
 import type { WorktreeTrash, WorktreeTrashPlace } from "./worktree-trash";
@@ -113,6 +113,8 @@ export interface WorktreeRemovalTarget {
   path: string;
   head?: string;
   branch?: string;
+  /** Told apart by this from one that was moved: absent when git's record of it could not be found. */
+  record?: WorktreeRecord;
   deleteBranch: boolean;
   /** Where it goes before its files are deleted, when the host script finds that possible. */
   trash?: WorktreeTrashPlace;
@@ -155,6 +157,7 @@ interface RemovalInput {
 interface StoredCandidate {
   candidate: WorktreeCleanupCandidate;
   common: string;
+  record?: WorktreeRecord;
   statusDigest?: string;
   ignoredDigest?: string;
   machine: string;
@@ -565,7 +568,7 @@ export class WorktreeCleanupService {
       target: {
         hostId: candidate.hostId, machine: stored.machine, common: stored.common, path: candidate.path,
         ...(candidate.head ? { head: candidate.head } : {}), ...(candidate.branch ? { branch: candidate.branch } : {}),
-        deleteBranch: input.deleteBranch, ...(trash ? { trash } : {}),
+        ...(stored.record ? { record: stored.record } : {}), deleteBranch: input.deleteBranch, ...(trash ? { trash } : {}),
       },
       run: (actions, progress) => this.removeAdmitted(stored, { ...input, ...(trash ? { trash } : {}) }, actions, progress),
       release: () => { this.removing.delete(candidate.id); },
@@ -761,7 +764,7 @@ export class WorktreeCleanupService {
     try {
       ({ stdout } = await this.options.runner.run(host, ["python3", "-I", "-B", "-c", worktreeCleanupScript], {
         stdin: JSON.stringify({
-          v: 1, op: "settle", seconds, common: target.common, path: target.path, head: target.head ?? null, branch: target.branch ?? null, deleteBranch: target.deleteBranch,
+          v: 1, op: "settle", seconds, common: target.common, path: target.path, record: target.record ?? null, branch: target.branch ?? null, deleteBranch: target.deleteBranch,
           ...(target.trash ? { trash: target.trash } : {}),
         }),
         timeoutMs: seconds * 1000 + GRACE_MS,
@@ -774,7 +777,7 @@ export class WorktreeCleanupService {
       found = parseSettleAnswer(stdout);
       if ("busy" in found) return undefined;
       if (!found.removed && found.restored) return { error: "删除中断了，没有删除：这个 worktree 还在原来的位置，文件都在" };
-      if (!found.removed && found.elsewhere) return { error: "删除中断了，没法确认是否已删除：它的分支或提交现在在另一个 worktree 里，可能是被移走了。它的聊天记录都保留着" };
+      if (!found.removed && found.elsewhere) return { error: "删除中断了，没法确认是否已删除：它可能被移到了别的位置。它的聊天记录都保留着" };
     } catch (error) {
       if ((error as { code?: unknown }).code === "quarantined") return { error: removeRefusal("quarantined", errorText(error)) };
       return { error: `无法确认这个 worktree 是否已删除：${errorText(error)}` };
@@ -870,6 +873,7 @@ export class WorktreeCleanupService {
       const record: StoredCandidate = {
         candidate,
         common: worktree.common,
+        ...(worktree.record ? { record: worktree.record } : {}),
         ...(worktree.status?.ok ? { statusDigest: worktree.status.digest } : {}),
         ...(worktree.ignored ? { ignoredDigest: worktree.ignored.digest } : {}),
         machine: machineKey(host),

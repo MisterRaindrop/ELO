@@ -3,6 +3,8 @@
 // row, never a clean one).
 import type { WorktreeCleanupChange } from "../../shared/worktree-cleanup";
 
+export interface WorktreeRecord { name: string; inode: string }
+
 export interface ScriptWorktree {
   common: string;
   path: string;
@@ -13,6 +15,8 @@ export interface ScriptWorktree {
   detached: boolean;
   locked?: string;
   missing: boolean;
+  /** Git's own record of it, by which it is known wherever it is moved and whatever is checked out there. */
+  record?: WorktreeRecord;
   nested: string[];
   nestedBlocker?: { code: "nested" | "mount" | "undeletable" | "nested-unknown"; path?: string };
   /** `/`, the home directory or above it, or a symlink. */
@@ -114,6 +118,8 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
     : undefined;
   const head = oid(value.head);
   const branch = text(value.branch);
+  const recordName = isRecord(value.record) ? text(value.record.name) : undefined;
+  const recordInode = isRecord(value.record) ? text(value.record.inode) : undefined;
   const locked = typeof value.locked === "string" ? value.locked.slice(0, 500) : undefined;
   const rawBlocker = isRecord(value.nestedBlocker) ? value.nestedBlocker : undefined;
   const blockerCode = (["nested", "mount", "undeletable", "nested-unknown"] as const).find((code) => code === rawBlocker?.code);
@@ -128,6 +134,7 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
     detached: value.detached === true || !branch,
     ...(locked !== undefined ? { locked } : {}),
     missing: value.missing === true,
+    ...(recordName && recordInode ? { record: { name: recordName, inode: recordInode } } : {}),
     nested: Array.isArray(value.nested) ? value.nested.flatMap((entry) => absolute(entry) ?? []) : [],
     ...(blockerCode ? { nestedBlocker: { code: blockerCode, ...(blockerPath ? { path: blockerPath } : {}) } } : {}),
     protected: value.protected === true,
