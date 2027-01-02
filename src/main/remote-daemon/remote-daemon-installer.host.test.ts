@@ -332,8 +332,9 @@ it.skipIf(!wp13Smoke)("installs and upgrades Rust without Node, bridges a PTY, a
     await clean.request("sendText", { id: cleanTerminal.id, text: "echo wp13-$((40+2))\r" });
     await until(() => clean.request("capture", { id: cleanTerminal.id }), (value) => value.text.includes("wp13-42"));
     const registry = await runner.run(host, ["sh", "-ec", 'cat "$1"/.moshi/daemons/*', "registry", home]);
+    // Hooks start the daemon through a name that stays when an upgrade replaces the binary.
     expect(registry.stdout.trim().split("\n")).toEqual([
-      expect.stringMatching(/\/moshi-daemon$/u), expect.stringMatching(/\/moshi-pane\.shim$/u),
+      expect.stringMatching(/\/moshi-pane-bin$/u), expect.stringMatching(/\/moshi-pane\.shim$/u),
       expect.stringMatching(/\.sock$/u), expect.stringMatching(/\.token$/u),
     ]);
     const fill = async (id: string) => {

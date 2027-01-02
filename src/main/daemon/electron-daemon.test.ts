@@ -204,7 +204,7 @@ describe.skipIf(process.platform !== "darwin")("createDaemonManager macOS isolat
     const manager = createDaemonManager(app, { execPath: bundle.execPath });
     const options = optionsOf(manager);
 
-    await vi.waitFor(() => expect(options.daemonHostRootDir).toBe(expectedPlan!.hostRootDir));
+    await vi.waitFor(() => expect(options.daemonHostRootDir).toBe(expectedPlan!.hostRootDir), { timeout: 10_000 });
     expect(options.ownHostDir).toBe(expectedPlan!.ownHostDir);
     expect(typeof options.prepareLaunch).toBe("function");
     // Materialization must be lazy: nothing is copied during createDaemonManager().
@@ -234,7 +234,7 @@ describe.skipIf(process.platform !== "darwin")("createDaemonManager macOS isolat
     const options = optionsOf(manager);
     expect(typeof options.prepareLaunch).toBe("function");
 
-    await vi.waitFor(() => expect(options.ownHostDir).toBeDefined());
+    await vi.waitFor(() => expect(options.ownHostDir).toBeDefined(), { timeout: 10_000 });
     // Break the source bundle before launch so materializeMacosDaemonHost throws.
     rmSync(bundle.daemonAppPath, { recursive: true, force: true });
 
@@ -594,7 +594,7 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
   });
   afterAll(() => rmSync(bundleRoot, { recursive: true, force: true }));
 
-  function rustLaunchFixture(script: string) {
+  function rustLaunchFixture(script: string, startupTimeoutMs = 15_000) {
     const root = makeTempDir("moshi-rust-fallback-");
     const userDataDir = join(root, "profile");
     const runtimeDir = daemonRuntimeDirFor(userDataDir);
@@ -602,6 +602,8 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
     const binary = join(root, "moshi-daemon");
     // The signed Mach-O fixture runs the script named by the launcher's `daemon` argument.
     signMacosFixture(binary, nativeFixture, "com.moshihub.wp14.launch-fixture");
+    // macOS scans a new program before its first run, for longer than a short startup limit.
+    spawnSync(binary);
     const newer = new Date(Date.now() + 60_000);
     utimesSync(binary, newer, newer);
     mkdirSync(runtimeDir, { recursive: true });
@@ -610,7 +612,7 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
     vi.stubEnv("MOSHI_LOCAL_RUST_DAEMON_BIN", binary);
     const manager = createDaemonManager(app, {
       entryPath, execPath: process.execPath, env: { ...process.env, HOME: root, WP14_TEST_NODE: process.execPath },
-      extraArgs: ["--shell", "/bin/sh"], startupTimeoutMs: 2_000,
+      extraArgs: ["--shell", "/bin/sh"], startupTimeoutMs,
     });
     const nodeVersion = daemonVersionFor(app, entryPath);
     const rustVersion = `${daemonVersionFor(app, binary)}+rust`;
@@ -624,7 +626,8 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
     { command: "exit 42", message: "exited during startup with code 42", startFirst: false },
     { command: 'exec "$WP14_TEST_NODE" incomplete-startup.cjs', message: "startup timed out", startFirst: true },
   ])("starts Node and creates real PTYs when Rust reports $message", async ({ command, message, startFirst }) => {
-    const { manager, root, runtimeDir, nodeVersion, rustVersion } = rustLaunchFixture(`echo 'rust startup diagnostic' >&2\n${command}\n`);
+    const { manager, root, runtimeDir, nodeVersion, rustVersion } = rustLaunchFixture(`echo 'rust startup diagnostic' >&2\n${command}\n`,
+      startFirst ? 6_000 : undefined);
     const nodePaths = daemonEndpointPaths(runtimeDir, nodeVersion);
     const rustPaths = daemonEndpointPaths(runtimeDir, rustVersion);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -658,7 +661,7 @@ describe.skipIf(process.platform !== "darwin")("local Rust runtime fallback", ()
       await manager.shutdownDaemons({ killTerminals: true });
       if (node) await vi.waitFor(() => expect(processIsGone(node.pid)).toBe(true), { timeout: 2_000 });
     }
-  }, 10_000);
+  }, 30_000);
 
   it("keeps the occupied-endpoint error when Rust's endpoint cannot be adopted", async () => {
     const { manager, runtimeDir, nodeVersion } = rustLaunchFixture(`
@@ -824,7 +827,7 @@ it.skipIf(!canTestRustUpgrade)("keeps real PTYs through a ZIP app replacement an
     let live = "";
     await upgraded.attach(original.id, { onData: (data) => { live += data; } });
     await upgraded.request("write", { id: original.id, data: "still-the-same-cat\n" });
-    await vi.waitFor(() => expect(live).toContain("still-the-same-cat"));
+    await vi.waitFor(() => expect(live).toContain("still-the-same-cat"), { timeout: 10_000 });
 
     // Returning to a retired engine on the same build must allocate a different endpoint.
     upgraded.stop();
@@ -908,7 +911,7 @@ describe("detached Electron-as-Node launcher", () => {
     `);
     await expect(launchDaemon(options)).rejects.toThrow(/does not match the launched child/);
     const pid = Number(readFileSync(join(options.runtimeDir, "child.pid"), "utf8"));
-    await vi.waitFor(() => expect(processIsGone(pid)).toBe(true));
+    await vi.waitFor(() => expect(processIsGone(pid)).toBe(true), { timeout: 10_000 });
   });
 
   it("reports an occupied endpoint if the child exits before it can be adopted", async () => {

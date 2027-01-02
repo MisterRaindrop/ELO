@@ -139,7 +139,7 @@ rl.on("line", line => {
       host: localHost, local: true, cwd: dir, executable, env: { ...process.env, OUT: out }, process: {}, resume: "s1",
     }, { ...sink, commands, contextUsage });
     try {
-      await vi.waitFor(() => expect(sessions).toEqual(["s1"]));
+      await vi.waitFor(() => expect(sessions).toEqual(["s1"]), { timeout: 10_000 });
       expect(timeline.events.map((event) => event.text)).toEqual(["existing"]);
       expect(commands).toHaveBeenCalledWith([{ name }]);
       if (name !== "other") expect(sink.model).toHaveBeenCalledWith("gemini-neon");
@@ -192,7 +192,7 @@ rl.on("line", line => {
     try {
       const text = "<elo_attachments>\n- a.png (image): /host/a.png\n</elo_attachments>";
       await chat.send(text, [{ name: "a.png", mimeType: "image/png", data: "AA==" }]);
-      await vi.waitFor(() => expect(prompts.current).toBeDefined());
+      await vi.waitFor(() => expect(prompts.current).toBeDefined(), { timeout: 10_000 });
       expect(JSON.parse(await readFile(out, "utf8"))).toEqual([
         { type: "text", text }, { type: "image", mimeType: "image/png", data: "AA==" },
       ]);

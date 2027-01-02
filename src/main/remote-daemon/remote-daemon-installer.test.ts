@@ -315,7 +315,7 @@ describe("parsers", () => {
 });
 
 // Each step runs real sh scripts through a stand-in ssh; a few take seconds on a busy machine.
-describe.concurrent("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
+describe.concurrent("RemoteDaemonInstaller", { timeout: 90_000 }, () => {
   it("only reports Antigravity from specific evidence, never a Gemini skills directory", async (context) => {
     const f = fixture(context);
     const probe = async () => (await execute("/bin/sh", ["-c", PROBE_READONLY_SCRIPT, "probe", f.root], {

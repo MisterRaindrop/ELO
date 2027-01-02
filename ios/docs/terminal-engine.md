@@ -32,7 +32,7 @@ python3 scripts/prepare-ghostty.py
 xcodegen generate
 ```
 
-也可用 `--archive /absolute/path/GhosttyKit.xcframework.zip`，脚本始终验证固定 SHA-256，已安装但内容不同会拒绝覆盖。
+也可用 `--archive /absolute/path/GhosttyKit.xcframework.zip`，脚本始终验证固定 SHA-256，已安装但内容不同会拒绝覆盖。下载中断后再运行会接着下；脚本自己装过的同一版本不再下载，换了版本会自动替换。
 
 ## 所有构建使用同一引擎
 

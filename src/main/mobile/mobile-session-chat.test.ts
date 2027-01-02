@@ -627,6 +627,8 @@ else
     printf '%s\\n' '${hint}'
 fi
 `, { mode: 0o700 });
+    // macOS scans a new program before its first run, for longer than the transcript reader waits for ps.
+    await promisify(execFile)(join(root, "ps"));
     return { PATH: `${root}:${process.env.PATH}`, MOSHI_PROC_ROOT: join(root, "proc") };
   }
 
@@ -762,7 +764,7 @@ fi
     for (const id of [held, other]) await writeFile(rollout(id), line({ type: "session_meta", timestamp: now(), payload: { id, cwd: root, timestamp: now() } }));
     const ready = join(root, "holding");
     const holding = await pane(root, "codex", [], root, 'exec 3>>"$ROLLOUT"; : > "$READY"; sleep 30', { ROLLOUT: rollout(held), READY: ready });
-    for (let tries = 0; tries < 40 && !(await stat(ready).catch(() => undefined)); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    for (let tries = 0; tries < 200 && !(await stat(ready).catch(() => undefined)); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
     expect(await read(root, holding)).toMatchObject({ available: true, agent: "codex", agentSessionID: held });
     const unsure = await read(root, await pane(root, "codex", []));
     expect(unsure).toMatchObject({ available: false });

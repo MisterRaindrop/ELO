@@ -807,6 +807,8 @@ mod tests {
             let path = home.join(name);
             fs::write(&path,format!("#!/bin/sh\nif [ \"$1\" = -v ]; then echo {version}; exit; fi\nexec /bin/sh \"$@\"\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            // macOS scans a new program before its first run, for longer than the probe waits.
+            std::process::Command::new(&path).arg("-v").output().unwrap();
             path
         };
         let old = executable("old", "v22.4.9");
