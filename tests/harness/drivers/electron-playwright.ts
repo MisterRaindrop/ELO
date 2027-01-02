@@ -14,6 +14,8 @@ const actionTimeout = 12_000;
 const defaultApplicationDirectory = resolve(import.meta.dirname, "../../..");
 
 interface DriverOptions {
+  /** Off for an app that stays open for minutes: its trace takes longer to save than `stop` allows. */
+  trace?: boolean;
   readySelector: string;
   applicationDirectory?: string;
   artifactsDirectory?: string;
@@ -115,8 +117,10 @@ export class ElectronPlaywrightDriver implements AppDriver {
       const context = this.app.context();
       context.on("page", observePage);
       context.pages().forEach(observePage);
-      await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
-      this.tracing = true;
+      if (this.options.trace !== false) {
+        await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+        this.tracing = true;
+      }
       this.page = await this.app.firstWindow({ timeout: actionTimeout });
       this.page.setDefaultTimeout(actionTimeout);
       await this.page.waitForFunction(async (channel) => {
@@ -206,7 +210,10 @@ export class ElectronPlaywrightDriver implements AppDriver {
       this.root = undefined;
       this.env = undefined;
     }
-    if (problems.length > 0) throw new AggregateError(problems, `Electron teardown failed for ${root}`);
+    if (problems.length === 0) return;
+    // A test that already failed has its own error to report; this one would replace it.
+    if (failure) console.warn(`Electron teardown failed for ${root}`, problems);
+    else throw new AggregateError(problems, `Electron teardown failed for ${root}`);
   }
 
   async restart(): Promise<void> {

@@ -158,9 +158,9 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       const cancelQueuedBtn = queuedRow.getByRole("button", { name: "取消", exact: true });
       await cancelQueuedBtn.waitFor({ state: "visible" });
 
-      // Auto-accept window.confirm so we can exercise the real cancel button in Runtime Center & ExecutionStrip.
-      await page.evaluate(() => { window.confirm = () => true; });
+      const confirmCancel = page.getByRole("button", { name: "取消任务", exact: true });
       await cancelQueuedBtn.click();
+      await confirmCancel.click();
       await expect.poll(() =>
         queryCoreDb<{ state: string }>(root, "SELECT state FROM executions WHERE id = ?", seeded.queuedId!)[0]?.state,
       { timeout: 10_000 }).toBe("cancelled");
@@ -169,6 +169,7 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       await runtimeDialog.getByRole("button", { name: "关闭", exact: true }).first().click();
       await runtimeDialog.waitFor({ state: "hidden", timeout: 10_000 });
       await pausedRow.getByRole("button", { name: "取消", exact: true }).click();
+      await confirmCancel.click();
       await expect.poll(() =>
         queryCoreDb<{ state: string }>(root, "SELECT state FROM executions WHERE id = ?", seeded.pausedChatId!)[0]?.state,
       { timeout: 10_000 }).toBe("cancelled");
