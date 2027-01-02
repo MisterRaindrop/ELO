@@ -947,6 +947,24 @@ describe("WorkspaceBoard interaction paths", () => {
     expect(view.onClose).not.toHaveBeenCalled();
   });
 
+  it("starts from the project while its computer is still being read, but not from a known plain folder", () => {
+    const status = DEFAULT_WORKSPACE_STATUSES[0]!;
+    const target = { forceWorktree: true, initialWorktreeStatus: status.id, initialWorktreeStatusLabel: status.label };
+    const press = (overviews: ComponentProps<typeof WorkspaceBoard>["overviews"]) => {
+      const view = renderControlledBoard({ ...populatedBoardProjects, directories: [{ hostId: "local", path: REPO }] }, { overviews });
+      fireEvent.click(screen.getByTestId(`board-lane-add-${status.id}`));
+      const [context] = view.onNewSession.mock.lastCall!;
+      view.unmount();
+      return context;
+    };
+    // The repositories arrive a moment after the board opens: it must not matter who is faster.
+    expect(press({})).toEqual({ hostId: "local", directory: REPO, ...target });
+    expect(press({ local: overview })).toEqual({ hostId: "local", directory: REPO, ...target });
+    expect(press({ local: { hostId: "local", directories: {}, repos: [], checkedAt: 1, error: "offline" } }))
+      .toEqual({ hostId: "local", directory: REPO, ...target });
+    expect(press({ local: { hostId: "local", directories: {}, repos: [], checkedAt: 1 } })).toEqual(target);
+  });
+
   it("keeps the add-column action inside the + menu and respects the status limit", () => {
     const workspaceStatuses = Array.from({ length: MAX_WORKSPACE_STATUSES - 1 }, (_, i) => ({
       ...DEFAULT_WORKSPACE_STATUSES[0]!, id: `s-${i}`, label: `Lane ${i}`,

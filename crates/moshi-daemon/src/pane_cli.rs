@@ -9,11 +9,23 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_millis(1500);
 const PAYLOAD_MAX_UNITS: usize = 4 * 1024 * 1024;
 
+/// An event that runs out of time is lost: the Agent looks busy after it stopped, or cannot be
+/// resumed. On a busy machine 1.5 s was too short. Claude Code and Antigravity end a hook after 5 s,
+/// so stay below that, together with the lookup that comes before a `--bound` event.
+/// Keep in step with `timeLimitMs` in src/daemon/moshi-pane.ts.
+fn time_limit(args: &[String]) -> Duration {
+    Duration::from_millis(match args.first().map(String::as_str) {
+        Some("hook") if args.iter().any(|arg| arg == "--bound") => 3000,
+        Some("hook") => 4000,
+        // The hook script asks one daemon after another. One that hangs must leave time for the rest.
+        _ => 1500,
+    })
+}
+
 pub fn run(args: &[String]) -> u8 {
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = Instant::now() + time_limit(args);
     // stdin may never close, and a peer may keep a socket read alive one byte at
     // a time. Apply one wall-clock bound to the entire invocation.
     std::thread::spawn(move || {
@@ -402,6 +414,16 @@ fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 #[test]
+fn events_get_more_time_than_lookups_but_less_than_the_agents_allow() {
+    let limit = |line: &str| time_limit(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+    let lookup = limit("find-bind abcdef012345");
+    let bound = limit("hook codex Stop 1 --bound id 2");
+    assert!(lookup + bound < Duration::from_secs(5));
+    assert_eq!(limit("hook claude Stop 1"), Duration::from_secs(4));
+    assert_eq!(time_limit(&[]), lookup);
+}
+
+#[test]
 fn isolated_runtimes_cannot_use_shared_home_on_missing_endpoint() {
     let home = tempfile::tempdir().unwrap();
     for (dir, default) in [
@@ -416,7 +438,7 @@ fn isolated_runtimes_cannot_use_shared_home_on_missing_endpoint() {
         let endpoint = PaneEndpoint {
             socket: &socket,
             token: &runtime.join(format!("{name}.token")),
-            deadline: Instant::now() + DEADLINE,
+            deadline: Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(endpoint.default_namespace(home.path()), default);
     }
