@@ -593,6 +593,10 @@ function PluginDetailView({
         {usable && plugin.enabled ? (
           <div className="plugin-detail__worker-bar">
             <span className={`plugin-settings__state${plugin.workerState === "errored" ? " plugin-settings__state--error" : ""}`}>
+              <i
+                className={`plugin-detail__dot plugin-detail__dot--${plugin.workerState === "errored" ? "error" : plugin.workerState === "running" ? "ok" : "idle"}`}
+                aria-hidden="true"
+              />
               {t("后台程序：", "Worker: ")}
               {language === "en" ? enWorkers[plugin.workerState] : workerStates[plugin.workerState]}
               {plugin.workerError ? t(`（${plugin.workerError}）`, ` (${plugin.workerError})`) : ""}
@@ -613,32 +617,34 @@ function PluginDetailView({
       {notice && !error ? <p className="settings-core__status" role="status">{notice}</p> : null}
 
       {usable && plugin.enabled && plugin.commands.length > 0 ? (
-        <section className="plugin-detail__section">
-          <h4>{t("命令", "Commands")}</h4>
-          <div className="settings-core__actions">
-            {plugin.commands.map((command) => (
-              <button
-                key={command.id}
-                type="button"
-                className={`settings-button settings-button--small${plugin.key === SKIN_STUDIO_PLUGIN_KEY && command.id === "studio.open" ? " settings-button--primary" : ""}`}
-                disabled={busy}
-                onClick={() => {
-                  if (plugin.key === SKIN_STUDIO_PLUGIN_KEY && command.id === "studio.open" && onOpenSkinStudio) {
-                    onOpenSkinStudio();
-                    return;
-                  }
-                  onAct(() => invoke(pluginChannels.invokeCommand, { key: plugin.key, commandId: command.id }), t(`已完成：${command.title}`, `Completed: ${command.title}`));
-                }}
-              >
-                {command.title}
-              </button>
-            ))}
+        <section className="plugin-detail__group">
+          <h4 className="plugin-detail__group-title">{t("命令", "Commands")}</h4>
+          <div className="plugin-detail__card plugin-detail__card--padded">
+            <div className="settings-core__actions">
+              {plugin.commands.map((command) => (
+                <button
+                  key={command.id}
+                  type="button"
+                  className={`settings-button settings-button--small${plugin.key === SKIN_STUDIO_PLUGIN_KEY && command.id === "studio.open" ? " settings-button--primary" : ""}`}
+                  disabled={busy}
+                  onClick={() => {
+                    if (plugin.key === SKIN_STUDIO_PLUGIN_KEY && command.id === "studio.open" && onOpenSkinStudio) {
+                      onOpenSkinStudio();
+                      return;
+                    }
+                    onAct(() => invoke(pluginChannels.invokeCommand, { key: plugin.key, commandId: command.id }), t(`已完成：${command.title}`, `Completed: ${command.title}`));
+                  }}
+                >
+                  {command.title}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
       ) : null}
 
       {usable && plugin.settings.length > 0 ? (
-        <section className="plugin-detail__section">
+        <section className="plugin-detail__group">
           <PluginSettingsForm
             language={language}
             plugin={plugin}
@@ -650,30 +656,32 @@ function PluginDetailView({
       ) : null}
 
       {usable && plugin.schedules.length > 0 ? (
-        <section className="plugin-detail__section">
-          <h4>{t("定时任务", "Schedules")}</h4>
-          <ul className="plugin-settings__list">
-            {plugin.schedules.map((schedule) => (
-              <li key={schedule.id} className="plugin-detail__schedule-row">
-                <span>
-                  <strong>{schedule.title}</strong> · {t("上次 ", "Last ")}{time(schedule.lastRunAt)}
-                  {schedule.lastState ? t(`（${state(schedule.lastState)}）`, ` (${state(schedule.lastState)})`) : ""}
-                  {schedule.nextRunAt ? t(` · 下次 ${time(schedule.nextRunAt)}`, ` · Next ${time(schedule.nextRunAt)}`) : ""}
-                  {schedule.lastError ? <span className="plugin-settings__state--error"> · {schedule.lastError}</span> : null}
-                </span>
-                {plugin.enabled ? (
-                  <button
-                    type="button"
-                    className="settings-button settings-button--small"
-                    disabled={busy}
-                    onClick={() => onAct(() => invoke(pluginChannels.runSchedule, { key: plugin.key, scheduleId: schedule.id }), t(`已运行：${schedule.title}`, `Ran: ${schedule.title}`))}
-                  >
-                    {t("立即运行", "Run now")}
-                  </button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
+        <section className="plugin-detail__group">
+          <h4 className="plugin-detail__group-title">{t("定时任务", "Schedules")}</h4>
+          <div className="plugin-detail__card">
+            <ul className="plugin-settings__list plugin-settings__list--schedules">
+              {plugin.schedules.map((schedule) => (
+                <li key={schedule.id} className="plugin-detail__schedule-row">
+                  <span className="plugin-detail__schedule-copy">
+                    <strong>{schedule.title}</strong> · {t("上次 ", "Last ")}{time(schedule.lastRunAt)}
+                    {schedule.lastState ? t(`（${state(schedule.lastState)}）`, ` (${state(schedule.lastState)})`) : ""}
+                    {schedule.nextRunAt ? t(` · 下次 ${time(schedule.nextRunAt)}`, ` · Next ${time(schedule.nextRunAt)}`) : ""}
+                    {schedule.lastError ? <span className="plugin-settings__state--error"> · {schedule.lastError}</span> : null}
+                  </span>
+                  {plugin.enabled ? (
+                    <button
+                      type="button"
+                      className="settings-button settings-button--small"
+                      disabled={busy}
+                      onClick={() => onAct(() => invoke(pluginChannels.runSchedule, { key: plugin.key, scheduleId: schedule.id }), t(`已运行：${schedule.title}`, `Ran: ${schedule.title}`))}
+                    >
+                      {t("立即运行", "Run now")}
+                    </button>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </div>
         </section>
       ) : null}
 
@@ -681,10 +689,13 @@ function PluginDetailView({
         <section className="plugin-detail__section plugin-detail__section--compact">
           {plugin.mcpTools.length > 0 ? (
             <SettingsDisclosure label={t(`提供给 Agent 的 MCP 工具（${plugin.mcpTools.length}）`, `MCP tools for Agents (${plugin.mcpTools.length})`)} defaultOpen>
-              <ul className="plugin-settings__list">
+              <ul className="plugin-settings__list plugin-settings__list--tools">
                 {plugin.mcpTools.map((tool) => (
-                  <li key={tool.name}>
-                    <code>{tool.name}</code> · {tool.readOnly ? t("只读", "Read-only") : t("会写入", "Writes data")}
+                  <li key={tool.name} className="plugin-settings__tool-item">
+                    <code>{tool.name}</code>
+                    <span className={`plugin-settings__tool-mode${tool.readOnly ? "" : " plugin-settings__tool-mode--write"}`}>
+                      {" · "}{tool.readOnly ? t("只读", "Read-only") : t("会写入", "Writes data")}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -692,9 +703,9 @@ function PluginDetailView({
           ) : null}
           {plugin.capabilities.length > 0 ? (
             <SettingsDisclosure label={t(`权限声明（${plugin.capabilities.length}）`, `Permissions (${plugin.capabilities.length})`)} defaultOpen>
-              <ul className="plugin-settings__list">
+              <ul className="plugin-settings__list plugin-settings__list--caps">
                 {plugin.capabilities.map((kind) => (
-                  <li key={kind}>
+                  <li key={kind} className="plugin-settings__cap-item">
                     {language === "en" ? enCapabilities[kind] : PLUGIN_CAPABILITY_LABELS[kind]}
                     {kind === "remote:read" && plugin.remotePaths.length ? (
                       <>
@@ -816,37 +827,41 @@ function PluginSettingsForm({
   const set = (key: string, value: unknown): void => setDraft((current) => ({ ...current, [key]: value }));
   const changed = plugin.settings.some((setting) => JSON.stringify(draft[setting.key]) !== JSON.stringify(plugin.settingValues[setting.key]));
   return (
-    <div className="plugin-settings__card">
-      <h4>{t("设置", "Settings")}</h4>
-      {plugin.settings.map((setting) => (
-        <SettingField
-          language={language}
-          key={setting.key}
-          setting={setting}
-          value={draft[setting.key]}
-          hosts={hosts}
-          onChange={(value) => set(setting.key, value)}
-        />
-      ))}
-      <div className="settings-core__actions">
-        <button
-          type="button"
-          className="settings-button settings-button--small settings-button--primary"
-          disabled={busy || !changed}
-          onClick={() => onSave(normalized(plugin.settings, draft))}
-        >
-          {t("保存设置", "Save settings")}
-        </button>
-        {changed ? (
-          <button
-            type="button"
-            className="settings-button settings-button--small"
-            disabled={busy}
-            onClick={() => setDraft(plugin.settingValues)}
-          >
-            {t("还原", "Revert")}
-          </button>
-        ) : null}
+    <div className="plugin-settings__group">
+      <h4 className="plugin-detail__group-title">{t("设置", "Settings")}</h4>
+      <div className="plugin-detail__card plugin-settings__card">
+        {plugin.settings.map((setting) => (
+          <SettingField
+            language={language}
+            key={setting.key}
+            setting={setting}
+            value={draft[setting.key]}
+            hosts={hosts}
+            onChange={(value) => set(setting.key, value)}
+          />
+        ))}
+        <div className="plugin-settings__footer">
+          <div className="settings-core__actions">
+            {changed ? (
+              <button
+                type="button"
+                className="settings-button settings-button--small"
+                disabled={busy}
+                onClick={() => setDraft(plugin.settingValues)}
+              >
+                {t("还原", "Revert")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="settings-button settings-button--small settings-button--primary"
+              disabled={busy || !changed}
+              onClick={() => onSave(normalized(plugin.settings, draft))}
+            >
+              {t("保存设置", "Save settings")}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -879,16 +894,22 @@ function SettingField({
   switch (setting.type) {
     case "boolean":
       return (
-        <label className="display-settings__skin-switch">
-          <span><strong>{setting.title}</strong>{hint}</span>
+        <label className="plugin-setting-row plugin-setting-row--switch settings-row--switch">
+          <span className="plugin-setting-row__copy">
+            <strong>{setting.title}</strong>
+            {hint}
+          </span>
           <input type="checkbox" role="switch" aria-label={setting.title} checked={value === true} onChange={(event) => onChange(event.target.checked)} />
         </label>
       );
     case "number":
       return (
-        <label className="settings-core__field">
-          <span>{setting.title}</span>
-          <span className="settings-core__number">
+        <label className="plugin-setting-row plugin-setting-row--number">
+          <span className="plugin-setting-row__copy">
+            <span>{setting.title}</span>
+            {hint}
+          </span>
+          <span className="plugin-setting-row__number">
             <input
               type="number"
               aria-label={setting.title}
@@ -898,15 +919,15 @@ function SettingField({
               onChange={(event) => onChange(event.target.value === "" ? undefined : Number(event.target.value))}
             />
           </span>
-          {hint}
         </label>
       );
     case "string":
       return (
-        <label className="settings-core__field">
-          <span>{setting.title}</span>
+        <label className="plugin-setting-row plugin-setting-row--stack">
+          <span className="plugin-setting-row__label">{setting.title}</span>
           <input
             type="text"
+            className="plugin-setting-row__input"
             aria-label={setting.title}
             placeholder={setting.placeholder}
             maxLength={setting.maxLength}
@@ -918,10 +939,10 @@ function SettingField({
       );
     case "stringList":
       return (
-        <label className="settings-core__field">
-          <span>{setting.title}</span>
+        <label className="plugin-setting-row plugin-setting-row--stack">
+          <span className="plugin-setting-row__label">{setting.title}</span>
           <textarea
-            className="settings-core__spec settings-core__spec--short plugin-settings__textarea"
+            className="plugin-settings__textarea"
             aria-label={setting.title}
             spellCheck={false}
             value={Array.isArray(value) ? value.join("\n") : ""}
@@ -939,20 +960,22 @@ function SettingField({
         onChange([...next]);
       };
       return (
-        <fieldset className="settings-core__field plugin-settings__hosts">
-          <span>{setting.title}</span>
-          {hosts.length ? hosts.map((entry) => (
-            <label key={entry.host.id}>
-              <input type="checkbox" checked={picked.has(entry.host.id)} onChange={(event) => toggle(entry.host.id, event.target.checked)} />
-              {entry.host.displayName}
-            </label>
-          )) : <small>{t("还没有添加主机。", "No computers added yet.")}</small>}
-          {[...picked].filter((hostId) => !known.has(hostId)).map((hostId) => (
-            <label key={hostId}>
-              <input type="checkbox" checked onChange={() => toggle(hostId, false)} />
-              {t(`已删除的主机（${hostId}）`, `Deleted computer (${hostId})`)}
-            </label>
-          ))}
+        <fieldset className="plugin-setting-row plugin-setting-row--stack plugin-settings__hosts">
+          <span className="plugin-setting-row__label">{setting.title}</span>
+          <div className="plugin-settings__host-list">
+            {hosts.length ? hosts.map((entry) => (
+              <label key={entry.host.id} className="plugin-settings__host-item">
+                <input type="checkbox" checked={picked.has(entry.host.id)} onChange={(event) => toggle(entry.host.id, event.target.checked)} />
+                <span>{entry.host.displayName}</span>
+              </label>
+            )) : <small className="plugin-settings__host-empty">{t("还没有添加主机。", "No computers added yet.")}</small>}
+            {[...picked].filter((hostId) => !known.has(hostId)).map((hostId) => (
+              <label key={hostId} className="plugin-settings__host-item">
+                <input type="checkbox" checked onChange={() => toggle(hostId, false)} />
+                <span>{t(`已删除的主机（${hostId}）`, `Deleted computer (${hostId})`)}</span>
+              </label>
+            ))}
+          </div>
           {hint}
         </fieldset>
       );
