@@ -135,6 +135,8 @@ export interface CoreBridgeOptions {
   createMessageChannel?: () => MessageChannelPairLike;
   /** Optional handler for inbound high-frequency frames arriving on attached renderer MessagePorts. */
   onPortMessage?: (webContents: AttachableWebContentsLike, data: unknown) => void;
+  /** Called with a domain whose engine the user changed, once both sides know. */
+  onDomainEngineChange?: (domain: CoreRoutingDomainId) => void;
   /** Binary discovery options (resourcesPath, appPath, cwd, exists). */
   binaryResolution?: Omit<ResolveEloCoreBinaryOptions, "env" | "platform">;
   env?: NodeJS.ProcessEnv;
@@ -151,10 +153,11 @@ export function isCoreEngineTarget(value: unknown): value is CoreEngineTarget {
   return value === "rust" || value === "legacy-node";
 }
 
+/** The Knowledge Base runs on `elo-core` unless the user chose Node for it. */
 export function defaultCoreDomainRoutingSettings(): CoreDomainRoutingSettings {
   return {
     defaultEngine: "legacy-node",
-    domains: {},
+    domains: { knowledge: "rust" },
   };
 }
 
@@ -165,7 +168,7 @@ export function normalizeCoreDomainRoutingSettings(input: unknown): CoreDomainRo
   const defaultEngine: CoreEngineTarget = isCoreEngineTarget(candidate.defaultEngine)
     ? candidate.defaultEngine
     : "legacy-node";
-  const domains: Partial<Record<CoreRoutingDomainId, CoreEngineTarget>> = {};
+  const domains = base.domains;
   if (candidate.domains && typeof candidate.domains === "object" && !Array.isArray(candidate.domains)) {
     for (const [key, value] of Object.entries(candidate.domains as Record<string, unknown>)) {
       if (isCoreRoutingDomainId(key) && isCoreEngineTarget(value)) {
@@ -464,6 +467,15 @@ export class CoreBridge {
     return unregister;
   }
 
+  /**
+   * Whether windows lose anything while `elo-core` is away. The Knowledge Base is reached from the
+   * main process only and can run on Node, so it alone must not bring up the reconnect banner.
+   */
+  private windowsNeedCore(): boolean {
+    const { knowledge: _knowledge, ...domains } = this.settings.domains;
+    return this.shouldRunCore({ ...this.settings, domains });
+  }
+
   private shouldRunCore(settings: CoreDomainRoutingSettings = this.settings): boolean {
     return this.hasAnyRustRouting(settings) || this.env.ELO_CORE_AUTOSTART === "1";
   }
@@ -525,15 +537,9 @@ export class CoreBridge {
       if (!isCoreEngineTarget(input.target)) {
         throw new CoreRpcError("INVALID_ARGUMENT", `invalid engine target: ${String(input.target)}`);
       }
-      const nextDomains = { ...previous.domains };
-      if (input.target === "legacy-node") {
-        delete nextDomains[input.domain];
-      } else {
-        nextDomains[input.domain] = input.target;
-      }
       nextCandidate = {
         defaultEngine: previous.defaultEngine ?? "legacy-node",
-        domains: nextDomains,
+        domains: { ...previous.domains, [input.domain]: input.target },
       };
     } else {
       const partial = input as Partial<CoreDomainRoutingSettings>;
@@ -547,21 +553,29 @@ export class CoreBridge {
 
     const persisted = writeDomainRoutingSettingsFileAtomic(this.settingsPath, nextCandidate);
     this.settings = persisted;
+    try {
+      await this.applyRouting(previous, persisted);
+    } finally {
+      for (const domain of CORE_ROUTING_DOMAINS) {
+        if (previous.domains[domain] !== persisted.domains[domain]) this.options.onDomainEngineChange?.(domain);
+      }
+    }
+    return this.getRoutingSettings();
+  }
 
+  private async applyRouting(previous: CoreDomainRoutingSettings, persisted: CoreDomainRoutingSettings): Promise<void> {
     const shouldRunCore = this.shouldRunCore(persisted);
     const coreRunning = this.launcher?.currentState === "connected";
 
     if (shouldRunCore && !coreRunning) {
+      // `start()` syncs the full routing settings to core.
       await this.start();
-      // `start()` already synced full routing settings to core.
-      return this.getRoutingSettings();
+      return;
     }
 
     if (this.launcher && this.launcher.currentState === "connected") {
       await this.syncChangedDomainsToCore(this.launcher, previous, persisted);
     }
-
-    return this.getRoutingSettings();
   }
 
   /**
@@ -638,9 +652,8 @@ export class CoreBridge {
     }
 
     // Only deliver initial lifecycle state when elo-core is active or configured to run.
-    // When all domains remain on legacy Node (dormant), pushing "disconnected" would trigger
-    // a false CoreReconnectBanner in the renderer.
-    if (this.launcher !== null || this.shouldRunCore()) {
+    // Otherwise pushing "disconnected" would trigger a false CoreReconnectBanner in the renderer.
+    if (this.windowsNeedCore()) {
       this.sendToEntry(entry, CORE_BRIDGE_LIFECYCLE_CHANNEL, this.buildLifecycleEvent());
     }
 
@@ -713,8 +726,10 @@ export class CoreBridge {
 
   private handleLauncherStateEvent(event: CoreLauncherStateEvent): void {
     this.lastError = event.lastError ?? (event.state === "connected" ? null : this.lastError);
-    const lifecycle = this.buildLifecycleEvent(event);
-    this.pushEvent(CORE_BRIDGE_LIFECYCLE_CHANNEL, lifecycle);
+    // "connected" always goes out: it takes down a banner from before the last domain was switched.
+    if (event.state === "connected" || this.windowsNeedCore()) {
+      this.pushEvent(CORE_BRIDGE_LIFECYCLE_CHANNEL, this.buildLifecycleEvent(event));
+    }
 
     // Re-sync configured domain routing after an automatic reconnect/restart.
     if (event.state === "connected" && this.launcher && !this.startPromise) {

@@ -56,3 +56,19 @@ export function remoteExecArgv(cwd: string, command: readonly string[], env: Rec
   return ["bash", "-lc", 'cd -- "$1" && shift && exec env "$@"', "moshi-agent", cwd,
     ...Object.entries(env).map(([name, value]) => `${name}=${value}`), ...command];
 }
+
+/**
+ * As `remoteExecArgv`, for a command that also needs secret variables. An argument shows in the process
+ * list of both machines, so these are written to its stdin first (`stdinEnv`). `env` wins over them.
+ */
+export function remoteExecWithStdinEnvArgv(cwd: string, command: readonly string[], env?: Record<string, string>): string[] {
+  const argv = remoteExecArgv(cwd, command, env);
+  argv[2] = 'cd -- "$1" && shift && while IFS= read -r line && [ -n "$line" ]; do export "$(printf %b "$line")"; done && exec env "$@"';
+  return argv;
+}
+
+/** One `NAME=value` a line, escaped for `printf %b`, then an empty line. */
+export function stdinEnv(env: Record<string, string>): string {
+  const lines = Object.entries(env).map(([name, value]) => `${name}=${value}`.replaceAll("\\", "\\\\").replaceAll("\n", "\\n"));
+  return [...lines, "", ""].join("\n");
+}

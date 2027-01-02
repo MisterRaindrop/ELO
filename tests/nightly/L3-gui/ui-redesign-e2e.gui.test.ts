@@ -187,6 +187,9 @@ describe("ELO UI Redesign Deep E2E", () => {
       const sshSub = envMenu.locator('[role="menu"][aria-label="SSH 主机"]');
       await sshSub.waitFor({ state: "visible" });
       await expectContains(sshSub, "添加新主机");
+      // Escape closes one layer at a time.
+      await page.keyboard.press("Escape");
+      await sshSub.waitFor({ state: "hidden" });
       await page.keyboard.press("Escape");
       await envMenu.waitFor({ state: "hidden" });
 
@@ -217,7 +220,7 @@ describe("ELO UI Redesign Deep E2E", () => {
 
       // Select Terminal ("终端") in Agent menu.
       await page.locator('.new-session button[aria-label="Agent、模型与思考深度"]').click();
-      await page.locator('.new-session [role="menuitemradio"]', { hasText: "终端" }).click();
+      await page.locator(".new-session").getByRole("menuitemradio", { name: /^终端/u }).click();
 
       // Provide a real shell verification command that writes a proof file inside the repo and launch the session!
       const promptInput = page.locator("textarea.fast-composer-card__input");

@@ -59,6 +59,7 @@ fn desktop_only(method: &str) -> bool {
 pub struct MethodRoute {
     pub method: String,
     pub capabilities: Vec<WindowCapability>,
+    native_only: bool,
 }
 
 impl MethodRoute {
@@ -66,7 +67,16 @@ impl MethodRoute {
         Self {
             method: method.into(),
             capabilities: capabilities.into(),
+            native_only: false,
         }
+    }
+
+    /// The Node engine has no such method, so it is served wherever the domain is routed.
+    /// It must not write anything that the Node engine of that domain owns.
+    #[must_use]
+    pub fn native_only(mut self) -> Self {
+        self.native_only = true;
+        self
     }
 
     pub fn main_window(method: impl Into<String>) -> Self {
@@ -76,7 +86,7 @@ impl MethodRoute {
 
 pub struct Router {
     modules: BTreeMap<DomainId, Arc<dyn CoreModule>>,
-    methods: HashMap<String, (DomainId, Vec<WindowCapability>)>,
+    methods: HashMap<String, (DomainId, MethodRoute)>,
     settings_path: PathBuf,
     routing: RwLock<DomainRoutingConfig>,
 }
@@ -119,7 +129,7 @@ impl Router {
         self.methods.extend(
             methods
                 .into_iter()
-                .map(|route| (route.method, (domain, route.capabilities))),
+                .map(|route| (route.method.clone(), (domain, route))),
         );
         Ok(())
     }
@@ -211,10 +221,10 @@ impl Router {
             }
             _ => {}
         }
-        let Some((domain, capabilities)) = self.methods.get(&request.method) else {
+        let Some((domain, route)) = self.methods.get(&request.method) else {
             return reply(id, Err(CoreError::not_found("unknown RPC method")));
         };
-        if !capabilities.contains(&capability) {
+        if !route.capabilities.contains(&capability) {
             return reply(
                 id,
                 Err(CoreError::forbidden(
@@ -222,12 +232,13 @@ impl Router {
                 )),
             );
         }
-        if self
-            .routing
-            .read()
-            .expect("routing lock poisoned")
-            .target_for(*domain)
-            != EngineTarget::Rust
+        if !route.native_only
+            && self
+                .routing
+                .read()
+                .expect("routing lock poisoned")
+                .target_for(*domain)
+                != EngineTarget::Rust
         {
             return reply(
                 id,

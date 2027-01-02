@@ -240,3 +240,59 @@ async fn connects_dispatches_and_drains_on_retirement() {
     assert!(terminals.stats("drain").is_err());
     assert!(InstanceLock::read(paths.runtime_dir(), ELO_CORE_PROTOCOL_VERSION).is_err());
 }
+
+// A profile keeps every domain on Node until someone changes it. What only this engine can do
+// has to work there too.
+#[tokio::test]
+async fn serves_what_node_cannot_do_while_every_domain_is_on_node() {
+    #[cfg(unix)]
+    if unix_bind_is_denied() {
+        eprintln!("Unix listener denied. The router's own test covers native-only methods.");
+        return;
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let core = assemble(EloCoreConfig {
+        runtime_dir: Some(profile.path().join("core-runtime")),
+        home_dir: Some(profile.path().to_path_buf()),
+        ..EloCoreConfig::default()
+    })
+    .await
+    .unwrap();
+    let paths = core.runtime.paths().clone();
+    let token = paths.read_token().unwrap();
+    let lifecycle = core.lifecycle();
+    let server = tokio::spawn(core.serve());
+    let client = connect(&paths, &token, hello(WindowCapability::MainWindow), None)
+        .await
+        .unwrap();
+    let call = async |method: &str, params: Value| client.peer.call(method, params, 3000).await;
+
+    assert_eq!(
+        call("devices.agent-control-get", Value::Null)
+            .await
+            .unwrap(),
+        json!({"enabled": false})
+    );
+    assert_eq!(
+        call("knowledge.recall", json!({"repoPath": "/checkout"}))
+            .await
+            .unwrap(),
+        json!({"lessons": [], "promptMarkdown": ""})
+    );
+    for method in [
+        "mobile.health",
+        "knowledge.knowledge.list",
+        "knowledge.pr-distill",
+    ] {
+        assert_eq!(
+            call(method, json!({})).await.unwrap_err().code,
+            ErrorCode::Unavailable,
+            "{method}"
+        );
+    }
+
+    lifecycle.retire();
+    drop(client);
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}

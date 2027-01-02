@@ -181,9 +181,20 @@ pub(crate) async fn build(
             id: host.id.clone(),
             label: host.name.clone(),
             local: host.kind == HostKind::Local,
+            // Only the person's own choice, which the app hands over, makes a computer collected.
+            collect: false,
             ..Default::default()
         })
         .collect();
+    let key_db = db.clone();
+    knowledge.save_redact_key = Some(Arc::new(move |key| {
+        let db = key_db
+            .lock()
+            .map_err(|_| CoreError::internal("Core database lock is poisoned"))?;
+        db.repository()
+            .set_meta(KNOWLEDGE_KEY, key)
+            .map_err(|error| CoreDbError::from(error).into())
+    }));
     let knowledge_runner = runner.clone();
     let knowledge_shell = shell.clone();
     let knowledge = tokio::task::spawn_blocking(move || {
@@ -345,13 +356,19 @@ pub(crate) async fn build(
         }),
     );
     let mobile_module = MobileModule::new(mobile.clone());
-    let mobile_routes = routes::mobile().chain(
-        routes::DEVICES
-            .iter()
-            .chain(routes::MOBILE_CHECKPOINTS)
-            .copied()
-            .map(MethodRoute::main_window),
-    );
+    let mobile_routes = routes::mobile()
+        .chain(
+            routes::MOBILE_CHECKPOINTS
+                .iter()
+                .copied()
+                .map(MethodRoute::main_window),
+        )
+        .chain(
+            routes::DEVICES
+                .iter()
+                .copied()
+                .map(|method| MethodRoute::main_window(method).native_only()),
+        );
     let devices = DevicesModule::new(SystemDeviceRunner);
     if let Some(secrets) = &secrets {
         mounts.mount(
@@ -678,18 +695,20 @@ fn path_string(path: PathBuf) -> CoreResult<String> {
         .map_err(|_| CoreError::invalid_argument("Autopilot worktree path must be valid Unicode"))
 }
 
+const KNOWLEDGE_KEY: &str = "knowledge.redaction-key";
+
 fn knowledge_key(
     db: &CoreDatabase,
     generate: impl FnOnce() -> CoreResult<String>,
 ) -> CoreResult<String> {
-    const KEY: &str = "knowledge.redaction-key";
     let repo = db.repository();
-    if let Some(key) = repo.meta(KEY).map_err(CoreDbError::from)? {
+    if let Some(key) = repo.meta(KNOWLEDGE_KEY).map_err(CoreDbError::from)? {
         return Ok(key);
     }
     // The runtime owner serializes this initialization.
     let key = generate()?;
-    repo.set_meta(KEY, &key).map_err(CoreDbError::from)?;
+    repo.set_meta(KNOWLEDGE_KEY, &key)
+        .map_err(CoreDbError::from)?;
     Ok(key)
 }
 

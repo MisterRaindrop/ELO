@@ -38,6 +38,12 @@ pub struct CollectionHost {
     pub local: bool,
     pub claude_root: String,
     pub codex_root: String,
+    /// Chosen for collection. The others are only known by name.
+    pub collect: bool,
+    /// The app has a live connection to it now.
+    pub connected: bool,
+    /// Chosen for collection, but the app no longer knows it.
+    pub missing: bool,
 }
 
 impl Default for CollectionHost {
@@ -46,6 +52,9 @@ impl Default for CollectionHost {
             id: String::new(),
             label: String::new(),
             local: false,
+            collect: true,
+            connected: true,
+            missing: false,
             claude_root: "~/.claude/projects".into(),
             codex_root: "~/.codex/sessions".into(),
         }
@@ -82,9 +91,14 @@ pub(crate) struct HostResult {
     error: Option<String>,
 }
 
+/// Leaves the rest to the next pass, so one large import does not hold up collection for hours.
+const SUMMARIES_PER_PASS: usize = 10;
+
 pub(crate) struct Collector<'a> {
     pub module: &'a KnowledgeModule,
     pub runner: Option<&'a dyn RemoteCommandRunnerApi>,
+    /// Read this computer's transcripts here instead of through `runner`.
+    pub local_files: bool,
     pub documents: Option<&'a dyn WrittenFileReader>,
     pub quiet_ms: i64,
     pub since_days: u32,
@@ -92,12 +106,6 @@ pub(crate) struct Collector<'a> {
 }
 
 impl Collector<'_> {
-    async fn redact_error(&self, detail: String) -> Result<String> {
-        self.module
-            .with_engine(move |engine| Ok(engine.redactor.redact(&detail)))
-            .await
-    }
-
     pub async fn collect(
         &self,
         hosts: &[CollectionHost],
@@ -109,51 +117,80 @@ impl Collector<'_> {
         let mut reached = HashSet::new();
         for host in hosts
             .iter()
-            .filter(|host| selected.is_none_or(|ids| ids.contains(&host.id)))
+            .filter(|host| host.collect && selected.is_none_or(|ids| ids.contains(&host.id)))
         {
             let before = result.errors.len();
-            match self.host(host, &mut result, &mut changed).await {
-                Ok(()) => {
-                    reached.insert(host.id.clone());
-                    result.host_results.push(HostResult {
-                        host_id: host.id.clone(),
-                        status: if result.errors.len() == before {
-                            "ok"
-                        } else {
-                            "error"
-                        },
-                        error: None,
-                    });
-                }
+            let listed = if host.missing {
+                Err(Error::NotFound(format!(
+                    "Configured host not found: {}",
+                    host.id
+                )))
+            } else if !host.local && !host.connected {
+                Err(Error::Unavailable(format!(
+                    "{}: Host is not connected",
+                    host.label
+                )))
+            } else {
+                self.host(host, &mut result, &mut changed).await
+            };
+            let refused = listed.is_err();
+            let listed = match listed {
+                Ok(listed) => listed,
                 Err(error) => {
-                    let error = self.redact_error(error.to_string()).await?;
-                    result.errors.push(error.clone());
-                    result.host_results.push(HostResult {
-                        host_id: host.id.clone(),
-                        status: "unreachable",
-                        error: Some(error),
-                    });
+                    let error = self.module.redact_error(error.to_string()).await?;
+                    result.errors.push(error);
+                    false
                 }
+            };
+            if listed {
+                reached.insert(host.id.clone());
             }
+            let error = result
+                .errors
+                .get(before)
+                .map(|error| prefix(error, 500).to_owned());
+            result.host_results.push(HostResult {
+                host_id: host.id.clone(),
+                status: match &error {
+                    None => "ok",
+                    Some(error) if refused || !listed && is_unreachable(error) => "unreachable",
+                    Some(_) => "error",
+                },
+                error,
+            });
         }
         self.finalize(&reached, &mut changed, &mut result.errors)
             .await?;
+        if self.module.model().is_some() {
+            let summaries = self
+                .module
+                .summarize_backlog(i64::MIN, Some(SUMMARIES_PER_PASS), false)
+                .await?;
+            result.errors.extend(summaries.errors);
+            changed.extend(summaries.changed);
+        }
         let cap = self.disk_cap_bytes;
         self.module
             .with_engine(move |engine| Self::evict(engine, cap))
             .await?;
         result.changed_sessions = changed.len();
-        let status = if result.host_results.is_empty() {
-            "skipped"
-        } else if result.errors.is_empty() {
-            "ok"
-        } else if reached.is_empty() {
-            "error"
-        } else {
-            "partial"
+        let progress = result.changed_sessions > 0
+            || result.bytes_read > 0
+            || result.host_results.iter().any(|host| host.status == "ok");
+        let status = match (result.errors.is_empty(), progress) {
+            (true, true) => "ok",
+            (true, false) => "skipped",
+            (false, true) => "partial",
+            (false, false) => "error",
         };
+        let shown: Vec<_> = result
+            .errors
+            .iter()
+            .take(20)
+            .map(|error| prefix(error, 500))
+            .collect();
         let payload = json!({"startedAt":started,"finishedAt":now_ms(),"status":status,"changedSessions":result.changed_sessions,
-            "bytesRead":result.bytes_read,"errorCount":result.errors.len(),"errors":result.errors,"hostResults":result.host_results});
+            "bytesRead":result.bytes_read,"errorCount":result.errors.len(),"errors":shown,"hostResults":result.host_results});
         self.module
             .with_engine(move |engine| {
                 engine
@@ -164,14 +201,64 @@ impl Collector<'_> {
         Ok(result)
     }
 
+    fn runner_for(&self, host: &CollectionHost) -> Option<&dyn RemoteCommandRunnerApi> {
+        self.runner.filter(|_| !(self.local_files && host.local))
+    }
+
+    async fn list(
+        &self,
+        host: &CollectionHost,
+        root: &str,
+        since: Option<i64>,
+    ) -> Result<(Vec<RemoteEntry>, bool)> {
+        if let Some(runner) = self.runner_for(host) {
+            return Ok(runner
+                .list_directory(&host.id, root, true, since, Some(20_000))
+                .await?);
+        }
+        if !host.local {
+            return Err(Error::Unavailable(
+                "No remote file runner is configured".into(),
+            ));
+        }
+        let root = expand_home(root)?;
+        tokio::task::spawn_blocking(move || list_local(&root, since))
+            .await
+            .map_err(|error| Error::Unavailable(error.to_string()))?
+    }
+
+    /// Newest modification time already listed, which starts over when the chosen window changes:
+    /// a wider window lists the older files once, and their cursors keep them from being read twice.
+    async fn watermark(&self, host: &str, agent: AgentKind) -> Result<i64> {
+        let mark = format!("watermark:{host}:{}", agent.as_str());
+        let window = format!("window:{host}:{}", agent.as_str());
+        let days = self.since_days.to_string();
+        self.module
+            .with_engine(move |engine| {
+                engine.db.transaction(|tx| {
+                    if store::get_meta(tx, &window)?.as_deref().unwrap_or("0") != days {
+                        store::set_meta(tx, &mark, "0")?;
+                        store::set_meta(tx, &window, &days)?;
+                    }
+                    Ok(store::get_meta(tx, &mark)?
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .unwrap_or(0.0) as i64)
+                })
+            })
+            .await
+    }
+
+    /// Returns whether the host could be listed, which makes it reachable for its documents too.
     async fn host(
         &self,
         host: &CollectionHost,
         result: &mut CollectResult,
         changed: &mut HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut candidates = BTreeMap::new();
-        let since = (self.since_days != 0).then(|| now_ms() - i64::from(self.since_days) * DAY_MS);
+        let window = (self.since_days != 0).then(|| now_ms() - i64::from(self.since_days) * DAY_MS);
+        let mut listed = false;
+        let mut marks = Vec::new();
         for (agent, root) in [
             (AgentKind::Claude, &host.claude_root),
             (AgentKind::Codex, &host.codex_root),
@@ -179,22 +266,25 @@ impl Collector<'_> {
             if root.is_empty() {
                 continue;
             }
-            let (listed, truncated) = if let Some(runner) = self.runner {
-                runner
-                    .list_directory(&host.id, root, true, since, Some(20_000))
-                    .await?
-            } else if host.local {
-                let root = expand_home(root)?;
-                tokio::task::spawn_blocking(move || list_local(&root, since))
-                    .await
-                    .map_err(|error| Error::Unavailable(error.to_string()))??
-            } else {
-                return Err(Error::Unavailable(
-                    "No remote file runner is configured".into(),
-                ));
+            let mark = self.watermark(&host.id, agent).await?;
+            let since = window.max((mark > 0).then(|| mark - 3_600_000));
+            let (entries, truncated) = match self.list(host, root, since).await {
+                Ok(found) => found,
+                Err(error) if is_missing(&error.to_string()) => {
+                    listed = true;
+                    continue;
+                }
+                Err(error) => {
+                    let error = format!("{}: Could not list {root}: {error}", host.label);
+                    result.errors.push(self.module.redact_error(error).await?);
+                    continue;
+                }
             };
-            for entry in listed.into_iter().filter(|entry| !entry.is_dir) {
+            listed = true;
+            let mut newest = mark;
+            for entry in entries.into_iter().filter(|entry| !entry.is_dir) {
                 if let Some(target) = classify(agent, &entry.path, root) {
+                    newest = newest.max(entry.mtime_ms);
                     candidates.insert(entry.path.clone(), (target, entry));
                 }
             }
@@ -202,6 +292,11 @@ impl Collector<'_> {
                 result
                     .errors
                     .push(format!("Transcript listing limit reached on {}", host.id));
+            } else if newest > mark {
+                marks.push((
+                    format!("watermark:{}:{}", host.id, agent.as_str()),
+                    newest.to_string(),
+                ));
             }
         }
         let host_id = host.id.clone();
@@ -246,11 +341,13 @@ impl Collector<'_> {
                 .then(a.1.path.cmp(&b.1.path))
         });
         let mut budget = if host.local { 512 * MIB } else { 64 * MIB };
+        let mut failures = 0;
         for (target, entry) in candidates {
             if budget == 0 {
-                break;
+                // An unvisited file may have no cursor yet, so the next pass has to list it again.
+                return Ok(listed);
             }
-            if let Err(error) = self
+            let Err(error) = self
                 .transcript(
                     host,
                     &target,
@@ -260,14 +357,58 @@ impl Collector<'_> {
                     changed,
                 )
                 .await
-            {
-                let error = self
-                    .redact_error(format!("{}: {error}", entry.path))
-                    .await?;
-                result.errors.push(error);
+            else {
+                failures = 0;
+                continue;
+            };
+            if is_missing(&error.to_string()) {
+                // Deleted since it was listed: agents remove old transcripts. Nothing more to read.
+                self.forget_rest(&host.id, entry.path).await?;
+                continue;
+            }
+            let error = self
+                .module
+                .redact_error(format!("{}: {error}", entry.path))
+                .await?;
+            result.errors.push(error);
+            failures += 1;
+            if failures >= 3 {
+                result.errors.push(format!(
+                    "{}: Collection stopped after repeated failures",
+                    host.label
+                ));
+                return Ok(false);
             }
         }
-        Ok(())
+        if failures == 0 && !marks.is_empty() {
+            self.module
+                .with_engine(move |engine| {
+                    engine.db.transaction(|tx| {
+                        marks
+                            .iter()
+                            .try_for_each(|(key, value)| store::set_meta(tx, key, value))
+                    })
+                })
+                .await?;
+        }
+        Ok(listed)
+    }
+
+    /// Ends the cursor of a transcript that no longer exists, so later passes leave it alone.
+    async fn forget_rest(&self, host: &str, path: String) -> Result<()> {
+        let host = host.to_owned();
+        self.module
+            .with_engine(move |engine| {
+                engine.db.transaction(|tx| {
+                    tx.execute(
+                        "UPDATE cursors SET size=offset,mid_line=0,context_json=NULL,updated_at=MAX(?3,updated_at+1)
+                         WHERE host_id=?1 AND path=?2",
+                        params![host, path, now_ms()],
+                    )?;
+                    Ok(())
+                })
+            })
+            .await
     }
 
     async fn remote_read(
@@ -277,7 +418,7 @@ impl Collector<'_> {
         offset: u64,
         max: usize,
     ) -> Result<RemoteReadResult> {
-        if let Some(runner) = self.runner {
+        if let Some(runner) = self.runner_for(host) {
             return Ok(runner.read_file_chunk(&host.id, path, offset, max).await?);
         }
         let path = PathBuf::from(path);
@@ -866,7 +1007,7 @@ impl Collector<'_> {
                 continue;
             }
             if let Err(error) = self.finalize_one(&snapshot, reachable).await {
-                errors.push(self.redact_error(error.to_string()).await?);
+                errors.push(self.module.redact_error(error.to_string()).await?);
             } else {
                 changed.insert(snapshot.id);
             }
@@ -1340,6 +1481,14 @@ fn is_document(path: &str) -> bool {
         })
 }
 
+fn is_missing(error: &str) -> bool {
+    re!(r"(?i)ENOENT|no such file|not exist|不存在|没有这个文件").is_match(error)
+}
+
+fn is_unreachable(error: &str) -> bool {
+    re!(r"(?i)connection (?:refused|closed|reset|timed out)|not connected|unreachable|offline|ETIMEDOUT|ECONNREFUSED|未连接|无法连接|离线").is_match(error)
+}
+
 fn expand_home(path: &str) -> Result<PathBuf> {
     if let Some(relative) = path.strip_prefix("~/") {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -1390,19 +1539,7 @@ fn read_local(path: &Path, offset: u64, max: usize) -> Result<RemoteReadResult> 
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::with_capacity(meta.len().saturating_sub(offset).min(max as u64) as usize);
     file.take(max as u64).read_to_end(&mut bytes)?;
-    let data = match String::from_utf8(bytes) {
-        Ok(data) => data,
-        Err(error)
-            if error.utf8_error().error_len().is_none()
-                && offset.saturating_add(error.as_bytes().len() as u64) < meta.len() =>
-        {
-            let end = error.utf8_error().valid_up_to();
-            let mut bytes = error.into_bytes();
-            bytes.truncate(end);
-            String::from_utf8(bytes).expect("validated UTF-8 prefix")
-        }
-        Err(_) => return Err(Error::Invalid("Transcript is not valid UTF-8".into())),
-    };
+    let data = String::from_utf8(bytes).unwrap_or_else(|error| text_of(error.as_bytes()));
     let bytes_read = data.len() as u64;
     Ok(RemoteReadResult {
         data,
@@ -1415,6 +1552,22 @@ fn read_local(path: &Path, offset: u64, max: usize) -> Result<RemoteReadResult> 
         inode: None,
         eof: offset.saturating_add(bytes_read) >= meta.len(),
     })
+}
+
+/// Text of the same length as `bytes`, so positions in the file stay right: a byte that is no text
+/// becomes `?`. A character cut at the end is left out, for the next read to return whole.
+fn text_of(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        text.push_str(chunk.valid());
+        let cut = chunks.peek().is_none()
+            && std::str::from_utf8(chunk.invalid()).is_err_and(|error| error.error_len().is_none());
+        if !cut {
+            text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+        }
+    }
+    text
 }
 
 fn mtime(modified: std::io::Result<SystemTime>) -> i64 {

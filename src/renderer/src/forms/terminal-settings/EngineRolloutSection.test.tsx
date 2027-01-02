@@ -50,9 +50,11 @@ const nodeDaemon: TerminalDaemonDiagnostic = {
   capabilities: [],
 };
 
+const ALL_ON_NODE: EngineRolloutSettings = { defaultEngine: "legacy-node", domains: { knowledge: "legacy-node" } };
+
 describe("EngineRolloutSection", () => {
   it("persists default engine and per-domain toggles and rolls back all domains cleanly", () => {
-    const storage = createMemoryStorage();
+    const storage = createMemoryStorage({ [ENGINE_ROLLOUT_STORAGE_KEY]: JSON.stringify(ALL_ON_NODE) });
     const onSettingsChange = vi.fn();
 
     const view = render(
@@ -66,8 +68,8 @@ describe("EngineRolloutSection", () => {
     const defaultGroup = screen.getByRole("radiogroup", { name: "Preferred local engine" });
     fireEvent.click(within(defaultGroup).getByRole("radio", { name: "Rust (elo-core)" }));
 
-    expect(onSettingsChange).toHaveBeenLastCalledWith({ defaultEngine: "rust", domains: {} });
-    expect(loadEngineRolloutSettings(storage)).toEqual({ defaultEngine: "rust", domains: {} });
+    expect(onSettingsChange).toHaveBeenLastCalledWith({ ...ALL_ON_NODE, defaultEngine: "rust" });
+    expect(loadEngineRolloutSettings(storage)).toEqual({ ...ALL_ON_NODE, defaultEngine: "rust" });
     expect(screen.getByRole("button", { name: "Roll back all to Legacy Node" })).toBeVisible();
     expect(screen.getByText(/Rust routing is enabled/)).toBeVisible();
 
@@ -91,7 +93,7 @@ describe("EngineRolloutSection", () => {
 
     // Instant safe rollback restores default engine + all domain overrides to Legacy Node.
     fireEvent.click(screen.getByRole("button", { name: "Roll back all to Legacy Node" }));
-    expect(loadEngineRolloutSettings(storage)).toEqual({ defaultEngine: "legacy-node", domains: {} });
+    expect(loadEngineRolloutSettings(storage)).toEqual(ALL_ON_NODE);
     expect(screen.getByText(/Rolled back all domains to Legacy Node/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Roll back all to Legacy Node" })).toBeNull();
   });
@@ -136,7 +138,7 @@ describe("EngineRolloutSection", () => {
     let shouldFailSave = false;
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === engineRoutingChannels.get) {
-        return { defaultEngine: "rust", domains: { "core-db": "rust" } } satisfies EngineRolloutSettings;
+        return { defaultEngine: "rust", domains: { knowledge: "legacy-node", "core-db": "rust" } } satisfies EngineRolloutSettings;
       }
       if (channel === engineRoutingChannels.set) {
         if (shouldFailSave) throw new Error("IPC unavailable");
@@ -153,7 +155,7 @@ describe("EngineRolloutSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Roll back all to Legacy Node" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/changes were saved locally/i);
-    expect(loadEngineRolloutSettings(storage)).toEqual({ defaultEngine: "legacy-node", domains: {} });
+    expect(loadEngineRolloutSettings(storage)).toEqual(ALL_ON_NODE);
   });
 
   it("renders clean English copy with zero CJK characters and localized Chinese copy", () => {
@@ -177,7 +179,8 @@ describe("EngineRolloutSection", () => {
   });
 
   it("normalizes corrupt storage payloads and analyzes daemon fallback states deterministically", () => {
-    expect(normalizeEngineRolloutSettings(null)).toEqual({ defaultEngine: "legacy-node", domains: {} });
+    expect(normalizeEngineRolloutSettings(null)).toEqual({ defaultEngine: "legacy-node", domains: { knowledge: "rust" } });
+    expect(normalizeEngineRolloutSettings(ALL_ON_NODE)).toEqual(ALL_ON_NODE);
     expect(normalizeEngineRolloutSettings({
       defaultEngine: "invalid",
       domains: { knowledge: "rust", unknownDomain: "rust", search: "bad" },
@@ -229,7 +232,7 @@ describe("EngineRolloutSection", () => {
       await waitFor(() =>
         expect(invoke).toHaveBeenCalledWith(engineRoutingChannels.set, {
           defaultEngine: "rust",
-          domains: {},
+          domains: { knowledge: "rust" },
         }),
       );
     } finally {

@@ -14,7 +14,8 @@ import type { RemoteProcessSpawner } from "../providers/ccmux/ssh-runner";
 import { claudeMcpServer, codexMcpConfig, MOSHI_CODEX_FALLBACK_MCP_NAME, MOSHI_MCP_NAME, pickCodexMcpServerName } from "../mcp/mcp-access";
 import { MoshiMcpServer } from "../mcp/MoshiMcpServer";
 import { AgentUsageLimitError, TurnAcceptanceUnknownError, codexLimitResetsAt, findExecutable, requireLocation, unseenImagesNote, type AgentAvailability, type AgentBackend, type AgentBlockedAction, type AgentLocation, type AgentRunInput, type AgentRunResult, type EvictSessionResult } from "./agent-backend";
-import { DeferredProcess, remoteExecArgv } from "./remote-process";
+import { localClaudeConnectionEnv, remoteClaudeConnectionEnv } from "./claude-connection-env";
+import { DeferredProcess, remoteExecArgv, remoteExecWithStdinEnvArgv, stdinEnv } from "./remote-process";
 import { claudeRuntimeEvents, codexRuntimeEvent } from "./native-events";
 import { summarizeToolCall, unwrapShellCommand } from "./tool-summary";
 import { resolveLocalAgentEnv } from "./agent-launch-env";
@@ -1134,13 +1135,16 @@ export class ClaudeBackend implements AgentBackend {
     if (this.customSpawner) return this.customSpawner(input.location, args, input);
     if (input.location.kind === "ssh") {
       if (!this.remote) throw new Error("Claude 不能在远程主机上运行");
-      const argv = remoteExecArgv(input.cwd, ["claude", ...args], input.extraEnv);
+      const connection = input.readOnly ? await remoteClaudeConnectionEnv(this.remote, input.location.host, input.signal) : {};
+      const connects = Object.keys(connection).length > 0;
+      const argv = (connects ? remoteExecWithStdinEnvArgv : remoteExecArgv)(input.cwd, ["claude", ...args], input.extraEnv);
       const streamOptions = input.sshExtraArgs?.length ? { extraSshArgs: input.sshExtraArgs } : undefined;
       const child = new DeferredProcess(
         streamOptions
           ? this.remote.spawnStream(input.location.host, argv, streamOptions)
           : this.remote.spawnStream(input.location.host, argv),
       );
+      if (connects) child.stdin.write(stdinEnv(connection));
       return child as unknown as ChildProcessWithoutNullStreams;
     }
     const executable = await findExecutable("claude", (home) => [join(home, ".local/bin")]);
@@ -1150,6 +1154,13 @@ export class ClaudeBackend implements AgentBackend {
       extraEnv: input.extraEnv,
       includeLoopbackNoProxy: true,
     });
+    if (input.readOnly) {
+      // As in Claude Code, the file wins over the shell. What this account or run was given wins over the file.
+      const given = { ...input.accountEnv?.env, ...input.extraEnv };
+      for (const [name, value] of Object.entries(await localClaudeConnectionEnv(resolvedEnv))) {
+        if (!(name in given)) resolvedEnv[name] = value;
+      }
+    }
     const env = claudeChatEnvironment(resolvedEnv);
     return spawn(executable, [...args], {
       cwd: input.cwd,
@@ -1172,6 +1183,7 @@ export class ClaudeBackend implements AgentBackend {
     ];
     if (input.readOnly) {
       // Clear user/project/local permission settings so pre-approved Bash(*) rules cannot bypass stdio read-only checks.
+      // `spawnProcess` still passes on the address and key that the user's settings hold.
       args.push("--setting-sources", "", "--disallowedTools", CLAUDE_READ_ONLY_DISALLOWED_TOOLS, "--strict-mcp-config");
     }
     if (input.model) args.push("--model", input.model);

@@ -72,7 +72,7 @@ const copy = {
     chipFallback: "已回退至传统 Node",
     chipRustActive: (count: number, total: number) => `Rust · ${count}/${total} 领域`,
     domainsDisclosure: (count: number, total: number) => `按领域精细路由（${count}/${total} 已启用 Rust）`,
-    domainsHint: "每个领域可独立在传统 Node 与 Rust 间切换；未显式启用的领域默认保持在传统 Node。",
+    domainsHint: "每个领域可独立在传统 Node 与 Rust 间切换；知识库默认使用 Rust，其他领域默认保持在传统 Node。",
     diagnosticHeading: "Rust 与传统 Node 回退诊断",
     diagnosticFallback: (version: string, terminals: number) =>
       `已配置优先使用 Rust，但当前活跃后台进程已回退到传统 Node（版本 ${version}，活跃终端 ${terminals}）。建议保持回退或点击下方按钮将配置同步回传统 Node。`,
@@ -106,7 +106,7 @@ const copy = {
     chipFallback: "Fallback to Legacy Node",
     chipRustActive: (count: number, total: number) => `Rust · ${count}/${total} domains`,
     domainsDisclosure: (count: number, total: number) => `Per-domain routing (${count}/${total} on Rust)`,
-    domainsHint: "Toggle individual domains between Legacy Node and Rust. Unspecified domains default to Legacy Node.",
+    domainsHint: "Toggle individual domains between Legacy Node and Rust. Knowledge defaults to Rust, the other domains to Legacy Node.",
     diagnosticHeading: "Rust vs Legacy Node fallback diagnostics",
     diagnosticFallback: (version: string, terminals: number) =>
       `Rust is preferred, but the active daemon fell back to Legacy Node (version ${version}, active terminals ${terminals}). You can keep running on Legacy Node or align persisted settings back to Legacy Node below.`,
@@ -316,10 +316,7 @@ export function EngineRolloutSection({
                         value={target}
                         disabled={saving}
                         onChange={(nextTarget) => {
-                          const nextDomains = { ...settings.domains };
-                          if (nextTarget === "legacy-node") delete nextDomains[domain];
-                          else nextDomains[domain] = nextTarget;
-                          void persist({ ...settings, domains: nextDomains }, false);
+                          void persist({ ...settings, domains: { ...settings.domains, [domain]: nextTarget } }, false);
                         }}
                         options={[
                           { value: "legacy-node", label: c.engineLegacyNode },

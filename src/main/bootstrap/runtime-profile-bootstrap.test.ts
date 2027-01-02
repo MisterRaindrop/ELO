@@ -1,8 +1,9 @@
 import { app } from "electron";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { KeychainService } from "../hosts/keychain-service";
 import { bootstrapRuntimeProfile, createTestKeychainRunner } from "./runtime-profile-bootstrap";
 
 vi.mock("electron", () => ({
@@ -42,29 +43,48 @@ it("sets fork userData before startup when the installed package only changed bu
   }
 });
 
+// Through KeychainService itself, so the stand-in cannot fall behind the calls the app really makes.
 describe("createTestKeychainRunner", () => {
-  const add = (account: string, service: string) => ["add-generic-password", "-a", account, "-s", service];
-  const find = (account: string, service: string) => ["find-generic-password", "-a", account, "-s", service];
-  const remove = (account: string, service: string) => ["delete-generic-password", "-a", account, "-s", service];
+  const keychain = (runner = createTestKeychainRunner(), service = "first") =>
+    new KeychainService(runner, service, "security", { platform: "darwin" });
 
   it("isolates credentials by account, service, and runner", async () => {
     const runner = createTestKeychainRunner();
-    await runner.run("security", add("user", "first"), "one");
-    await runner.run("security", add("user", "second"), "two");
-    await runner.run("security", add("other", "first"), "three");
+    const first = keychain(runner);
+    const second = keychain(runner, "second");
+    await first.setSecret(first.referenceForMobile("user"), "one");
+    await second.setSecret(second.referenceForMobile("user"), "two");
+    await first.setSecret(first.referenceForMobile('o"th\\er'), "three 世界");
 
-    await expect(runner.run("security", find("user", "first"))).resolves.toEqual({ stdout: "one", stderr: "" });
-    await expect(runner.run("security", find("user", "second"))).resolves.toMatchObject({ stdout: "two" });
-    await expect(runner.run("security", find("other", "first"))).resolves.toMatchObject({ stdout: "three" });
-    await expect(createTestKeychainRunner().run("security", find("user", "first"))).rejects.toThrow("Test credential not found");
+    await expect(first.getSecret(first.referenceForMobile("user"))).resolves.toBe("one");
+    await expect(second.getSecret(second.referenceForMobile("user"))).resolves.toBe("two");
+    await expect(first.getSecret(first.referenceForMobile('o"th\\er'))).resolves.toBe("three 世界");
+    await expect(keychain().getSecret(first.referenceForMobile("user"))).resolves.toBeNull();
   });
 
   it("replaces and deletes an existing credential", async () => {
-    const runner = createTestKeychainRunner();
-    await runner.run("security", add("user", "service"), "old");
-    await runner.run("security", add("user", "service"), "new");
-    await expect(runner.run("security", find("user", "service"))).resolves.toMatchObject({ stdout: "new" });
-    await expect(runner.run("security", remove("user", "service"))).resolves.toEqual({ stdout: "", stderr: "" });
-    await expect(runner.run("security", find("user", "service"))).rejects.toMatchObject({ exitCode: 44 });
+    const store = keychain();
+    const reference = store.referenceForMobile("user");
+    await store.setSecret(reference, "old");
+    await store.setSecret(reference, "new");
+    await expect(store.getSecret(reference)).resolves.toBe("new");
+    await expect(store.deleteSecret(reference)).resolves.toBe(true);
+    await expect(store.getSecret(reference)).resolves.toBeNull();
+  });
+
+  it("keeps credentials in the given file across app runs", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "elo-test-keychain-"));
+    try {
+      const file = join(directory, "keychain.json");
+      const open = () => keychain(createTestKeychainRunner(file));
+      const reference = open().referenceForMobile("user");
+      await open().setSecret(reference, "kept");
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      await expect(open().getSecret(reference)).resolves.toBe("kept");
+      await open().deleteSecret(reference);
+      await expect(open().getSecret(reference)).resolves.toBeNull();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

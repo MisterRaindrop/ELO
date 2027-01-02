@@ -25,34 +25,21 @@ import XCTest
         }
         app.launch()
 
-        // The app's catalog can restore a legacy keychain pairing independently
-        // of --reset-preview. Remove only that stale test pairing, then relaunch
-        // so local-preview scenarios never inherit a prior remote snapshot.
+        // The keychain keeps a pairing across --reset-preview and even a reinstall. A scenario that
+        // starts on one would show a real Mac instead of the local preview.
         if arguments.contains("--reset-preview") && !arguments.contains("--restore-ui-test-connection") {
-            app.tabBars.buttons["System"].tap()
-            let connection = app.buttons["system.connection"]
-            if connection.appears(within: 3) && !connection.label.contains("未配对") {
-                connection.tap()
-                let unpair = app.buttons["解除这台手机与 Mac 的连接"]
-                if unpair.appears(within: 3) {
-                    unpair.tap()
-                    app.buttons["解除连接"].tap()
-                    _ = unpair.waitForNonExistence(timeout: 10)
-                }
-                app.navigationBars.buttons["完成"].tap()
-                app.terminate()
-                _ = app.wait(for: .notRunning, timeout: 5)
-                app.launch()
-            }
-            // Cleanup inspection temporarily selects System. Restore the
-            // deterministic task home used by local-preview callers.
-            app.tabBars.buttons["Task"].tap()
+            XCTAssertTrue(app.buttons["连接设置"].firstMatch.appears(within: 10),
+                          "Still paired. Run: xcrun simctl keychain <simulator> reset")
         }
         return app
     }
 
+    /// From the bundle, or from the directory tests/lab names while it runs the other end.
     func fixture(_ name: String) throws -> [String: String] {
-        guard let url = Bundle(for: type(of: self)).url(forResource: name, withExtension: "json") else {
+        let supplied = ProcessInfo.processInfo.environment["MOSHI_UI_FIXTURES"]
+            .map { URL(filePath: $0).appending(path: "\(name).json") }
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        guard let url = supplied ?? Bundle(for: type(of: self)).url(forResource: name, withExtension: "json") else {
             throw XCTSkip("Requires the isolated Mac bridge's \(name).json")
         }
         return try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))
@@ -62,18 +49,25 @@ import XCTest
                  reduceAnimations: Bool = false, expectConnection: Bool = true) throws -> XCUIApplication {
         let invitation = try XCTUnwrap(value["invitation"])
         let app = launchMoshi(environment: environment, reduceAnimations: reduceAnimations)
-        app.tabBars.buttons["System"].tap()
-        app.buttons["system.connection"].tap()
+        let settings = app.buttons["连接设置"].firstMatch
+        XCTAssertTrue(settings.appears(within: 15))
+        settings.tap()
+        app.buttons["添加设备"].tap()
+        app.buttons["粘贴配对码"].tap()
         let input = app.element("macPairingInput")
         XCTAssertTrue(input.appears(within: 15))
         input.tap()
         input.typeText(invitation)
-        app.buttons["pairMac"].tap()
+        let pair = app.buttons["pairMac"]
+        reveal(pair, app)
+        pair.tap()
         if expectConnection {
-            // The tab bar exists even before pairing. Wait for sync and the connection page to close.
-            let connected = app.buttons.matching(identifier: "system.connection")
-                .matching(NSPredicate(format: "label CONTAINS %@", "已连接")).firstMatch
-            XCTAssertTrue(connected.appears(within: 20))
+            // Pairing closes its page; go back up to the home, which then stops offering to connect.
+            XCTAssertTrue(pair.waitForNonExistence(timeout: 30))
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            app.buttons["settings.back"].tap()
+            XCTAssertTrue(app.buttons["workHome.menu"].appears(within: 10))
+            XCTAssertTrue(settings.waitForNonExistence(timeout: 20))
         }
         return app
     }

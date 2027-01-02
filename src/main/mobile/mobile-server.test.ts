@@ -2360,6 +2360,25 @@ describe("Relay terminal over StreamMux", () => {
     expect(stream.frames.at(-1)).toMatchObject({ type: 3, cursor: frames.at(-1)!.cursor, payload: Buffer.from([0, 0, 0, 17]) });
   });
 
+  it.each(["daemon-disconnected", "route-changed", "rpc-timeout"] as const)(
+    "drops the stream instead of ending the session when the terminal is only interrupted (%s)", async (reason) => {
+      const { body: { connectionId } } = await call("/v1/terminal/open", terminalInput);
+      const stream = await openTerminalFrames(terminalStreamPath(connectionId, 0));
+      const poll = call("/v1/terminal/poll", { connectionID: connectionId, cursor: 0 });
+      await vi.waitFor(() => expect(stream.frames).toMatchObject([{ type: 4, cursor: 0n }]));
+
+      exited({ connectionId, exitCode: 255, reason });
+      await stream.closed;
+
+      // No exit frame: the phone treats one as the end of the program and never opens it again.
+      expect(stream.frames.map(({ type }) => type)).not.toContain(3);
+      expect(stream.response.complete).toBe(false);
+      expect(await poll).toMatchObject({ status: 404, body: { code: "terminal_attachment_expired" } });
+      vi.mocked(terminal.open).mockResolvedValueOnce({ connectionId: "relay-pty-2", transport: "ssh" });
+      const reopened = await call("/v1/terminal/open", { ...terminalInput, requestId: "open-again" });
+      expect(reopened).toMatchObject({ status: 200, body: { connectionId: "relay-pty-2" } });
+    });
+
   it("flushes Relay headers before resync and keeps the full ANSI snapshot if the viewport exceeds the target budget", async () => {
     const { body: { connectionId } } = await call("/v1/terminal/open", terminalInput);
     output({ connectionId, data: "\0".repeat(2_000_001) });

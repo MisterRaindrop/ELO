@@ -13,7 +13,7 @@ export async function invokeMoshi<T>(page: Page, channel: string, payload?: unkn
   }, { channel, payload });
 }
 
-export function assertHealthy(driver: AppDriver): void {
+export function assertHealthy(driver: Pick<AppDriver, "getErrors">): void {
   const errors = driver.getErrors().filter((event) =>
     event.source !== "main-stderr" &&
     (event.source !== "process-exit" || event.exitCode !== 0 || Boolean(event.signal)),

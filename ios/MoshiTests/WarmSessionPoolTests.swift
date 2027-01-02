@@ -223,6 +223,26 @@ import XCTest
         XCTAssertFalse(pool.activate(sessionID: ids[0], store: store).agent === removed.agent)
     }
 
+    func testMacRestartReconnectsTheVisibleSessionWithoutReplacingIt() async throws {
+        let transport = PoolTerminalFixture()
+        let pool = WarmSessionPool(makeTransport: { _ in transport })
+        defer { pool.reset() }
+        let store = try await connectedStore()
+        let id = try XCTUnwrap(store.sessions.first?.id)
+        let visible = pool.activate(sessionID: id, store: store)
+        let surface = pool.terminalSurface(for: visible.terminal)
+        try await waitUntil { visible.terminal.connected }
+
+        await apply(store.snapshot, to: store, instance: "restarted")
+        try await waitUntil { transport.opened.count == 2 && visible.terminal.connected }
+
+        // The composer, its keyboard and the grid belong to these objects.
+        let current = pool.activate(sessionID: id, store: store)
+        XCTAssertTrue(current.terminal === visible.terminal)
+        XCTAssertTrue(current.agent === visible.agent)
+        XCTAssertTrue(pool.terminalSurface(for: current.terminal) === surface)
+    }
+
     func testMacRestartClosesWarmConnectionWithNoScreenMounted() async throws {
         let transport = PoolTerminalFixture()
         let pool = WarmSessionPool(makeTransport: { _ in transport })

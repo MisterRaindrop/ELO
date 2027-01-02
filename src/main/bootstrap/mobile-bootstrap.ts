@@ -541,15 +541,17 @@ interface MobileRuntimeDependencies {
   resolveProject?: MobileServerOptions["resolveProject"];
   workspaceSourceVersion?: MobileServerOptions["workspaceSourceVersion"];
   subscribeEvents: MobileServerOptions["subscribeEvents"];
+  /** Test profiles: never listen on this Mac's real Tailscale or LAN address, where the user's own app does. */
+  relayOnly?: boolean;
 }
 
 export function createMobileRuntime({
   dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
   checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion, sessionTitleFor,
-  sessionConversationIdFor,
+  sessionConversationIdFor, relayOnly,
 }: MobileRuntimeDependencies): MobileRuntime {
-  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal,
+  return new MobileRuntime({ ...(relayOnly ? { tailscaleAddress: () => undefined } : {}), dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal,
     terminalInput, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
     secrets: {
       get: (ref) => keychain.getSecret(keychain.referenceForMobile(ref)),

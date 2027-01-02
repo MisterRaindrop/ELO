@@ -1,5 +1,7 @@
 //! Native storage, collection, review and MCP services for the Knowledge domain.
 
+mod app;
+mod drafting;
 mod files;
 pub mod knowledge;
 pub mod mcp;
@@ -31,11 +33,21 @@ pub enum Error {
     Unavailable(String),
     #[error("The model has reached the daily budget for this purpose")]
     BudgetExhausted,
+    /// A failure the Wiki explains with its own message for `code`.
+    #[error("{message}")]
+    Coded { code: &'static str, message: String },
     #[error(transparent)]
     Core(#[from] elo_protocol::error::CoreError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn coded(code: &'static str, message: impl Into<String>) -> Error {
+    Error::Coded {
+        code,
+        message: message.into(),
+    }
+}
 
 fn now_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64

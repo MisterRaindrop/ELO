@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
+import type { PluginHostCallOutcome } from "../../shared/plugins/plugin-protocol";
 
 export const ELO_CORE_PROTOCOL_VERSION = 1;
 export const SHELL_SERVICES_VERSION = 1;
@@ -318,6 +319,12 @@ export interface ShellPushPanelEventParams {
   payload: unknown;
 }
 
+export interface ShellPluginHostCallParams {
+  pluginKey: string;
+  method: string;
+  params: unknown;
+}
+
 export interface ShellBrowserRequestParams {
   action: string;
   params?: unknown;
@@ -335,6 +342,8 @@ export interface ShellServicesHandler {
   browserRequest(params: ShellBrowserRequestParams, signal: AbortSignal): Promise<unknown>;
   setBadge?(params: ShellSetBadgeParams, signal: AbortSignal): Promise<void>;
   pushPanelEvent?(params: ShellPushPanelEventParams, signal: AbortSignal): Promise<void>;
+  /** A built-in plugin that runs in the core calls the app; the answer carries its own failure. */
+  pluginHostCall?(params: ShellPluginHostCallParams, signal: AbortSignal): Promise<PluginHostCallOutcome>;
 }
 
 export interface ShellResponderLease {
@@ -523,6 +532,13 @@ export class ShellServicesDispatcher {
         const event = requireString(params, "event");
         await this.handler.pushPanelEvent({ pluginKey, event, payload: params.payload }, signal);
         return null;
+      }
+      case "shell-services.v1.plugin-host-call": {
+        if (!this.handler.pluginHostCall) {
+          throw new CoreRpcError("NOT_FOUND", `shell method not implemented: ${method}`);
+        }
+        const pluginKey = requireString(params, "pluginKey");
+        return await this.handler.pluginHostCall({ pluginKey, method: requireString(params, "method"), params: params.params }, signal);
       }
       case "shell.browserRequest":
       case "shell-services.v1.request-ui-browser-action": {
@@ -1133,6 +1149,9 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** How long another elo-core may take to answer after the one started here has ended. */
+const EXITED_CORE_GRACE_MS = 1_500;
+
 /**
  * Supervises the external Rust `elo-core` process, manages authenticated NDJSON RPC connectivity,
  * handles `ERETIRING` graceful upgrade handoffs without dropping UI state, and enforces bounded
@@ -1507,7 +1526,7 @@ export class CoreLauncher {
     signal.throwIfAborted();
     const child = this.spawnCoreProcess();
     try {
-      return await this.pollUntilConnected(signal, avoidInstanceId);
+      return await this.pollUntilConnected(signal, avoidInstanceId, child);
     } catch (error) {
       try {
         await this.terminateChild(child);
@@ -1562,8 +1581,17 @@ export class CoreLauncher {
     return child;
   }
 
-  private async pollUntilConnected(signal: AbortSignal, avoidInstanceId?: string): Promise<CoreHandshakeResponse> {
-    const deadline = Date.now() + this.startupTimeoutMs;
+  private async pollUntilConnected(
+    signal: AbortSignal,
+    avoidInstanceId?: string,
+    child?: OwnedCoreProcess,
+  ): Promise<CoreHandshakeResponse> {
+    let deadline = Date.now() + this.startupTimeoutMs;
+    // A process that ended will not become ready. It may have made way for another elo-core on the
+    // same profile, so that one still gets a moment to answer.
+    void child?.exited.then(() => {
+      deadline = Math.min(deadline, Date.now() + EXITED_CORE_GRACE_MS);
+    });
     let lastConnectError: Error | undefined;
 
     while (!signal.aborted && Date.now() <= deadline) {

@@ -184,7 +184,9 @@ export class HookInstaller {
       catch { throw new Error(`~/${path} 无法解析，未做任何修改`); }
     });
     const codex = updates.find((update) => update.agent === "codex")!;
-    if (installedEvents(codex.before, "codex", probe.home).length) {
+    // Without a TOML parser no retry can settle it either. The approvals left behind match no other
+    // hook: at worst, Codex asks again about a hook that moved up.
+    if (probe.trustFailure !== "parser-unavailable" && installedEvents(codex.before, "codex", probe.home).length) {
       await this.approveCodex(host, probe, codex.before, codex.after, false);
       if (this.trustFailures.has(host.id)) return this.status(host);
     }

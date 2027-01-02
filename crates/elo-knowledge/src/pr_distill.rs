@@ -204,7 +204,14 @@ pub(crate) async fn distill_pr_review_with_count(
         })
         .await?;
     if !drafts.is_empty() {
-        knowledge.review_changed(true).await;
+        knowledge.review_changed().await;
+        let count = drafts.len();
+        knowledge
+            .notify(
+                "Knowledge Base: New lessons to review",
+                &format!("{count} lessons to review"),
+            )
+            .await;
     }
     Ok((drafts, result?))
 }
@@ -375,7 +382,7 @@ fn enqueue_pr_lessons(
                 skipped_duplicates += 1;
                 continue;
             }
-            ProposeResult::Dismissed { .. } => continue,
+            ProposeResult::Dismissed { .. } | ProposeResult::Exists { .. } => continue,
         };
         let Some(metadata) = item.pr_lesson else {
             continue;

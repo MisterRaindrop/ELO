@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -72,14 +72,21 @@ export async function buildQA(options = {}) {
   const plan = buildPlan(options);
   if (options.dryRun) return plan;
   if (process.platform !== "darwin") throw new Error("macOS required");
+  // Without an identity this is an ad-hoc build, also in a shell set up to sign releases.
+  if (!options.signIdentity) for (const name of ["MOSHI_SIGNED", "CSC_LINK", "CSC_NAME"]) delete process.env[name];
   const env = { ...process.env, ...plan.env };
   for (const [command, ...args] of plan.commands) execFileSync(command, args, { cwd: root, env, stdio: "inherit" });
   const { build, Platform, Arch } = await import("electron-builder");
   const previous = process.env.ELO_APP_ID;
+  // As a file it replaces package.json's "build". An object would be merged into it, which copies
+  // every extra resource twice and fails on the symlinks of a framework.
+  const config = join(plan.config.directories.output, "electron-builder.json");
+  mkdirSync(plan.config.directories.output, { recursive: true });
+  writeFileSync(config, JSON.stringify(plan.config));
   try {
     process.env.ELO_APP_ID = appId;
     await build({
-      projectDir: root, config: plan.config, publish: plan.publish,
+      projectDir: root, config, publish: plan.publish,
       targets: Platform.MAC.createTarget("dir", Arch[plan.arch]),
     });
   } finally {

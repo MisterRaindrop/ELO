@@ -313,6 +313,27 @@ fn snapshot_reads_multiple_committed_blobs_across_pipe_boundaries() {
 }
 
 #[test]
+fn a_draft_of_the_node_engine_with_loose_numbers_is_still_waiting() {
+    let dir = tempdir().unwrap();
+    let id = "5f0c8c5e-3f1b-4d57-9a53-0d9a6b7c1e22";
+    let items = dir.path().join("pending/items");
+    std::fs::create_dir_all(&items).unwrap();
+    let draft = json!({
+        "id": id, "kind": "experience", "action": "update", "targetId": "experience/a",
+        "targetUpdatedAt": 1_798_716_106_462.25, "title": "Old draft", "body": "Text",
+        "tags": [], "hosts": [], "sources": [], "origin": "session-end",
+        "createdAt": 1_798_716_106_462.5, "updatedAt": 1_798_716_106_463.0, "revision": null
+    });
+    std::fs::write(items.join(format!("{id}.json")), draft.to_string()).unwrap();
+    let queue = PendingStore::new(dir.path().join("pending"));
+    let waiting = queue.list().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].created_at, 1_798_716_106_462);
+    assert_eq!(waiting[0].target_updated_at, Some(1_798_716_106_462));
+    assert_eq!(waiting[0].revision, 1);
+}
+
+#[test]
 fn pending_search_is_opt_in_and_demoted_after_published_entries() {
     let dir = tempdir().unwrap();
     let redact = Redactor::new("test", RedactorOptions::default());
@@ -361,6 +382,7 @@ fn pending_search_is_opt_in_and_demoted_after_published_entries() {
                 limit: 10,
                 include_pending: enabled,
                 include_mcp_pending: false,
+                redact_saved: false,
                 remote,
             },
         )
@@ -400,7 +422,7 @@ fn report_placement_uses_the_hosts_calendar_offset() {
         json!({"id":"s","hostId":"host","startedAt":start+1,"endedAt":start+2,"title":"Local day","did":["Compiled"]})
     ], offset).unwrap();
     assert_eq!(report.entry.id, "reports/daily/2026/2026-04-13");
-    assert!(report.request.prompt.contains("2026-04-13 · Local day"));
+    assert!(report.request.prompt.contains("[2026-04-13] Local day"));
 }
 
 #[test]

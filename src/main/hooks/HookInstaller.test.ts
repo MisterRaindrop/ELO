@@ -23,6 +23,8 @@ class FakeHost implements RemoteCommandRunner {
   tmux = "tmux 3.4";
   home = "/root";
   trustWriteFailure = false;
+  /** Python 3.11+ is missing, as on a Mac with only Apple's Python or on Ubuntu 22.04. */
+  withoutTomlParser = false;
   beforeTrustWrite?: () => void;
   rpcHash?: string;
   hooksPath?: string;
@@ -33,6 +35,7 @@ class FakeHost implements RemoteCommandRunner {
       stdout: JSON.stringify(this.rpcHash ? JSON.parse(options.stdin!).map((entry: { event: string; hook: { command: string } }) => ({key:`/scratch/hooks.json:${entry.event.replace(/([a-z])([A-Z])/gu,"$1_$2").toLowerCase()}:0:0`,command:entry.hook.command,currentHash:this.rpcHash})) : []), stderr: "", exitCode:0,
     };
     if (argv[4] === TRUST_EDIT_SCRIPT) {
+      if (this.withoutTomlParser) return { stdout: JSON.stringify({ ok: false, reason: "parser-unavailable" }), stderr: "", exitCode: 0 };
       if (!JSON.parse(options.stdin!).inspect) this.beforeTrustWrite?.();
       if (this.trustWriteFailure && !JSON.parse(options.stdin!).inspect) return {stdout:JSON.stringify({ok:false,reason:"write-failed"}),stderr:"",exitCode:0};
       const root = mkdtempSync(join(tmpdir(), "moshi-installer-"));
@@ -226,6 +229,27 @@ describe("HookInstaller", () => {
     expect((await installer.uninstall(host)).codex).toMatchObject({trustFailure:"write-failed"});
     expect(remote.files.get(".codex/hooks.json")).toBe(hooks);expect(remote.script).toBeDefined();
     remote.trustWriteFailure=false;expect((await installer.uninstall(host)).installed).toBe(false);
+  });
+
+  it("uninstalls from a host that cannot parse Codex's approvals", async () => {
+    const remote = new FakeHost();
+    remote.withoutTomlParser = true;
+    const later = { hooks: [{ type: "command", command: "/root/.codex/hooks/later.sh" }] };
+    const installer = new HookInstaller(remote);
+    await installer.install(host);
+    const hooks = JSON.parse(remote.files.get(".codex/hooks.json")!);
+    hooks.hooks.Stop.push(later);
+    remote.files.set(".codex/hooks.json", JSON.stringify(hooks));
+    // Approved by hand in Codex, the only way on such a host.
+    const approvals = '[hooks.state."/root/.codex/hooks.json:stop:0:0"]\ntrusted_hash = "sha256:moshi"\n';
+    remote.files.set(".codex/config.toml", approvals);
+
+    const removed = await installer.uninstall(host);
+
+    expect(removed).toMatchObject({ installed: false, claude: { installedEvents: [] }, codex: { installedEvents: [] } });
+    expect(JSON.parse(remote.files.get(".codex/hooks.json")!)).toEqual({ hooks: { Stop: [later] } });
+    expect(remote.files.get(".codex/config.toml")).toBe(approvals);
+    expect(remote.script).toBeUndefined();
   });
 
   it("can inspect a malformed Codex hooks file without throwing or exposing its contents", async () => {

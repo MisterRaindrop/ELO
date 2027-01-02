@@ -17,6 +17,7 @@ import { TerminalSessionEndedError } from "./terminal/TerminalSessionEndedError"
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, parse, posix, resolve } from "node:path";
@@ -267,6 +268,7 @@ import { registerAutopilotIpc } from "./autopilot/register-autopilot-ipc";
 import { autopilotFocusChannel } from "../shared/autopilot-contracts";
 import { CoreBridge } from "./shell/core-bridge";
 import { CoreRpcError } from "./shell/core-launcher";
+import { CoreKnowledge } from "./plugins/core-knowledge-worker";
 import { installDualTrackIpcRouter, type DualTrackIpcRouterHandle } from "./shell/ipc-domain-proxy";
 import { registerPluginInstallIpc, ThirdPartyPluginInstaller } from "./shell/plugin-installer";
 import { registerWindowSnapshotIpc, WindowSnapshotService } from "./snapshots/WindowSnapshotService";
@@ -355,6 +357,12 @@ let prWatchService: PrWatchService | undefined;
 const mobileApprovals = new MobileApprovals();
 
 const { testRoot, runtimeProfile, productIdentity, recordTestRuntime, logWindow } = bootstrapRuntimeProfile();
+// A test profile reaches no host and no phone, unless the test put its own ssh client in the profile
+// (tests/lab). Then it talks to that lab's throwaway hosts and, through a relay, to its phone.
+const labSshClient = testRoot && existsSync(join(testRoot, "ssh-client")) ? join(testRoot, "ssh-client") : undefined;
+const offline = Boolean(testRoot) && !labSshClient;
+// Nor does it start Bots or plugins, unless the test put its own agents in the profile's home (tests/harness).
+const testAgents = Boolean(testRoot) && existsSync(join(testRoot!, "home", ".local", "bin"));
 
 // Plugin panels load from moshi-plugin://; Electron accepts privileged schemes only before ready.
 registerPluginFrameScheme();
@@ -420,9 +428,21 @@ app.whenReady().then(async () => {
   void baseLoginEnvironment();
   const voiceInstaller = app.isPackaged && process.platform === "darwin"
     ? loadVoiceInstaller() : Promise.resolve(undefined);
+  const coreKnowledge = new CoreKnowledge();
+  const notInShell = async (): Promise<never> => { throw new CoreRpcError("UNAVAILABLE", "ui_offline"); };
   coreBridge = new CoreBridge({
     dataDirectory,
     ipcMain,
+    launcherOptions: {
+      shellServices: {
+        ...coreKnowledge.shellServices,
+        notify: async ({ title, body }) => { if (!testRoot && Notification.isSupported()) new Notification({ title, ...(body ? { body } : {}) }).show(); },
+        openExternal: notInShell, showOpenDialog: notInShell, clipboardRead: notInShell, clipboardWrite: notInShell, browserRequest: notInShell,
+      },
+    },
+    onDomainEngineChange: (domain) => {
+      if (domain === "knowledge") void pluginService?.resetWorker(knowledgePluginKey).catch((error: unknown) => console.error("切换知识库引擎失败", error));
+    },
     isTrustedSender: (event) => trustedMainWindowSender(event as Electron.IpcMainInvokeEvent),
     binaryResolution: {
       resourcesPath: process.resourcesPath,
@@ -561,7 +581,7 @@ app.whenReady().then(async () => {
   const sidebarProjects = new SidebarProjectStore({ dataDirectory });
   const hostStore = new UplinkHostStore(join(dataDirectory, "hosts.json"));
   let coordinatorRef: SnapshotCoordinator | undefined;
-  const keychain = new KeychainService(testRoot ? createTestKeychainRunner() : undefined, runtimeProfile.keychainService);
+  const keychain = new KeychainService(testRoot ? createTestKeychainRunner(labSshClient && join(testRoot, "keychain.json")) : undefined, runtimeProfile.keychainService);
   const manualSessionStore = new ManualSessionStore({ dataDirectory });
   const workbenchStore = new HostWorkbenchStore(join(dataDirectory, "workbenches.json"));
   const askpass = new SshAskpassService(
@@ -573,7 +593,7 @@ app.whenReady().then(async () => {
   const windows = process.platform === "win32";
   const sshControlDirectory = testRoot ? join(testRoot, "ssh")
     : join(windows ? tmpdir() : "/tmp", `${runtimeProfile.sshControlDirectoryPrefix}-${process.getuid?.() ?? "user"}`);
-  const sshPath = testRoot ? (windows ? join(testRoot, "ssh-disabled.exe") : "/usr/bin/false")
+  const sshPath = testRoot ? labSshClient ?? (windows ? join(testRoot, "ssh-disabled.exe") : "/usr/bin/false")
     : windows ? "ssh.exe" : "/usr/bin/ssh";
   // This Mac is a host record on a loopback address, port 22, with this user (`isLocalHost`).
   const localUser = currentLocalUser();
@@ -840,7 +860,7 @@ app.whenReady().then(async () => {
   const initialLanguage = languageStore.load(app.getLocale());
   const coordinator = new SnapshotCoordinator(
     taskStore,
-    testRoot ? {
+    offline ? {
       list: async () => (await hostStore.list()).map((host) =>
         isLocalHost(host, localUser) && host.sessionKeeper === "daemon"
           ? host
@@ -1121,6 +1141,7 @@ app.whenReady().then(async () => {
     stateDirectory: join(dataDirectory, "plugin-state"),
     dataDirectory: (manifest) => join(dataDirectory, "plugins", manifest.id),
     scheduleFile: join(dataDirectory, "plugin-schedules.json"),
+    startWorker: (options) => coreKnowledge.startWorker(coreBridge, options),
     services: {
       hosts: async () => coordinator.getSnapshot().hosts.map((entry) => ({
         hostId: entry.host.id, name: entry.host.displayName, kind: isLocalHost(entry.host, localUser) ? "local" as const : "ssh" as const,
@@ -3255,6 +3276,7 @@ app.whenReady().then(async () => {
     sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
     sessionConversationIdFor: (sessionId) => sessionTitles.peekConversationId(sessionId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalInput: ipc.terminalInput,
+    relayOnly: Boolean(testRoot),
     terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications,
     getSnapshot: () => ({
@@ -3288,12 +3310,12 @@ app.whenReady().then(async () => {
   // Install all IPC handlers before navigation. Only mobile initialization needs
   // the initial voice status and notifications to be ready.
   const runtime = mobile;
-  if (!testRoot) void Promise.all([voiceStatusReady, notificationsReady]).then(() => {
+  if (!offline) void Promise.all([voiceStatusReady, notificationsReady]).then(() => {
     if (!quitting && !resourcesDisposed && mobile === runtime) return runtime.initialize();
   })
     .catch((error) => console.error("手机服务初始化失败", error))
     .finally(() => installUpdateMenuItem(coordinator.getSnapshot().language, checkForUpdates));
-  disposeMobileSettingsIpc = registerMobileSettingsIpc(() => testRoot ? undefined : mobile, trustedMainWindowSender);
+  disposeMobileSettingsIpc = registerMobileSettingsIpc(() => offline ? undefined : mobile, trustedMainWindowSender);
   powerMonitor.on("resume", () => mobile?.onSystemResume());
   updateService = createDesktopUpdater({
     dataDirectory, development: runtimeProfile.development, testMode: Boolean(testRoot), productIdentity, keychain,
@@ -3310,7 +3332,7 @@ app.whenReady().then(async () => {
   if (testRoot || shouldOpenWindowAtStartup(app)) createWindow();
   desktop.watchDisplays();
   // Register cleanup before initialization can block on a remote host.
-  const stopHostPolling = testRoot ? undefined : startHostPolling(coordinator);
+  const stopHostPolling = offline ? undefined : startHostPolling(coordinator);
   stopPolling = () => {
     stopHostPolling?.();
     coordinator.disposeStatusRefresh();
@@ -3356,7 +3378,18 @@ app.whenReady().then(async () => {
   void coordinator.initialize((host) => isLocalHost(host, localUser)).then((snapshot) => {
     recordTestRuntime("snapshot-ready");
     if (quitting || resourcesDisposed) return;
-    if (testRoot) return;
+    if (testRoot && !testAgents) return;
+    const startBots = (): void => {
+      botSupervisor.start();
+      void runtimeLoop.start().catch((error) => console.error("Bot 运行时循环启动失败", error));
+      botRuntimeStarted = true;
+    };
+    if (testRoot) {
+      startBots();
+      scheduler.start();
+      void plugins.start().catch((error) => console.error("插件启动失败", error));
+      return;
+    }
     void auditLegacyTmux(snapshot).catch(() => runtimeLogger.warn("migration", "legacy_tmux_audit_failed"));
     if (rateLimits) {
       const rl = rateLimits;
@@ -3369,9 +3402,7 @@ app.whenReady().then(async () => {
       .then(({ moved, kept }) => { if (moved.length || kept.length) console.info("临时工作区迁移", { moved, kept }); })
       .catch((error) => console.error("临时工作区迁移失败", error));
     // Local sessions are ready. Remote recovery waits only for its own probe.
-    botSupervisor.start();
-    void runtimeLoop.start().catch((error) => console.error("Bot 运行时循环启动失败", error));
-    botRuntimeStarted = true;
+    startBots();
     void autopilotRuntime?.start(coordinator.pendingInitialProbes).catch((error) => console.error("Autopilot Core 启动失败", error));
     void desktopControlServer?.start().catch((error) => console.error("ELO DesktopControlServer 启动失败", error));
     // Structured chats a quit, crash or update cut mid-turn: continued once, or offered (重启后继续工作).

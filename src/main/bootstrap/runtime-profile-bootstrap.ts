@@ -1,5 +1,5 @@
 import { app, dialog, type BrowserWindow } from "electron";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CommandExecutionError, type ExecFileRunner } from "../hosts";
@@ -106,16 +106,27 @@ function installTestDialogs(root: string, selectedPath?: string): void {
   dialog.showErrorBox = (title, content) => console.error(title, content);
 }
 
-export function createTestKeychainRunner(): ExecFileRunner {
-  const secrets = new Map<string, string>();
+/**
+ * Answers the `security` calls KeychainService makes, in memory, or in a file of the test profile so
+ * that credentials outlive an app restart.
+ */
+export function createTestKeychainRunner(file?: string): ExecFileRunner {
+  const secrets = new Map<string, string>(file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : []);
+  const keep = () => { if (file) writeFileSync(file, JSON.stringify([...secrets]), { mode: 0o600 }); };
+  const plain = (quoted: string) => quoted.slice(1, -1).replace(/\\(.)/gu, "$1");
   return {
-    async run(_file, [command, , account, , service], secret) {
-      const key = JSON.stringify([service, account]);
-      if (command === "add-generic-password" && secret !== undefined) {
-        secrets.set(key, secret);
+    async run(_file, [command, , account, , service], stdin) {
+      const added = command === "-i"
+        ? /^add-generic-password -U -a ("(?:[^"\\]|\\.)*") -s ("(?:[^"\\]|\\.)*") -X ([0-9a-f]+)\n$/u.exec(stdin ?? "") : null;
+      const key = JSON.stringify(added ? [plain(added[2]!), plain(added[1]!)] : [service, account]);
+      if (added) {
+        secrets.set(key, Buffer.from(added[3]!, "hex").toString("utf8"));
+        keep();
       } else if (command === "find-generic-password" && secrets.has(key)) {
         return { stdout: secrets.get(key)!, stderr: "" };
-      } else if (!(command === "delete-generic-password" && secrets.delete(key))) {
+      } else if (command === "delete-generic-password" && secrets.delete(key)) {
+        keep();
+      } else {
         throw new CommandExecutionError("Test credential not found", 44);
       }
       return { stdout: "", stderr: "" };

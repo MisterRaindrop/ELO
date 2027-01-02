@@ -15,6 +15,7 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Deleting a worktree from the phone, the `elo` CLI, the Bot cleanup list or an Autopilot run now makes the same checks as the desktop. A forced deletion gives up uncommitted files only. It is refused when the worktree holds another repository, a mounted directory, a running session, a locked state, or commits that exist nowhere else, including those in its submodules.
 - New worktrees on Linux now get a copy-on-write clone of shared directories such as `node_modules` on Btrfs and XFS, as on APFS. On other file systems they are still linked. Autopilot also clones large ignored files where the disk supports it.
 - The iOS app now waits long enough for a large worktree to be deleted instead of reporting a timeout after 30 seconds.
+- The Knowledge Base now runs on the Rust engine. It uses the same data as before, so entries, drafts, documents and collected conversations stay where they are. If the engine cannot start, the previous one takes over, and **Settings** can still switch back to it.
 
 ### Fixed
 
@@ -29,6 +30,11 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Worktree cleanup refuses to delete a detached checkout when the last branch or tag holding its commits is removed after confirmation.
 - Checkpoints can no longer be restored over a different worktree that was later created at the same path.
 - The Rust engine keeps commits made during a failed Autopilot setup, no longer mistakes an existing worktree in a very large directory for a missing one, and refuses multi-repository removal when it cannot check for active sessions.
+- Source Control shows what the Knowledge Base knows about the changed files again. The engine refused the request with default settings.
+- The device panel works with default settings, and its simulator screenshots work with Xcode 26.4.
+- A read-only Bot uses the gateway address and key from `~/.claude/settings.json` instead of reporting "Not logged in". Permission rules in that file are still ignored.
+- The phone reconnects to a terminal after the Mac briefly loses the host, and its keyboard stays open when the desktop app restarts.
+- Removing the hooks now works on hosts that have Codex but no Python 3.11, such as stock macOS and Ubuntu 22.04.
 
 ## [0.28.5] - 2027-01-01
 

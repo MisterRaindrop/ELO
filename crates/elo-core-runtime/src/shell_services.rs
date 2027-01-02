@@ -16,6 +16,7 @@ pub const SHOW_NOTIFICATION: &str = "shell-services.v1.show-notification";
 pub const SET_BADGE: &str = "shell-services.v1.set-badge";
 pub const PUSH_PANEL_EVENT: &str = "shell-services.v1.push-panel-event";
 pub const REQUEST_UI_BROWSER_ACTION: &str = "shell-services.v1.request-ui-browser-action";
+pub const PLUGIN_HOST_CALL: &str = "shell-services.v1.plugin-host-call";
 
 struct Responder {
     id: uuid::Uuid,
@@ -149,6 +150,21 @@ impl ShellServicesApi for ShellServicesClient {
         self.call(
             REQUEST_UI_BROWSER_ACTION,
             json!({ "action": action, "params": params }),
+            timeout_ms,
+        )
+        .await
+    }
+
+    async fn plugin_host_call(
+        &self,
+        plugin_key: &str,
+        method: &str,
+        params: Value,
+        timeout_ms: u32,
+    ) -> CoreResult<Value> {
+        self.call(
+            PLUGIN_HOST_CALL,
+            json!({ "pluginKey": plugin_key, "method": method, "params": params }),
             timeout_ms,
         )
         .await

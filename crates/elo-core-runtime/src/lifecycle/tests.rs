@@ -189,6 +189,7 @@ impl Fixture {
                     MethodRoute::main_window("knowledge.reverse"),
                     MethodRoute::main_window("knowledge.wait"),
                     MethodRoute::main_window("knowledge.internal"),
+                    MethodRoute::main_window("knowledge.native").native_only(),
                     // An overly broad module allowlist cannot override Electron's desktop rule.
                     MethodRoute::new("terminal:open", [MainWindow, Mobile, PluginGuest]),
                 ],
@@ -431,6 +432,14 @@ async fn router_blocks_desktop_calls_and_persists_settings_rollback() {
             .unwrap_err()
             .code,
         ErrorCode::Unavailable
+    );
+    // The Node engine has no such method, so there is nothing to leave it to.
+    assert_eq!(
+        main.peer
+            .call("knowledge.native", json!("served"), 1_000)
+            .await
+            .unwrap(),
+        "served"
     );
     let reopened = Router::open(_profile.path().join("domain-routing.json")).unwrap();
     assert_eq!(

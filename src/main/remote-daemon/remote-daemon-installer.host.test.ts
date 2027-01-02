@@ -9,6 +9,7 @@
 //   MOSHI_REMOTE_DAEMON_KEY=/path/to/private_key  optional
 //   MOSHI_REMOTE_DAEMON_ROOT=/tmp/zz-moshi-remote-<random>   required, must look like that
 //   MOSHI_REMOTE_DAEMON_ARTIFACTS=out/remote-daemon          optional
+//   MOSHI_REMOTE_DAEMON_PORT, MOSHI_REMOTE_DAEMON_SSH        optional, for a container
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -32,6 +33,8 @@ function artifactsNodeVersion(): string {
 
 const target = process.env.MOSHI_REMOTE_DAEMON_HOST ?? "";
 const root = process.env.MOSHI_REMOTE_DAEMON_ROOT ?? "";
+const port = Number(process.env.MOSHI_REMOTE_DAEMON_PORT ?? 22);
+const ssh = process.env.MOSHI_REMOTE_DAEMON_SSH ?? "/usr/bin/ssh";
 const wp13Smoke = process.env.MOSHI_REMOTE_DAEMON_WP13_SMOKE === "1";
 const enabled = target.includes("@") && /^\/tmp\/zz-moshi-remote-[A-Za-z0-9]+$/u.test(root);
 
@@ -56,7 +59,7 @@ describe.skipIf(!enabled || wp13Smoke)("remote daemon on a real host", { timeout
     id: "real-host",
     displayName: address,
     address,
-    sshPort: 22,
+    sshPort: port,
     username,
     authKind: "ssh-agent",
     ...(process.env.MOSHI_REMOTE_DAEMON_KEY ? { privateKeyPath: process.env.MOSHI_REMOTE_DAEMON_KEY } : {}),
@@ -72,7 +75,7 @@ describe.skipIf(!enabled || wp13Smoke)("remote daemon on a real host", { timeout
   // A ControlMaster of its own, like Moshi's runner, so closing it really ends the ssh session.
   beforeAll(() => {
     local = mkdtempSync("/tmp/zz-rd-");
-    runner = new KeychainSshRunner(askpass, "/usr/bin/ssh", join(local, "cm-%C"));
+    runner = new KeychainSshRunner(askpass, ssh, join(local, "cm-%C"));
   });
   const profile = "moshi-hub-a2test";
   const forwards: ChildProcess[] = [];
@@ -131,8 +134,8 @@ describe.skipIf(!enabled || wp13Smoke)("remote daemon on a real host", { timeout
       const tokenCopy = join(local, `${name}.token`);
       rmSync(tokenCopy, { force: true });
       await runner.downloadFile(host, ready.tokenPath, tokenCopy);
-      const forward = spawn("/usr/bin/ssh", [
-        "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
+      const forward = spawn(ssh, [
+        "-N", "-p", String(port), "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
         ...(host.privateKeyPath ? ["-i", host.privateKeyPath] : []),
         "-L", `${socket}:${ready.socketPath}`, `${username}@${address}`,
       ], { stdio: "ignore" });
@@ -252,7 +255,8 @@ describe.skipIf(!enabled || wp13Smoke)("remote daemon on a real host", { timeout
     const text = await until(() => backend.capture(daemonHost, pane.paneId), (value) => /^a3-42 /mu.test(value));
     const line = text.split("\n").find((row) => row.startsWith("a3-42"))!;
     console.log("terminal:", line);
-    expect(line).toBe(`a3-42 node=${appRoot}/runtimes/node-v${artifactsNodeVersion()}-linux-x64/bin/node`);
+    const arch = /aarch64|arm64/u.test((await runner.run(host, ["uname", "-m"])).stdout) ? "arm64" : "x64";
+    expect(line).toBe(`a3-42 node=${appRoot}/runtimes/node-v${artifactsNodeVersion()}-linux-${arch}/bin/node`);
     await client.request("sendText", { id: pane.paneId, text: `echo '{"prompt":"hi"}' | "$MOSHI_NODE" "$MOSHI_PANE_TOOL" hook claude UserPromptSubmit $$ && echo hook-ok\r` });
     await until(() => backend.capture(daemonHost, pane.paneId), (value) => /^hook-ok$/mu.test(value));
     const hooked = await until(() => backend.panes(daemonHost), (rows) => rows[0]?.agent === "claude");
@@ -287,10 +291,9 @@ describe.skipIf(!enabled || wp13Smoke)("remote daemon on a real host", { timeout
 it.skipIf(!wp13Smoke)("installs and upgrades Rust without Node, bridges a PTY, and switches back to the busy Node endpoint over SSH", async () => {
   if (!enabled) throw new Error("Set MOSHI_REMOTE_DAEMON_HOST and a disposable MOSHI_REMOTE_DAEMON_ROOT for the WP-13 smoke test");
   const [username, address] = target.split("@");
-  const host = { id: "wp13", username, address, sshPort: Number(process.env.MOSHI_REMOTE_DAEMON_PORT ?? 22),
+  const host = { id: "wp13", username, address, sshPort: port,
     authKind: "ssh-agent", privateKeyPath: process.env.MOSHI_REMOTE_DAEMON_KEY } as HostRecord;
   const local = mkdtempSync("/tmp/zz-wp13-");
-  const ssh = process.env.MOSHI_REMOTE_DAEMON_SSH ?? "/usr/bin/ssh";
   // No ControlPath: commands, uploads and bridges run through standalone SSH sessions.
   const runner = new KeychainSshRunner({ environmentForHost: async () => ({}) } as unknown as SshAskpassService, ssh);
   const artifactsDir = resolve(process.env.MOSHI_REMOTE_DAEMON_ARTIFACTS ?? "out/remote-daemon");

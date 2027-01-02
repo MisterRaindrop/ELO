@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Error, Result, files,
+    Error, Result, app, files,
     knowledge::{
         DraftRules, EntryKind, KnowledgeRepo, KnowledgeSearch, PendingStore, SearchHit,
         search_knowledge,
@@ -37,6 +37,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     mutex
         .lock()
         .map_err(|_| Error::Unavailable("Knowledge state lock is poisoned".into()))
+}
+
+fn draft_stats(db: &rusqlite::Connection) -> Result<Value> {
+    let saved = store::get_meta(db, app::DRAFT_STATS)?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_default();
+    let count = |key: &str| saved[key].as_u64().unwrap_or(0);
+    Ok(
+        json!({"skippedBots":count("skippedBots"),"skippedNoise":count("skippedNoise"),
+        "mergedDuplicates":count("mergedDuplicates"),"updatedAt":count("updatedAt")}),
+    )
 }
 
 impl Engine {
@@ -70,6 +81,7 @@ impl Engine {
         project: Option<&str>,
         limit: usize,
         remote: bool,
+        drafts: Option<bool>,
     ) -> Result<Vec<SearchHit>> {
         search_knowledge(
             &mut self.repo,
@@ -80,39 +92,59 @@ impl Engine {
                 kind,
                 project,
                 limit,
-                include_pending: self.include_pending,
+                include_pending: drafts.unwrap_or(self.include_pending),
                 include_mcp_pending: false,
+                redact_saved: drafts.is_some(),
                 remote,
             },
         )
     }
 
     pub fn rules(&self) -> Result<DraftRules> {
-        let raw = store::get_meta(self.db.connection(), "knowledge.draftRules")?
+        let raw = store::get_meta(self.db.connection(), app::DRAFT_RULES)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         Ok(DraftRules::normalized(&raw))
     }
 
     pub fn draft_stats(&self) -> Result<Value> {
-        Ok(
-            store::get_meta(self.db.connection(), "knowledge.draftStats")?
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_else(
-                    || json!({"skippedBots":0,"skippedNoise":0,"mergedDuplicates":0,"updatedAt":0}),
-                ),
-        )
+        draft_stats(self.db.connection())
     }
 
     pub fn record_draft_stat(&mut self, field: &str) -> Result<()> {
         self.db.transaction(|tx| {
-            let mut stats = store::get_meta(tx, "knowledge.draftStats")?
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .unwrap_or_else(|| json!({"skippedBots":0,"skippedNoise":0,"mergedDuplicates":0}));
+            let mut stats = draft_stats(tx)?;
             stats[field] = json!(stats[field].as_u64().unwrap_or(0).saturating_add(1));
             stats["updatedAt"] = json!(now_ms());
-            store::set_meta(tx, "knowledge.draftStats", &stats.to_string())
+            store::set_meta(tx, app::DRAFT_STATS, &stats.to_string())
         })
+    }
+
+    /// Sessions already looked at, so one that ends again is not drafted twice.
+    fn drafted(&self) -> Result<Vec<String>> {
+        Ok(
+            store::get_meta(self.db.connection(), app::DRAFTED_SESSIONS)?
+                .map(|raw| store::parse_list(&raw))
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn was_drafted(&self, id: &str) -> Result<bool> {
+        Ok(self.drafted()?.iter().any(|drafted| drafted == id))
+    }
+
+    pub fn remember_drafted(&mut self, id: &str) -> Result<()> {
+        let mut drafted = self.drafted()?;
+        if drafted.iter().any(|known| known == id) {
+            return Ok(());
+        }
+        drafted.push(id.to_owned());
+        drafted.drain(..drafted.len().saturating_sub(app::MAX_DRAFTED));
+        store::set_meta(
+            self.db.connection(),
+            app::DRAFTED_SESSIONS,
+            &json!(drafted).to_string(),
+        )
     }
 
     pub fn summaries(
@@ -137,9 +169,10 @@ impl Engine {
         let file = files::inside(&self.root, &row.raw_path)?;
         let budget = budget.clamp(200, 256_000);
         let size = |record: &RawRecord| {
-            record.text.len()
-                + record.command.as_ref().map_or(0, String::len)
-                + record.path.as_ref().map_or(0, String::len)
+            let units = |text: &String| text.encode_utf16().count();
+            units(&record.text)
+                + record.command.as_ref().map_or(0, units)
+                + record.path.as_ref().map_or(0, units)
                 + 40
         };
         let mut before = VecDeque::new();

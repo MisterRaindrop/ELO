@@ -92,7 +92,7 @@ export default defineConfig({
     },
     retry: process.env.CI ? 1 : 0,
     testTimeout: process.platform === "win32" ? 25_000 : 20_000,
-    exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, ...nodeTestRunnerSuites, "tests/nightly/**"],
+    exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, ...nodeTestRunnerSuites, "tests/nightly/**", "tests/lab/**"],
     coverage: {
       enabled: false,
       provider: "v8",
