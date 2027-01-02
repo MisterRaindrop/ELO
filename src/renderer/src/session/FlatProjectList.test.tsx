@@ -328,7 +328,7 @@ describe("FlatProjectList", () => {
     // jsdom ignores specificity, so a computed size would pass even when Chromium never paints it.
     expect(stylesheet("./session-hub.css")).toMatch(/\n\.session-hub button \{\s*font: inherit;/);
     for (const name of ["flat-project-group__toggle", "flat-project-group__more", "flat-project-row"]) {
-      expect(stylesheet("./flat-project-list.css")).toMatch(new RegExp(`\\n\\.flat-projects \\.${name}(,[^{}]*)? \\{\\s*font-size: 13\\.5px;`));
+      expect(stylesheet("./flat-project-list.css")).toMatch(new RegExp(`\\n\\.flat-projects \\.${name}(,[^{}]*)? \\{\\s*font-size: var\\(--uk-t-ui\\);`));
     }
   });
 
@@ -343,7 +343,7 @@ describe("FlatProjectList", () => {
     // jsdom caches computed styles across mouseover until the DOM changes.
     header.setAttribute("data-test-refresh", "");
     expect(getComputedStyle(add).opacity).toBe("1");
-    expect(getComputedStyle(row("Build")).minHeight).toBe("32px");
+    expect(getComputedStyle(row("Build")).minHeight).toBe("31px");
     expect(getComputedStyle(row("Build").parentElement!).gap).toBe("1px");
     expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toBe("3px");
     expect(stylesheet("./flat-project-list.css")).toContain(

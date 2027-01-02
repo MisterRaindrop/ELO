@@ -4,22 +4,18 @@
  */
 .session-hub,
 .sidebar-menu {
-  --sidebar-hover: var(--mac-hover, var(--mac-control));
-  --sidebar-active: var(--mac-selection);
-  --sidebar-selected: rgba(255, 255, 255, 0.09);
-  --sidebar-waiting: var(--mac-orange, #ff9f0a);
-  --sidebar-waiting-text: var(--mac-orange-text, color-mix(in srgb, var(--mac-orange, #ff9f0a) 82%, var(--mac-text)));
-  --sidebar-working: var(--mac-blue, #0a84ff);
-  --sidebar-working-text: var(--mac-blue-text, var(--mac-blue, #0a84ff));
-  --sidebar-failed: var(--mac-danger, #ff6961);
-  --sidebar-failed-text: var(--mac-danger-text, var(--mac-danger, #ff6961));
-  --sidebar-done: var(--mac-accent, #30d158);
-  --sidebar-done-text: var(--mac-accent-text, var(--mac-accent-strong));
-  --sidebar-done-read: color-mix(in srgb, var(--mac-accent, #30d158) 42%, var(--mac-tertiary));
-}
-
-[data-theme="light"] .session-hub {
-  --sidebar-selected: rgba(20, 20, 19, 0.075);
+  --sidebar-hover: var(--uk-fill-1);
+  --sidebar-active: var(--uk-fill-3);
+  --sidebar-selected: var(--uk-fill-3);
+  --sidebar-waiting: var(--uk-waiting);
+  --sidebar-waiting-text: var(--uk-waiting);
+  --sidebar-working: var(--uk-running);
+  --sidebar-working-text: var(--uk-link);
+  --sidebar-failed: var(--uk-danger-text);
+  --sidebar-failed-text: var(--uk-danger-text);
+  --sidebar-done: var(--uk-done);
+  --sidebar-done-text: var(--uk-done);
+  --sidebar-done-read: color-mix(in srgb, var(--uk-done) 42%, var(--uk-fg-3));
 }
 
 .session-hub {
@@ -32,7 +28,7 @@
   overflow: hidden;
   color: var(--elo-fg, var(--mac-text));
   background: var(--elo-sidebar, var(--mac-sidebar));
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
 }
 
 /* Only the window-facing panel exposes vibrancy. Menus and sticky content
@@ -52,7 +48,7 @@
   container-type: inline-size;
   display: flex;
   align-items: center;
-  height: var(--elo-topbar-height, 46px);
+  height: var(--elo-topbar-height, 40px);
   flex: 0 0 auto;
   padding: 0 10px 0 0;
 }
@@ -61,7 +57,7 @@
 .session-hub__titlebar {
   display: flex;
   width: 100%;
-  height: var(--elo-topbar-height, 46px);
+  height: var(--elo-topbar-height, 40px);
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -85,21 +81,21 @@
 
 .session-hub__history-btn {
   display: grid;
-  width: 24px;
-  height: 24px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
   padding: 0;
   place-items: center;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-full);
   color: var(--elo-muted, var(--mac-tertiary));
   background: transparent;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .session-hub__history-btn:hover:not(:disabled) {
   color: var(--elo-fg, var(--mac-text));
-  background: var(--elo-hover, var(--sidebar-hover));
+  background: var(--uk-fill-2);
 }
 
 .session-hub__history-btn:disabled {
@@ -107,9 +103,7 @@
   cursor: default;
 }
 
-/* Dual-Mode Pill: sleek Claude Desktop segmented capsule [ 💭 | </> ] with sliding thumb.
-   Outer R=8px, padding=2px, inner thumb R=6px (strictly concentric; inset hairline avoids
-   shifting the inner geometry). */
+/* Dual-Mode Pill: segmented capsule [ 💭 | </> ] with sliding thumb (ui-kit S1). */
 .mode-switch-pill {
   position: relative;
   display: inline-grid;
@@ -117,9 +111,9 @@
   align-items: center;
   padding: 2px;
   border: 0;
-  border-radius: 8px;
-  background: var(--elo-elevated, var(--mac-control));
-  box-shadow: inset 0 0 0 1px var(--elo-border, var(--mac-separator));
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
   -webkit-app-region: no-drag;
 }
 
@@ -129,12 +123,12 @@
   bottom: 2px;
   left: 2px;
   width: calc(50% - 2px);
-  border-radius: 6px;
-  background: var(--elo-pill-active-bg, var(--mac-card));
+  border-radius: var(--uk-r-full);
+  background: var(--elo-pill-active-bg, light-dark(var(--uk-raised), var(--uk-fill-3)));
   box-shadow: var(--elo-pill-active-shadow);
   pointer-events: none;
   transform: translateX(0);
-  transition: transform 180ms cubic-bezier(.25, .9, .30, 1);
+  transition: transform var(--uk-fast) var(--uk-ease);
 }
 
 .mode-switch-pill[data-mode="work"] > .mode-switch-pill__indicator {
@@ -148,20 +142,20 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 22px;
+  height: var(--uk-h-sm);
   padding: 0 9px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-full);
   background: transparent;
   color: var(--elo-muted, var(--mac-tertiary));
   cursor: pointer;
-  transition: color 140ms var(--ease-out);
+  transition: color var(--uk-fast) var(--uk-ease);
 }
 
 @container (max-width: 234px) {
   .session-hub__titlebar { gap: 2px; }
-  .session-hub__history-btn { width: 21px; }
-  .mode-switch-pill__btn { padding-inline: 5px; }
+  .session-hub__history-btn { width: 24px; }
+  .mode-switch-pill__btn { padding-inline: 6px; }
   .mode-switch-pill__badge { right: 1px; top: 1px; }
 }
 
@@ -179,14 +173,14 @@
   right: 3px;
   width: 6px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: var(--elo-orange, var(--mac-orange));
   pointer-events: none;
 }
 
 @media (forced-colors: active) {
   .mode-switch-pill {
-    border: 1px solid CanvasText;
+    border: 1px solid CanvasText; /* ui-kit-ignore: forced-colors high contrast fallback */
   }
 }
 
@@ -212,50 +206,49 @@
 
 .sidebar-brand-row__icon {
   flex: 0 0 auto;
-  border-radius: 5px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  border-radius: var(--uk-r-mini);
+  box-shadow: var(--uk-shadow-1);
 }
 
 .sidebar-brand-row__name {
-  font-size: 14.5px;
-  font-weight: 650;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-strong);
   letter-spacing: -0.015em;
   line-height: 1;
 }
 
-/* Top fixed nav rows — Claude Desktop optical alignment, 13.5px grounded ink */
+/* Top fixed nav rows — aligned with ui-kit --uk-h-nav (32px) and --uk-r-row (7px) */
 .sidebar-nav-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--uk-gap-1);
   padding: 2px 0 6px;
 }
 
 .sidebar-nav-item {
   width: 100%;
-  height: 34px;
+  height: var(--uk-h-nav);
   padding: 0 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-fg, var(--mac-text));
   font: inherit;
-  font-size: 13.5px;
-  font-weight: 500;
-  letter-spacing: -0.005em;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-normal);
+  letter-spacing: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 90ms ease-out, color 90ms ease-out;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-nav-item:hover:not(.sidebar-nav-item--active) {
   background: var(--elo-hover, var(--sidebar-hover));
   color: var(--elo-fg, var(--mac-text));
-  transition: background-color 150ms cubic-bezier(.30, .10, .30, 1), color 150ms cubic-bezier(.30, .10, .30, 1);
 }
 
 .sidebar-nav-item:is(:active, :focus-visible, .sidebar-nav-item--active) {
@@ -264,15 +257,19 @@
 
 .sidebar-nav-item--primary {
   color: var(--elo-fg, var(--mac-text));
-  font-weight: 500;
-  box-shadow: inset 0 0 0 1px var(--elo-border);
+  background: light-dark(var(--uk-raised), var(--uk-fill-2));
+  box-shadow: var(--uk-shadow-1);
+  font-weight: var(--uk-w-medium);
+}
+
+.sidebar-nav-item--primary:hover:not(.sidebar-nav-item--active) {
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
 }
 
 .sidebar-nav-item--active,
 .sidebar-nav-item--active:hover {
   background: var(--elo-active, var(--sidebar-active));
   color: var(--elo-fg, var(--mac-text));
-  font-weight: 500;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -284,7 +281,7 @@
 .sidebar-nav-item__left {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -300,7 +297,7 @@
 
 .sidebar-nav-item__kbd {
   font-family: var(--mac-font);
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   color: var(--elo-muted, var(--mac-tertiary));
   flex: 0 0 auto;
 }
@@ -312,7 +309,7 @@
 .sidebar-nav-item__dot {
   width: 7px;
   height: 7px;
-  border-radius: 999px;
+  border-radius: var(--uk-r-full);
   background: var(--elo-orange, var(--mac-orange));
   flex: 0 0 auto;
 }
@@ -367,18 +364,18 @@
   gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
-  height: 30px;
+  height: var(--uk-h-nav);
   padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-muted, var(--mac-secondary));
   font: inherit;
-  font-size: 13px;
-  font-weight: 550;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-medium);
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-bots-subview__title:hover {
@@ -389,7 +386,6 @@
 .sidebar-bots-subview__title--active {
   color: var(--elo-fg, var(--mac-text));
   background: var(--elo-active, var(--mac-selection));
-  font-weight: 600;
 }
 
 .sidebar-bots-subview__title:focus-visible {
@@ -408,7 +404,7 @@
   flex: 0 0 auto;
   opacity: 0.52;
   margin-left: -2px;
-  transition: opacity 120ms ease;
+  transition: opacity var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-bots-subview__title:hover .sidebar-bots-subview__chevron,
@@ -434,15 +430,15 @@
 .sidebar-bots-subview__header .sidebar-icon-button {
   display: inline-grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-full);
   background: transparent;
   color: var(--elo-muted, var(--mac-tertiary));
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-bots-subview__header .bot-toolbar-button:hover,
@@ -452,7 +448,7 @@
 .sidebar-bots-subview__header .bot-toolbar-button[aria-expanded="true"],
 .sidebar-bots-subview__header .bot-sidebar-tree__tool[aria-expanded="true"] {
   color: var(--elo-fg, var(--mac-text));
-  background: var(--elo-hover, var(--sidebar-hover));
+  background: var(--uk-fill-2);
 }
 
 .sidebar-bots-subview .sidebar-section__bots {
@@ -465,7 +461,7 @@
 
 .sidebar-bots-subview .sidebar-section__bots .bot-sidebar-tree__empty {
   padding: 6px 10px 8px;
-  font-size: 12.5px;
+  font-size: var(--uk-t-note);
   color: var(--elo-muted, var(--mac-tertiary));
 }
 
@@ -482,17 +478,17 @@
   gap: 8px;
   width: 100%;
   min-width: 0;
-  min-height: 32px;
+  min-height: 31px;
   padding: 5px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-fg, var(--mac-text));
   font: inherit;
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-autopilot-item:hover {
@@ -501,7 +497,6 @@
 
 .sidebar-autopilot-item--active {
   background: var(--elo-active, var(--mac-selection));
-  font-weight: 550;
 }
 
 .sidebar-autopilot-item:focus-visible {
@@ -510,27 +505,27 @@
 }
 
 .sidebar-autopilot-item__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--uk-r-full);
   flex: 0 0 auto;
-  background: var(--elo-muted, var(--mac-tertiary));
+  background: var(--uk-idle);
 }
 
 .sidebar-autopilot-item__dot[data-tone="active"] {
-  background: var(--mac-blue, #409cff);
+  background: var(--uk-running);
 }
 
 .sidebar-autopilot-item__dot[data-tone="warn"] {
-  background: var(--elo-orange, var(--mac-orange, #ff9f0a));
+  background: var(--uk-waiting);
 }
 
 .sidebar-autopilot-item__dot[data-tone="ok"] {
-  background: var(--mac-accent, #30d158);
+  background: var(--uk-done);
 }
 
 .sidebar-autopilot-item__dot[data-tone="danger"] {
-  background: var(--mac-danger, #ff6961);
+  background: var(--uk-danger);
 }
 
 .sidebar-autopilot-item__title {
@@ -543,7 +538,8 @@
 
 .sidebar-autopilot-item__state {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
+  font-variant-numeric: tabular-nums;
   color: var(--elo-muted, var(--mac-tertiary));
   white-space: nowrap;
 }
@@ -551,22 +547,22 @@
 .sidebar-autopilot-empty {
   margin: 0;
   padding: 6px 10px 8px;
-  font-size: 12.5px;
+  font-size: var(--uk-t-note);
   color: var(--elo-muted, var(--mac-tertiary));
 }
 
-/* Clean v6 Workspaces section header — flush-aligned with nav left baseline */
+/* Workspaces section header — 16px group gap (ui-kit D1) */
 .sidebar-workspaces-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 10px;
+  margin-top: var(--uk-gap-4);
   padding: 4px 4px 4px 10px;
 }
 
 .sidebar-workspaces-head__title {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   color: var(--elo-muted, var(--mac-tertiary));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -581,16 +577,16 @@
 }
 
 .sidebar-workspaces-head .sidebar-icon-button {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
+  border-radius: var(--uk-r-full);
   color: var(--elo-muted, var(--mac-tertiary));
 }
 
 .sidebar-workspaces-head .sidebar-icon-button:hover,
 .sidebar-workspaces-head .sidebar-icon-button--on {
   color: var(--elo-fg, var(--mac-text));
-  background: var(--elo-hover, var(--sidebar-hover));
+  background: var(--uk-fill-2);
 }
 
 .sidebar-workspaces-head .sidebar-bell-count {
@@ -599,9 +595,11 @@
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-primary);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
+  font-variant-numeric: tabular-nums;
   background: var(--elo-orange, var(--sidebar-waiting));
 }
 
@@ -612,39 +610,38 @@
   min-width: 214px;
   padding: 5px;
   border: 0;
-  border-radius: 12px;
-  background: var(--elo-menu, var(--mac-menu));
+  border-radius: var(--uk-r-menu);
+  background: var(--elo-menu, var(--uk-raised));
   box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
-  backdrop-filter: blur(22px) saturate(1.2);
-  -webkit-backdrop-filter: blur(22px) saturate(1.2);
   display: flex;
   flex-direction: column;
   gap: 2px;
-  animation: elo-pop-in 130ms var(--ease-out);
+  animation: elo-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 .workspace-add-menu__item {
   width: 100%;
-  height: 34px;
-  padding: 0 10px;
+  min-height: var(--uk-h-menu);
+  height: var(--uk-h-nav);
+  padding: 0 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-row);
   background: transparent;
   color: var(--elo-fg, var(--mac-text));
   font: inherit;
-  font-size: 13px;
-  font-weight: 450;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-normal);
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out);
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .workspace-add-menu__item:hover,
 .workspace-add-menu__item:focus-visible {
-  background: var(--elo-hover, var(--sidebar-hover));
+  background: var(--uk-fill-2);
   outline: none;
 }
 
@@ -655,7 +652,7 @@
 
 .workspace-add-menu__sep {
   height: 1px;
-  margin: 4px;
+  margin: 4px -5px;
   border: 0;
   background: var(--elo-border, var(--mac-separator));
 }
@@ -668,8 +665,8 @@
   gap: 6px;
   margin: 0;
   color: var(--mac-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-strong);
   white-space: nowrap;
 }
 
@@ -681,12 +678,12 @@
 
 .eyebrow__dev {
   display: inline-block;
-  padding: 1px 5px;
-  border-radius: 4px;
-  color: #3a2600;
-  background: var(--mac-orange);
-  font-size: 11px;
-  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-primary);
+  background: var(--uk-waiting);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
 }
 
 .session-hub button {
@@ -702,20 +699,21 @@
 
 .session-hub__header-button {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h);
+  height: var(--uk-h);
   flex: 0 0 auto;
   padding: 0;
   place-items: center;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: transparent;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .session-hub__header-button:hover {
   color: var(--mac-text);
-  background: var(--sidebar-hover);
+  background: var(--uk-fill-2);
 }
 
 .session-hub__search {
@@ -724,10 +722,10 @@
 
 .sidebar-menu kbd {
   padding: 3px 5px;
-  border-radius: 4px;
+  border-radius: var(--uk-r-mini);
   color: var(--mac-tertiary);
   background: var(--mac-control);
-  font: 500 10.5px/1 var(--mac-font);
+  font: var(--uk-w-medium) var(--uk-t-tiny)/1 var(--mac-font);
   white-space: nowrap;
 }
 
@@ -748,11 +746,11 @@
   gap: 4px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
   color: var(--mac-tertiary);
   background: transparent;
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   line-height: 26px;
   text-align: start;
 }
@@ -774,7 +772,7 @@
 
 /* A hairline between the Bots and the projects. */
 .sidebar-section--after-bots {
-  margin-top: 10px;
+  margin-top: var(--uk-gap-4);
   padding-top: 8px;
   border-top: 1px solid var(--mac-separator);
 }
@@ -786,21 +784,22 @@
 .sidebar-icon-button {
   position: relative;
   display: grid;
-  width: 24px;
-  height: 24px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
   flex: 0 0 auto;
   padding: 0;
   place-items: center;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-tertiary);
   background: transparent;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-icon-button:hover,
 .sidebar-icon-button--on {
   color: var(--mac-text);
-  background: var(--sidebar-hover);
+  background: var(--uk-fill-2);
 }
 
 .sidebar-bell-count {
@@ -808,15 +807,16 @@
   top: 0;
   right: -1px;
   display: grid;
-  min-width: 13px;
-  height: 13px;
-  padding: 0 3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
   place-items: center;
-  border-radius: 7px;
-  color: #fff;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-on-primary);
   background: var(--sidebar-waiting);
-  font-size: 9px;
-  font-weight: 700;
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
+  font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 
@@ -833,6 +833,7 @@
   min-width: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 4px 8px 12px;
 }
 
@@ -842,6 +843,7 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
   overflow-y: hidden;
+  scrollbar-gutter: auto;
   padding-bottom: 0;
 }
 
@@ -856,6 +858,7 @@
   min-width: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
   padding-bottom: 12px;
   scrollbar-color: color-mix(in srgb, var(--elo-fg, var(--mac-text)) 24%, transparent) transparent;
@@ -879,13 +882,13 @@
 
 .session-hub__projects::-webkit-scrollbar-thumb,
 .session-hub__list::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.24);
-  border-radius: 999px;
+  background: var(--uk-fill-3);
+  border-radius: var(--uk-r-full);
 }
 
 .session-hub__projects::-webkit-scrollbar-thumb:hover,
 .session-hub__list::-webkit-scrollbar-thumb:hover {
-  background: rgba(128, 128, 128, 0.42);
+  background: var(--uk-line-strong);
 }
 
 .session-hub__list [data-glide-target],
@@ -894,14 +897,14 @@
 }
 
 .session-hub__list .glide--sidebar {
-  border-radius: 10px;
+  border-radius: var(--uk-r-row);
   background: var(--sidebar-selected);
 }
 
 .sidebar-empty {
   padding: 4px 10px;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .sidebar-empty--list {
@@ -913,7 +916,8 @@
   position: relative;
   display: flex;
   align-items: stretch;
-  border-radius: 9px;
+  border-radius: var(--uk-r-row);
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-project__row:hover {
@@ -933,7 +937,7 @@
   column-gap: 10px;
   padding: 7px 8px 7px 10px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--uk-r-row);
   color: inherit;
   background: transparent;
   text-align: left;
@@ -947,8 +951,8 @@
 .sidebar-project__name {
   overflow: hidden;
   color: var(--mac-text);
-  font-size: 13.5px;
-  line-height: 20px;
+  font-size: var(--uk-t-ui);
+  line-height: var(--uk-lh-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -956,7 +960,7 @@
 .sidebar-project__host {
   overflow: hidden;
   color: var(--mac-tertiary);
-  font: 11.5px/16px var(--mac-mono);
+  font: var(--uk-t-note)/var(--uk-lh-note) var(--mac-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1208,8 +1212,8 @@
 
 /* A session dropped here goes into the folder. */
 .sidebar-folder--drop-into > .sidebar-folder__row {
-  background: color-mix(in srgb, var(--mac-accent) 18%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 55%, transparent);
+  background: var(--uk-fill-2);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .sidebar-folder--drop-before > .sidebar-folder__row::before,
@@ -1219,8 +1223,8 @@
   right: 4px;
   left: 4px;
   height: 2px;
-  border-radius: 999px;
-  background: var(--mac-accent);
+  border-radius: var(--uk-r-full);
+  background: var(--uk-primary);
   content: "";
 }
 
@@ -1242,7 +1246,7 @@
 .sidebar-unattached__title {
   padding: 4px 8px 2px;
   color: var(--mac-tertiary);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
 }
 
 /* Glyph, name, note, button on one 28px line: a long name is cut short, never pushing the button
@@ -1256,7 +1260,7 @@
   column-gap: 8px;
   padding: 0 4px 0 8px;
   color: var(--mac-tertiary);
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
 }
 
 .sidebar-unattached__glyph {
@@ -1264,8 +1268,8 @@
   height: 12px;
   flex: 0 0 auto;
   margin: 0 1px;
-  border: 1.5px dashed currentColor;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
+  box-shadow: inset 0 0 0 1.5px currentColor;
 }
 
 .sidebar-unattached__name {
@@ -1278,7 +1282,7 @@
 .sidebar-unattached__note {
   overflow: hidden;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   opacity: 0.8;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1286,17 +1290,19 @@
 
 .sidebar-unattached__attach {
   flex: 0 0 auto;
-  height: 20px;
-  padding: 0 9px;
+  height: var(--uk-h-sm);
+  padding: 0 10px;
   border: 0;
-  border-radius: 10px;
-  color: var(--mac-blue);
-  background: color-mix(in srgb, var(--mac-blue) 16%, transparent);
-  font-size: 11px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-unattached__attach:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mac-blue) 26%, transparent);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .sidebar-unattached__attach:disabled {
@@ -1305,14 +1311,14 @@
 
 .sidebar-unattached__more {
   justify-self: start;
-  height: 24px;
+  height: var(--uk-h-sm);
   margin-left: 30px;
   padding: 0 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
   color: var(--mac-tertiary);
   background: transparent;
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
 }
 
 .sidebar-unattached__more:hover {
@@ -1324,7 +1330,7 @@
   grid-column: 1 / -1;
   margin: 0 0 4px 22px;
   color: var(--mac-danger);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
 }
 
 /* A session: one line under its folder */
@@ -1354,16 +1360,17 @@
   display: flex;
   width: 100%;
   min-width: 0;
-  height: 25px;
+  height: 26px;
   align-items: center;
   gap: 6px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
   color: var(--mac-secondary);
   background: transparent;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   text-align: left;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-subagent:hover,
@@ -1388,18 +1395,18 @@
   max-width: 35%;
   flex: 0 2 auto;
   color: var(--mac-tertiary);
-  font: 10px var(--mac-mono);
+  font: var(--uk-t-tiny) var(--mac-mono);
 }
 
 .sidebar-subagent .sidebar-session__state {
   gap: 4px;
-  font-size: 10px;
+  font-size: var(--uk-t-tiny);
 }
 
 .sidebar-subagents__more {
-  height: 24px;
+  height: var(--uk-h-sm);
   color: var(--mac-tertiary);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
 }
 
 .sidebar-session-shell--dragging {
@@ -1413,8 +1420,8 @@
   right: 4px;
   left: 4px;
   height: 2px;
-  border-radius: 999px;
-  background: var(--mac-accent);
+  border-radius: var(--uk-r-full);
+  background: var(--uk-primary);
   content: "";
 }
 
@@ -1430,16 +1437,17 @@
   position: relative;
   display: flex;
   width: 100%;
-  height: 28px;
+  height: 31px;
   align-items: center;
   gap: 8px;
   padding: 0 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-row);
   color: var(--mac-secondary);
   background: transparent;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   text-align: left;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-session:hover {
@@ -1451,14 +1459,13 @@
 .sidebar-session--active:hover {
   color: var(--mac-text);
   background: var(--sidebar-active);
-  font-weight: 550;
 }
 
 .sidebar-session--task-related,
 .sidebar-session--task-related:hover {
   color: var(--mac-text);
-  background: var(--mac-accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 45%, transparent);
+  background: var(--uk-fill-2);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .sidebar-session-shell--flash .sidebar-session,
@@ -1597,7 +1604,7 @@
   background: var(--sidebar-done);
 }
 
-/* Agent glyphs: brand SVGs, bundled PNG marks, or neutral fallback tile per agent. */
+/* Agent glyphs: brand SVGs, bundled PNG marks, or neutral letters without square plates (ui-kit S5). */
 .agent-glyph {
   --agent-claude: var(--mac-claude, color-mix(in srgb, var(--mac-orange) 55%, var(--mac-danger)));
   --agent-codex: var(--mac-codex, color-mix(in srgb, var(--mac-blue) 70%, #7a5cff));
@@ -1607,15 +1614,15 @@
   flex: 0 0 auto;
   place-items: center;
   overflow: hidden;
-  border-radius: 4px;
+  border-radius: 0;
   color: var(--mac-shell, var(--mac-secondary));
-  background: var(--mac-shell-soft, var(--mac-control));
+  background: transparent;
 }
 
 .agent-glyph svg {
   display: block;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   max-width: 100%;
   max-height: 100%;
   flex: none;
@@ -1629,12 +1636,11 @@
 .agent-glyph--md {
   width: 18px;
   height: 18px;
-  border-radius: 5px;
 }
 
 .agent-glyph--md svg {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
 }
 
 .agent-glyph--md svg.agent-glyph__svg--full {
@@ -1644,24 +1650,32 @@
 
 .agent-glyph--claude {
   color: var(--agent-claude);
-  background: var(--mac-claude-soft, color-mix(in srgb, var(--agent-claude) 14%, transparent));
+  background: transparent;
 }
 
 .agent-glyph--codex {
   color: var(--agent-codex);
-  background: var(--mac-codex-soft, color-mix(in srgb, var(--agent-codex) 14%, transparent));
+  background: transparent;
 }
 
-/* Another catalog Agent: its one or two letters, on the terminal's neutral tile. */
+/* Another catalog Agent: its one or two letters on a circular pill. */
 .agent-glyph__letters {
-  font-size: 8px;
-  font-weight: 700;
+  display: grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
   letter-spacing: -0.03em;
   line-height: 1;
 }
 
 .agent-glyph--md .agent-glyph__letters {
-  font-size: 9px;
+  width: 18px;
+  height: 18px;
+  font-size: var(--uk-t-tiny);
 }
 
 .agent-glyph--brand {
@@ -1688,19 +1702,19 @@
   display: block;
   width: 14px;
   height: 14px;
-  border-radius: 3px;
+  border-radius: 0;
   object-fit: contain;
 }
 
 .agent-glyph--md .agent-glyph__img {
   width: 18px;
   height: 18px;
-  border-radius: 4px;
+  border-radius: 0;
 }
 
 /* The Bot group */
 .sidebar-section {
-  margin-top: 12px;
+  margin-top: var(--uk-gap-4);
 }
 
 .sidebar-section__header {
@@ -1710,7 +1724,7 @@
   align-items: center;
   gap: 2px;
   padding-right: 2px;
-  border-radius: 6px;
+  border-radius: var(--uk-r-row);
 }
 
 .sidebar-section__toggle {
@@ -1730,7 +1744,7 @@
   overflow: hidden;
   min-width: 0;
   color: var(--mac-tertiary);
-  font-weight: 400;
+  font-weight: var(--uk-w-normal);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1742,8 +1756,8 @@
 }
 
 .sidebar-section__actions .bot-toolbar-button {
-  width: 26px;
-  height: 24px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
 }
 
 .sidebar-section__body {
@@ -1759,9 +1773,9 @@
   position: relative;
 }
 
-/* The open conversation while a terminal is shown: marked, but not selected. */
+/* The open conversation while a terminal is shown: marked with neutral line. */
 .sidebar-section__bots .bot-conversation--current {
-  box-shadow: inset 2px 0 0 var(--mac-accent);
+  box-shadow: inset 2px 0 0 var(--uk-line-strong);
 }
 
 /* Menus and popovers (concentric: R=12px, pad=5px, item R=7px) */
@@ -1773,18 +1787,17 @@
   gap: 1px;
   padding: 5px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--uk-r-menu);
   color: var(--mac-text);
-  background: var(--mac-menu);
+  background: var(--uk-raised);
   box-shadow: var(--mac-shadow-popover);
-  backdrop-filter: saturate(180%) blur(20px);
   font-family: var(--mac-font);
-  font-size: 12.5px;
-  animation: mac-pop-in var(--dur-pop) var(--ease-out);
+  font-size: var(--uk-t-menu);
+  animation: mac-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 [data-presence="closing"] .sidebar-menu {
-  animation: mac-pop-out var(--dur-pop-out) ease-out both;
+  animation: mac-pop-out var(--uk-close) var(--uk-ease) both;
 }
 
 /* Over the window, not inside the sidebar (which clips what it holds); placed from the opener. */
@@ -1803,14 +1816,15 @@
 }
 
 .sidebar-view.sidebar-menu .sidebar-view__segments button:hover {
-  background: var(--sidebar-hover);
+  color: var(--uk-fg);
+  background: transparent;
 }
 
 .sidebar-view.sidebar-menu .sidebar-view__segments button[aria-pressed="true"] {
-  background: var(--mac-panel);
-  color: var(--sidebar-working-text);
-  font-weight: 600;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sidebar-working) 45%, transparent), 0 1px 2px #0002;
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  color: var(--uk-fg);
+  font-weight: var(--uk-w-medium);
+  box-shadow: 0 0 0 0.5px var(--uk-line), var(--uk-shadow-1);
 }
 
 @media (max-height: 710px) {
@@ -1840,16 +1854,17 @@
 .sidebar-menu__sub > button {
   display: flex;
   width: 100%;
-  min-height: 30px;
+  min-height: var(--uk-h-menu);
   align-items: center;
-  gap: 9px;
-  padding: 5px 9px;
+  gap: 8px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-row);
   color: var(--mac-text);
   background: transparent;
   font: inherit;
   text-align: left;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-menu > button:hover:not(:disabled),
@@ -1857,7 +1872,7 @@
 .sidebar-menu__sub > button:hover:not(:disabled),
 .sidebar-menu__sub > button:focus-visible:not(:disabled),
 .sidebar-menu__subtrigger--open {
-  background: var(--mac-hover, var(--mac-control));
+  background: var(--uk-fill-2);
   box-shadow: none;
 }
 
@@ -1905,26 +1920,27 @@
   flex: 0 0 auto;
   margin-left: auto;
   color: var(--mac-tertiary);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
+  font-variant-numeric: tabular-nums;
 }
 
 .sidebar-menu__heading {
-  padding: 6px 9px 3px;
+  padding: 6px 8px 3px;
   color: var(--mac-tertiary);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
 .sidebar-menu__empty {
-  margin: 4px 9px 8px;
+  margin: 4px 8px 8px;
   color: var(--mac-tertiary);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .sidebar-menu hr {
   width: auto;
   height: 1px;
-  margin: 5px 4px;
+  margin: 5px -5px;
   border: 0;
   background: var(--mac-separator);
 }
@@ -1932,8 +1948,8 @@
 .sidebar-menu__check {
   width: 14px;
   flex: 0 0 auto;
-  color: var(--mac-accent-strong);
-  font-weight: 700;
+  color: var(--uk-fg);
+  font-weight: var(--uk-w-strong);
 }
 
 .sidebar-menu__session {
@@ -1943,7 +1959,7 @@
 .sidebar-menu--form {
   width: 290px;
   gap: 8px;
-  padding: 8px 10px 10px;
+  padding: 10px;
 }
 
 .sidebar-menu--form .sidebar-menu__heading {
@@ -1954,22 +1970,23 @@
   display: grid;
   gap: 5px;
   color: var(--mac-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
 }
 
 .sidebar-field select,
 .sidebar-field input {
-  height: 30px;
+  height: var(--uk-h-lg);
   min-width: 0;
-  padding: 0 9px;
+  padding: 0 12px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-full);
   color: var(--mac-text);
-  background: var(--mac-control);
-  box-shadow: inset 0 0 0 1px var(--mac-field-border);
-  font: 12.5px var(--mac-font);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  font: var(--uk-t-menu) var(--mac-font);
   outline: none;
+  transition: box-shadow var(--uk-fast) var(--uk-ease);
 }
 
 .sidebar-field input {
@@ -1978,13 +1995,13 @@
 
 .sidebar-field input:focus,
 .sidebar-field select:focus {
-  box-shadow: inset 0 0 0 1px var(--mac-focus-color), var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .sidebar-field__error {
   margin: 0;
   color: var(--mac-danger);
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   line-height: 1.45;
 }
 
@@ -1995,19 +2012,30 @@
 }
 
 .sidebar-menu__actions button {
-  height: 27px;
-  padding: 0 10px;
+  height: var(--uk-h);
+  padding: 0 12px;
   border: 0;
-  border-radius: 7px;
-  color: var(--mac-text);
-  background: var(--mac-control);
-  font-size: 12px;
-  font-weight: 550;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
+}
+
+.sidebar-menu__actions button:hover:not(:disabled) {
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .sidebar-menu__actions .sidebar-menu__primary {
-  color: var(--mac-on-primary, var(--mac-on-accent));
-  background: var(--mac-primary, var(--mac-accent-strong));
+  color: var(--uk-on-primary);
+  background: var(--uk-primary);
+}
+
+.sidebar-menu__actions .sidebar-menu__primary:hover:not(:disabled) {
+  color: var(--uk-on-primary);
+  background: var(--uk-primary-hover);
 }
 
 .sidebar-menu__actions button:disabled {
@@ -2016,9 +2044,20 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar-session__state--working i,
-  .sidebar-session-shell--flash .sidebar-session {
+  .sidebar-session-shell--flash .sidebar-session,
+  .sidebar-menu,
+  [data-presence="closing"] .sidebar-menu,
+  .workspace-add-menu {
     animation: none;
   }
+}
+
+:root[data-reduce-effects="true"] .sidebar-session__state--working i,
+:root[data-reduce-effects="true"] .sidebar-session-shell--flash .sidebar-session,
+:root[data-reduce-effects="true"] .sidebar-menu,
+:root[data-reduce-effects="true"] [data-presence="closing"] .sidebar-menu,
+:root[data-reduce-effects="true"] .workspace-add-menu {
+  animation: none;
 }
 
 /* Under a skin the sidebar sits on the skin's panel colour (skins.css), so its text follows the
@@ -2128,7 +2167,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--uk-t-tiny);
   margin-right: auto;
   color: var(--mac-tertiary, var(--mac-secondary));
 }
@@ -2138,14 +2177,15 @@
 .sidebar-swipe-delete {
   flex: 0 0 auto;
   align-self: center;
+  height: var(--uk-h-sm);
   margin: 2px 4px 2px 2px;
-  padding: 4px 9px;
+  padding: 0 10px;
   border: 0;
-  border-radius: 5px;
-  background: var(--mac-red, #e5484d);
-  color: #fff;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-danger);
+  color: var(--uk-on-primary);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   cursor: pointer;
 }
 .sidebar-session-shell[data-swipe-open="true"] .sidebar-session__state,
@@ -2155,6 +2195,6 @@
 .sidebar-directory__name:has(+ .sidebar-directory__main-branch) { flex: 0 1 auto; }
 
 .needs-you-hover .needs-you-glyph--done {
-  color: var(--elo-accent, var(--mac-accent));
-  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--uk-done);
+  background: transparent;
 }

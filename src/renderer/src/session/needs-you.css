@@ -5,13 +5,13 @@
   width: 14px;
   flex: none;
   place-items: center;
-  color: var(--mac-orange, #ff9f0a);
-  font-size: 11px;
-  font-weight: 700;
+  color: var(--uk-waiting);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
 }
 
 .needs-you-glyph--item {
-  color: var(--mac-secondary, rgba(235, 235, 245, 0.6));
+  color: var(--uk-fg-2);
 }
 
 .needs-you-hover {
@@ -21,16 +21,17 @@
   width: 280px;
   gap: 4px;
   padding: 10px 12px;
-  border-radius: 10px;
-  color: var(--mac-text, rgba(255, 255, 255, 0.92));
-  background: var(--mac-menu, rgba(44, 44, 46, 0.96));
-  box-shadow: var(--mac-shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.42));
-  font-size: 12px;
+  border-radius: var(--uk-r-menu);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--mac-shadow-popover);
+  font-size: var(--uk-t-note);
+  animation: mac-pop-in var(--uk-fast) var(--uk-ease);
   pointer-events: none;
 }
 
 .needs-you-hover small {
-  color: var(--mac-secondary, rgba(235, 235, 245, 0.6));
+  color: var(--uk-fg-2);
 }
 
 .needs-you-hover__row {
@@ -52,7 +53,17 @@
   overflow: hidden;
   min-width: 0;
   flex: 1;
-  color: var(--mac-secondary, rgba(235, 235, 245, 0.6));
+  color: var(--uk-fg-2);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .needs-you-hover {
+    animation: none;
+  }
+}
+
+:root[data-reduce-effects="true"] .needs-you-hover {
+  animation: none;
 }

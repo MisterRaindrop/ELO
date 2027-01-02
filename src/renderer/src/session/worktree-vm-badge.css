@@ -13,66 +13,63 @@
   align-items: center;
   gap: 4px;
   height: 18px;
-  padding: 0 6px;
+  padding: 0 7px;
   border: 0;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 550;
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  color: var(--mac-secondary);
-  background: var(--mac-control, rgba(127, 127, 127, 0.14));
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .worktree-vm-pill:hover {
-  background: var(--mac-control-hover, rgba(127, 127, 127, 0.24));
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .worktree-vm-pill__dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   flex: 0 0 auto;
-  background: currentColor;
+  background: var(--uk-idle);
 }
 
-.worktree-vm-pill--running {
-  color: var(--mac-accent-strong, #16a34a);
-  background: color-mix(in srgb, var(--mac-accent, #16a34a) 15%, transparent);
+/* Status color stays strictly on the small dot; the pill stays neutral (ui-kit C3). */
+.worktree-vm-pill--running .worktree-vm-pill__dot {
+  background: var(--uk-done);
 }
 
-.worktree-vm-pill--suspended {
-  color: var(--mac-orange-text, #d97706);
-  background: color-mix(in srgb, var(--mac-orange, #d97706) 15%, transparent);
+.worktree-vm-pill--suspended .worktree-vm-pill__dot {
+  background: var(--uk-waiting);
 }
 
-.worktree-vm-pill--creating,
-.worktree-vm-pill--resuming,
-.worktree-vm-pill--suspending,
-.worktree-vm-pill--destroying {
-  color: var(--mac-blue, #0a84ff);
-  background: color-mix(in srgb, var(--mac-blue, #0a84ff) 15%, transparent);
+.worktree-vm-pill--creating .worktree-vm-pill__dot,
+.worktree-vm-pill--resuming .worktree-vm-pill__dot,
+.worktree-vm-pill--suspending .worktree-vm-pill__dot,
+.worktree-vm-pill--destroying .worktree-vm-pill__dot {
+  background: var(--uk-running);
 }
 
-.worktree-vm-pill--error {
-  color: var(--mac-danger, #ff453a);
-  background: color-mix(in srgb, var(--mac-danger, #ff453a) 15%, transparent);
+.worktree-vm-pill--error .worktree-vm-pill__dot {
+  background: var(--uk-danger);
 }
 
 .worktree-vm-pill--unprovisioned {
-  color: var(--mac-tertiary);
-  background: var(--mac-control, rgba(127, 127, 127, 0.12));
+  color: var(--uk-fg-3);
 }
 
-.worktree-vm-pill--hibernated {
-  color: var(--mac-purple, #9b6dff);
-  background: color-mix(in srgb, var(--mac-purple, #9b6dff) 16%, transparent);
+.worktree-vm-pill--hibernated .worktree-vm-pill__dot {
+  background: var(--mac-purple);
 }
 
 .worktree-vm-pill--keep-alive {
-  color: var(--mac-secondary);
-  background: var(--mac-control, rgba(127, 127, 127, 0.12));
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
   cursor: default;
 }
 
@@ -84,11 +81,12 @@
   display: grid;
   min-width: 176px;
   gap: 2px;
-  padding: 4px;
-  border-radius: 10px;
-  color: var(--mac-text);
-  background: var(--mac-menu, var(--mac-elevated, #1e1e20));
-  box-shadow: var(--mac-shadow-popover, 0 8px 24px rgba(0, 0, 0, 0.28));
+  padding: 5px;
+  border-radius: var(--uk-r-menu);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--mac-shadow-popover);
+  animation: mac-pop-in var(--uk-fast) var(--uk-ease);
 }
 
 .worktree-vm-menu__header {
@@ -97,37 +95,38 @@
   justify-content: space-between;
   gap: 6px;
   padding: 4px 8px 5px;
-  border-bottom: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.2));
-  font-size: 11px;
-  color: var(--mac-secondary);
+  border-bottom: 1px solid var(--uk-line);
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-fg-2);
 }
 
 .worktree-vm-menu__error {
   padding: 4px 8px;
-  font-size: 11px;
-  color: var(--mac-danger, #ff453a);
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-danger-text);
   overflow-wrap: anywhere;
 }
 
 .worktree-vm-menu__item {
   display: flex;
   width: 100%;
-  min-height: 26px;
+  min-height: var(--uk-h-menu);
   align-items: center;
-  gap: 7px;
-  padding: 4px 8px;
+  gap: 8px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg);
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--uk-t-menu);
   text-align: left;
   cursor: pointer;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .worktree-vm-menu__item:hover:not(:disabled) {
-  background: var(--settings-hover, rgba(127, 127, 127, 0.16));
+  background: var(--uk-fill-2);
 }
 
 .worktree-vm-menu__item:disabled {
@@ -136,13 +135,23 @@
 }
 
 .worktree-vm-menu__item--danger {
-  color: var(--mac-danger, #ff453a);
+  color: var(--uk-danger-text);
 }
 
 .worktree-vm-menu__diag {
   margin-top: 2px;
   padding: 5px 8px;
-  border-top: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.2));
-  font-size: 11px;
-  color: var(--mac-secondary);
+  border-top: 1px solid var(--uk-line);
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-fg-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worktree-vm-menu {
+    animation: none;
+  }
+}
+
+:root[data-reduce-effects="true"] .worktree-vm-menu {
+  animation: none;
 }

@@ -103,17 +103,18 @@ describe("App workspace containment styles", () => {
   });
 
   it("recesses the content as a rounded sheet in the shell, with no line under the title bar", () => {
-    expect(missing(rule(":root", tokens), "--elo-shell: #111114;", "--elo-sidebar: #111114;", "--elo-bg: #08080a;")).toEqual([]);
-    expect(missing(rule('[data-theme="light"]', tokens), "--elo-shell: #f5f5f7;", "--elo-bg: #ffffff;", "--elo-card-edge: rgba(0, 0, 0, 0.08);")).toEqual([]);
+    expect(styles).toContain('@import "./ui-kit/tokens.css";');
+    expect(missing(rule(":root", tokens), "--elo-shell: var(--uk-shell);", "--elo-sidebar: var(--uk-shell);", "--elo-bg: var(--uk-bg);", "--elo-card-edge: var(--uk-line);")).toEqual([]);
+    expect(missing(rule('[data-theme="light"]', tokens), "color-scheme: light;", "--elo-sidebar: #fafafa;", "--elo-muted: #71717a;")).toEqual([]);
     // The chat's canvas is the same well.
-    expect(rule(":root")).toContain("--mac-window: #08080a;");
+    expect(rule(":root")).toContain("--mac-window: var(--uk-bg);");
     expect(rule(".chat-view", chat)).toContain("--chat-source: #ffffff;");
     const titlebar = rule(".workspace__titlebar", shell);
     expect(titlebar).toContain("background: var(--elo-shell");
     expect(titlebar).not.toContain("border");
-    expect(missing(rule(".workspace__content"), "position: relative;", "margin: 0 8px 8px 0;", "border-radius: 12px;", "overflow: hidden;", "background: var(--elo-bg")).toEqual([]);
+    expect(missing(rule(".workspace__content"), "position: relative;", "margin: 0 8px 8px 0;", "border-radius: var(--uk-r-menu);", "overflow: hidden;", "background: var(--elo-bg")).toEqual([]);
     const edge = rule(".workspace__content::after");
-    expect(missing(edge, "inset: 0;", "border-radius: inherit;", "box-shadow: inset 0 0 0 0.5px var(--elo-card-edge", "pointer-events: none;", "z-index: 45;")).toEqual([]);
+    expect(missing(edge, "inset: 0;", "border-radius: inherit;", "box-shadow: inset 0 0 0 1px var(--elo-card-edge", "pointer-events: none;", "z-index: 45;")).toEqual([]);
     expect(rule(".hub-layout--sidebar-hidden .workspace__content")).toContain("margin: 0 8px 8px 8px;");
     // An open title bar menu hangs over the sheet's edge and over a chat pane.
     const level = (body: string) => Number(body.match(/z-index: (\d+);/)?.[1]);
@@ -167,8 +168,8 @@ describe("App workspace containment styles", () => {
 
   it("keeps focus rings, links and small chrome calm", () => {
     const light = rule('\n[data-theme="light"]');
-    expect(missing(rule(":root"), "--mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);", "--mac-link: #7aa2ff;")).toEqual([]);
-    expect(missing(light, "--mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);", "--mac-link: #3e63d8;")).toEqual([]);
+    expect(missing(rule(":root"), "color-scheme: dark;", "--mac-focus-color: light-dark(rgb(10 10 12 / .42), rgb(255 255 255 / .45));", "--mac-link: var(--uk-link);")).toEqual([]);
+    expect(missing(light, "color-scheme: light;")).toEqual([]);
     for (const sheet of [styles, shell, chat, turnRail, panel, board, settingsPage, dialogs]) {
       const green = [...sheet.matchAll(/([^{}]*:focus[^{}]*)\{([^}]*)}/g)].filter(([, , body]) => body!.includes("--mac-accent"));
       expect(green.map(([, selector]) => selector!.trim())).toEqual([]);

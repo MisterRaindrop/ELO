@@ -1,4 +1,5 @@
 @import "@fontsource-variable/inter";
+@import "./ui-kit/tokens.css";
 
 /*
  * The default type ships with the app, so it looks the same offline (licences: fonts/OFL-NOTICE.txt).
@@ -89,6 +90,7 @@
  * Names are a contract with every view and skin: add tokens, never rename one.
  */
 :root {
+  color-scheme: dark;
   --mac-font: "ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   --mac-mono: "Google Sans Code", "SF Mono", ui-monospace, Menlo, monospace;
   /* The chat sets its own family on .chat-view; other chat windows follow the app's. */
@@ -97,38 +99,38 @@
   --gsf-rond: 0;
   --gsf-wdth: 94;
   --gsf-wght: initial;
-  /* Motion: one curve; exits are shorter than entries; no overshoot anywhere. */
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --dur-press: 160ms;
-  --dur-pop: 150ms;
-  --dur-pop-out: 100ms;
-  --dur-sheet: 200ms;
-  --dur-sheet-out: 140ms;
-  /* Corner radii: rows and small controls, buttons and fields, cards, panels, popovers and sheets. */
-  --mac-radius-xs: 5px;
-  --mac-radius-sm: 6px;
-  --mac-radius: 8px;
-  --mac-radius-md: 10px;
-  --mac-radius-lg: 12px;
-  --mac-radius-xl: 14px;
+  /* Motion: one curve (ui-kit / feel-kit F10); exits are shorter than entries; no overshoot anywhere. */
+  --ease-out: var(--uk-ease);
+  --dur-press: var(--uk-fast);
+  --dur-pop: var(--uk-fast);
+  --dur-pop-out: var(--uk-close);
+  --dur-sheet: var(--uk-open);
+  --dur-sheet-out: var(--uk-close);
+  /* Corner radii mapped to ui-kit tokens (S1/S2). */
+  --mac-radius-xs: var(--uk-r-mini);
+  --mac-radius-sm: var(--uk-r-row);
+  --mac-radius: var(--uk-r-menu);
+  --mac-radius-md: var(--uk-r-menu);
+  --mac-radius-lg: var(--uk-r-card);
+  --mac-radius-xl: var(--uk-r-dialog);
 
-  /* Accent (state, selection, focus) and status colours. *-soft is a tinted fill; *-text reads on it. */
-  --mac-accent: #30d158;
-  --mac-accent-strong: #2a9d4a;
-  --mac-accent-soft: rgba(48, 209, 88, 0.15);
-  --mac-accent-text: #7ee69a;
-  --mac-on-accent: #ffffff;
-  --mac-blue: #0a84ff;
-  --mac-blue-soft: rgba(10, 132, 255, 0.17);
-  --mac-blue-text: #7cb8ff;
-  --mac-orange: #ff9f0a;
-  --mac-orange-soft: rgba(255, 159, 10, 0.16);
-  --mac-orange-text: #ffc266;
-  --mac-danger: #ff6961;
-  --mac-danger-soft: rgba(255, 105, 97, 0.15);
-  --mac-danger-text: #ff8a84;
-  /* Behind white text (a destructive button), where --mac-danger is too light to read on. */
-  --mac-danger-fill: #cc332b;
+  /* Semantic status colours: dots, small icons and destructive buttons; tinted fills turn neutral (C1/C3). */
+  --mac-accent: var(--uk-done);
+  --mac-accent-strong: var(--uk-done);
+  --mac-accent-soft: var(--uk-fill-2);
+  --mac-accent-text: var(--uk-done);
+  --mac-on-accent: var(--uk-on-primary);
+  --mac-blue: var(--uk-running);
+  --mac-blue-soft: var(--uk-fill-2);
+  --mac-blue-text: var(--uk-link);
+  --mac-orange: var(--uk-waiting);
+  --mac-orange-soft: var(--uk-fill-2);
+  --mac-orange-text: var(--uk-waiting);
+  --mac-danger: var(--uk-danger-text);
+  --mac-danger-soft: color-mix(in srgb, var(--uk-danger) 10%, transparent);
+  --mac-danger-text: var(--uk-danger-text);
+  /* Behind white text (a destructive button): matches dark --uk-danger (contrast >= 4.5:1). */
+  --mac-danger-fill: #d1443c;
   /* A Bot at work (its dot); yellow is the Bot views' "busy". */
   --mac-yellow: #ffd60a;
   --mac-purple: #bf8cff;
@@ -139,46 +141,46 @@
   --mac-codex-soft: rgba(159, 180, 255, 0.14);
   --mac-shell: #a5adb7;
   --mac-shell-soft: rgba(255, 255, 255, 0.07);
-  /* The main action of a view (新建任务, 允许, 发送): near-white on dark, near-black on light. */
-  --mac-primary: #f2f2f4;
-  --mac-primary-hover: #ffffff;
-  --mac-on-primary: #121214;
+  /* Primary action: at most one blue button per view (C2). */
+  --mac-primary: var(--uk-primary);
+  --mac-primary-hover: var(--uk-primary-hover);
+  --mac-on-primary: var(--uk-on-primary);
 
   /* Surfaces: the frame and side panels, the content well recessed into it, cards, sheets, menus. */
-  --mac-panel: #111114;
-  --mac-window: #08080a;
-  --mac-sidebar: rgba(17, 17, 20, 0.68);
-  --mac-toolbar: rgba(17, 17, 20, 0.88);
-  --mac-card: #1d1d20;
-  --mac-elevated: #26262a;
-  --mac-menu: rgba(34, 34, 39, 0.96);
-  --mac-fill: rgba(255, 255, 255, 0.045);
-  --mac-control: rgba(255, 255, 255, 0.07);
-  --mac-control-hover: rgba(255, 255, 255, 0.115);
-  --mac-hover: rgba(255, 255, 255, 0.06);
-  --mac-selection: rgba(255, 255, 255, 0.105);
-  --mac-separator: rgba(255, 255, 255, 0.075);
-  --mac-separator-strong: rgba(255, 255, 255, 0.13);
-  --mac-field-border: rgba(255, 255, 255, 0.12);
+  --mac-panel: var(--uk-shell);
+  --mac-window: var(--uk-bg);
+  --mac-sidebar: light-dark(rgb(250 250 250 / 0.72), rgb(17 17 20 / 0.68));
+  --mac-toolbar: light-dark(rgb(250 250 250 / 0.88), rgb(17 17 20 / 0.88));
+  --mac-card: var(--uk-raised);
+  --mac-elevated: var(--uk-raised);
+  --mac-menu: var(--uk-raised);
+  --mac-fill: var(--uk-fill-1);
+  --mac-control: var(--uk-fill-2);
+  --mac-control-hover: var(--uk-fill-3);
+  --mac-hover: var(--uk-fill-1);
+  --mac-selection: var(--uk-fill-3);
+  --mac-separator: var(--uk-line);
+  --mac-separator-strong: var(--uk-line-strong);
+  --mac-field-border: var(--uk-line);
 
-  /* Text. Tertiary keeps 4.5:1 on every surface, a selected row included, while fainter than secondary. */
-  --mac-text: rgba(255, 255, 255, 0.92);
-  --mac-secondary: rgba(235, 235, 245, 0.7);
-  --mac-tertiary: rgba(235, 235, 245, 0.55);
-  --mac-link: #7aa2ff;
+  /* Text hierarchy mapped to ui-kit tokens. */
+  --mac-text: var(--uk-fg);
+  --mac-secondary: var(--uk-fg-2);
+  --mac-tertiary: var(--uk-fg-3);
+  --mac-link: var(--uk-link);
 
-  --mac-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --mac-shadow-popover: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 40px rgba(0, 0, 0, 0.55);
-  --mac-shadow-sheet: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 70px rgba(0, 0, 0, 0.55);
-  --mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);
+  --mac-shadow-card: var(--uk-ring);
+  --mac-shadow-popover: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  --mac-shadow-sheet: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-dialog);
+  --mac-focus-color: light-dark(rgb(10 10 12 / .42), rgb(255 255 255 / .45));
   /* One outer shadow layer: callers put `inset` in front of it. */
-  --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
-  --mac-backdrop: rgba(0, 0, 0, 0.4);
+  --mac-focus-ring: 0 0 0 2px color-mix(in srgb, var(--uk-primary) 55%, transparent);
+  --mac-backdrop: var(--uk-backdrop);
   --z-popover: 110;
   --z-menu: 125;
   --z-modal: 150;
   --z-tooltip: 200;
-  accent-color: var(--mac-blue);
+  accent-color: var(--uk-primary);
   font-family: var(--mac-font);
   color: var(--mac-text);
   background: transparent;
@@ -189,6 +191,10 @@
   -webkit-font-smoothing: auto;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--mac-text) 20%, transparent) transparent;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
 }
 
 [data-reduce-effects="true"] *,
@@ -203,33 +209,36 @@
 }
 
 :root[data-reduce-effects="true"] {
-  --mac-sidebar: #111114;
-  --mac-toolbar: #111114;
-  --mac-menu: #1e1e22;
-  --elo-menu: #222227;
-  --elo-float-bg: #1e1e23;
+  --uk-fast: 1ms;
+  --uk-open: 1ms;
+  --uk-close: 1ms;
+  --mac-sidebar: var(--uk-shell);
+  --mac-toolbar: var(--uk-shell);
+  --mac-menu: var(--uk-raised);
+  --elo-menu: var(--uk-raised);
+  --elo-float-bg: var(--uk-raised);
 }
 
 :root[data-reduce-effects="true"][data-theme="light"] {
-  --mac-sidebar: #f5f5f7;
-  --mac-toolbar: #f5f5f7;
-  --mac-menu: #ffffff;
-  --elo-menu: #ffffff;
-  --elo-float-bg: #ffffff;
+  --mac-sidebar: var(--uk-shell);
+  --mac-toolbar: var(--uk-shell);
+  --mac-menu: var(--uk-raised);
+  --elo-menu: var(--uk-raised);
+  --elo-float-bg: var(--uk-raised);
 }
 
 :root[data-performance-mode="true"] {
-  background: var(--mac-window, #08080a);
-  --mac-sidebar: #111114;
-  --mac-toolbar: #111114;
-  --mac-menu: #1e1e22;
+  background: var(--mac-window, var(--uk-bg));
+  --mac-sidebar: var(--uk-shell);
+  --mac-toolbar: var(--uk-shell);
+  --mac-menu: var(--uk-raised);
 }
 
 :root[data-performance-mode="true"][data-theme="light"] {
-  background: var(--mac-window, #ffffff);
-  --mac-sidebar: #f5f5f7;
-  --mac-toolbar: #f5f5f7;
-  --mac-menu: #ffffff;
+  background: var(--mac-window, var(--uk-bg));
+  --mac-sidebar: var(--uk-shell);
+  --mac-toolbar: var(--uk-shell);
+  --mac-menu: var(--uk-raised);
 }
 
 [data-performance-mode="true"] *,
@@ -240,20 +249,9 @@
 }
 
 [data-theme="light"] {
-  --mac-accent: #1f9d47;
-  --mac-accent-strong: #16803a;
-  --mac-accent-soft: rgba(31, 157, 71, 0.12);
-  --mac-accent-text: #136f32;
-  --mac-blue: #0a6fe0;
-  --mac-blue-soft: rgba(10, 111, 224, 0.1);
-  --mac-blue-text: #0a5cbc;
-  --mac-orange: #dd7a00;
-  --mac-orange-soft: rgba(221, 122, 0, 0.12);
-  --mac-orange-text: #9a5500;
-  --mac-danger: #d23a30;
-  --mac-danger-soft: rgba(210, 58, 48, 0.1);
-  --mac-danger-text: #b42d24;
-  --mac-danger-fill: #d23a30;
+  color-scheme: light;
+  /* Matches light --uk-danger (contrast >= 4.5:1 against white). */
+  --mac-danger-fill: #c8372f;
   --mac-yellow: #d9a400;
   --mac-purple: #8a4fd8;
   --mac-claude: #c15a31;
@@ -262,34 +260,6 @@
   --mac-codex-soft: rgba(75, 95, 209, 0.1);
   --mac-shell: #6b6f78;
   --mac-shell-soft: rgba(0, 0, 0, 0.06);
-  --mac-primary: #141413;
-  --mac-primary-hover: #2c2b28;
-  --mac-on-primary: #fcfcfa;
-  --mac-panel: #f5f5f7;
-  --mac-window: #ffffff;
-  --mac-sidebar: rgba(245, 245, 247, 0.72);
-  --mac-toolbar: rgba(245, 245, 247, 0.88);
-  --mac-card: #ffffff;
-  --mac-elevated: #ebebed;
-  --mac-menu: rgba(255, 255, 255, 0.97);
-  --mac-fill: rgba(20, 20, 19, 0.04);
-  --mac-control: rgba(20, 20, 19, 0.055);
-  --mac-control-hover: rgba(20, 20, 19, 0.09);
-  --mac-hover: rgba(20, 20, 19, 0.055);
-  --mac-selection: rgba(20, 20, 19, 0.09);
-  --mac-separator: rgba(20, 20, 19, 0.08);
-  --mac-separator-strong: rgba(20, 20, 19, 0.13);
-  --mac-field-border: rgba(20, 20, 19, 0.13);
-  --mac-text: #141413;
-  --mac-secondary: #3d3c38;
-  --mac-tertiary: #62615b;
-  --mac-link: #3e63d8;
-  --mac-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.05);
-  --mac-shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 32px rgba(0, 0, 0, 0.13);
-  --mac-shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 70px rgba(0, 0, 0, 0.18);
-  --mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);
-  --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
-  --mac-backdrop: rgba(0, 0, 0, 0.18);
   color: var(--mac-text);
   background: transparent;
 }
@@ -560,7 +530,7 @@ time,
   .workspace__titlebar,
   .session-hub__titlebar,
   .session-hub__list {
-    transition: opacity 160ms ease;
+    transition: opacity var(--uk-fast) var(--uk-ease);
   }
 }
 
@@ -623,38 +593,33 @@ time,
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  /* No fade: an opacity change would stop the sidebar's own blur while it moves. */
+  /* Sidebar open/close translates in --uk-open (200ms); workspace content switches instantaneously (0ms, feel-kit F10). */
   .hub-sidebar-shell {
-    transition: transform 220ms var(--ease-out), visibility 0s;
+    transition: transform var(--uk-open) var(--uk-ease), visibility 0s;
   }
 
   .hub-layout--sidebar-hidden .hub-sidebar-shell {
-    transition: transform 220ms var(--ease-out), visibility 0s 220ms;
+    transition: transform var(--uk-open) var(--uk-ease), visibility 0s var(--uk-open);
   }
 
-  .hub-layout[data-sidebar-motion="showing"] {
-    grid-template-columns: 0 0 minmax(0, 1fr);
-  }
-
-  /* The content rides along with the sidebar edge; the column beyond the window is clipped. */
   .hub-layout[data-sidebar-motion="hiding"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace, .daily-chat-workspace) {
-    animation: hub-content-follow-out 220ms var(--ease-out);
+    animation: hub-content-follow-out 0ms;
   }
 
   .hub-layout[data-sidebar-motion="showing"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace, .daily-chat-workspace) {
-    animation: hub-content-follow-in 220ms var(--ease-out) forwards;
+    animation: hub-content-follow-in 0ms;
   }
 }
 
 @keyframes hub-content-follow-out {
   from {
-    transform: translateX(calc(var(--sidebar-width, 290px) + 1px));
+    transform: translateX(0);
   }
 }
 
 @keyframes hub-content-follow-in {
   to {
-    transform: translateX(calc(var(--sidebar-width, 290px) + 1px));
+    transform: translateX(0);
   }
 }
 
@@ -675,7 +640,7 @@ time,
   outline: none;
   background: var(--mac-separator);
   opacity: 1;
-  transition: opacity 120ms ease;
+  transition: opacity var(--uk-fast) var(--uk-ease);
 }
 
 /* The workspace continues the sidebar's tone and its sheet has an edge of its own. A line here would
@@ -706,7 +671,7 @@ time,
   background: color-mix(in srgb, var(--mac-text) 24%, transparent);
   opacity: 0;
   content: "";
-  transition: opacity 150ms ease, background 150ms ease;
+  transition: opacity var(--uk-fast) var(--uk-ease), background-color var(--uk-fast) var(--uk-ease);
 }
 
 .hub-resizer:hover::after,
@@ -779,7 +744,7 @@ time,
   min-width: 0;
   min-height: 0;
   height: 100%;
-  grid-template-rows: var(--elo-topbar-height, 46px) minmax(0, 1fr);
+  grid-template-rows: var(--elo-topbar-height, 40px) minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -803,7 +768,7 @@ time,
   min-height: 0;
   margin: 0 8px 8px 0;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: var(--uk-r-menu);
   background: var(--elo-bg, var(--mac-window));
 }
 
@@ -813,7 +778,7 @@ time,
   z-index: 45;
   inset: 0;
   border-radius: inherit;
-  box-shadow: inset 0 0 0 0.5px var(--elo-card-edge, var(--mac-separator));
+  box-shadow: inset 0 0 0 1px var(--elo-card-edge, var(--uk-line));
   content: "";
   pointer-events: none;
 }
@@ -822,28 +787,26 @@ time,
   margin: 0 8px 8px 8px;
 }
 
-/* That left margin comes and goes with the hidden layout, so it is held, like the columns, until the
-   sidebar's slide ends. Moving the sheet across it keeps its edge from jumping at either end. */
+/* Workspace sheet switches cleanly without follow-slide transitions (feel-kit F10). */
 @media (prefers-reduced-motion: no-preference) {
   .hub-layout[data-sidebar-motion="hiding"] .workspace__content {
-    animation: workspace-sheet-follow-out 220ms var(--ease-out);
+    animation: workspace-sheet-follow-out 0ms;
   }
 
   .hub-layout[data-sidebar-motion="showing"] .workspace__content {
-    margin-left: 8px;
-    animation: workspace-sheet-follow-in 220ms var(--ease-out) forwards;
+    animation: workspace-sheet-follow-in 0ms;
   }
 }
 
 @keyframes workspace-sheet-follow-out {
   from {
-    transform: translateX(-8px);
+    transform: translateX(0);
   }
 }
 
 @keyframes workspace-sheet-follow-in {
   to {
-    transform: translateX(-8px);
+    transform: translateX(0);
   }
 }
 
@@ -923,22 +886,16 @@ time,
   max-width: 420px;
   gap: 3px;
   padding: 12px 14px;
-  border-radius: var(--mac-radius-lg);
+  border-radius: var(--uk-r-card);
   color: var(--mac-text);
   background: var(--mac-menu);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-danger);
-  backdrop-filter: saturate(180%) blur(30px);
-}
-
-/* The toast dismisses on click; hint at that like a macOS notification. */
-.app-error {
   cursor: default;
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  transition: background-color var(--uk-fast) var(--uk-ease), box-shadow var(--uk-fast) var(--uk-ease);
 }
 
 .app-error:hover {
-  transform: translateY(-1px);
   box-shadow: var(--mac-shadow-sheet), inset 3px 0 0 var(--mac-danger);
 }
 
@@ -1013,13 +970,13 @@ time,
 .terminal-workspace > header span,
 .terminal-workspace > header small {
   color: var(--mac-tertiary);
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
 }
 
 .terminal-workspace > header strong {
   color: var(--mac-text);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-strong);
 }
 
 /* The linked task: a small chip; hover answers in the plain text colour. */
@@ -1027,17 +984,18 @@ time,
   display: flex;
   min-width: 0;
   max-width: min(42vw, 460px);
-  height: 22px;
+  height: var(--uk-h-sm);
   align-items: center;
   gap: 6px;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--mac-radius-sm);
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: var(--mac-control);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
   cursor: default;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .terminal-workspace__task > span:nth-child(2) {
@@ -1069,30 +1027,30 @@ time,
   align-items: center;
   gap: 12px;
   margin: 62px 16px;
-  padding: 9px 11px;
-  border-radius: var(--mac-radius-md);
+  padding: 9px 12px;
+  border-radius: var(--uk-r-card);
   color: var(--mac-text);
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-danger);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .terminal-error button {
   flex: 0 0 auto;
-  height: 26px;
-  padding: 0 10px;
+  height: var(--uk-h);
+  padding: 0 12px;
   border: 0;
-  border-radius: var(--mac-radius-sm);
+  border-radius: var(--uk-r-full);
   color: var(--mac-text);
-  background: var(--mac-card);
-  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
-  font-size: 12px;
-  font-weight: 550;
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   cursor: default;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .terminal-error button:hover {
-  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+  background: var(--uk-fill-3);
 }
 
 .terminal-empty {
@@ -1109,33 +1067,35 @@ time,
   width: 56px;
   height: 56px;
   place-items: center;
-  border-radius: var(--mac-radius-xl);
+  border-radius: var(--uk-r-card);
   color: var(--mac-secondary);
   background: var(--mac-control);
-  font-size: 26px;
+  font-size: var(--uk-t-hero);
 }
 
 .terminal-empty h2 {
   margin: 16px 0 4px;
   color: var(--mac-text);
-  font-size: 17px;
-  font-weight: 600;
+  font-size: var(--uk-t-head);
+  font-weight: var(--uk-w-strong);
 }
 
 .terminal-empty p {
   margin: 0 0 16px;
-  font-size: 12px;
+  font-size: var(--uk-t-note);
 }
 
 .terminal-empty button {
-  height: 32px;
+  height: var(--uk-h-lg);
   padding: 0 14px;
   border: 0;
-  border-radius: var(--mac-radius);
+  border-radius: var(--uk-r-full);
   color: var(--mac-on-primary);
   background: var(--mac-primary);
-  font-weight: 550;
+  font-size: var(--uk-t-ui);
+  font-weight: var(--uk-w-medium);
   cursor: default;
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .terminal-empty button:hover {
@@ -1161,12 +1121,12 @@ time,
   max-width: min(560px, calc(100% - 32px));
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
-  border-radius: var(--mac-radius);
+  padding: 6px 12px;
+  border-radius: var(--uk-r-card);
   color: var(--mac-text);
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-popover);
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   pointer-events: none;
 }
 
@@ -1179,7 +1139,7 @@ time,
   width: 7px;
   height: 7px;
   flex: 0 0 auto;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   background: var(--mac-orange);
 }
 
@@ -1196,12 +1156,18 @@ time,
 }
 
 .takeover-banner__actions button {
-  padding: 3px 9px;
+  height: var(--uk-h-sm);
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--mac-radius-sm);
+  border-radius: var(--uk-r-full);
   color: var(--mac-text);
-  background: var(--mac-control-hover);
-  font-size: 12px;
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  transition: background-color var(--uk-fast) var(--uk-ease);
+}
+
+.takeover-banner__actions button:hover {
+  background: var(--uk-fill-3);
 }
 
 /* ---------------------------------------------------------------- motion shared by every view */
@@ -1230,7 +1196,7 @@ time,
 @keyframes mac-pop-in {
   from {
     opacity: 0;
-    transform: scale(0.96);
+    transform: scale(0.95);
   }
 }
 
@@ -1271,26 +1237,22 @@ time,
   pointer-events: none;
   background: var(--mac-selection);
   transition:
-    transform var(--dur-sheet) var(--ease-out),
-    width var(--dur-sheet) var(--ease-out),
-    height var(--dur-sheet) var(--ease-out),
-    opacity 120ms ease;
+    transform var(--uk-open) var(--uk-ease),
+    width var(--uk-open) var(--uk-ease),
+    height var(--uk-open) var(--uk-ease),
+    opacity var(--uk-close) var(--uk-ease);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .glide {
-    transition: opacity 120ms ease;
+    transition: opacity var(--uk-close) var(--uk-ease);
   }
 }
 
-/* Pressing a control answers at once. Sidebar session rows are left out: they slide sideways to reveal actions. */
+/* Hover/press feedback: color and background only, no press scale bounce (feel-kit F10/F21). */
 @media (prefers-reduced-motion: no-preference) {
   button:is(.icon-button, .sidebar-section__toggle, .session-hub__collapse, .bot-toolbar-button, .bot-thread-chip, .bot-thread-bar__toggle, .bot-conversation, .bot-composer__permission, .bot-composer__model, .bot-composer__effort, .bot-message__actions button) {
-    transition: transform var(--dur-press) var(--ease-out), background-color 120ms ease, color 120ms ease;
-  }
-
-  button:is(.icon-button, .sidebar-section__toggle, .session-hub__collapse, .bot-toolbar-button, .bot-thread-chip, .bot-thread-bar__toggle, .bot-conversation, .bot-composer__permission, .bot-composer__model, .bot-composer__effort, .bot-message__actions button):not(:disabled):active {
-    transform: scale(0.97);
+    transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
   }
 }
 
@@ -1336,8 +1298,7 @@ time,
   align-items: flex-start;
   padding-top: 12vh;
   background: var(--mac-backdrop);
-  /* Fade the colour, not opacity: an opacity animation here would make the palette's blur see only this layer. */
-  animation: command-palette-backdrop-in var(--dur-pop) ease-out both;
+  animation: command-palette-backdrop-in var(--uk-fast) var(--uk-ease) both;
 }
 
 .command-palette {
@@ -1347,14 +1308,12 @@ time,
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
-  border-radius: var(--mac-radius-xl);
+  border-radius: var(--uk-r-dialog);
   color: var(--mac-text);
   background: var(--mac-menu);
   box-shadow: var(--mac-shadow-sheet);
   font-family: var(--mac-font);
-  -webkit-backdrop-filter: blur(30px) saturate(1.6);
-  backdrop-filter: blur(30px) saturate(1.6);
-  animation: command-palette-in var(--dur-sheet) var(--ease-out) both;
+  animation: command-palette-in var(--uk-open) var(--uk-ease) both;
 }
 
 .command-palette__input {
@@ -1365,7 +1324,7 @@ time,
   border-bottom: 1px solid var(--mac-separator);
   color: var(--mac-text);
   background: transparent;
-  font: 15px var(--mac-font);
+  font: var(--uk-t-head) var(--mac-font);
   outline: none;
 }
 
@@ -1392,10 +1351,10 @@ time,
   height: var(--palette-row-height);
   right: 6px;
   left: 6px;
-  border-radius: var(--mac-radius);
+  border-radius: var(--uk-r-row);
   background: var(--mac-selection);
   pointer-events: none;
-  transition: transform var(--dur-pop) var(--ease-out);
+  transition: transform var(--uk-fast) var(--uk-ease);
 }
 
 .command-palette__item {
@@ -1406,7 +1365,7 @@ time,
   align-items: center;
   gap: 10px;
   padding: 0 10px;
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
   cursor: default;
 }
 
@@ -1428,7 +1387,7 @@ time,
   max-width: 55%;
   overflow: hidden;
   color: var(--mac-tertiary);
-  font-size: 11px;
+  font-size: var(--uk-t-tiny);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1438,10 +1397,10 @@ time,
   white-space: nowrap;
   margin-left: auto;
   padding: 3px 5px;
-  border-radius: var(--mac-radius-xs);
+  border-radius: var(--uk-r-mini);
   color: var(--mac-tertiary);
   background: var(--mac-control);
-  font: 500 10.5px/1 var(--mac-font);
+  font: var(--uk-w-medium) var(--uk-t-tiny)/1 var(--mac-font);
 }
 
 .command-palette__item--active {
@@ -1456,11 +1415,11 @@ time,
   margin: 0;
   padding: 12px 10px;
   color: var(--mac-tertiary);
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
 }
 
 [data-presence="closing"] .command-palette-backdrop {
-  animation: command-palette-backdrop-out 120ms ease-out both;
+  animation: command-palette-backdrop-out var(--uk-close) var(--uk-ease) both;
 }
 
 @keyframes command-palette-backdrop-in {
@@ -1476,13 +1435,13 @@ time,
 }
 
 [data-presence="closing"] .command-palette {
-  animation: mac-pop-out 120ms ease-out both;
+  animation: mac-pop-out var(--uk-close) var(--uk-ease) both;
 }
 
 @keyframes command-palette-in {
   from {
     opacity: 0;
-    transform: translateY(-8px) scale(0.97);
+    transform: translateY(-8px) scale(0.95);
   }
 }
 
@@ -1504,7 +1463,7 @@ time,
   bottom: 0;
   width: 100%;
   transform-origin: bottom center;
-  transition: transform 320ms var(--ease-out), opacity 320ms ease;
+  transition: transform var(--uk-open) var(--uk-ease), opacity var(--uk-close) var(--uk-ease);
 }
 
 .toast__card {
@@ -1513,20 +1472,18 @@ time,
   gap: 10px;
   padding: 11px 12px 11px 13px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--uk-r-card);
   color: var(--mac-text);
-  background: color-mix(in srgb, var(--mac-menu) 92%, transparent);
+  background: var(--uk-raised);
   box-shadow: var(--mac-shadow-popover);
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   line-height: 1.45;
-  -webkit-backdrop-filter: blur(24px) saturate(1.7);
-  backdrop-filter: blur(24px) saturate(1.7);
-  animation: toast-in 320ms var(--ease-out) both;
+  animation: toast-in var(--uk-open) var(--uk-ease) both;
 }
 
 @media (forced-colors: active) {
   .toast__card {
-    border: 1px solid CanvasText;
+    border: 1px solid CanvasText; /* ui-kit-ignore: forced-colors high contrast fallback */
   }
 }
 
@@ -1536,7 +1493,7 @@ time,
   height: 7px;
   flex: none;
   margin-top: 6px;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   background: var(--mac-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--mac-accent) 18%, transparent);
 }
@@ -1552,7 +1509,7 @@ time,
 
 .toast__title {
   color: var(--mac-text);
-  font-weight: 580;
+  font-weight: var(--uk-w-medium);
   letter-spacing: -0.01em;
 }
 
@@ -1562,8 +1519,8 @@ time,
   max-height: 6.5em;
   overflow-y: auto;
   color: var(--mac-secondary);
-  font-size: 11.5px;
-  font-weight: 400;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-normal);
   line-height: 1.45;
   white-space: pre-line;
   overflow-wrap: anywhere;
@@ -1574,29 +1531,28 @@ time,
   margin-left: auto;
   flex: none;
   align-self: flex-start;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid color-mix(in srgb, var(--mac-text) 10%, transparent);
-  border-radius: 7px;
+  height: var(--uk-h-sm);
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
-  background: color-mix(in srgb, var(--mac-text) 6%, transparent);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  cursor: default;
+  transition: background-color var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease);
 }
 
 .toast__card button:hover,
 .toast__dismiss:hover {
   color: var(--mac-text);
-  background: color-mix(in srgb, var(--mac-text) 14%, transparent);
-  border-color: color-mix(in srgb, var(--mac-text) 16%, transparent);
+  background: var(--uk-fill-3);
 }
 
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(24px);
+    transform: translateY(8px);
   }
 }
 
@@ -1615,7 +1571,7 @@ time,
   }
 
   .toast {
-    transition: opacity 320ms ease;
+    transition: opacity var(--uk-close) var(--uk-ease);
   }
 }
 
@@ -1629,14 +1585,14 @@ time,
   width: 38px;
   height: 38px;
   place-items: center;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   color: var(--mac-secondary);
   background: var(--mac-elevated);
   box-shadow: var(--mac-shadow-popover);
   opacity: 0;
   pointer-events: none;
   transform: translate(calc(-60px + 60px * var(--swipe-progress, 0)), -50%) scale(calc(0.7 + 0.3 * var(--swipe-progress, 0)));
-  transition: opacity 160ms ease, color 120ms ease, background-color 120ms ease;
+  transition: opacity var(--uk-fast) var(--uk-ease), color var(--uk-fast) var(--uk-ease), background-color var(--uk-fast) var(--uk-ease);
 }
 
 .swipe-nav-indicator[data-direction="forward"] {
@@ -1658,14 +1614,14 @@ time,
 }
 
 .swipe-nav-indicator--ready {
-  color: #fff;
-  background: var(--mac-accent-strong);
+  color: var(--uk-on-primary);
+  background: var(--uk-primary);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .swipe-nav-indicator,
   .swipe-nav-indicator[data-direction="forward"] {
-    transition: opacity 160ms ease;
+    transition: opacity var(--uk-fast) var(--uk-ease);
   }
 }
 
