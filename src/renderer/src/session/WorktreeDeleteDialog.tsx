@@ -23,7 +23,9 @@ import {
 } from "../../../shared/worktree-cleanup";
 import { branchLine, flagLabel, lossLines, sessionLabel } from "../cleanup/worktree-cleanup-model";
 import type { WorktreeInvoke } from "./useWorktreeOverviews";
+import "../ui-kit/tokens.css";
 import "./worktrees.css";
+import "../forms/dialogs.css";
 
 export interface WorktreeDeleteTarget {
   hostId: string;
@@ -123,6 +125,7 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
     : { kind: "checking" });
   const [dontAsk, setDontAsk] = useState(false);
   const dialog = useRef<HTMLElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
 
   const inspect = useCallback((): (() => void) => {
     let active = true;
@@ -169,16 +172,16 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
 
   const busy = phase.kind === "removing";
   const close = (): void => { if (!busy) onClose(); };
-  useFocusScope(dialog, { kind: "modal", onEscape: close });
+  useFocusScope(dialog, { kind: "modal", initialFocus: cancelRef, onEscape: close });
   const candidate = phase.kind === "ready" || phase.kind === "removing" ? phase.candidate : undefined;
   const locks = candidate && hasWorktreeCleanupLock(candidate) ? candidate.flags.filter((flag) => WORKTREE_CLEANUP_LOCKS.has(flag)) : [];
   const losses = candidate ? lossLines(candidate, language) : [];
   const branch = candidate ? branchLine(candidate, true, language) : undefined;
 
   return (
-    <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
       <section
-        className="wtd-dialog"
+        className="wtd-dialog wtd-dialog--confirm dialog-uk dialog-uk--confirm"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-title"
@@ -229,11 +232,11 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
         {phase.kind === "ready" && phase.error ? <p className="wtd-error" role="alert">{phase.error}</p> : null}
         <footer className="wtd-footer">
           {phase.kind === "kept" ? (
-            <button type="button" className="wtd-primary" onClick={onClose}>{t.ok}</button>
+            <button type="button" ref={cancelRef} className="wtd-primary" onClick={onClose}>{t.ok}</button>
           ) : (
             <>
               {phase.kind === "error" || (phase.kind === "ready" && phase.stale) ? <button type="button" onClick={() => inspect()}>{t.recheck}</button> : null}
-              <button type="button" onClick={close} disabled={busy}>{candidate && !locks.length ? t.cancel : t.close}</button>
+              <button type="button" ref={cancelRef} onClick={close} disabled={busy}>{candidate && !locks.length ? t.cancel : t.close}</button>
               {candidate && !locks.length && !(phase.kind === "ready" && phase.stale) ? (
                 <button type="button" className="wtd-danger" disabled={busy || Boolean(active)} onClick={() => remove(candidate)}>{busy ? t.removing : t.remove}</button>
               ) : null}

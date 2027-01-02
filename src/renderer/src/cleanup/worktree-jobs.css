@@ -8,21 +8,51 @@
   max-height: 60vh;
   display: grid;
   gap: 10px;
-  padding: 24px;
+  padding: var(--uk-gap-5);
   box-sizing: border-box;
   overflow-y: auto;
   pointer-events: none;
 }
 
 .worktree-notices .toast__card {
-  border-radius: 18px;
-  corner-shape: squircle;
-  box-shadow: 0 4px 14px rgb(0 0 0 / 14%);
+  border: 0;
+  border-radius: var(--uk-r-card);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
   pointer-events: auto;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  animation: worktree-notice-in var(--uk-open) var(--uk-ease) both;
+}
+
+@keyframes worktree-notice-in {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+  }
 }
 
 .worktree-notices .toast__card button {
-  border-radius: 999px;
+  height: var(--uk-h-sm);
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
+}
+
+.worktree-notices .toast__card button:hover {
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
+}
+
+.worktree-notices .toast__card button:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .worktree-notices .toast__text button {
@@ -37,8 +67,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
-  color: var(--mac-secondary);
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-fg-3);
   white-space: nowrap;
   flex-shrink: 0;
 }

@@ -1,19 +1,19 @@
-/* The sidebar inbox opens from the bell in place of the folders. */
+/* The sidebar inbox opens from the bell in place of the folders; styled with ui-kit tokens. */
 
 .activity-panel {
-  --sidebar-hover: var(--mac-hover, var(--mac-control));
-  --sidebar-active: var(--mac-selection);
-  --sidebar-waiting: var(--mac-orange, #ff9f0a);
-  --sidebar-waiting-text: var(--mac-orange-text, color-mix(in srgb, var(--mac-orange, #ff9f0a) 82%, var(--mac-text)));
-  --sidebar-prompt: var(--mac-purple, #bf5af2);
-  --sidebar-prompt-text: color-mix(in srgb, var(--mac-purple, #bf5af2) 86%, var(--mac-text));
-  --sidebar-failed: var(--mac-danger, #ff6961);
-  --sidebar-failed-text: var(--mac-danger-text, var(--mac-danger, #ff6961));
-  --sidebar-working: var(--mac-blue, #0a84ff);
-  --sidebar-working-text: var(--mac-blue-text, var(--mac-blue, #0a84ff));
-  --sidebar-done: var(--mac-accent, #30d158);
-  --sidebar-done-text: var(--mac-accent-text, var(--mac-accent, #30d158));
-  --sidebar-done-read: color-mix(in srgb, var(--mac-accent, #30d158) 42%, var(--mac-tertiary));
+  --sidebar-hover: var(--uk-fill-1);
+  --sidebar-active: var(--uk-fill-3);
+  --sidebar-waiting: var(--uk-waiting);
+  --sidebar-waiting-text: var(--uk-waiting);
+  --sidebar-prompt: var(--uk-waiting);
+  --sidebar-prompt-text: var(--uk-waiting);
+  --sidebar-failed: var(--uk-danger);
+  --sidebar-failed-text: var(--uk-danger-text);
+  --sidebar-working: var(--uk-running);
+  --sidebar-working-text: var(--uk-link);
+  --sidebar-done: var(--uk-done);
+  --sidebar-done-text: var(--uk-done);
+  --sidebar-done-read: var(--uk-idle);
   display: flex;
   min-height: 0;
   flex: 1;
@@ -25,37 +25,44 @@
   height: 30px;
   flex: 0 0 auto;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   padding: 0 10px 0 18px;
-  color: var(--mac-tertiary);
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-strong);
 }
 
 .activity-panel__title {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
 }
 
 .activity-panel__filter {
   display: flex;
-  height: 28px;
+  height: var(--uk-h-lg);
   flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   margin: 2px 10px 6px;
-  padding: 0 6px 0 8px;
-  border-radius: 7px;
-  color: var(--mac-tertiary);
-  background: var(--mac-control);
+  padding: 0 8px 0 11px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  transition: box-shadow var(--uk-fast);
+}
+
+.activity-panel__filter:focus-within {
+  box-shadow: var(--uk-focus-field);
 }
 
 .activity-panel__filter input {
   min-width: 0;
   flex: 1;
   border: 0;
-  color: var(--mac-text);
+  color: var(--uk-fg);
   background: transparent;
-  font: 12px var(--mac-font);
+  font-family: var(--uk-font);
+  font-size: var(--uk-t-menu);
   outline: none;
 }
 
@@ -65,20 +72,26 @@
 
 .activity-panel__filter-clear {
   display: grid;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   padding: 0;
   place-items: center;
   border: 0;
-  border-radius: 50%;
-  color: var(--mac-tertiary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-3);
   background: transparent;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
+}
+
+.activity-panel__filter-clear:hover {
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .activity-panel__notice {
   margin: 0 14px 6px;
-  color: var(--mac-tertiary);
-  font-size: 11.5px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
 }
 
 .activity-panel__list {
@@ -93,9 +106,9 @@
 
 .activity-panel__empty {
   margin: 12px 10px;
-  color: var(--mac-tertiary);
-  font-size: 12px;
-  line-height: 1.5;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .activity-inbox-zero {
@@ -104,16 +117,16 @@
 
 .activity-inbox-zero__title {
   margin: 0;
-  color: var(--mac-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-medium);
 }
 
 .activity-inbox-zero__hint {
   margin: 3px 0 0;
-  color: var(--mac-tertiary);
-  font-size: 11.5px;
-  line-height: 1.45;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .activity-group {
@@ -121,12 +134,12 @@
 }
 
 .activity-group + .activity-group {
-  margin-top: 4px;
+  margin-top: var(--uk-gap-2);
 }
 
 .activity-group--bottom-anchor {
   margin-top: auto !important;
-  padding-top: 8px;
+  padding-top: var(--uk-gap-2);
 }
 
 .activity-inbox__toolbar {
@@ -142,16 +155,16 @@
   top: 0;
   display: flex;
   width: 100%;
-  height: 28px;
+  height: var(--uk-h);
   align-items: center;
   gap: 6px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-tertiary);
-  background: var(--mac-sidebar);
-  font-size: 12px;
-  font-weight: 500;
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg-3);
+  background: var(--uk-shell);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   text-align: left;
 }
 
@@ -160,7 +173,7 @@
 }
 
 button.activity-group__header:not(:disabled):hover {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
 }
 
 .activity-group__label {
@@ -172,21 +185,22 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-group__settle-read {
-  padding: 2px 6px;
+  padding: 2px 8px;
   border: 0;
-  border-radius: 5px;
-  color: var(--mac-tertiary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-3);
   background: transparent;
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
   white-space: nowrap;
-  cursor: pointer;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-group__settle-read:hover,
 .activity-group__settle-read:focus-visible {
-  color: var(--mac-text);
-  background: var(--mac-control);
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .activity-group__chevron {
@@ -199,9 +213,9 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-group__count {
   flex: 0 0 auto;
-  color: var(--mac-tertiary);
-  font-size: 11.5px;
-  font-weight: 400;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-normal);
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
@@ -210,12 +224,12 @@ button.activity-group__header:not(:disabled):hover {
   position: relative;
   display: flex;
   align-items: flex-start;
-  border-radius: 8px;
-  transition: background 120ms ease;
+  border-radius: var(--uk-r-row);
+  transition: background-color var(--uk-fast);
 }
 
 .activity-row + .activity-row {
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .activity-row--approval,
@@ -224,62 +238,14 @@ button.activity-group__header:not(:disabled):hover {
   overflow: hidden;
 }
 
-.activity-row--approval::before,
-.activity-row--prompt::before,
-.activity-row--failed::before {
-  position: absolute;
-  top: 4px;
-  bottom: 4px;
-  left: 0;
-  width: 2.5px;
-  border-radius: 0 2px 2px 0;
-  content: "";
-  pointer-events: none;
-}
-
-.activity-row--approval {
-  background: color-mix(in srgb, var(--sidebar-waiting) 7%, transparent);
-}
-
-.activity-row--approval::before {
-  background: var(--sidebar-waiting);
-}
-
-.activity-row--approval:hover {
-  background: color-mix(in srgb, var(--sidebar-waiting) 12%, var(--sidebar-hover));
-}
-
-.activity-row--prompt {
-  background: color-mix(in srgb, var(--sidebar-prompt) 7%, transparent);
-}
-
-.activity-row--prompt::before {
-  background: var(--sidebar-prompt);
-}
-
-.activity-row--prompt:hover {
-  background: color-mix(in srgb, var(--sidebar-prompt) 12%, var(--sidebar-hover));
-}
-
-.activity-row--failed {
-  background: color-mix(in srgb, var(--sidebar-failed) 7%, transparent);
-}
-
-.activity-row--failed::before {
-  background: var(--sidebar-failed);
-}
-
-.activity-row--failed:hover {
-  background: color-mix(in srgb, var(--sidebar-failed) 12%, var(--sidebar-hover));
-}
-
+/* Status color stays on small dots/icons; row surface remains neutral (ui-kit C3). */
 .activity-row--done.activity-row--read .activity-row__title {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
 }
 
 .activity-row--done.activity-row--read:hover .activity-row__title,
 .activity-row--done.activity-row--read.activity-row--selected .activity-row__title {
-  color: var(--mac-text);
+  color: var(--uk-fg);
 }
 
 .activity-row:hover {
@@ -288,7 +254,8 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-access-request {
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--uk-r-row);
+  transition: background-color var(--uk-fast);
 }
 
 .activity-access-request:hover {
@@ -321,11 +288,11 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-row--settled .activity-row__title {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
 }
 
 .activity-row--settled:is(:hover, :focus-within, .activity-row--selected) .activity-row__title {
-  color: var(--mac-text);
+  color: var(--uk-fg);
 }
 
 .activity-row__main {
@@ -333,11 +300,11 @@ button.activity-group__header:not(:disabled):hover {
   min-width: 0;
   flex: 1;
   align-items: flex-start;
-  gap: 8px;
+  gap: var(--uk-gap-2);
   padding: 6px 4px 6px 8px;
   border: 0;
-  border-radius: 8px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg);
   background: transparent;
   text-align: left;
 }
@@ -354,35 +321,36 @@ button.activity-group__header:not(:disabled):hover {
   display: flex;
   min-width: 0;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--uk-gap-2);
 }
 
 .activity-row__title {
   overflow: hidden;
   min-width: 0;
   flex: 1;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--uk-t-menu);
+  font-weight: var(--uk-w-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .activity-row--unread .activity-row__title {
-  font-weight: 650;
+  font-weight: var(--uk-w-strong);
 }
 
 .activity-row__time {
   flex: 0 0 auto;
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
+  font-variant-numeric: tabular-nums;
 }
 
 .activity-row__detail {
   display: -webkit-box;
   overflow: hidden;
-  color: var(--mac-secondary);
-  font-size: 12px;
-  line-height: 1.4;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   word-break: break-word;
@@ -394,17 +362,17 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-row__detail--approval {
   color: var(--sidebar-waiting-text);
-  font-weight: 600;
+  font-weight: var(--uk-w-medium);
 }
 
 .activity-row__detail--prompt {
   color: var(--sidebar-prompt-text);
-  font-weight: 500;
+  font-weight: var(--uk-w-medium);
 }
 
 .activity-row__detail--failed {
   color: var(--sidebar-failed-text);
-  font-weight: 550;
+  font-weight: var(--uk-w-medium);
 }
 
 .activity-row__detail--working {
@@ -416,14 +384,14 @@ button.activity-group__header:not(:disabled):hover {
   min-width: 0;
   align-items: center;
   gap: 6px;
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
 }
 
 .activity-row__where {
   overflow: hidden;
   min-width: 0;
-  font-family: var(--mac-mono);
+  font-family: var(--uk-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -438,7 +406,7 @@ button.activity-group__header:not(:disabled):hover {
   flex: 0 0 auto;
   min-height: 26px;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   padding: 6px 6px 0 0;
 }
 
@@ -450,18 +418,18 @@ button.activity-group__header:not(:disabled):hover {
   display: inline-flex;
   height: 20px;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--sidebar-working) 38%, var(--mac-separator-strong, rgba(255, 255, 255, 0.14)));
-  border-radius: 999px;
-  color: var(--sidebar-working-text);
-  background: var(--mac-elevated, var(--mac-card, #2a2a2e));
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
-  font-size: 10.5px;
-  font-weight: 600;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-shadow-1);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
   line-height: 1;
   white-space: nowrap;
-  cursor: pointer;
+  cursor: default;
 }
 
 .activity-row__actions:has(.activity-row__action) .activity-row__diff-btn {
@@ -470,23 +438,23 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-row__action {
   display: grid;
-  width: 20px;
-  height: 20px;
+  width: var(--uk-h-sm);
+  height: var(--uk-h-sm);
   flex: 0 0 auto;
   padding: 0;
   place-items: center;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
-  cursor: pointer;
+  cursor: default;
 }
 
 .activity-row__action,
 .activity-row__diff-btn {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 120ms ease, background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: opacity var(--uk-fast), background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-row:is(:hover, :focus-within) :is(.activity-row__diff-btn, .activity-row__action) {
@@ -494,20 +462,15 @@ button.activity-group__header:not(:disabled):hover {
   pointer-events: auto;
 }
 
-.activity-row__settle:is(:hover, :focus-visible) {
-  color: var(--sidebar-done-text);
-  background: var(--mac-accent-soft, color-mix(in srgb, var(--sidebar-done) 13%, transparent));
-}
-
+.activity-row__settle:is(:hover, :focus-visible),
 .activity-row__unsettle:is(:hover, :focus-visible) {
-  color: var(--sidebar-working-text);
-  background: var(--mac-blue-soft, color-mix(in srgb, var(--sidebar-working) 16%, transparent));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .activity-row__diff-btn:hover {
-  color: #fff;
-  background: var(--sidebar-working);
-  border-color: var(--sidebar-working);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 /* The unread mark: a dot that reads the thread; on a read thread, hovering shows a ring to mark it unread. */
@@ -517,9 +480,9 @@ button.activity-group__header:not(:disabled):hover {
   flex: 0 0 auto;
   padding: 0;
   border: 0;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   background: transparent;
-  cursor: pointer;
+  cursor: default;
 }
 
 .activity-row__read::after {
@@ -527,28 +490,27 @@ button.activity-group__header:not(:disabled):hover {
   width: 7px;
   height: 7px;
   margin: auto;
-  border-radius: 50%;
+  border-radius: var(--uk-r-full);
   content: "";
 }
 
 .activity-row__read--unread::after {
-  background: var(--sidebar-done);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-done) 26%, transparent);
+  background: var(--uk-running);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--uk-running) 14%, transparent);
 }
 
 .activity-row:is(:hover, :focus-within) .activity-row__read:not(.activity-row__read--unread)::after {
-  box-shadow: inset 0 0 0 1.4px var(--mac-tertiary);
+  box-shadow: inset 0 0 0 1.4px var(--uk-fg-3);
 }
 
-/* Semantic thread status dots: amber approval pulse, violet plan/question/choice glow, red failed pulse,
-   sky-blue working spinner, emerald unread done halo, softened read done, neutral idle/interrupted. */
+/* Semantic thread status dots (ui-kit C3). */
 .activity-status {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   flex: 0 0 auto;
-  margin-top: 5px;
-  border-radius: 50%;
-  background: var(--mac-quaternary, color-mix(in srgb, var(--mac-tertiary) 60%, transparent));
+  margin-top: 6px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-idle);
 }
 
 .activity-group__header .activity-status {
@@ -561,18 +523,18 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-status--approval {
   background: var(--sidebar-waiting);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-waiting) 34%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-waiting) 28%, transparent);
   animation: activity-pulse-approval 2s ease-out infinite;
 }
 
 .activity-status--prompt {
   background: var(--sidebar-prompt);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sidebar-prompt) 26%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-prompt) 24%, transparent);
 }
 
 .activity-status--failed {
   background: var(--sidebar-failed);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-failed) 32%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-failed) 28%, transparent);
   animation: activity-pulse-failed 2.2s ease-out infinite;
 }
 
@@ -582,7 +544,7 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-status--done-unread {
   background: var(--sidebar-done);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sidebar-done) 28%, transparent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sidebar-done) 24%, transparent);
 }
 
 .activity-status--done-read {
@@ -593,14 +555,15 @@ button.activity-group__header:not(:disabled):hover {
 .activity-status--interrupted,
 .activity-status--unknown {
   background: transparent;
-  box-shadow: inset 0 0 0 1.5px var(--mac-tertiary);
+  box-shadow: inset 0 0 0 1.5px var(--uk-idle);
 }
 
 .activity-status--working {
   width: 10px;
   height: 10px;
   margin-top: 4px;
-  border: 1.6px solid color-mix(in srgb, var(--sidebar-working) 30%, transparent);
+  /* ui-kit-ignore: spinner draws its arc with border */
+  border: 1.5px solid var(--uk-fill-3);
   border-top-color: var(--sidebar-working);
   background: transparent;
   animation: activity-spin 0.9s linear infinite;
@@ -648,11 +611,11 @@ button.activity-group__header:not(:disabled):hover {
   }
 
   .activity-status--approval {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-waiting) 34%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-waiting) 28%, transparent);
   }
 
   .activity-status--failed {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-failed) 32%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-failed) 28%, transparent);
   }
 
   .activity-row,
@@ -666,20 +629,23 @@ button.activity-group__header:not(:disabled):hover {
   position: fixed;
   z-index: 200;
   display: grid;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   padding: 10px 12px;
-  border-radius: 10px;
-  color: var(--mac-text, rgba(255, 255, 255, 0.92));
-  background: var(--mac-menu, rgba(44, 44, 46, 0.96));
-  box-shadow: var(--mac-shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.42));
-  font-size: 12px;
+  border: 0;
+  border-radius: var(--uk-r-menu);
+  color: var(--uk-fg);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-float);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   pointer-events: none;
 }
 
 .activity-hover__where {
   overflow: hidden;
-  color: var(--mac-tertiary);
-  font: 11px var(--mac-mono);
+  color: var(--uk-fg-3);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -688,30 +654,30 @@ button.activity-group__header:not(:disabled):hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--uk-gap-2);
 }
 
 .activity-hover__agent {
-  font-weight: 600;
+  font-weight: var(--uk-w-strong);
 }
 
 .activity-hover__state {
-  color: var(--mac-secondary);
-  font-size: 11px;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-tiny);
 }
 
 .activity-hover__state--waiting {
-  color: var(--mac-orange-text, var(--mac-orange));
+  color: var(--sidebar-waiting-text);
 }
 
 .activity-hover__title {
-  font-size: 13px;
+  font-size: var(--uk-t-menu);
   word-break: break-word;
 }
 
 .activity-hover__detail,
 .activity-hover__line {
-  color: var(--mac-secondary);
+  color: var(--uk-fg-2);
   word-break: break-word;
 }
 
@@ -728,22 +694,22 @@ button.activity-group__header:not(:disabled):hover {
   gap: 3px;
   margin-top: 2px;
   padding: 7px 8px;
-  border-radius: 7px;
-  background: var(--mac-control);
+  border-radius: var(--uk-r-row);
+  background: var(--uk-fill-1);
 }
 
 .activity-hover__preview small {
-  color: var(--mac-tertiary);
-  font-size: 10.5px;
-  font-weight: 600;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-strong);
 }
 
 .activity-hover__preview p {
   display: -webkit-box;
   overflow: hidden;
   margin: 0;
-  color: var(--mac-secondary);
-  line-height: 1.45;
+  color: var(--uk-fg-2);
+  line-height: var(--uk-lh-note);
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 9;
   white-space: pre-wrap;
@@ -751,7 +717,7 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-menu > button:disabled {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
 }
 
 /* ====== VERTICAL CARD MODE ====== */
@@ -759,10 +725,11 @@ button.activity-group__header:not(:disabled):hover {
   margin-top: 7px;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--mac-separator, rgba(255, 255, 255, 0.08));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--mac-control) 65%, transparent);
-  transition: background 120ms ease, border-color 120ms ease;
+  border: 0;
+  border-radius: var(--uk-r-card);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring);
+  transition: background-color var(--uk-fast), box-shadow var(--uk-fast);
 }
 
 .activity-panel__list--cards .activity-row--card:first-child {
@@ -770,45 +737,18 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-panel__list--cards .activity-row--card:hover {
-  border-color: var(--mac-separator-strong, rgba(255, 255, 255, 0.14));
-  background: var(--sidebar-hover);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .activity-panel__list--cards .activity-row--card.activity-row--selected,
 .activity-panel__list--cards .activity-row--card.activity-row--selected:hover {
-  border-color: color-mix(in srgb, var(--mac-text) 18%, transparent);
   background: var(--sidebar-active);
-}
-
-.activity-panel__list--cards .activity-row--card.activity-row--approval {
-  border-color: color-mix(in srgb, var(--sidebar-waiting) 28%, transparent);
-  background: color-mix(in srgb, var(--sidebar-waiting) 8%, transparent);
-}
-
-.activity-panel__list--cards .activity-row--card.activity-row--prompt {
-  border-color: color-mix(in srgb, var(--sidebar-prompt) 26%, transparent);
-  background: color-mix(in srgb, var(--sidebar-prompt) 7%, transparent);
-}
-
-.activity-panel__list--cards .activity-row--card.activity-row--failed {
-  border-color: color-mix(in srgb, var(--sidebar-failed) 28%, transparent);
-  background: color-mix(in srgb, var(--sidebar-failed) 7%, transparent);
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .activity-panel__list--cards .activity-row--card.activity-row--working {
   overflow: hidden;
-}
-
-.activity-panel__list--cards .activity-row--card.activity-row--working::before {
-  position: absolute;
-  top: 6px;
-  bottom: 6px;
-  left: 0;
-  width: 2.5px;
-  border-radius: 0 2px 2px 0;
-  background: var(--sidebar-working);
-  content: "";
-  pointer-events: none;
 }
 
 .activity-row--card .activity-row__main {
@@ -825,8 +765,10 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-card__raw-id {
   overflow: hidden;
-  color: var(--mac-tertiary);
-  font: 10.5px/1.25 var(--mac-mono);
+  color: var(--uk-fg-3);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
+  line-height: var(--uk-lh-note);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -842,64 +784,71 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-card__status-pill {
-  display: block;
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 550;
-  line-height: 1.4;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--uk-r-full);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+  line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--mac-secondary);
-  background: var(--mac-control);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__status-pill--approval,
 .activity-card__status-pill--waiting {
   color: var(--sidebar-waiting-text);
-  background: color-mix(in srgb, var(--sidebar-waiting) 16%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__status-pill--prompt {
   color: var(--sidebar-prompt-text);
-  background: color-mix(in srgb, var(--sidebar-prompt) 16%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__status-pill--working {
   color: var(--sidebar-working-text);
-  background: color-mix(in srgb, var(--sidebar-working) 16%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__status-pill--done {
   color: var(--sidebar-done-text);
-  background: color-mix(in srgb, var(--sidebar-done) 14%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__status-pill--failed {
   color: var(--sidebar-failed-text);
-  background: color-mix(in srgb, var(--sidebar-failed) 16%, transparent);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__completion {
   overflow: hidden;
   max-width: 100%;
-  color: var(--mac-tertiary);
-  font: 10.5px/1.35 var(--mac-mono);
+  color: var(--uk-fg-3);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
+  line-height: var(--uk-lh-note);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .activity-card__ai-badge {
   margin-left: auto;
-  padding: 0 5px;
-  border: 1px solid color-mix(in srgb, var(--sidebar-prompt) 36%, transparent);
-  border-radius: 4px;
-  color: var(--sidebar-prompt-text);
-  background: color-mix(in srgb, var(--sidebar-prompt) 12%, transparent);
-  font: 600 9.5px/1.5 var(--mac-mono);
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+  line-height: 18px;
 }
 
 .activity-card__summary {
@@ -907,9 +856,9 @@ button.activity-group__header:not(:disabled):hover {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  color: var(--mac-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 4;
   overflow-wrap: anywhere;
@@ -917,7 +866,7 @@ button.activity-group__header:not(:disabled):hover {
 }
 
 .activity-card__summary--loading {
-  color: var(--mac-tertiary);
+  color: var(--uk-fg-3);
   font-style: italic;
 }
 
@@ -929,9 +878,9 @@ button.activity-group__header:not(:disabled):hover {
   gap: 4px 7px;
   margin-top: 2px;
   padding-top: 6px;
-  border-top: 1px solid color-mix(in srgb, var(--mac-separator, rgba(255, 255, 255, 0.08)) 70%, transparent);
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  border-top: 1px solid var(--uk-line);
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
 }
 
 .activity-card__meta-item {
@@ -939,21 +888,21 @@ button.activity-group__header:not(:disabled):hover {
   min-width: 0;
   max-width: 100%;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .activity-card__model-pill {
-  padding: 1px 6px;
-  border-radius: 4px;
-  color: var(--mac-secondary);
-  background: var(--mac-control);
+  padding: 1px 7px;
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
+  background: var(--uk-fill-2);
 }
 
 .activity-card__dir {
-  font-family: var(--mac-mono);
+  font-family: var(--uk-mono);
 }
 
 /* ====== UNIFIED MERGED SETTINGS POPOVER ====== */
@@ -974,32 +923,34 @@ button.activity-group__header:not(:disabled):hover {
 .activity-menu__mode-switch {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 3px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--mac-control);
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
 }
 
 .activity-menu__mode-btn {
-  padding: 5px 8px;
+  height: 26px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 5px;
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-menu__mode-btn:hover {
-  color: var(--mac-text);
+  color: var(--uk-fg);
 }
 
 .activity-menu__mode-btn--active {
-  color: var(--mac-text);
-  background: var(--mac-elevated, var(--mac-hover, rgba(255, 255, 255, 0.14)));
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  color: var(--uk-fg);
+  background: light-dark(var(--uk-raised), var(--uk-fill-3));
+  box-shadow: var(--uk-shadow-1);
 }
 
 .activity-menu__accordion {
@@ -1007,26 +958,27 @@ button.activity-group__header:not(:disabled):hover {
   width: 100%;
   align-items: center;
   justify-content: space-between;
-  padding: 5px 8px;
-  border: 1px solid var(--mac-separator, rgba(255, 255, 255, 0.08));
-  border-radius: 7px;
-  color: var(--mac-text);
-  background: color-mix(in srgb, var(--mac-control) 65%, transparent);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
+  cursor: default;
+  transition: background-color var(--uk-fast);
 }
 
 .activity-menu__accordion:hover {
-  background: var(--sidebar-hover);
+  background: var(--uk-fill-2);
 }
 
 .activity-menu__accordion-meta {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--mac-tertiary);
-  font-size: 11px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1035,7 +987,7 @@ button.activity-group__header:not(:disabled):hover {
   gap: 2px;
   margin-left: 6px;
   padding: 3px 0 2px 8px;
-  border-left: 2px solid color-mix(in srgb, var(--sidebar-working) 32%, transparent);
+  border-left: 1px solid var(--uk-line);
 }
 
 .activity-menu__field-row {
@@ -1043,76 +995,82 @@ button.activity-group__header:not(:disabled):hover {
   width: 100%;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 6px;
+  padding: 4px 8px;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 12px;
+  font-size: var(--uk-t-note);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-menu__field-row:hover {
+  color: var(--uk-fg);
   background: var(--sidebar-hover);
 }
 
 .activity-menu__switch {
   position: relative;
-  width: 26px;
-  height: 15px;
+  width: 28px;
+  height: 16px;
   flex: 0 0 auto;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--mac-tertiary) 40%, transparent);
-  transition: background 140ms ease;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-3);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  transition: background-color var(--uk-fast) var(--uk-ease);
 }
 
 .activity-menu__switch::after {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: #fff;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-on-primary);
+  box-shadow: var(--uk-shadow-1);
   content: "";
-  transition: transform 140ms ease;
+  transition: transform var(--uk-open) var(--uk-ease);
 }
 
 .activity-menu__field-row--on .activity-menu__switch {
-  background: var(--sidebar-done);
+  background: var(--uk-primary);
+  box-shadow: none;
 }
 
 .activity-menu__field-row--on .activity-menu__switch::after {
-  transform: translateX(11px);
+  transform: translateX(12px);
 }
 
 .activity-menu__reset-fields {
   justify-self: end;
   margin-top: 2px;
-  padding: 2px 6px;
+  padding: 2px 8px;
   border: 0;
-  border-radius: 5px;
-  color: var(--mac-tertiary);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-fg-3);
   background: transparent;
-  font-size: 11px;
-  cursor: pointer;
+  font-size: var(--uk-t-tiny);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-menu__reset-fields:hover {
-  color: var(--mac-text);
-  background: var(--mac-control);
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .activity-menu__ai-box {
   display: grid;
   gap: 2px;
   padding: 4px 2px 2px;
-  border-top: 1px solid color-mix(in srgb, var(--mac-separator, rgba(255, 255, 255, 0.08)) 70%, transparent);
+  border-top: 1px solid var(--uk-line);
 }
 
 .activity-menu__ai-label {
-  font-weight: 500;
+  font-weight: var(--uk-w-medium);
 }
 
 .activity-menu__ai-sub {
@@ -1121,8 +1079,8 @@ button.activity-group__header:not(:disabled):hover {
   justify-content: space-between;
   gap: 6px;
   padding: 0 6px 2px;
-  font-size: 10.5px;
-  color: var(--mac-tertiary);
+  font-size: var(--uk-t-tiny);
+  color: var(--uk-fg-3);
 }
 
 .activity-menu__ai-target {
@@ -1134,17 +1092,17 @@ button.activity-group__header:not(:disabled):hover {
 
 .activity-menu__ai-link {
   flex: 0 0 auto;
-  padding: 1px 4px;
+  padding: 1px 6px;
   border: 0;
-  border-radius: 4px;
-  color: var(--sidebar-working-text);
+  border-radius: var(--uk-r-full);
+  color: var(--uk-link);
   background: transparent;
-  font-size: 10.5px;
-  cursor: pointer;
+  font-size: var(--uk-t-tiny);
+  cursor: default;
 }
 
 .activity-menu__ai-link:hover {
-  background: var(--mac-control);
+  background: var(--uk-fill-2);
 }
 
 .activity-menu__machines {
@@ -1160,14 +1118,16 @@ button.activity-group__header:not(:disabled):hover {
   gap: 6px;
   padding: 5px 8px;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-text);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 12.5px;
+  font-size: var(--uk-t-menu);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .activity-menu__machines > button:hover {
+  color: var(--uk-fg);
   background: var(--sidebar-hover);
 }

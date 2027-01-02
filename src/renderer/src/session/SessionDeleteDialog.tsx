@@ -1,7 +1,9 @@
 import { useFocusScope } from "../focus-scope";
 import { useRef, useState } from "react";
 import type { CloudSessionRef, Language, SessionRecord } from "../../../shared/contracts";
+import "../ui-kit/tokens.css";
 import "./worktrees.css";
+import "../forms/dialogs.css";
 
 export function cloudSessionCloseNote(language: Language): string {
   return language === "zh-CN"
@@ -42,9 +44,9 @@ export function SessionDeleteDialog({ language, name, warning, onCancel, onDelet
   useFocusScope(dialog, { kind: "modal", initialFocus: cancel, onEscape: onCancel });
   const zh = language === "zh-CN";
   return (
-    <div className="wtd-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+    <div className="wtd-backdrop dialog-uk-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
       <section
-        className="wtd-dialog"
+        className="wtd-dialog wtd-dialog--confirm dialog-uk dialog-uk--confirm"
         role="dialog"
         aria-modal="true"
         aria-labelledby="session-delete-title"

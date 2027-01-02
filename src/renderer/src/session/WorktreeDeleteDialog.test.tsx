@@ -76,10 +76,14 @@ describe("WorktreeDeleteDialog", () => {
     expect(onDeleted).toHaveBeenCalled();
   });
 
-  it("closes on Esc unless a delete is running", async () => {
+  it("closes on Esc unless a delete is running, and focuses Cancel rather than the danger button", async () => {
     const onClose = vi.fn();
     render(<WorktreeDeleteDialog language="en" target={target} invoke={vi.fn(async () => clean) as never} onClose={onClose} onDeleted={vi.fn()} />);
     await screen.findByText("Nothing would be lost: no uncommitted changes, and every commit is on a remote or the base branch.");
+    const cancelButton = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelButton).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Delete worktree" })).not.toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
   });

@@ -2,23 +2,29 @@
 .new-session__menu-input {
   width: 100%;
   min-width: 0;
-  height: 26px;
-  margin-top: 4px;
-  padding: 0 8px;
-  border: 1px solid var(--mac-field-border);
-  border-radius: var(--mac-radius-sm, 6px);
+  height: var(--uk-h);
+  margin-top: var(--uk-gap-1);
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--uk-r-full);
   outline: none;
-  color: var(--mac-text);
-  background: var(--mac-control);
-  font-size: 12px;
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  font-size: var(--uk-t-menu);
+  transition: box-shadow var(--uk-fast);
+}
+
+.new-session__menu-input:hover {
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .new-session__menu-input:focus {
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .new-session__menu-input[aria-invalid="true"] {
-  border-color: var(--mac-danger);
+  box-shadow: inset 0 0 0 1px var(--uk-danger);
 }
 
 .new-session__menu--worktree {
@@ -41,16 +47,18 @@
 
 .new-session__menu-disclosure {
   margin: 2px 0;
-  padding: 3px 9px;
+  padding: 4px 9px;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-secondary);
+  border-radius: var(--uk-r-row);
+  color: var(--uk-fg-2);
   background: transparent;
-  font-size: 11.5px;
+  font-size: var(--uk-t-note);
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .new-session__menu-disclosure:hover {
-  background: var(--mac-control-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-1);
 }
 
 .new-session__menu-check {
@@ -58,13 +66,18 @@
   align-items: center;
   gap: 7px;
   padding: 6px 9px 2px;
-  font-size: 12px;
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-note);
+}
+
+.new-session__menu-check input {
+  accent-color: var(--uk-primary);
 }
 
 /* Multi-Repo Worktree Picker */
 .multi-repo-picker {
   display: grid;
-  gap: 8px;
+  gap: var(--uk-gap-2);
   padding: 8px 6px 4px;
 }
 
@@ -83,81 +96,91 @@
 }
 
 .multi-repo-picker__title {
-  color: var(--mac-text);
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--uk-fg);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-strong);
 }
 
 .multi-repo-picker__count {
   padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--mac-control);
-  color: var(--mac-secondary);
-  font-size: 10.5px;
-  font-weight: 500;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+  font-variant-numeric: tabular-nums;
 }
 
 .multi-repo-picker__actions {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
 }
 
 .multi-repo-picker__btn {
-  height: 22px;
-  padding: 0 7px;
-  border: 1px solid var(--mac-field-border, var(--mac-border));
-  border-radius: var(--mac-radius-sm, 6px);
-  background: var(--mac-control);
-  color: var(--mac-text);
-  font-size: 11px;
-  cursor: pointer;
+  height: var(--uk-h-sm);
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
+  cursor: default;
+  transition: background-color var(--uk-fast), color var(--uk-fast);
 }
 
 .multi-repo-picker__btn:hover:not(:disabled) {
-  background: var(--mac-control-hover);
+  color: var(--uk-fg);
+  background: var(--uk-fill-3);
 }
 
 .multi-repo-picker__btn:disabled {
-  opacity: 0.45;
+  opacity: 0.5;
   cursor: default;
 }
 
 .multi-repo-picker__btn--import {
-  color: var(--mac-accent-strong, var(--mac-text));
-  border-color: color-mix(in srgb, var(--mac-accent, #3b82f6) 35%, var(--mac-field-border, var(--mac-border)));
+  color: var(--uk-fg);
+  background: var(--uk-fill-2);
 }
 
 .multi-repo-picker__search-input {
   width: 100%;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
+  height: var(--uk-h);
+  padding: 0 11px;
   box-sizing: border-box;
-  border: 1px solid var(--mac-field-border, var(--mac-border));
-  border-radius: var(--mac-radius-sm, 6px);
-  background: var(--mac-control);
-  color: var(--mac-text);
-  font-size: 12px;
+  border: 0;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-1);
+  box-shadow: inset 0 0 0 1px var(--uk-line);
+  color: var(--uk-fg);
+  font-size: var(--uk-t-menu);
   outline: none;
+  transition: box-shadow var(--uk-fast);
+}
+
+.multi-repo-picker__search-input:hover {
+  box-shadow: inset 0 0 0 1px var(--uk-line-strong);
 }
 
 .multi-repo-picker__search-input:focus {
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus-field);
 }
 
 .multi-repo-picker__hint,
 .multi-repo-picker__empty {
   margin: 0;
-  color: var(--mac-secondary);
-  font-size: 11.5px;
-  line-height: 1.4;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
 }
 
 .multi-repo-picker__list {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   max-height: 220px;
   overflow-y: auto;
   margin: 0;
@@ -166,14 +189,18 @@
 }
 
 .multi-repo-picker__item {
-  border: 1px solid var(--mac-border);
-  border-radius: 7px;
-  background: var(--mac-control);
+  border: 0;
+  border-radius: var(--uk-r-row);
+  background: transparent;
+  transition: background-color var(--uk-fast);
+}
+
+.multi-repo-picker__item:hover {
+  background: var(--uk-fill-1);
 }
 
 .multi-repo-picker__item--selected {
-  border-color: color-mix(in srgb, var(--mac-accent, #3b82f6) 45%, var(--mac-border));
-  background: color-mix(in srgb, var(--mac-accent, #3b82f6) 8%, var(--mac-control));
+  background: var(--uk-fill-3);
 }
 
 .multi-repo-picker__row {
@@ -181,7 +208,11 @@
   align-items: flex-start;
   gap: 7px;
   padding: 6px 8px;
-  cursor: pointer;
+  cursor: default;
+}
+
+.multi-repo-picker__row input {
+  accent-color: var(--uk-primary);
 }
 
 .multi-repo-picker__info {
@@ -200,49 +231,49 @@
 }
 
 .multi-repo-picker__name {
-  color: var(--mac-text);
-  font-size: 12px;
-  font-weight: 560;
+  color: var(--uk-fg);
+  font-size: var(--uk-t-note);
+  font-weight: var(--uk-w-medium);
 }
 
 .multi-repo-picker__badges {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1);
 }
 
 .multi-repo-picker__branch {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--mac-window, var(--mac-card));
-  color: var(--mac-secondary);
-  font-family: var(--mac-mono, monospace);
-  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--uk-r-mini);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
 }
 
 .multi-repo-picker__badge {
-  padding: 0 5px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--uk-r-full);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-2);
+  font-size: var(--uk-t-tiny);
+  font-weight: var(--uk-w-medium);
 }
 
 .multi-repo-picker__badge--submodule {
-  background: color-mix(in srgb, var(--mac-accent, #3b82f6) 14%, transparent);
-  color: var(--mac-accent-strong, var(--mac-text));
+  color: var(--uk-fg-2);
 }
 
 .multi-repo-picker__badge--dirty {
-  background: color-mix(in srgb, var(--mac-orange, #f59e0b) 16%, transparent);
-  color: var(--mac-orange-text, #d97706);
+  color: var(--uk-waiting);
 }
 
 .multi-repo-picker__path {
   overflow: hidden;
-  color: var(--mac-tertiary);
-  font-family: var(--mac-mono, monospace);
-  font-size: 10.5px;
+  color: var(--uk-fg-3);
+  font-family: var(--uk-mono);
+  font-size: var(--uk-t-tiny);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

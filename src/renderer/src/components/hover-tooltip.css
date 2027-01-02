@@ -3,32 +3,33 @@
   z-index: var(--z-tooltip, 200);
   pointer-events: none;
   box-sizing: border-box;
-  max-width: min(260px, calc(100vw - 16px));
+  max-width: min(280px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: hidden;
-  padding: 4px 8px;
+  padding: 4px 9px;
   border: 0;
-  border-radius: 7px;
-  background: var(--mac-menu);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
-  color: var(--mac-text);
-  box-shadow: 0 0 0 1px var(--mac-separator-strong), 0 6px 18px -4px rgb(0 0 0 / 0.28);
-  font: 11px/1.45 var(--mac-font);
+  border-radius: var(--uk-r-row);
+  background: var(--uk-raised);
+  color: var(--uk-fg);
+  box-shadow: var(--uk-ring), var(--uk-shadow-float);
+  font-family: var(--uk-font);
+  font-size: var(--uk-t-note);
+  line-height: var(--uk-lh-note);
   white-space: pre-line;
   overflow-wrap: anywhere;
-  animation: hover-tooltip-in 100ms ease-out;
+  animation: hover-tooltip-in var(--uk-close) var(--uk-ease);
 }
 
 .hub-layout[data-skin] .hover-tooltip {
-  background: var(--elo-menu, var(--skin-card));
-  color: var(--skin-text);
-  box-shadow: 0 0 0 1px var(--skin-border), 0 6px 18px -4px rgb(0 0 0 / 0.28);
+  background: var(--elo-menu, var(--uk-raised));
+  color: var(--skin-text, var(--uk-fg));
+  box-shadow: var(--uk-ring), var(--uk-shadow-float);
 }
 
 @media (forced-colors: active) {
   .hover-tooltip {
-    border: 1px solid CanvasText;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
   }
 }
 
