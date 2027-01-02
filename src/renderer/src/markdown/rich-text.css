@@ -1,37 +1,102 @@
-/* Markdown in a reply: spacing in em so it follows the text size setting; headings get more room above than below. */
+/* Markdown in a reply: ui-kit prose rhythm (A14, D3); headings get more room above than below. */
 .bot-markdown {
   white-space: normal;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  font-size: var(--uk-t-body, 14px);
+  line-height: var(--uk-lh-body, 1.64);
 }
 .bot-markdown :is(p, ul, ol, blockquote, pre) { margin: 0 0 0.6em; }
 .bot-markdown :is(p, li) { text-wrap: pretty; }
-.bot-markdown :is(h1, h2) { margin: 1.1em 0 0.4em; font-size: 1.14em; font-weight: 600; line-height: 1.35; letter-spacing: -0.015em; text-wrap: balance; }
-.bot-markdown h1 { font-size: 1.22em; }
-.bot-markdown :is(h3, h4, h5, h6) { margin: 1em 0 0.35em; font-size: 1em; font-weight: 600; line-height: 1.4; letter-spacing: -0.008em; }
-.bot-markdown :is(ul, ol) { padding-left: 1.35em; }
-.bot-markdown li { padding-left: 0.15em; }
-.bot-markdown li + li { margin-top: 0.28em; }
-.bot-markdown li::marker { color: var(--bot-tertiary); }
-.bot-markdown li > :is(ul, ol) { margin: 0.28em 0 0; }
+.bot-markdown :is(h1, h2) {
+  margin: 1.15em 0 0.4em;
+  font-size: var(--uk-t-head, 16px);
+  font-weight: var(--uk-w-strong, 600);
+  line-height: 24px;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.bot-markdown h1 {
+  font-size: var(--uk-t-title, 20px);
+  line-height: 28px;
+}
+.bot-markdown :is(h3, h4, h5, h6) {
+  margin: 1em 0 0.35em;
+  font-size: var(--uk-t-body, 14px);
+  font-weight: var(--uk-w-strong, 600);
+  line-height: var(--uk-lh-ui, 20px);
+  letter-spacing: -0.008em;
+}
+.bot-markdown :is(ul, ol) { padding-left: 20px; }
+.bot-markdown li { padding-left: 2px; }
+.bot-markdown li + li { margin-top: 2px; }
+.bot-markdown li::marker { color: var(--bot-tertiary, var(--uk-fg-3)); }
+.bot-markdown li > :is(ul, ol) { margin: 2px 0 0; }
 .bot-markdown li > p { margin: 0; }
-.bot-markdown strong { font-weight: 600; }
-.bot-markdown blockquote { padding-left: 0.9em; border-left: 1px solid var(--bot-separator, rgba(127, 127, 127, .35)); color: var(--bot-secondary); }
-.bot-markdown a { color: var(--mac-link, #7aa2ff); text-decoration: none; text-underline-offset: 0.2em; }
+.bot-markdown strong { font-weight: var(--uk-w-strong, 600); }
+.bot-markdown :not(pre) > code {
+  padding: 2px 5px;
+  border-radius: var(--uk-r-mini, 5px);
+  color: var(--bot-secondary, var(--uk-fg-2));
+  background: var(--bot-fill, var(--uk-fill-1));
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, Menlo, monospace));
+  font-size: var(--uk-t-code, 13px);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.bot-markdown blockquote {
+  padding-left: 14px;
+  border-left: 0;
+  box-shadow: inset 3px 0 0 var(--bot-separator, var(--uk-line));
+  color: var(--bot-secondary, var(--uk-fg-2));
+}
+.bot-markdown a {
+  color: var(--mac-link, var(--uk-link));
+  text-decoration: none;
+  text-underline-offset: 2px;
+}
 .bot-markdown a:hover { text-decoration: underline; }
-.bot-markdown hr { margin: 1em 0; border: 0; border-top: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); }
+.bot-markdown hr {
+  margin: var(--uk-gap-4, 16px) 0;
+  border: 0;
+  border-top: 1px solid var(--bot-separator, var(--uk-line));
+}
 /* Tables: horizontal hairlines only, a quiet header, the first column kept on one line. */
-.bot-markdown table { display: block; max-width: 100%; margin: 0.25em 0 1em; overflow-x: auto; border-collapse: collapse; font-size: 0.93em; font-variant-numeric: tabular-nums; line-height: 1.5; }
-.bot-markdown :is(th, td) { padding: 0.45em 1.1em 0.45em 0; border-bottom: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); text-align: left; vertical-align: top; }
-.bot-markdown th { padding-top: 0; color: var(--bot-secondary); font-size: 0.92em; font-weight: 500; white-space: nowrap; }
-.bot-markdown td:first-child { font-weight: 500; white-space: nowrap; }
+.bot-markdown table {
+  display: block;
+  max-width: 100%;
+  margin: var(--uk-gap-1, 4px) 0 var(--uk-gap-4, 16px);
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: var(--uk-t-menu, 13px);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--uk-lh-ui, 20px);
+}
+.bot-markdown :is(th, td) {
+  padding: 6px 14px 6px 0;
+  border-bottom: 1px solid var(--bot-separator, var(--uk-line));
+  text-align: left;
+  vertical-align: top;
+}
+.bot-markdown th {
+  padding-top: 0;
+  color: var(--bot-secondary, var(--uk-fg-2));
+  font-size: var(--uk-t-note, 12px);
+  font-weight: var(--uk-w-medium, 500);
+  white-space: nowrap;
+}
+.bot-markdown td:first-child {
+  font-weight: var(--uk-w-medium, 500);
+  white-space: nowrap;
+}
 .bot-markdown tr:last-child td { border-bottom: 0; }
 .bot-markdown pre {
-  padding: 0.75em 0.95em;
-  border-radius: 10px;
-  background: var(--bot-fill, rgba(127, 127, 127, 0.1));
-  font-family: var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace);
-  font-size: var(--chat-code-font-size, 0.88em);
-  line-height: 1.55;
+  padding: 10px 14px;
+  border-radius: var(--uk-r-menu, 12px);
+  background: var(--bot-fill, var(--uk-fill-1));
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace));
+  font-size: var(--chat-code-font-size, var(--uk-t-code, 13px));
+  line-height: 20px;
+  tab-size: 2;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -43,9 +108,10 @@
   min-inline-size: 0;
   max-inline-size: 100%;
   margin: 0 0 0.6em;
-  border: 1px solid var(--bot-separator, rgba(127, 127, 127, 0.22));
-  border-radius: 10px;
-  background: var(--bot-fill, rgba(127, 127, 127, 0.1));
+  border: 0;
+  border-radius: var(--uk-r-menu, 12px);
+  background: var(--bot-fill, var(--uk-fill-1));
+  box-shadow: inset 0 0 0 1px var(--bot-separator, var(--uk-line));
   overflow: hidden;
 }
 
@@ -53,12 +119,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 28px;
+  gap: var(--uk-gap-2, 8px);
+  min-height: var(--uk-h, 28px);
   padding: 4px 6px 4px 12px;
-  border-bottom: 0.5px solid color-mix(in srgb, var(--bot-separator, rgba(127, 127, 127, 0.25)) 60%, transparent);
-  color: var(--bot-secondary);
-  font-size: 11px;
+  border-bottom: 1px solid var(--bot-separator, var(--uk-line));
+  color: var(--bot-secondary, var(--uk-fg-2));
+  font-size: var(--uk-t-tiny, 11px);
   line-height: 1;
 }
 
@@ -74,10 +140,10 @@
 
 .bot-markdown .bot-code__lang {
   overflow: hidden;
-  color: var(--bot-tertiary);
-  font-family: var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace);
-  font-size: 11px;
-  font-weight: 500;
+  color: var(--bot-tertiary, var(--uk-fg-3));
+  font-family: var(--uk-mono, var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace));
+  font-size: var(--uk-t-tiny, 11px);
+  font-weight: var(--uk-w-medium, 500);
   letter-spacing: 0.01em;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -86,18 +152,21 @@
 
 .bot-markdown .bot-code__copy {
   display: inline-grid;
-  width: 24px;
-  height: 24px;
+  width: var(--uk-h-sm, 24px);
+  height: var(--uk-h-sm, 24px);
   margin-inline-start: auto;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
-  color: var(--bot-tertiary);
+  border-radius: var(--uk-r-full, 999px);
+  color: var(--bot-tertiary, var(--uk-fg-3));
   background: transparent;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 140ms ease, color 120ms ease, background-color 120ms ease, transform 90ms ease;
+  transition:
+    opacity var(--uk-fast, 150ms) var(--uk-ease, ease),
+    color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .bot-markdown .bot-code:is(:hover, :focus-within) .bot-code__copy,
@@ -106,26 +175,27 @@
 }
 
 .bot-markdown .bot-code__copy:hover {
-  color: inherit;
-  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--uk-fg, inherit);
+  background: var(--uk-fill-2, color-mix(in srgb, currentColor 10%, transparent));
 }
 
 .bot-markdown .bot-code__copy:active {
-  transform: scale(0.94);
+  background: var(--uk-fill-3, color-mix(in srgb, currentColor 14%, transparent));
+  opacity: 0.85;
 }
 
 .bot-markdown .bot-code__copy:focus-visible {
-  outline: 1.5px solid var(--mac-focus-color, currentColor);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .bot-markdown .bot-code__copy:is([aria-label="Copied"], [aria-label="已复制"]) {
-  color: var(--mac-accent-text, var(--mac-accent, #30d158));
+  color: var(--uk-done, var(--mac-accent-text));
 }
 
 .bot-markdown .bot-code__copy svg {
-  width: 14px;
-  height: 14px;
+  width: var(--uk-icon, 14px);
+  height: var(--uk-icon, 14px);
 }
 
 .bot-markdown .bot-code pre {
@@ -133,6 +203,7 @@
   border: 0;
   border-radius: 0;
   background: transparent;
+  box-shadow: none;
   white-space: pre;
   overflow-x: auto;
   overflow-wrap: normal;
@@ -140,7 +211,7 @@
 }
 
 .bot-markdown .bot-code:not([data-lang]) pre {
-  padding-inline-end: 2.6em;
+  padding-inline-end: 36px;
 }
 
 @media (hover: none) {

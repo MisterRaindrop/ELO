@@ -1,25 +1,28 @@
 /*
- * ELO v6 Global Free-Floating Chat Window (⌘; / ⌥Space)
- * True viewport-level portal glass surface: draggable header, free E/S/SE resize,
- * double-click expand/restore, dual-layer composer with model + effort + circular ↑ send.
+ * ELO Global Free-Floating Chat Window (⌘; / ⌥Space)
+ * Aligned with ui-kit tokens: crisp raised card, 20px bubble & composer radii, circular solid send/stop,
+ * stable scrollbar gutter, and no backdrop blur [S2, S4, C1, C2, F10, F15].
  */
 
 .floating-chat {
-  font-family: var(--chat-font, Inter, "PingFang SC", sans-serif);
+  color-scheme: dark;
+  font-family: var(--uk-font, var(--chat-font, Inter, "PingFang SC", sans-serif));
   position: fixed;
   container-type: size;
   z-index: 75;
   display: flex;
   flex-direction: column;
-  border-radius: 16px;
-  background: var(--elo-float-bg);
-  box-shadow: var(--elo-float-shadow);
-  backdrop-filter: blur(24px) saturate(1.25);
-  -webkit-backdrop-filter: blur(24px) saturate(1.25);
-  color: var(--elo-fg);
+  border-radius: var(--uk-r-card, 16px);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-dialog);
+  color: var(--uk-fg);
   overflow: visible;
   overscroll-behavior: contain;
-  animation: elo-pop-in 150ms var(--ease-out);
+  animation: elo-pop-in var(--uk-fast, 150ms) var(--uk-ease, ease-out);
+}
+
+[data-theme="light"] .floating-chat {
+  color-scheme: light;
 }
 
 .floating-chat--dragging,
@@ -31,13 +34,13 @@
 /* Draggable Header: ⠿ Chat + [ + | ⤢ | ✕ ] */
 .floating-chat__header {
   height: 40px;
-  padding: 0 12px 0 14px;
-  border-bottom: 1px solid var(--elo-border);
-  border-radius: 16px 16px 0 0;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--uk-line);
+  border-radius: var(--uk-r-card, 16px) var(--uk-r-card, 16px) 0 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   flex: 0 0 auto;
   cursor: grab;
   user-select: none;
@@ -50,31 +53,31 @@
 .floating-chat__title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--uk-gap-2, 8px);
   min-width: 0;
 }
 
 .floating-chat__grip {
-  color: var(--elo-muted);
+  color: var(--uk-fg-3);
   opacity: 0.72;
   flex: 0 0 auto;
 }
 
 .floating-chat__title {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--uk-t-ui, 14px);
+  font-weight: var(--uk-w-strong, 600);
   letter-spacing: -0.01em;
-  color: var(--elo-fg);
+  color: var(--uk-fg);
 }
 
 .floating-chat__context-pill {
   max-width: 170px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--elo-hover);
-  color: var(--elo-muted);
-  font-family: var(--mac-mono);
-  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg-3);
+  font-family: var(--uk-mono, var(--mac-mono));
+  font-size: var(--uk-t-tiny, 11px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -88,41 +91,46 @@
 }
 
 .floating-chat__icon-btn {
-  width: 26px;
-  height: 26px;
+  width: var(--uk-h, 28px);
+  height: var(--uk-h, 28px);
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--uk-r-full, 999px);
   background: transparent;
-  color: var(--elo-muted);
+  color: var(--uk-fg-2);
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition:
+    background-color var(--uk-fast, 150ms) var(--uk-ease, ease),
+    color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .floating-chat__icon-btn:hover {
-  background: var(--elo-hover);
-  color: var(--elo-fg);
+  background: var(--uk-fill-2);
+  color: var(--uk-fg);
 }
 
 .floating-chat__icon-btn:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: var(--uk-focus);
 }
 
-/* Message stream */
+/* Message stream: stable scrollbar gutter so text never shifts [F15]. */
 .floating-chat__messages {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 10px 12px;
+  padding: var(--uk-gap-3, 12px) var(--uk-gap-4, 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--uk-fill-3) transparent;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  font-size: 12.5px;
-  line-height: 1.55;
+  gap: var(--uk-gap-3, 12px);
+  font-size: var(--uk-t-body, 14px);
+  line-height: var(--uk-lh-body, 1.64);
 }
 
 .floating-chat__messages > * {
@@ -136,8 +144,8 @@
 
 .floating-chat__interaction {
   flex: 0 1 auto;
-  max-height: 46cqh;
-  overflow: auto;
+  max-height: 45vh;
+  overflow: visible;
   overscroll-behavior: contain;
   padding-inline: 10px;
 }
@@ -153,8 +161,8 @@
 .floating-chat__open-main {
   border: 0;
   background: transparent;
-  color: inherit;
-  font-size: 12px;
+  color: var(--uk-link);
+  font-size: var(--uk-t-note, 12px);
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -165,41 +173,47 @@
 }
 
 .floating-chat__messages::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.24);
-  border-radius: 999px;
+  background: var(--uk-fill-3);
+  border-radius: var(--uk-r-full, 999px);
 }
 
 .floating-chat__empty {
-  color: var(--elo-muted);
+  color: var(--uk-fg-3);
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 4px 0;
-  font-size: 12px;
-  line-height: 1.55;
+  padding: var(--uk-gap-2, 8px) 0 var(--uk-gap-5, 24px);
+  font-size: var(--uk-t-note, 12px);
+  line-height: var(--uk-lh-note, 16px);
 }
 
 .floating-chat__empty-hint {
-  opacity: 0.78;
+  color: var(--uk-fg-3);
 }
 
 .floating-chat__working {
-  color: var(--elo-muted);
-  font-size: 12px;
+  color: var(--uk-fg-3);
+  font-size: var(--uk-t-menu, 13px);
   padding-block: 2px;
 }
 
 .floating-chat__msg--user {
   display: flex;
   justify-content: flex-end;
+  margin-top: var(--uk-gap-2, 8px);
+}
+
+.floating-chat__msg--user:first-child {
+  margin-top: 0;
 }
 
 .floating-chat__bubble-user {
   max-width: 86%;
-  padding: 7px 12px;
-  border-radius: 14px 14px 4px 14px;
-  background: var(--elo-elevated);
-  color: var(--elo-fg);
+  padding: 8px 14px;
+  border-radius: var(--uk-r-bubble, 20px);
+  background: var(--uk-fill-1);
+  box-shadow: var(--uk-ring), var(--uk-shadow-1);
+  color: var(--uk-fg);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -207,51 +221,52 @@
 .floating-chat__msg--assistant {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
 }
 
 .floating-chat__msg-meta {
-  font-family: var(--mac-mono);
-  font-size: 10.5px;
-  color: var(--elo-muted);
+  font-family: var(--uk-mono, var(--mac-mono));
+  font-size: var(--uk-t-tiny, 11px);
+  color: var(--uk-fg-3);
 }
 
 .floating-chat__bubble-assistant {
-  color: var(--elo-fg);
+  color: var(--uk-fg);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .floating-chat__error {
   margin: 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--mac-danger-soft);
-  color: var(--mac-danger-text);
-  font-size: 11.5px;
+  padding: 8px 12px;
+  border-radius: var(--uk-r-card, 16px);
+  background: var(--uk-fill-1);
+  box-shadow: var(--uk-ring);
+  color: var(--uk-danger-text);
+  font-size: var(--uk-t-note, 12px);
 }
 
-/* Dual-layer composer card */
+/* Composer card: 20px radius, neutral ring & --uk-focus-field [S2, C1]. */
 .floating-chat__composer-wrap {
-  padding: 6px 8px 8px;
+  padding: var(--uk-gap-2, 8px) 10px 10px;
   flex: 0 0 auto;
   position: relative;
 }
 
 .floating-chat__composer {
-  border-radius: 10px;
-  background: var(--elo-elevated);
-  border: 1px solid var(--elo-card-border);
-  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--uk-r-bubble, 20px);
+  background: var(--uk-raised);
+  box-shadow: var(--uk-ring), var(--uk-highlight), var(--uk-shadow-1);
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  gap: 6px;
+  transition: box-shadow var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .floating-chat__composer:focus-within {
-  border-color: var(--elo-border-strong);
-  box-shadow: 0 0 0 1px var(--elo-border);
+  box-shadow: var(--uk-focus-field), var(--uk-highlight), var(--uk-shadow-1);
 }
 
 .floating-chat__input {
@@ -263,18 +278,18 @@
   max-height: clamp(76px, 100cqh - 192px, 200px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 0;
+  padding: 2px 4px;
   border: 0;
   resize: none;
   background: transparent;
-  color: var(--elo-fg);
+  color: var(--uk-fg);
   font: inherit;
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: var(--uk-t-body, 14px);
+  line-height: 22px;
 }
 
 .floating-chat__input::placeholder {
-  color: var(--elo-muted);
+  color: var(--uk-fg-3);
 }
 
 .floating-chat__input:focus {
@@ -291,7 +306,7 @@
 .floating-chat__pickers {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--uk-gap-1, 4px);
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -302,8 +317,8 @@
   flex: none;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: var(--elo-secondary);
+  font-size: var(--uk-t-menu, 13px);
+  color: var(--uk-fg-2);
 }
 
 .floating-chat__status .new-session__spinner {
@@ -311,59 +326,73 @@
   height: 12px;
 }
 
+/* Stop & send: neutral/solid foreground pill & circle, no bounce on press [C2, F10]. */
 .floating-chat__stop {
-  height: 28px;
-  padding-inline: 10px;
+  height: var(--uk-h, 28px);
+  padding-inline: 12px;
   border: 0;
-  border-radius: 999px;
-  background: var(--mac-danger-soft);
-  color: var(--mac-danger-text);
-  font-weight: 600;
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-solid);
+  color: var(--uk-on-solid);
+  font-weight: var(--uk-w-medium, 500);
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 90ms var(--ease-out);
+  transition: background-color var(--uk-fast, 150ms), opacity var(--uk-fast, 150ms);
 }
 
 .floating-chat__stop:hover:not(:disabled) {
-  background: var(--mac-danger-fill);
-  color: white;
+  background: color-mix(in srgb, var(--uk-solid) 84%, var(--uk-bg));
 }
 
 .floating-chat__stop:active:not(:disabled) {
-  transform: scale(0.96);
+  opacity: 0.85;
 }
 
-.floating-chat__stop:disabled { opacity: 0.65; cursor: default; }
+.floating-chat__stop:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
+}
+
+.floating-chat__stop:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 
 @container (max-width: 410px) {
   .floating-chat__toolbar:has(.floating-chat__stop) .floating-chat__pickers { display: none; }
 }
 
 .floating-chat__send {
-  width: 28px;
-  height: 28px;
+  width: var(--uk-h, 28px);
+  height: var(--uk-h, 28px);
   padding: 0;
   border: 0;
-  border-radius: 999px;
-  background: var(--elo-fg);
-  color: var(--elo-bg);
+  border-radius: var(--uk-r-full, 999px);
+  background: var(--uk-solid);
+  color: var(--uk-on-solid);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
   cursor: pointer;
-  transition: opacity 130ms var(--ease-out), transform 90ms var(--ease-out);
+  transition: background-color var(--uk-fast, 150ms), opacity var(--uk-fast, 150ms);
 }
 
 .floating-chat__send:hover:not(:disabled) {
-  opacity: 0.9;
-  transform: translateY(-0.5px);
+  background: color-mix(in srgb, var(--uk-solid) 84%, var(--uk-bg));
 }
 
 .floating-chat__send:active:not(:disabled) {
-  transform: scale(0.96);
+  opacity: 0.85;
+}
+
+.floating-chat__send:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 .floating-chat__send:disabled {
-  opacity: 0.35;
+  color: var(--uk-fg-3);
+  background: var(--uk-fill-3);
+  opacity: 1;
   cursor: default;
 }
 
@@ -395,11 +424,24 @@
   cursor: nwse-resize;
   display: grid;
   place-items: center;
-  color: var(--elo-muted);
+  color: var(--uk-fg-3);
   opacity: 0.52;
-  transition: opacity 130ms var(--ease-out);
+  transition: opacity var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 .floating-chat__resize-se:hover {
   opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .floating-chat {
+    animation: none;
+  }
+  .floating-chat__icon-btn,
+  .floating-chat__composer,
+  .floating-chat__stop,
+  .floating-chat__send,
+  .floating-chat__resize-se {
+    transition: none;
+  }
 }

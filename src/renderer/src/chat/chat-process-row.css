@@ -1,6 +1,8 @@
+/* Process steps: compact single-line rows (A4–A6, D1, F16, I5). */
 .chat-row--process {
-  color: var(--chat-faint);
-  font-size: .93em;
+  color: var(--chat-faint, var(--uk-fg-3));
+  font-size: var(--uk-t-menu, 13px);
+  line-height: var(--uk-lh-ui, 20px);
 }
 
 .chat-process__header {
@@ -8,20 +10,24 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 2px 10px;
+  min-height: var(--uk-h-sm, 24px);
 }
 
 .chat-process__summary {
   display: inline-flex;
   align-items: center;
-  gap: .45em;
+  gap: 6px;
   max-width: 100%;
-  padding: 3px 0;
+  min-height: var(--uk-h-sm, 24px);
+  padding: 2px 0;
   border: 0;
+  border-radius: var(--uk-r-row, 7px);
   background: transparent;
   color: inherit;
   font: inherit;
-  line-height: 1.5;
+  line-height: var(--uk-lh-ui, 20px);
   white-space: nowrap;
+  transition: color var(--uk-fast, 150ms) var(--uk-ease, ease);
 }
 
 button.chat-process__summary {
@@ -29,39 +35,49 @@ button.chat-process__summary {
 }
 
 button.chat-process__summary:is(:hover, :focus-visible) {
-  color: var(--chat-text);
+  color: var(--chat-text, var(--uk-fg));
+}
+
+button.chat-process__summary:focus-visible {
+  outline: none;
+  box-shadow: var(--uk-focus);
 }
 
 /* The command or file a step ran on: code, so the code face at its own weight, without ligatures. */
 .chat-process__detail {
   overflow: hidden;
-  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
-  font-size: 0.92em;
-  font-weight: 400;
+  font-family: var(--mac-mono, var(--uk-mono, ui-monospace, Menlo, monospace));
+  font-size: var(--uk-t-code, 13px);
+  font-weight: var(--uk-w-normal, 400);
   font-variant-ligatures: none;
   text-overflow: ellipsis;
 }
 
 .chat-process__time,
 .chat-process__detail {
-  color: var(--chat-fainter);
+  color: var(--chat-fainter, var(--uk-fg-3));
   font-variant-numeric: tabular-nums;
 }
 
 .chat-process__recovered {
   flex: none;
-  color: var(--chat-fainter);
-  font-size: 0.92em;
+  color: var(--chat-fainter, var(--uk-fg-3));
+  font-size: var(--uk-t-note, 12px);
   font-variant-numeric: tabular-nums;
 }
 
 .chat-process__arrow {
   display: inline-grid;
-  width: 14px;
-  height: 14px;
+  width: var(--uk-icon, 14px);
+  height: var(--uk-icon, 14px);
   flex: none;
   place-items: center;
   line-height: 1;
+  opacity: 0.72;
+}
+
+.chat-process__summary:is(:hover, :focus-visible, [aria-expanded="true"]) > .chat-process__arrow {
+  opacity: 1;
 }
 
 [aria-expanded="true"] > .chat-process__arrow {
@@ -69,44 +85,122 @@ button.chat-process__summary:is(:hover, :focus-visible) {
 }
 
 .chat-process__meta {
-  color: var(--chat-fainter);
-  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
-  font-size: 0.88em;
+  color: var(--chat-fainter, var(--uk-fg-3));
+  font-family: var(--mac-mono, var(--uk-mono, ui-monospace, Menlo, monospace));
+  font-size: var(--uk-t-note, 12px);
   font-variant-ligatures: none;
   font-variant-numeric: tabular-nums;
-  line-height: 1.4;
+  line-height: var(--uk-lh-note, 16px);
 }
 
 .chat-process__items {
   display: grid;
-  gap: 4px;
-  margin: 5px 0 4px 4px;
-  padding-inline-start: 12px;
-  border-inline-start: 1px solid var(--chat-border);
-  color: var(--chat-text);
+  gap: var(--uk-gap-1, 4px);
+  margin: 4px 0 4px 6px;
+  padding-inline-start: var(--uk-gap-3, 12px);
+  border-inline-start: 1px solid var(--chat-border, var(--uk-line));
+  color: var(--chat-text, var(--uk-fg));
 }
 
 .chat-process__items > button:hover {
-  background: var(--chat-hover);
+  background: var(--chat-hover, var(--uk-fill-1));
+}
+
+/* Smooth grid/opacity fold for expandable step details without shifting the header row [F16]. */
+.chat-process__fold,
+.uk-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows var(--uk-close, 100ms) var(--uk-ease, ease-out),
+    opacity var(--uk-close, 100ms),
+    visibility 0s var(--uk-close, 100ms);
+}
+
+.chat-process__fold[data-open],
+.uk-fold[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    grid-template-rows var(--uk-fast, 150ms) var(--uk-ease, ease-out),
+    opacity var(--uk-fast, 150ms),
+    visibility 0s;
+}
+
+.chat-process__fold > *,
+.uk-fold > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* chat-kit step row compatibility ([data-chat="step"], .uk-step, .uk-steps, .uk-detail). */
+.uk-steps {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.uk-step,
+[data-chat="step"] > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: var(--uk-h-sm, 24px);
+  color: var(--chat-faint, var(--uk-fg-3));
+  font-size: var(--uk-t-menu, 13px);
+  line-height: var(--uk-lh-ui, 20px);
+  text-align: left;
+  transition: color var(--uk-fast, 150ms) var(--uk-ease, ease);
+}
+
+.uk-step:hover {
+  color: var(--chat-text, var(--uk-fg-2));
+}
+
+.uk-detail {
+  padding: 4px 0 8px 16px;
+  color: var(--chat-faint, var(--uk-fg-3));
+}
+
+.uk-detail p {
+  margin: 0;
+  padding: 4px 0;
+  white-space: pre-wrap;
+}
+
+.uk-detail pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  font: var(--uk-w-normal, 400) var(--uk-t-note, 12px)/18px var(--uk-mono, var(--mac-mono));
+  white-space: pre-wrap;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .chat-process__arrow { transition: transform 140ms ease; }
+  .chat-process__arrow {
+    transition: transform var(--uk-fast, 150ms) var(--uk-ease, ease), opacity var(--uk-fast, 150ms);
+  }
+  /* Opacity-only reveal so expanding never shifts the header row [F16]. */
   :root:not([data-reduce-effects="true"]) .chat-process__items {
-    animation: chat-process-reveal 160ms var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+    animation: chat-process-reveal var(--uk-fast, 150ms) var(--uk-ease, ease);
   }
   .is-running .chat-process__label {
-    background: linear-gradient(105deg, var(--chat-faint) 36%, var(--chat-text) 50%, var(--chat-faint) 64%) 100% 0 / 300% 100%;
+    background: linear-gradient(105deg, var(--chat-faint, var(--uk-fg-3)) 36%, var(--chat-text, var(--uk-fg)) 50%, var(--chat-faint, var(--uk-fg-3)) 64%) 100% 0 / 300% 100%;
     background-clip: text;
+    -webkit-background-clip: text;
     color: transparent;
-    animation: chat-process-sweep 2.6s ease-in-out infinite;
+    animation: chat-process-sweep 2s linear infinite;
   }
 }
 
 @keyframes chat-process-reveal {
   from {
     opacity: 0;
-    transform: translateY(-4px);
   }
 }
 
@@ -120,7 +214,9 @@ button.chat-process__summary:is(:hover, :focus-visible) {
   color: inherit;
 }
 
-:root[data-reduce-effects="true"] .chat-process__arrow {
+:root[data-reduce-effects="true"] .chat-process__arrow,
+:root[data-reduce-effects="true"] .chat-process__fold,
+:root[data-reduce-effects="true"] .uk-fold {
   transition: none;
 }
 
@@ -130,7 +226,11 @@ button.chat-process__summary:is(:hover, :focus-visible) {
     background: none;
     color: inherit;
   }
-  .chat-process__arrow {
+  .chat-process__arrow,
+  .chat-process__summary,
+  .chat-process__fold,
+  .uk-fold,
+  .uk-step {
     transition: none;
   }
   .chat-process__items {
