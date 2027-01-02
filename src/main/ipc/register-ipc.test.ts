@@ -1299,6 +1299,7 @@ describe("IPC handlers", () => {
     };
     values.worktreeCleanup = cleanup as unknown as IpcDependencies["worktreeCleanup"];
     values.worktreeCleanupJobs = jobs as unknown as IpcDependencies["worktreeCleanupJobs"];
+    values.worktreeDeletion = { get: vi.fn(() => "background" as const), set: vi.fn(() => "fast" as const) };
     const dispose = registerIpcHandlers(values);
     for (const channel of Object.values(worktreeCleanupChannels)) {
       expect(electron.handlers.has(channel)).toBe(true);
@@ -1308,6 +1309,9 @@ describe("IPC handlers", () => {
     await electron.handlers.get(worktreeCleanupChannels.scan)?.({}, { hostId: "host-1" });
     expect(cleanup.scan).toHaveBeenCalledWith({ hostId: "host-1" });
     await expect(electron.handlers.get(worktreeCleanupChannels.remove)?.({}, { id: "x" })).resolves.toEqual({ ok: true });
+    expect(electron.handlers.get(worktreeCleanupChannels.deletionMode)?.({})).toBe("background");
+    expect(electron.handlers.get(worktreeCleanupChannels.setDeletionMode)?.({}, { mode: "fast" })).toBe("fast");
+    expect(values.worktreeDeletion.set).toHaveBeenCalledWith({ mode: "fast" });
     expect(killSession).toHaveBeenCalledWith(host, "work");
     expect(close).toHaveBeenNthCalledWith(1, { chatId: "chat-1", waitExit: true });
     expect(close).toHaveBeenNthCalledWith(2, { chatId: "chat-1", forget: true });

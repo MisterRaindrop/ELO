@@ -43,10 +43,23 @@ export const worktreeCleanupChannels = {
   jobs: "worktree-cleanup:jobs",
   /** A window took note of ended deletions: { operationIds }. They are not listed again. */
   jobsSeen: "worktree-cleanup:jobs-seen",
+  /** 设置 › 删除方式: WorktreeDeletionMode. */
+  deletionMode: "worktree-cleanup:deletion-mode",
+  /** { mode }; answers the mode there is now. */
+  setDeletionMode: "worktree-cleanup:set-deletion-mode",
 } as const;
 
 /** Main process to windows: a WorktreeCleanupJob, each time it changes. */
 export const worktreeCleanupJobChanged = "worktree-cleanup:job-changed";
+
+/**
+ * How a worktree is deleted, after the same checks in every mode. `wait`: the request is answered when
+ * the files are gone. `background`: it is answered at once. `fast`: also at once, and a worktree Moshi
+ * made on this computer is moved out of its place first, its files deleted after; others go as in `background`.
+ */
+export const worktreeDeletionModes = ["wait", "background", "fast"] as const;
+export type WorktreeDeletionMode = typeof worktreeDeletionModes[number];
+export const isWorktreeDeletionMode = (value: unknown): value is WorktreeDeletionMode => (worktreeDeletionModes as readonly unknown[]).includes(value);
 
 /** Bump when what goes into a fingerprint changes: older ignores then stop matching. */
 export const WORKTREE_CLEANUP_CLASSIFIER_VERSION = 1;

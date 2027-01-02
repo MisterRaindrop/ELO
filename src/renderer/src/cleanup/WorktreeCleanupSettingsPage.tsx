@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
-import { worktreeCleanupChannels, type WorktreeCleanupIgnoreEntry } from "../../../shared/worktree-cleanup";
+import {
+  worktreeCleanupChannels,
+  worktreeDeletionModes,
+  type WorktreeCleanupIgnoreEntry,
+  type WorktreeDeletionMode,
+} from "../../../shared/worktree-cleanup";
+import { SettingsSegmented } from "../forms/orca-settings-controls";
 import { WorktreeCleanupDialog } from "./WorktreeCleanupDialog";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -14,6 +20,15 @@ const copy = {
     modeTitle: "Worktree 驱动模式",
     modeLabel: "默认通过 Worktree 启动新会话",
     modeHint: "开启后，在 Git 仓库项目里新建会话默认创建独立分支与 worktree（类似 Orca）；关闭时默认直接在当前目录启动。每个项目也可以在侧栏文件夹右键单独设置。",
+    deletionTitle: "删除方式",
+    deletionHint: "三种方式在删除前做的检查都一样。",
+    deletionLabel: "删除 worktree 时",
+    deletion: {
+      wait: { label: "等待完成", hint: "等文件全部删完才返回结果。" },
+      background: { label: "后台删除", hint: "马上可以继续做别的，文件在后台删除，失败时会提示。" },
+      fast: { label: "快速删除（实验）", hint: "先把 worktree 移走，再在后台慢慢删除文件。只用于 ELO 在这台电脑上建的 worktree，其他的按“后台删除”处理。" },
+    },
+    saveFailed: "保存失败",
     scanTitle: "检查 worktree",
     scanHint: "列出侧栏里各项目所在仓库的 git worktree（各主机上都查，主 checkout 除外），说明删除每一个会丢失什么，再删除你勾选的。",
     open: "打开 Worktree 清理…",
@@ -28,6 +43,15 @@ const copy = {
     modeTitle: "Worktree-driven mode",
     modeLabel: "Start new sessions in a worktree by default",
     modeHint: "When on, new sessions in Git repositories create an isolated branch and worktree by default (like Orca); when off, they start directly in the current directory. You can also override this per project from the sidebar folder's context menu.",
+    deletionTitle: "How worktrees are deleted",
+    deletionHint: "Every option makes the same checks first.",
+    deletionLabel: "When deleting a worktree",
+    deletion: {
+      wait: { label: "Wait", hint: "The result appears once all files are deleted." },
+      background: { label: "In background", hint: "You can carry on at once. Files are deleted in the background, and a notice appears if that fails." },
+      fast: { label: "Fast (experimental)", hint: "Moves the worktree out of the way first, then deletes its files in the background. Only for worktrees ELO made on this computer; others are deleted as with “In background”." },
+    },
+    saveFailed: "Could not save",
     scanTitle: "Check worktrees",
     scanHint: "Lists the git worktrees (main checkouts aside) of the repositories your sidebar's projects are in, on every host, says what deleting each would lose, and deletes the ones you tick.",
     open: "Open worktree cleanup…",
@@ -84,6 +108,20 @@ export function WorktreeCleanupSettingsPage({
     void invoke<Ignored[]>(worktreeCleanupChannels.ignored).then(setIgnored, (reason: unknown) => setError(`${t.failed}：${errorText(reason)}`));
   }, [invoke, t.failed]);
   useEffect(load, [load]);
+  const [deletion, setDeletion] = useState<WorktreeDeletionMode>();
+  const [deletionError, setDeletionError] = useState<string>();
+  useEffect(() => {
+    void invoke<WorktreeDeletionMode>(worktreeCleanupChannels.deletionMode).then(setDeletion, (reason: unknown) => setDeletionError(`${t.failed}：${errorText(reason)}`));
+  }, [invoke, t.failed]);
+  const chooseDeletion = (mode: WorktreeDeletionMode): void => {
+    setDeletion(mode);
+    setDeletionError(undefined);
+    void invoke(worktreeCleanupChannels.setDeletionMode, { mode }).catch((reason: unknown) => {
+      setDeletionError(`${t.saveFailed}：${errorText(reason)}`);
+      // What is in force may be the one before, or one chosen since.
+      void invoke<WorktreeDeletionMode>(worktreeCleanupChannels.deletionMode).then(setDeletion, () => setDeletion(deletion));
+    });
+  };
 
   const openDialog = (): void => {
     if (onOpen) {
@@ -116,6 +154,23 @@ export function WorktreeCleanupSettingsPage({
             onChange={(event) => onWorktreeDrivenModeChange?.(event.target.checked)}
           />
         </label>
+      </div>
+      <h3 className="settings-section-title">{t.deletionTitle}</h3>
+      <p className="settings-hint">{t.deletionHint}</p>
+      <div className="settings-box">
+        <div className="settings-row settings-row--stack">
+          <span>
+            <strong>{t.deletionLabel}</strong>
+            {deletionError ? <small role="alert">{deletionError}</small> : <small>{deletion ? t.deletion[deletion]?.hint : t.reading}</small>}
+          </span>
+          <SettingsSegmented
+            ariaLabel={t.deletionLabel}
+            value={deletion}
+            disabled={!deletion}
+            options={worktreeDeletionModes.map((value) => ({ value, label: t.deletion[value].label }))}
+            onChange={chooseDeletion}
+          />
+        </div>
       </div>
       <h3 className="settings-section-title">{t.scanTitle}</h3>
       <p className="settings-hint">{t.scanHint}</p>

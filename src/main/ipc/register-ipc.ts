@@ -164,6 +164,7 @@ import type { WorktreeCleanupJobs, WorktreeCleanupService } from "../worktree-cl
 import { holdWorktree } from "../worktrees/worktree-guard";
 import type { WorktreeOverviewService } from "../worktrees/worktree-overview";
 import type { WorktreeSettingsStore } from "../worktrees/worktree-settings-store";
+import type { WorktreeDeletionSetting } from "../worktrees/worktree-switches";
 import { detectLocalOpenInApps, openWorktreeInApp } from "../worktrees/worktree-open-in";
 import { mergeSidebarProjects, WorktreeSidebarStore } from "../worktrees/worktree-sidebar-store";
 import { registerWorktreesIpc } from "./register-worktrees-ipc";
@@ -289,6 +290,8 @@ export interface IpcDependencies {
   worktreeCleanup?: Pick<WorktreeCleanupService, "hosts" | "scan" | "inspect" | "sizes" | "ignore" | "restore" | "ignored">;
   /** Its deletions; with `worktreeCleanup` or not at all. */
   worktreeCleanupJobs?: Pick<WorktreeCleanupJobs, "remove" | "list" | "seen" | "subscribe">;
+  /** How they go, for 设置. */
+  worktreeDeletion?: Pick<WorktreeDeletionSetting, "get" | "set">;
   /** The sidebar's worktrees on each host; without it the sidebar shows directories only. */
   worktreeOverview?: Pick<WorktreeOverviewService, "overview" | "forget">;
   /** Each repository's shared directories and setup script; without them new worktrees get neither. */
@@ -2077,6 +2080,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         await chats.close({ chatId, forget: true });
       },
     }));
+  }
+  const deletion = dependencies.worktreeDeletion;
+  if (deletion) {
+    handle(worktreeCleanupChannels.deletionMode, () => deletion.get());
+    handle(worktreeCleanupChannels.setDeletionMode, (_event, value: unknown) => deletion.set(value));
   }
   const unsubscribeCleanup = cleanupJobs?.subscribe((job) => {
     for (const window of BrowserWindow.getAllWindows()) {

@@ -180,7 +180,7 @@ import { SessionSearchService, SessionSearchSettings } from "./session-search";
 import { WorktreeCleanupJobs, WorktreeCleanupJobStore, WorktreeCleanupService, WorktreeCleanupStore, WorktreeTrash } from "./worktree-cleanup";
 import { setWorktreeGuard } from "./worktrees/worktree-guard";
 import { setCowCopy } from "./worktrees/cow-copy";
-import { worktreeSwitch } from "./worktrees/worktree-switches";
+import { WorktreeDeletionSetting, worktreeSwitch } from "./worktrees/worktree-switches";
 import { MOSHI_WORKTREE_ROOT } from "../shared/worktrees";
 import { WorktreeOverviewService } from "./worktrees/worktree-overview";
 import { WorktreeSettingsStore } from "./worktrees/worktree-settings-store";
@@ -2376,11 +2376,12 @@ app.whenReady().then(async () => {
     if (snapshot.hosts.some(({ host }) => host.id === coreHostId || isLocalHost(host, localUser))) return snapshot;
     return { ...snapshot, hosts: [...snapshot.hosts, { host: localCleanupHost, runtimeState: "online" as const, sessions: [] }] };
   };
+  const worktreeDeletion = new WorktreeDeletionSetting(core);
   const trash = worktreeTrash = new WorktreeTrash({
     core,
     root: join(dataDirectory, "worktree-trash"),
     managed: [join(homedir(), MOSHI_WORKTREE_ROOT.slice(2)), join(dataDirectory, "worktrees"), join(dataDirectory, "autopilot-worktrees")],
-    enabled: () => worktreeSwitch(core, "stagedTrash"),
+    enabled: () => worktreeDeletion.get() === "fast",
     runner: localCommands,
     host: localCleanupHost,
   });
@@ -2419,7 +2420,7 @@ app.whenReady().then(async () => {
     host: async (hostId) => hostId === coreHostId ? localCleanupHost : hostStore.get(hostId),
     isLocal: (host) => host.id === coreHostId || isLocalHost(host, localUser),
     localHostId: () => cleanupSnapshot().hosts.find(({ host }) => host.id === coreHostId || isLocalHost(host, localUser))!.host.id,
-    background: () => worktreeSwitch(core, "asyncCleanup"),
+    background: () => worktreeDeletion.get() !== "wait",
     forgetChat: async (chatId) => { await structuredChats?.close({ chatId, forget: true }); },
     // The sidebar's next look at that host reads its worktrees again.
     onRemoved: ({ hostId }) => worktreeOverview.forget(hostId),
@@ -2951,6 +2952,7 @@ app.whenReady().then(async () => {
     sessionSearch,
     worktreeCleanup,
     worktreeCleanupJobs: cleanupJobs,
+    worktreeDeletion,
     worktreeOverview,
     worktreeSettings,
     worktreeCommands: chatCommands,

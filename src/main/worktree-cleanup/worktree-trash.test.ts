@@ -12,6 +12,7 @@ import { WorktreeCleanupService } from "./worktree-cleanup-service";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import { WorktreeCleanupStore } from "./worktree-cleanup-store";
 import { WorktreeTrash } from "./worktree-trash";
+import { WorktreeDeletionSetting } from "../worktrees/worktree-switches";
 
 type Answer = Record<string, any>;
 /** The last git command before the worktree is moved. */
@@ -396,7 +397,7 @@ describe("WorktreeTrash", () => {
 
 describe.concurrent("WorktreeCleanupService with the trash", { timeout: 30_000 }, () => {
   /** The real service, jobs and script on this Mac; `git` is the one the removal finds first. */
-  function app(fixture: CleanupFixture, { enabled = true, managed = [fixture.root], core = new CoreDatabase(":memory:") } = {}) {
+  function app(fixture: CleanupFixture, { enabled = true, managed = [fixture.root], core = new CoreDatabase(":memory:"), deletion = undefined as WorktreeDeletionSetting | undefined } = {}) {
     const git: { bin?: string } = {};
     const snapshot: AppSnapshot = { tasks: [], stages: [], language: "zh-CN", hosts: [{ host, runtimeState: "online", sessions: [] }] };
     const runner: RemoteCommandRunner = {
@@ -405,22 +406,27 @@ describe.concurrent("WorktreeCleanupService with the trash", { timeout: 30_000 }
         return { stdout, stderr, exitCode: 0 };
       },
     };
-    const trash = new WorktreeTrash({ core, root: join(fixture.root, "trash"), managed, enabled: () => enabled, runner, host });
+    const trash = new WorktreeTrash({ core, root: join(fixture.root, "trash"), managed, enabled: () => deletion ? deletion.get() === "fast" : enabled, runner, host });
     const service = new WorktreeCleanupService({
       store: new WorktreeCleanupStore({ dataDirectory: join(fixture.root, "data") }), runner, trash,
       host: async () => host, snapshot: () => snapshot, chats: async () => [], isLocal: () => true, seedRoots: [],
     });
     const jobs = new WorktreeCleanupJobs({
       service, store: new WorktreeCleanupJobStore(core), host: async () => host, isLocal: () => true, localHostId: () => "h1", forgetChat: async () => undefined,
+      background: () => deletion?.get() !== "wait",
     });
-    const start = async (repo: string, name: string) => {
+    /** As the window asks for it. */
+    const remove = async (repo: string, name: string) => {
       const row = (await service.scan({ hostId: "h1", directories: [repo] })).candidates.find((candidate) => candidate.name === name)!;
-      await jobs.start({ id: row.id, token: row.token, acknowledged: true, deleteBranch: true }, { endSession: async () => undefined, closeChat: async () => undefined });
+      return jobs.remove({ id: row.id, token: row.token, acknowledged: true, deleteBranch: true }, { endSession: async () => undefined, closeChat: async () => undefined });
+    };
+    const start = async (repo: string, name: string) => {
+      await remove(repo, name);
       await vi.waitFor(() => expect(jobs.active).toBe(0), 20_000);
       return jobs.list().at(-1)!;
     };
     const waiting = () => core.db.prepare("SELECT id, state FROM worktree_trash").all();
-    return { core, git, jobs, trash, start, waiting };
+    return { core, git, jobs, trash, remove, start, waiting };
   }
 
   it("removes worktrees through it only where Moshi keeps them, and only when switched on", async ({ fixture, repository: { repo, wt } }) => {
@@ -435,6 +441,31 @@ describe.concurrent("WorktreeCleanupService with the trash", { timeout: 30_000 }
     expect(await app(fixture, { managed: [repo, join(fixture.root, "elsewhere")] }).start(repo, "wt-unpushed")).toMatchObject({ state: "completed" });
     expect(existsSync(wt("wt-unpushed"))).toBe(false);
     expect(existsSync(join(fixture.root, "trash"))).toBe(false);
+  });
+
+  it("goes the way chosen in 设置 from the next deletion on, read-only directories included", async ({ fixture, repository: { repo, wt } }) => {
+    const core = new CoreDatabase(":memory:");
+    const deletion = new WorktreeDeletionSetting(core);
+    const { jobs, remove, waiting } = app(fixture, { core, deletion });
+    const trash = join(fixture.root, "trash");
+    for (const [mode, name] of [["wait", "wt-merged"], ["background", "wt-unpushed"], ["fast", "wt-ignored"]] as const) {
+      fixture.write(join(wt(name), "node_modules", "cached", "file.js"), "x\n");
+      chmodSync(join(wt(name), "node_modules", "cached"), 0o555);
+      deletion.set({ mode });
+      const answer = await remove(repo, name);
+      if (mode === "wait") {
+        expect(answer).toMatchObject({ ok: true });
+        expect(existsSync(wt(name))).toBe(false);
+      } else {
+        expect(answer).toMatchObject({ accepted: true });
+        await vi.waitFor(() => expect(jobs.list().at(-1)).toMatchObject({ name, state: "completed", result: { ok: true } }), 20_000);
+      }
+      expect(existsSync(wt(name)), name).toBe(false);
+      // Only the last one went by way of the trash.
+      expect(existsSync(trash)).toBe(mode === "fast");
+    }
+    await vi.waitFor(() => expect(waiting()).toEqual([]), 20_000);
+    expect(readdirSync(join(trash, "ready"))).toEqual([]);
   });
 
   it("finds out after a crash whether it was removed, and deletes the files only then", async ({ fixture, repository: { repo, wt } }) => {
