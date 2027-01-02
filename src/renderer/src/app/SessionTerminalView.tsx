@@ -1,15 +1,21 @@
 import { memo, useLayoutEffect, useRef, type RefObject } from "react";
 import { ipcChannels, type OpenTerminalInput, type TerminalOpenReply } from "../../../shared/contracts";
+import { TERMINAL_SCROLLBACK_MIN, validateTerminalApprovalAnswer } from "../terminal/terminal-keep-alive";
 import { TerminalView } from "../terminal";
 import type { ScrollIntent } from "../terminal/scroll-intent";
 import type { TerminalWorkspacePaneProps } from "./TerminalWorkspacePane";
 import { isTransientTerminalError, terminalRetryDelay } from "./terminal-reconnect";
 import { terminalOpenFailureMessage } from "./workspace-helpers";
 
-interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
-  "colorScheme" | "displaySettings" | "language" | "subscribeData" | "subscribeExit" | "terminalSkinAppearance"> {
+interface SessionTerminalViewProps
+  extends Pick<
+    TerminalWorkspacePaneProps,
+    "colorScheme" | "displaySettings" | "language" | "subscribeData" | "subscribeExit" | "terminalSkinAppearance"
+  > {
   sessionId: string;
   parked?: boolean;
+  deliveryParked?: boolean;
+  onTerminalApprovalWriter?: TerminalWorkspacePaneProps["onTerminalApprovalWriter"];
   hostId: string;
   hostName?: string;
   isRemoteHost?: boolean;
@@ -29,9 +35,30 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
 // Visual inputs are per pane. Event handlers read the current workspace actions even
 // when a background terminal has kept the same screen through several tab switches.
 export const SessionTerminalView = memo(function SessionTerminalView({
-  sessionId, hostId, hostName, isRemoteHost, connectionId, subscriptionGeneration, recoveryActive, fileLinkCwd, canSplit,
-  reconnectPaused, retryRequest, hasHistory, active, takeFocus, actions, colorScheme, displaySettings, language,
-  subscribeData, subscribeExit, terminalSkinAppearance, parked,
+  sessionId,
+  hostId,
+  hostName,
+  isRemoteHost,
+  connectionId,
+  subscriptionGeneration,
+  recoveryActive,
+  fileLinkCwd,
+  canSplit,
+  reconnectPaused,
+  retryRequest,
+  hasHistory,
+  active,
+  takeFocus,
+  actions,
+  colorScheme,
+  displaySettings,
+  language,
+  subscribeData,
+  subscribeExit,
+  terminalSkinAppearance,
+  parked,
+  deliveryParked,
+  onTerminalApprovalWriter,
 }: SessionTerminalViewProps) {
   // Retain just the reading anchor when the parking policy evicts the grid.
   const parkedScroll = useRef<{ connectionId: string; intent: ScrollIntent } | undefined>(undefined);
@@ -53,20 +80,40 @@ export const SessionTerminalView = memo(function SessionTerminalView({
   };
   const scheduleRetry = (): void => {
     if (!retry.open || retry.timer !== undefined) return;
-    retry.timer = window.setTimeout(() => {
-      retry.timer = undefined;
-      if (retry.grid) retry.open?.(...retry.grid);
-    }, terminalRetryDelay(retry.attempt++));
+    retry.timer = window.setTimeout(
+      () => {
+        retry.timer = undefined;
+        if (retry.grid) retry.open?.(...retry.grid);
+      },
+      terminalRetryDelay(retry.attempt++),
+    );
   };
   const openTerminal = (columns: number, rows: number): void => {
     retry.grid = [columns, rows];
     const {
-      activityTracker, clearTerminalNotes, connectionGenerations, connectionIdsRef, hostTerminalChanges, invoke,
-      openingSessions, pendingTerminalStartups, sessionCatalogRef, setConnectionIds, setEndedSessions,
-      setTerminalErrors, terminalOwnerMounted, terminalSubscriptionGenerations,
+      activityTracker,
+      clearTerminalNotes,
+      connectionGenerations,
+      connectionIdsRef,
+      hostTerminalChanges,
+      invoke,
+      openingSessions,
+      pendingTerminalStartups,
+      sessionCatalogRef,
+      setConnectionIds,
+      setEndedSessions,
+      setTerminalErrors,
+      terminalOwnerMounted,
+      terminalSubscriptionGenerations,
     } = actions.current;
-    if (reconnectPaused || retry.timer !== undefined || connectionIdsRef.current[sessionId]
-      || openingSessions.current.has(sessionId) || hostTerminalChanges.current.has(hostId)) return;
+    if (
+      reconnectPaused ||
+      retry.timer !== undefined ||
+      connectionIdsRef.current[sessionId] ||
+      openingSessions.current.has(sessionId) ||
+      hostTerminalChanges.current.has(hostId)
+    )
+      return;
     openingSessions.current.add(sessionId);
     activityTracker.connecting(sessionId);
     const openGeneration = connectionGenerations.current.get(sessionId) ?? 0;
@@ -79,9 +126,13 @@ export const SessionTerminalView = memo(function SessionTerminalView({
     };
     void invoke<TerminalOpenReply>(ipcChannels.terminalOpen, payload)
       .then((result) => {
-        if (!terminalOwnerMounted.current || (connectionGenerations.current.get(sessionId) ?? 0) !== openGeneration
-          || !sessionCatalogRef.current.some((candidate) => candidate.id === sessionId)) {
-          if ("connectionId" in result) void invoke(ipcChannels.terminalClose, { connectionId: result.connectionId }).catch(() => undefined);
+        if (
+          !terminalOwnerMounted.current ||
+          (connectionGenerations.current.get(sessionId) ?? 0) !== openGeneration ||
+          !sessionCatalogRef.current.some((candidate) => candidate.id === sessionId)
+        ) {
+          if ("connectionId" in result)
+            void invoke(ipcChannels.terminalClose, { connectionId: result.connectionId }).catch(() => undefined);
           return;
         }
         if (result.status === "retry" || result.status === "ended") {
@@ -94,7 +145,8 @@ export const SessionTerminalView = memo(function SessionTerminalView({
           setEndedSessions((current) => new Set([...current, sessionId]));
           return;
         }
-        if (result.generation !== undefined) terminalSubscriptionGenerations.current.set(result.connectionId, result.generation);
+        if (result.generation !== undefined)
+          terminalSubscriptionGenerations.current.set(result.connectionId, result.generation);
         lastReportedGrid.current = { connectionId: result.connectionId, columns, rows };
         setConnectionIds((current) => ({
           ...current,
@@ -120,12 +172,18 @@ export const SessionTerminalView = memo(function SessionTerminalView({
         });
       })
       .catch((reason: unknown) => {
-        if (!terminalOwnerMounted.current || (connectionGenerations.current.get(sessionId) ?? 0) !== openGeneration
-          || !sessionCatalogRef.current.some((candidate) => candidate.id === sessionId)) return;
+        if (
+          !terminalOwnerMounted.current ||
+          (connectionGenerations.current.get(sessionId) ?? 0) !== openGeneration ||
+          !sessionCatalogRef.current.some((candidate) => candidate.id === sessionId)
+        )
+          return;
         activityTracker.disconnected(sessionId);
         const message = terminalOpenFailureMessage(reason, language);
         if (isTransientTerminalError(message)) scheduleRetry();
-        setTerminalErrors((current) => current[sessionId] === message ? current : { ...current, [sessionId]: message });
+        setTerminalErrors((current) =>
+          current[sessionId] === message ? current : { ...current, [sessionId]: message },
+        );
       })
       .finally(() => openingSessions.current.delete(sessionId));
   };
@@ -138,15 +196,47 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       lastReportedGrid.current = undefined;
     }
   }, [connectionId]);
-  useLayoutEffect(() => () => {
-    retry.open = undefined;
-    cancelRetry();
-  }, [sessionId, hostId, reconnectPaused, connectionId]);
+  useLayoutEffect(
+    () => () => {
+      retry.open = undefined;
+      cancelRetry();
+    },
+    [sessionId, hostId, reconnectPaused, connectionId],
+  );
   useLayoutEffect(() => {
     if (!retryRequest) return;
     cancelRetry();
     if (retry.grid) retry.open?.(...retry.grid);
   }, [retryRequest]);
+
+  function writeInput(activeConnectionId: string, data: string, options?: { binary?: boolean }): boolean {
+    if (actions.current.connectionIdsRef.current[sessionId] !== activeConnectionId) return false;
+    if (!actions.current.takeoverGuard.allowInput(sessionId, data)) return false;
+    actions.current.onTerminalInput(sessionId);
+    actions.current.activityTracker.input(sessionId, data);
+    window.moshi.send(ipcChannels.terminalWrite, {
+      connectionId: activeConnectionId,
+      data,
+      ...(options?.binary ? { binary: true } : {}),
+    });
+    return true;
+  }
+
+  useLayoutEffect(() => {
+    if (!onTerminalApprovalWriter || !connectionId || !takeFocus || parked || deliveryParked) return;
+    let live = true;
+    onTerminalApprovalWriter(sessionId, (request, text) => {
+      const current =
+        live && actions.current.connectionIdsRef.current[sessionId] === connectionId
+          ? { terminalId: sessionId, runId: connectionId }
+          : null;
+      return validateTerminalApprovalAnswer(request, current, text, (data) => writeInput(connectionId, data), language);
+    });
+    return () => {
+      live = false;
+      onTerminalApprovalWriter(sessionId, null);
+    };
+  }, [actions, connectionId, deliveryParked, language, onTerminalApprovalWriter, parked, sessionId, takeFocus]);
 
   if (parked) return <div className="terminal-parked" aria-hidden="true" />;
 
@@ -155,6 +245,8 @@ export const SessionTerminalView = memo(function SessionTerminalView({
   return (
     <TerminalView
       restoreFromMirror="park-first"
+      deliveryParked={deliveryParked ?? false}
+      scrollback={Math.max(TERMINAL_SCROLLBACK_MIN, displaySettings.terminalScrollback ?? 0)}
       parkedScroll={parkedScroll}
       recoveryActive={recoveryActive}
       subscriptionGeneration={subscriptionGeneration}
@@ -163,9 +255,19 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       fileLinkSessionId={sessionId}
       onOpenFile={(link) => {
         if (/\.(?:md|markdown|mdx)$/iu.test(link.absolutePath)) {
-          actions.current.triggerSurfaceIntent({ kind: "markdown", hostId, filePath: link.absolutePath, line: link.line });
+          actions.current.triggerSurfaceIntent({
+            kind: "markdown",
+            hostId,
+            filePath: link.absolutePath,
+            line: link.line,
+          });
         } else if (/\.html?$/iu.test(link.absolutePath)) {
-          actions.current.triggerSurfaceIntent({ kind: "browser", hostId, filePath: link.absolutePath, line: link.line });
+          actions.current.triggerSurfaceIntent({
+            kind: "browser",
+            hostId,
+            filePath: link.absolutePath,
+            line: link.line,
+          });
         } else {
           actions.current.openFileAtLine(hostId, link.absolutePath, link.line, link.column);
         }
@@ -188,10 +290,9 @@ export const SessionTerminalView = memo(function SessionTerminalView({
         else actions.current.terminalContextReaders.current.delete(sessionId);
       }}
       connectionId={connectionId}
-      onPageWheelProbe={hasHistory ? () => actions.current.invoke<boolean>(
-        ipcChannels.tmuxPageWheel,
-        { hostId, sessionId },
-      ) : undefined}
+      onPageWheelProbe={
+        hasHistory ? () => actions.current.invoke<boolean>(ipcChannels.tmuxPageWheel, { hostId, sessionId }) : undefined
+      }
       active={active}
       takeFocus={takeFocus}
       colorScheme={colorScheme}
@@ -215,17 +316,7 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       subscribeExit={subscribeExit}
       closeOnUnmount={false}
       onReady={openTerminal}
-      onInput={(activeConnectionId, data, options) => {
-        if (actions.current.connectionIdsRef.current[sessionId] !== activeConnectionId) return;
-        if (!actions.current.takeoverGuard.allowInput(sessionId, data)) return;
-        actions.current.onTerminalInput(sessionId);
-        actions.current.activityTracker.input(sessionId, data);
-        window.moshi.send(ipcChannels.terminalWrite, {
-          connectionId: activeConnectionId,
-          data,
-          ...(options?.binary ? { binary: true } : {}),
-        });
-      }}
+      onInput={writeInput}
       onResize={(activeConnectionId, columns, rows) => {
         retry.grid = [columns, rows];
         if (actions.current.connectionIdsRef.current[sessionId] !== activeConnectionId) return;

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ELO · 对话预览</title>
+    <style>
+      /* Fixture layout only. Chat rows, bubbles, spacing and typography come from ELO. */
+      #root .preview { display: flex; height: 100%; color: var(--uk-fg); font: var(--uk-t-ui)/1.5 var(--uk-font); background: var(--uk-bg); }
+      .preview [hidden] { display: none !important; }
+      .preview button { appearance:none; color: inherit; background: transparent; border: none; font: inherit; cursor: pointer; border-radius: var(--uk-r-row); padding: 4px 8px; }
+      .preview button:hover, .preview button:focus-visible, .preview [data-chat="session"]:hover { background: var(--uk-fill-1); }
+      .preview aside { width: clamp(176px, 21vw, 264px); padding: 12px; background: var(--uk-shell); border-right: 1px solid var(--uk-line); }
+      .preview aside header { font-weight: 600; font-size: var(--uk-t-head); padding: 6px 10px 18px; }
+      .preview aside small { display: block; margin: 12px 10px 6px; color: var(--uk-fg-3); }
+      .preview [data-chat="session"] { display:flex; align-items:center; gap: 6px; padding: 4px 6px 4px 10px; height: 38px; border-radius: var(--uk-r-row); cursor:pointer; }
+      .preview [data-chat="session"] span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+      .preview [data-chat="session"][aria-current] { background:var(--uk-fill-2); }
+      .preview [data-chat="session"] button { opacity: 0; line-height: 20px; }
+      .preview [data-chat="session"]:is(:hover,:focus-within) button { opacity: 1; }
+      .preview main { flex:1; display:grid; min-width:0; grid-template-rows:48px minmax(0,1fr); }
+      .preview main > header { display:flex; gap:12px; align-items:center; padding:0 12px; border-bottom:1px solid var(--uk-line); }
+      .preview main > header small { margin-left:auto; color:var(--uk-fg-3); }
+      .preview .chat-view__dock { position:relative; padding-block:8px 20px; }
+      .preview .input-box { padding:12px; border-radius:var(--uk-r-card); background:var(--uk-raised); box-shadow:var(--chat-composer-shadow); }
+      .preview textarea { display:block; width:100%; color:inherit; background:none; outline:none; border:none; resize:none; font:inherit; }
+      .preview .controls, .preview [data-chat="queue"] { display:flex; gap:8px; align-items:center; justify-content:flex-end; }
+      .preview [data-chat="queue"] span { margin-right:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .preview .controls button { width:32px; height:32px; color:var(--uk-bg); background:var(--uk-fg); border-radius:50%; line-height:1; }
+      .preview .controls button:disabled { opacity:.3; cursor:default; }
+      .preview [data-chat="turn"] { flex:none; }
+      .preview .bot-markdown { user-select:text; }
+      .preview .bot-markdown p { margin:0 0 16px; }
+      .preview [data-chat="actions"], .preview [data-chat="step"], .preview .fold, .preview [data-chat="queue"] { font-size:var(--uk-t-note); color:var(--uk-fg-3); }
+      .preview .menu-shield { position:fixed; inset:0; z-index:8; }
+      .preview [role="menu"] { position:fixed; z-index:9; overflow:auto; padding:5px; width:184px; background:var(--uk-raised); border-radius:var(--uk-r-menu); box-shadow:var(--uk-ring),var(--uk-shadow-float); }
+      .preview [role="menuitem"] { display:block; width:100%; text-align:left; font-size:var(--uk-t-menu); height:32px; }
+      .preview [role="separator"] { height:1px; background:var(--uk-line-strong); margin:4px; }
+      @media(max-width:600px) {
+        .preview aside { width: 40vw; padding: 6px; }
+        .preview main > header small { display:none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./src/testing/kit-verification-harness.tsx"></script>
+  </body>
+</html>

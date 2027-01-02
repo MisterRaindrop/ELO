@@ -14,11 +14,18 @@ const terminalMock = vi.hoisted(() => ({
         cols: number;
         rows: number;
         buffer: {
-          active: { type: "normal" | "alternate"; viewportY: number; baseY: number;
-            length: number; getLine(row: number): {
-              translateToString(trimRight?: boolean, start?: number, end?: number): string;
-              getCell(column: number): { getChars(): string; getWidth(): number } | undefined;
-            } | undefined };
+          active: {
+            type: "normal" | "alternate";
+            viewportY: number;
+            baseY: number;
+            length: number;
+            getLine(row: number):
+              | {
+                  translateToString(trimRight?: boolean, start?: number, end?: number): string;
+                  getCell(column: number): { getChars(): string; getWidth(): number } | undefined;
+                }
+              | undefined;
+          };
         };
         modes: { mouseTrackingMode: "none" | "x10" | "vt200" | "drag" | "any"; bracketedPasteMode: boolean };
         input: ReturnType<typeof vi.fn>;
@@ -43,7 +50,12 @@ const terminalMock = vi.hoisted(() => ({
           disableStdin?: boolean;
           minimumContrastRatio?: number;
           theme?: unknown;
-          linkHandler?: { allowNonHttpProtocols?: boolean; activate(event: MouseEvent, uri: string): void; hover?(event: MouseEvent, uri: string): void; leave?(): void };
+          linkHandler?: {
+            allowNonHttpProtocols?: boolean;
+            activate(event: MouseEvent, uri: string): void;
+            hover?(event: MouseEvent, uri: string): void;
+            leave?(): void;
+          };
         };
         linkProvider?: {
           provideLinks(line: number, callback: (links: unknown[] | undefined) => void): void;
@@ -78,14 +90,32 @@ vi.mock("@xterm/xterm", () => ({
     cols = 80;
     rows = 24;
     screenLines: string[] = [];
-    buffer = { get normal() { return this.active; }, active: { type: "normal" as "normal" | "alternate", viewportY: 0, baseY: 0, cursorY: 0,
-      getNullCell: () => ({}),
-      get length() { return terminalMock.instance?.screenLines.length ?? 0; },
-      getLine: (row: number) => this.screenLines[row] === undefined ? undefined
-        : { translateToString: (_trimRight?: boolean, start = 0, end?: number) => this.screenLines[row].slice(start, end),
-          getCell: (column: number) => ({ getChars: () => this.screenLines[row]?.[column] ?? "", getWidth: () => 1 }),
+    buffer = {
+      get normal() {
+        return this.active;
+      },
+      active: {
+        type: "normal" as "normal" | "alternate",
+        viewportY: 0,
+        baseY: 0,
+        cursorY: 0,
+        getNullCell: () => ({}),
+        get length() {
+          return terminalMock.instance?.screenLines.length ?? 0;
         },
-    } };
+        getLine: (row: number) =>
+          this.screenLines[row] === undefined
+            ? undefined
+            : {
+                translateToString: (_trimRight?: boolean, start = 0, end?: number) =>
+                  this.screenLines[row].slice(start, end),
+                getCell: (column: number) => ({
+                  getChars: () => this.screenLines[row]?.[column] ?? "",
+                  getWidth: () => 1,
+                }),
+              },
+      },
+    };
     modes = { mouseTrackingMode: "none" as "none" | "x10" | "vt200" | "drag" | "any", bracketedPasteMode: false };
     input = vi.fn((data: string) => terminalMock.inputListener?.(data));
     writes: string[] = [];
@@ -103,7 +133,12 @@ vi.mock("@xterm/xterm", () => ({
       disableStdin?: boolean;
       minimumContrastRatio?: number;
       theme?: unknown;
-      linkHandler?: { allowNonHttpProtocols?: boolean; activate(event: MouseEvent, uri: string): void; hover?(event: MouseEvent, uri: string): void; leave?(): void };
+      linkHandler?: {
+        allowNonHttpProtocols?: boolean;
+        activate(event: MouseEvent, uri: string): void;
+        hover?(event: MouseEvent, uri: string): void;
+        leave?(): void;
+      };
     };
     linkProvider?: {
       provideLinks(line: number, callback: (links: unknown[] | undefined) => void): void;
@@ -112,7 +147,9 @@ vi.mock("@xterm/xterm", () => ({
     textarea: HTMLTextAreaElement | undefined;
     refresh = vi.fn();
     unicode = { register: vi.fn(), activeVersion: "6" };
-    clearSelection = vi.fn(() => { this.selection = ""; });
+    clearSelection = vi.fn(() => {
+      this.selection = "";
+    });
     select = vi.fn();
     clear = vi.fn();
     selectAll = vi.fn();
@@ -128,14 +165,22 @@ vi.mock("@xterm/xterm", () => ({
       this.rows = rows;
     }
     paste = vi.fn();
-    reset = vi.fn(() => { this.writes.push("<reset>"); });
+    reset = vi.fn(() => {
+      this.writes.push("<reset>");
+    });
     parser = {
       registerOscHandler: vi.fn(() => ({ dispose: () => undefined })),
       registerEscHandler: vi.fn(() => ({ dispose: () => undefined })),
     };
     markers: { line: number; isDisposed: boolean; dispose(): void }[] = [];
     registerMarker = vi.fn((cursorYOffset = 0) => {
-      const marker = { line: this.buffer.active.baseY + this.buffer.active.cursorY + cursorYOffset, isDisposed: false, dispose() { this.isDisposed = true; } };
+      const marker = {
+        line: this.buffer.active.baseY + this.buffer.active.cursorY + cursorYOffset,
+        isDisposed: false,
+        dispose() {
+          this.isDisposed = true;
+        },
+      };
       this.markers.push(marker);
       return marker;
     });
@@ -156,7 +201,12 @@ vi.mock("@xterm/xterm", () => ({
       disableStdin?: boolean;
       minimumContrastRatio?: number;
       theme?: unknown;
-      linkHandler?: { allowNonHttpProtocols?: boolean; activate(event: MouseEvent, uri: string): void; hover?(event: MouseEvent, uri: string): void; leave?(): void };
+      linkHandler?: {
+        allowNonHttpProtocols?: boolean;
+        activate(event: MouseEvent, uri: string): void;
+        hover?(event: MouseEvent, uri: string): void;
+        leave?(): void;
+      };
     }) {
       this.options = options;
       terminalMock.instance = this;
@@ -218,7 +268,11 @@ vi.mock("@xterm/xterm", () => ({
     }
     onKey(listener: () => void): { dispose(): void } {
       terminalMock.keyListener = listener;
-      return { dispose: () => { terminalMock.keyListener = undefined; } };
+      return {
+        dispose: () => {
+          terminalMock.keyListener = undefined;
+        },
+      };
     }
     onBinary(listener: (data: string) => void): { dispose(): void } {
       terminalMock.binaryListener = listener;
@@ -230,11 +284,19 @@ vi.mock("@xterm/xterm", () => ({
     }
     onRender(listener: () => void): { dispose(): void } {
       terminalMock.renderListener = listener;
-      return { dispose: () => { terminalMock.renderListener = undefined; } };
+      return {
+        dispose: () => {
+          terminalMock.renderListener = undefined;
+        },
+      };
     }
     onWriteParsed(listener: () => void): { dispose(): void } {
       terminalMock.parsedListener = listener;
-      return { dispose: () => { terminalMock.parsedListener = undefined; } };
+      return {
+        dispose: () => {
+          terminalMock.parsedListener = undefined;
+        },
+      };
     }
     attachCustomWheelEventHandler(listener: (event: WheelEvent) => boolean): void {
       terminalMock.wheelEventHandler = listener;
@@ -253,9 +315,17 @@ vi.mock("@xterm/addon-fit", () => ({
 
 const gpuMock = vi.hoisted(() => ({ calls: [] as string[], claim: vi.fn(), hide: vi.fn(), attach: vi.fn() }));
 vi.mock("./terminal-gpu", () => ({
-  showGpuRenderer: () => { gpuMock.calls.push("show"); gpuMock.attach(); },
-  hideGpuRenderer: () => { gpuMock.calls.push("hide"); gpuMock.hide(); },
-  dropGpuRenderer: () => { gpuMock.calls.push("drop"); },
+  showGpuRenderer: () => {
+    gpuMock.calls.push("show");
+    gpuMock.attach();
+  },
+  hideGpuRenderer: () => {
+    gpuMock.calls.push("hide");
+    gpuMock.hide();
+  },
+  dropGpuRenderer: () => {
+    gpuMock.calls.push("drop");
+  },
   markGpuRendererShown: gpuMock.claim,
   gpuCanvasDevicePixels: () => undefined,
   gpuRendererState: () => "none",
@@ -264,13 +334,30 @@ vi.mock("./terminal-gpu", () => ({
 
 const addonMock = vi.hoisted(() => ({ calls: [] as string[] }));
 vi.mock("./terminal-addons", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./terminal-addons")>(),
-  attachInlineImages: () => { addonMock.calls.push("images"); return () => { addonMock.calls.push("images-off"); }; },
-  attachLigatures: () => { addonMock.calls.push("ligatures"); return () => { addonMock.calls.push("ligatures-off"); }; },
+  ...(await importOriginal<typeof import("./terminal-addons")>()),
+  attachInlineImages: () => {
+    addonMock.calls.push("images");
+    return () => {
+      addonMock.calls.push("images-off");
+    };
+  },
+  attachLigatures: () => {
+    addonMock.calls.push("ligatures");
+    return () => {
+      addonMock.calls.push("ligatures-off");
+    };
+  },
 }));
 
 const searchMock = vi.hoisted(() => ({
-  instance: undefined as undefined | { findNext: ReturnType<typeof vi.fn>; findPrevious: ReturnType<typeof vi.fn>; clearDecorations: ReturnType<typeof vi.fn>; emit(index: number, count: number): void },
+  instance: undefined as
+    | undefined
+    | {
+        findNext: ReturnType<typeof vi.fn>;
+        findPrevious: ReturnType<typeof vi.fn>;
+        clearDecorations: ReturnType<typeof vi.fn>;
+        emit(index: number, count: number): void;
+      },
 }));
 vi.mock("@xterm/addon-search", () => ({
   SearchAddon: class {
@@ -278,12 +365,20 @@ vi.mock("@xterm/addon-search", () => ({
     findNext = vi.fn(() => true);
     findPrevious = vi.fn(() => true);
     clearDecorations = vi.fn();
-    constructor() { searchMock.instance = this; }
+    constructor() {
+      searchMock.instance = this;
+    }
     onDidChangeResults(listener: (event: { resultIndex: number; resultCount: number }) => void) {
       this.listener = listener;
-      return { dispose: () => { this.listener = undefined; } };
+      return {
+        dispose: () => {
+          this.listener = undefined;
+        },
+      };
     }
-    emit(index: number, count: number): void { this.listener?.({ resultIndex: index, resultCount: count }); }
+    emit(index: number, count: number): void {
+      this.listener?.({ resultIndex: index, resultCount: count });
+    }
     activate(): void {}
     dispose(): void {}
   },
@@ -344,64 +439,82 @@ function mockTerminalBounds(container: HTMLElement, width = 0, height = 0) {
 function recordResizeObservers() {
   type RecordedObserver = { disconnect: ReturnType<typeof vi.fn>; emit(width: number, height: number): void };
   const observers: RecordedObserver[] = [];
-  vi.stubGlobal("ResizeObserver", class {
-    private target?: Element;
-    disconnect = vi.fn();
-    observe(target: Element): void { this.target = target; }
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      private target?: Element;
+      disconnect = vi.fn();
+      observe(target: Element): void {
+        this.target = target;
+      }
 
-    constructor(callback: ResizeObserverCallback) {
-      observers.push({ disconnect: this.disconnect, emit: (width, height) => {
-        // Keep delivery possible after disconnect to exercise callbacks already queued by the browser.
-        callback([{ target: this.target, contentRect: new DOMRect(0, 0, width, height) } as ResizeObserverEntry], this as unknown as ResizeObserver);
-      } });
-    }
-  });
+      constructor(callback: ResizeObserverCallback) {
+        observers.push({
+          disconnect: this.disconnect,
+          emit: (width, height) => {
+            // Keep delivery possible after disconnect to exercise callbacks already queued by the browser.
+            callback(
+              [{ target: this.target, contentRect: new DOMRect(0, 0, width, height) } as ResizeObserverEntry],
+              this as unknown as ResizeObserver,
+            );
+          },
+        });
+      }
+    },
+  );
   return observers;
 }
 
 describe("TerminalView activation", () => {
   const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: () => undefined };
 
-  it.each([0, 120])("reuses the same grid, restores scroll (line %s) and focuses in the activation layout effect", (line) => {
-    const onResize = vi.fn();
-    const afterLayout = vi.fn();
-    function LayoutProbe({ active }: { active: boolean }) {
-      useLayoutEffect(() => { if (active) afterLayout(); }, [active]);
-      return null;
-    }
-    const tab = (active: boolean) => <>
-      <TerminalView {...props} active={active} onResize={onResize} />
-      <LayoutProbe active={active} />
-    </>;
-    const view = render(tab(false));
-    mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
-    const terminal = terminalMock.instance!;
-    view.rerender(tab(true));
-    expect(terminalMock.fit).toHaveBeenCalledOnce();
-    terminal.buffer.active.baseY = 500;
-    terminal.buffer.active.viewportY = line || 500;
-    view.rerender(tab(false));
-    terminal.textarea?.blur();
-    terminal.buffer.active.baseY = 540;
-    terminal.buffer.active.viewportY = 0;
-    afterLayout.mockClear();
-    terminal.scrollToBottom.mockClear();
-    terminalMock.fit.mockClear();
-    const requestFrame = vi.fn(() => 1);
-    vi.stubGlobal("requestAnimationFrame", requestFrame);
-    afterLayout.mockImplementation(() => {
-      expect(terminalMock.fit).not.toHaveBeenCalled();
-      expect(terminal.scrollToBottom).toHaveBeenCalledTimes(line ? 0 : 1);
-      expect(terminal.buffer.active.viewportY).toBe(line || 540);
-      expect(terminal.textarea).toHaveFocus();
-      expect(onResize).not.toHaveBeenCalled();
-    });
+  it.each([0, 120])(
+    "reuses the same grid, restores scroll (line %s) and focuses in the activation layout effect",
+    (line) => {
+      const onResize = vi.fn();
+      const afterLayout = vi.fn();
+      function LayoutProbe({ active }: { active: boolean }) {
+        useLayoutEffect(() => {
+          if (active) afterLayout();
+        }, [active]);
+        return null;
+      }
+      const tab = (active: boolean) => (
+        <>
+          <TerminalView {...props} active={active} onResize={onResize} />
+          <LayoutProbe active={active} />
+        </>
+      );
+      const view = render(tab(false));
+      mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
+      const terminal = terminalMock.instance!;
+      view.rerender(tab(true));
+      expect(terminalMock.fit).toHaveBeenCalledOnce();
+      terminal.buffer.active.baseY = 500;
+      terminal.buffer.active.viewportY = line || 500;
+      view.rerender(tab(false));
+      terminal.textarea?.blur();
+      terminal.buffer.active.baseY = 540;
+      terminal.buffer.active.viewportY = 0;
+      afterLayout.mockClear();
+      terminal.scrollToBottom.mockClear();
+      terminalMock.fit.mockClear();
+      const requestFrame = vi.fn(() => 1);
+      vi.stubGlobal("requestAnimationFrame", requestFrame);
+      afterLayout.mockImplementation(() => {
+        expect(terminalMock.fit).not.toHaveBeenCalled();
+        expect(terminal.scrollToBottom).toHaveBeenCalledTimes(line ? 0 : 1);
+        expect(terminal.buffer.active.viewportY).toBe(line || 540);
+        expect(terminal.textarea).toHaveFocus();
+        expect(onResize).not.toHaveBeenCalled();
+      });
 
-    view.rerender(tab(true));
+      view.rerender(tab(true));
 
-    expect(afterLayout).toHaveBeenCalledTimes(1);
-    expect(requestFrame).not.toHaveBeenCalled();
-  });
+      expect(afterLayout).toHaveBeenCalledTimes(1);
+      expect(requestFrame).not.toHaveBeenCalled();
+    },
+  );
 
   it("waits for both dimensions, then restores the marker and focus and disconnects immediately", () => {
     const observers = recordResizeObservers();
@@ -444,8 +557,17 @@ describe("TerminalView activation", () => {
   it("ignores stale observers across six tabs, even when reactivating an earlier tab", () => {
     const observers = recordResizeObservers();
     const tabs = Array.from({ length: 6 }, (_, index) => `tab-${index}`);
-    const desk = (current: string) => tabs.map((id) => <TerminalView key={id} {...props}
-      connectionId={id} active={id === current} takeFocus={id === current} onResize={() => undefined} />);
+    const desk = (current: string) =>
+      tabs.map((id) => (
+        <TerminalView
+          key={id}
+          {...props}
+          connectionId={id}
+          active={id === current}
+          takeFocus={id === current}
+          onResize={() => undefined}
+        />
+      ));
     const view = render(desk(""));
     const containers = screen.getAllByLabelText("Terminal");
     const bounds = containers.map((container) => mockTerminalBounds(container));
@@ -495,10 +617,12 @@ describe("TerminalView activation", () => {
 
   it("keeps the scrollback position and sidebar focus when the connection is cleared", () => {
     const onResize = vi.fn();
-    const viewWithConnection = (connectionId: string | null, active: boolean) => <>
-      <input aria-label="Sidebar" />
-      <TerminalView {...props} connectionId={connectionId} active={active} onResize={onResize} />
-    </>;
+    const viewWithConnection = (connectionId: string | null, active: boolean) => (
+      <>
+        <input aria-label="Sidebar" />
+        <TerminalView {...props} connectionId={connectionId} active={active} onResize={onResize} />
+      </>
+    );
     const view = render(viewWithConnection(props.connectionId, false));
     mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     view.rerender(viewWithConnection(props.connectionId, true));
@@ -518,12 +642,25 @@ describe("TerminalView activation", () => {
 
   it.each([false, true])("focuses a pane with an unfocused Find bar (both panes stay active: %s)", (bothActive) => {
     const onResize = vi.fn();
-    const panes = (focused: "a" | "b" | null) => <>
-      <TerminalView {...props} connectionId="a" active={focused !== null && (bothActive || focused === "a")}
-        takeFocus={focused === "a"} onResize={onResize} />
-      <TerminalView {...props} connectionId="b" active={focused !== null && (bothActive || focused === "b")}
-        takeFocus={focused === "b"} onResize={onResize} language="en" />
-    </>;
+    const panes = (focused: "a" | "b" | null) => (
+      <>
+        <TerminalView
+          {...props}
+          connectionId="a"
+          active={focused !== null && (bothActive || focused === "a")}
+          takeFocus={focused === "a"}
+          onResize={onResize}
+        />
+        <TerminalView
+          {...props}
+          connectionId="b"
+          active={focused !== null && (bothActive || focused === "b")}
+          takeFocus={focused === "b"}
+          onResize={onResize}
+          language="en"
+        />
+      </>
+    );
     const view = render(panes(null));
     const [paneA, paneB] = screen.getAllByLabelText("Terminal");
     mockTerminalBounds(paneA, 900, 600);
@@ -562,10 +699,14 @@ describe("TerminalView activation", () => {
   });
 
   it("keeps focus in a dialog during activation", () => {
-    const tab = (active: boolean) => <>
-      <TerminalView {...props} active={active} onResize={() => undefined} />
-      <section role="dialog" aria-modal="true"><input aria-label="Dialog field" autoFocus /></section>
-    </>;
+    const tab = (active: boolean) => (
+      <>
+        <TerminalView {...props} active={active} onResize={() => undefined} />
+        <section role="dialog" aria-modal="true">
+          <input aria-label="Dialog field" autoFocus />
+        </section>
+      </>
+    );
     const view = render(tab(false));
     const field = screen.getByRole("textbox", { name: "Dialog field" });
     expect(field).toHaveFocus();
@@ -580,11 +721,15 @@ describe("TerminalView activation", () => {
 
   it("focuses the terminal when an open dialog is unfocused", () => {
     const onResize = vi.fn();
-    const panes = (active: boolean) => <>
-      <input aria-label="Other pane" autoFocus />
-      <dialog open><input aria-label="Dialog field" /></dialog>
-      <TerminalView {...props} active={active} takeFocus={active} onResize={onResize} />
-    </>;
+    const panes = (active: boolean) => (
+      <>
+        <input aria-label="Other pane" autoFocus />
+        <dialog open>
+          <input aria-label="Dialog field" />
+        </dialog>
+        <TerminalView {...props} active={active} takeFocus={active} onResize={onResize} />
+      </>
+    );
     const view = render(panes(false));
     expect(screen.getByRole("textbox", { name: "Other pane" })).toHaveFocus();
     const dialog = screen.getByRole("dialog");
@@ -616,10 +761,12 @@ describe("TerminalView activation", () => {
 
   it("fits on activation without taking focus when takeFocus is false", () => {
     const onResize = vi.fn();
-    const panes = (active: boolean) => <>
-      <input aria-label="Other pane" autoFocus />
-      <TerminalView {...props} active={active} takeFocus={false} onResize={onResize} />
-    </>;
+    const panes = (active: boolean) => (
+      <>
+        <input aria-label="Other pane" autoFocus />
+        <TerminalView {...props} active={active} takeFocus={false} onResize={onResize} />
+      </>
+    );
     const view = render(panes(false));
     const other = screen.getByRole("textbox", { name: "Other pane" });
     expect(other).toHaveFocus();
@@ -640,7 +787,9 @@ describe("TerminalView activation", () => {
     act(() => vi.advanceTimersByTime(32)); // Let the hidden tab finish mounting before the hot switch.
     const bounds = mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     const terminal = terminalMock.instance!;
-    terminalMock.fit.mockImplementation(() => { terminal.cols = bounds.width / 10; });
+    terminalMock.fit.mockImplementation(() => {
+      terminal.cols = bounds.width / 10;
+    });
 
     view.rerender(<TerminalView {...props} active onResize={onResize} />);
     expect(terminal.cols).toBe(90);
@@ -669,14 +818,24 @@ describe("TerminalView activation", () => {
       terminalMock.dataListener = listener;
       return () => undefined;
     };
-    const tab = (active: boolean) => <TerminalView {...props} active={active} subscribeData={subscribeData} onResize={onResize} />;
+    const tab = (active: boolean) => (
+      <TerminalView {...props} active={active} subscribeData={subscribeData} onResize={onResize} />
+    );
     const view = render(tab(false));
     mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     const terminal = terminalMock.instance!;
-    terminalMock.fit.mockImplementation(() => { terminal.cols = 90; terminal.rows = 24; });
+    terminalMock.fit.mockImplementation(() => {
+      terminal.cols = 90;
+      terminal.rows = 24;
+    });
     terminalMock.deferWrites = true;
     act(() => {
-      terminalMock.dataListener?.({ connectionId: "connection-1", reset: true, snapshotSize: { columns: 120, rows: 40 }, data: "snapshot" });
+      terminalMock.dataListener?.({
+        connectionId: "connection-1",
+        reset: true,
+        snapshotSize: { columns: 120, rows: 40 },
+        data: "snapshot",
+      });
       terminalMock.pendingWrites.shift()?.();
     });
     expect(terminal.cols).toBe(120);
@@ -711,7 +870,14 @@ describe("TerminalView activation", () => {
 
 describe("TerminalView context menu", () => {
   function setup(overrides: Partial<Parameters<typeof TerminalView>[0]> = {}) {
-    const props = { connectionId: "c", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn(), language: "en" as const, ...overrides };
+    const props = {
+      connectionId: "c",
+      subscribeData: () => () => undefined,
+      onInput: vi.fn(),
+      onResize: vi.fn(),
+      language: "en" as const,
+      ...overrides,
+    };
     const view = render(<TerminalView {...props} />);
     const terminal = terminalMock.instance!;
     const open = (shiftKey = false): void => {
@@ -722,51 +888,63 @@ describe("TerminalView context menu", () => {
     return { ...view, props, terminal, open };
   }
 
-  it.each([undefined, false])("opens by default or when right-click paste is %s, with Copy disabled without selection", (terminalRightClickPaste) => {
-    const { open } = setup({ terminalSettings: { terminalRightClickPaste } });
-    open();
-    expect(screen.getByRole("menu", { name: "Terminal menu" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Copy" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
-    expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.clipboardWriteText, expect.anything());
-    expect(screen.queryByRole("menuitem", { name: "Split Right" })).not.toBeInTheDocument();
-  });
+  it.each([undefined, false])(
+    "opens by default or when right-click paste is %s, with Copy disabled without selection",
+    (terminalRightClickPaste) => {
+      const { open } = setup({ terminalSettings: { terminalRightClickPaste } });
+      open();
+      expect(screen.getByRole("menu", { name: "Terminal menu" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Copy" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+      expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.clipboardWriteText, expect.anything());
+      expect(screen.queryByRole("menuitem", { name: "Split Right" })).not.toBeInTheDocument();
+    },
+  );
 
-  it.each([false, true])("copies through Electron with terminalTrimGutter=%s, then closes and refocuses", (terminalTrimGutter) => {
-    const { terminal, open } = setup({ terminalSettings: { terminalTrimGutter } });
-    terminal.selection = "   alpha\n\tbeta";
-    open();
-    terminal.focus.mockClear();
-    expect(screen.getByRole("menuitem", { name: "Copy" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
-      text: terminalTrimGutter ? "alpha\nbeta" : "   alpha\n\tbeta",
-    });
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(terminal.focus).toHaveBeenCalledOnce();
-  });
+  it.each([false, true])(
+    "copies through Electron with terminalTrimGutter=%s, then closes and refocuses",
+    (terminalTrimGutter) => {
+      const { terminal, open } = setup({ terminalSettings: { terminalTrimGutter } });
+      terminal.selection = "   alpha\n\tbeta";
+      open();
+      terminal.focus.mockClear();
+      expect(screen.getByRole("menuitem", { name: "Copy" })).toBeEnabled();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
+        text: terminalTrimGutter ? "alpha\nbeta" : "   alpha\n\tbeta",
+      });
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      expect(terminal.focus).toHaveBeenCalledOnce();
+    },
+  );
 
-  it.each([false, true])("preserves selection and keeps right-click local in mouse-tracking apps (Shift=%s)", (shiftKey) => {
-    const { terminal, open } = setup();
-    terminal.modes.mouseTrackingMode = "any";
-    terminal.selection = "selected in tmux";
-    const xtermContextMenu = vi.fn(() => { terminal.selection = ""; });
-    terminal.element!.addEventListener("contextmenu", xtermContextMenu);
-    open(shiftKey);
-    expect(terminal.mouseDownEvents).toHaveLength(0);
-    expect(terminal.remoteMouseUps).toBe(0);
-    expect(xtermContextMenu).not.toHaveBeenCalled();
-    expect(terminal.selection).toBe("selected in tmux");
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: "selected in tmux" });
-  });
+  it.each([false, true])(
+    "preserves selection and keeps right-click local in mouse-tracking apps (Shift=%s)",
+    (shiftKey) => {
+      const { terminal, open } = setup();
+      terminal.modes.mouseTrackingMode = "any";
+      terminal.selection = "selected in tmux";
+      const xtermContextMenu = vi.fn(() => {
+        terminal.selection = "";
+      });
+      terminal.element!.addEventListener("contextmenu", xtermContextMenu);
+      open(shiftKey);
+      expect(terminal.mouseDownEvents).toHaveLength(0);
+      expect(terminal.remoteMouseUps).toBe(0);
+      expect(xtermContextMenu).not.toHaveBeenCalled();
+      expect(terminal.selection).toBe("selected in tmux");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: "selected in tmux" });
+    },
+  );
 
   it("preserves selection on macOS Control-click and enables Copy in the context menu", () => {
     const { terminal } = setup();
     terminal.modes.mouseTrackingMode = "any";
     terminal.screenLines = ["status", "read COPY here"];
     vi.spyOn(terminal, "getSelectionPosition").mockImplementation(() =>
-      terminal.selection ? { start: { x: 5, y: 1 }, end: { x: 9, y: 1 } } : undefined);
+      terminal.selection ? { start: { x: 5, y: 1 }, end: { x: 9, y: 1 } } : undefined,
+    );
     fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1 });
     terminal.selection = "COPY";
     fireEvent.mouseUp(document, { button: 0 });
@@ -784,14 +962,22 @@ describe("TerminalView context menu", () => {
   });
 
   it("copies a full-screen selection through the same path as Command-C after right-click", async () => {
-    const { terminal, open } = setup({ historySource: { hostId: "h", sessionId: "s" }, onPageWheelProbe: async () => true,
-      terminalSettings: { terminalTrimGutter: true } });
+    const { terminal, open } = setup({
+      historySource: { hostId: "h", sessionId: "s" },
+      onPageWheelProbe: async () => true,
+      terminalSettings: { terminalTrimGutter: true },
+    });
     await act(async () => Promise.resolve());
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["   first full-screen line", "  second full-screen line", "third full-screen line"];
     act(() => terminalMock.parsedListener?.());
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 120, left: 0, right: 800, width: 800, height: 120,
+      top: 0,
+      bottom: 120,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 120,
     } as DOMRect);
     fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, detail: 1, clientX: 0, clientY: 2 });
     fireEvent.mouseMove(document, { buttons: 1, clientX: 800, clientY: 118 });
@@ -821,9 +1007,15 @@ describe("TerminalView context menu", () => {
 
   it("does not paste a pending clipboard read into a replacement connection", async () => {
     let resolveClipboard!: (text: string) => void;
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
-      readText: () => new Promise<string>((resolve) => { resolveClipboard = resolve; }),
-    } });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        readText: () =>
+          new Promise<string>((resolve) => {
+            resolveClipboard = resolve;
+          }),
+      },
+    });
     const { open, props, rerender } = setup();
     open();
     fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
@@ -832,7 +1024,10 @@ describe("TerminalView context menu", () => {
     expect(props.onInput).not.toHaveBeenCalled();
   });
 
-  it.each([ ["Select All", "selectAll"], ["Clear Buffer", "clear"] ] as const)("runs %s and returns focus to the terminal", (label, action) => {
+  it.each([
+    ["Select All", "selectAll"],
+    ["Clear Buffer", "clear"],
+  ] as const)("runs %s and returns focus to the terminal", (label, action) => {
     const { terminal, open } = setup();
     open();
     terminal.focus.mockClear();
@@ -854,7 +1049,10 @@ describe("TerminalView context menu", () => {
     }
   });
 
-  it.each([ ["Split Right", "onSplitRight"], ["Split Down", "onSplitDown"] ] as const)("runs %s without taking focus back from the new pane", (label, callback) => {
+  it.each([
+    ["Split Right", "onSplitRight"],
+    ["Split Down", "onSplitDown"],
+  ] as const)("runs %s without taking focus back from the new pane", (label, callback) => {
     const split = vi.fn();
     const { terminal, open } = setup({ [callback]: split });
     open();
@@ -874,7 +1072,10 @@ describe("TerminalView context menu", () => {
     if (hasCallback) {
       expect(onOpenWebLink).toHaveBeenCalledWith("https://example.com/path?q=hello");
       expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.externalOpen, expect.anything());
-    } else expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.externalOpen, { url: "https://example.com/path?q=hello" });
+    } else
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.externalOpen, {
+        url: "https://example.com/path?q=hello",
+      });
   });
 
   it("searches regular text externally with trimmed, encoded selection limited to 500 characters", () => {
@@ -987,8 +1188,14 @@ describe("TerminalView latest-output control", () => {
     vi.useFakeTimers();
     const onReady = vi.fn();
     const view = render(
-      <TerminalView connectionId={null} reconnectPaused subscribeData={() => () => undefined}
-        onInput={() => undefined} onResize={() => undefined} onReady={onReady} />,
+      <TerminalView
+        connectionId={null}
+        reconnectPaused
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+        onReady={onReady}
+      />,
     );
 
     act(() => vi.advanceTimersByTime(20_000));
@@ -996,8 +1203,14 @@ describe("TerminalView latest-output control", () => {
 
     showTerminalPane(view.container);
     view.rerender(
-      <TerminalView connectionId={null} reconnectPaused={false} subscribeData={() => () => undefined}
-        onInput={() => undefined} onResize={() => undefined} onReady={onReady} />,
+      <TerminalView
+        connectionId={null}
+        reconnectPaused={false}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+        onReady={onReady}
+      />,
     );
     act(() => vi.advanceTimersByTime(5_000));
     expect(onReady).toHaveBeenCalledOnce();
@@ -1008,8 +1221,13 @@ describe("TerminalView latest-output control", () => {
     vi.useFakeTimers();
     const onReady = vi.fn();
     const view = render(
-      <TerminalView connectionId={null} subscribeData={() => () => undefined}
-        onInput={() => undefined} onResize={() => undefined} onReady={onReady} />,
+      <TerminalView
+        connectionId={null}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+        onReady={onReady}
+      />,
     );
     act(() => vi.advanceTimersByTime(10_000));
     expect(onReady).not.toHaveBeenCalled();
@@ -1022,15 +1240,25 @@ describe("TerminalView latest-output control", () => {
   const renderFlooded = () => {
     terminalMock.deferWrites = true;
     const view = render(
-      <TerminalView connectionId="connection-1"
-        subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-        onInput={() => undefined} onResize={() => undefined} />,
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
     );
-    const send = (chars: number, epoch = 0): void => act(() => {
-      terminalMock.dataListener?.({ connectionId: "connection-1", data: "y".repeat(chars), ack: { chars, epoch } });
-    });
-    const acks = (): unknown[] => vi.mocked(window.moshi.send).mock.calls
-      .filter(([channel]) => channel === ipcChannels.terminalAck).map(([, payload]) => payload);
+    const send = (chars: number, epoch = 0): void =>
+      act(() => {
+        terminalMock.dataListener?.({ connectionId: "connection-1", data: "y".repeat(chars), ack: { chars, epoch } });
+      });
+    const acks = (): unknown[] =>
+      vi
+        .mocked(window.moshi.send)
+        .mock.calls.filter(([channel]) => channel === ipcChannels.terminalAck)
+        .map(([, payload]) => payload);
     return { view, send, acks };
   };
 
@@ -1056,9 +1284,19 @@ describe("TerminalView latest-output control", () => {
   ] as const)("announces %s only for the current attachment", (reason, message) => {
     let exit!: TerminalExitListener;
     const onExit = vi.fn();
-    render(<TerminalView connectionId="active" onInput={vi.fn()} onResize={vi.fn()} onExit={onExit}
-      subscribeData={() => () => undefined}
-      subscribeExit={(listener) => { exit = listener; return () => undefined; }} />);
+    render(
+      <TerminalView
+        connectionId="active"
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+        onExit={onExit}
+        subscribeData={() => () => undefined}
+        subscribeExit={(listener) => {
+          exit = listener;
+          return () => undefined;
+        }}
+      />,
+    );
     act(() => exit("old", reason));
     expect(onExit).not.toHaveBeenCalled();
     act(() => exit("active", reason));
@@ -1071,14 +1309,27 @@ describe("TerminalView latest-output control", () => {
 
   it("keeps the exit notice behind queued live bytes and credits the combined parse", () => {
     let exit: ((id: string) => void) | undefined;
-    render(<TerminalView connectionId="c" onInput={vi.fn()} onResize={vi.fn()}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      subscribeExit={(listener) => { exit = listener; return () => undefined; }} />);
+    render(
+      <TerminalView
+        connectionId="c"
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        subscribeExit={(listener) => {
+          exit = listener;
+          return () => undefined;
+        }}
+      />,
+    );
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
     const writes = terminalMock.instance!.writes;
     act(() => {
-      for (const data of ["a", "b", "c"]) terminalMock.dataListener?.({ connectionId: "c", data, ack: { chars: 1, epoch: 1 } });
+      for (const data of ["a", "b", "c"])
+        terminalMock.dataListener?.({ connectionId: "c", data, ack: { chars: 1, epoch: 1 } });
       exit?.("c");
     });
     expect(writes).toEqual(["a"]);
@@ -1106,7 +1357,9 @@ describe("TerminalView latest-output control", () => {
     const { send, acks } = renderFlooded();
     send(500);
     expect(acks()).toEqual([{ connectionId: "connection-1", chars: 500, epoch: 0 }]);
-    act(() => { for (const draw of terminalMock.pendingWrites.splice(0)) draw(); });
+    act(() => {
+      for (const draw of terminalMock.pendingWrites.splice(0)) draw();
+    });
     expect(acks()).toHaveLength(1);
     hidden.mockRestore();
   });
@@ -1115,10 +1368,21 @@ describe("TerminalView latest-output control", () => {
     const connectionId = "failed";
     const subscription = { connectionId, generation: 4 };
     vi.mocked(window.moshi.invoke).mockResolvedValue(true);
-    render(<TerminalView connectionId={connectionId} subscriptionGeneration={4}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
-    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => { throw new Error("watermark"); });
+    render(
+      <TerminalView
+        connectionId={connectionId}
+        subscriptionGeneration={4}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
+    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => {
+      throw new Error("watermark");
+    });
     await act(async () => {
       for (const outputSeq of [5, 10, 15]) {
         terminalMock.dataListener?.({ connectionId, data: "hello", outputSeq, ack: { chars: 5, epoch: 3 } });
@@ -1141,13 +1405,30 @@ describe("TerminalView latest-output control", () => {
     const invoke = vi.mocked(window.moshi.invoke).mockResolvedValue(true);
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
-    render(<TerminalView connectionId="large" restoreFromMirror
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    render(
+      <TerminalView
+        connectionId="large"
+        restoreFromMirror
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     const data = "s".repeat(1_520_115);
     act(() => {
-      terminalMock.dataListener?.({ connectionId: "large", reset: true, data, outputSeq: data.length, ack: { chars: 512 * 1024, epoch: 4 } });
+      terminalMock.dataListener?.({
+        connectionId: "large",
+        reset: true,
+        data,
+        outputSeq: data.length,
+        ack: { chars: 512 * 1024, epoch: 4 },
+      });
       for (let frame = 0; frames.length && frame < 1_000; frame++) {
         vi.advanceTimersByTime(17);
         for (const draw of frames.splice(0)) draw(performance.now() - 6);
@@ -1155,13 +1436,16 @@ describe("TerminalView latest-output control", () => {
     });
     expect(terminalMock.instance!.writes.length).toBeGreaterThan(700);
     expect(terminalMock.instance!.writes.join("")).toEqual("\x18\x1bc" + data);
-    const receipts = vi.mocked(window.moshi.send).mock.calls
-      .filter(([channel]) => channel === ipcChannels.terminalAck)
+    const receipts = vi
+      .mocked(window.moshi.send)
+      .mock.calls.filter(([channel]) => channel === ipcChannels.terminalAck)
       .map(([, payload]) => payload as { chars: number; epoch: number });
     expect(receipts.length).toBeGreaterThan(1);
     expect(receipts.every(({ chars, epoch }) => chars > 0 && epoch === 4)).toBe(true);
     expect(receipts.reduce((total, ack) => total + ack.chars, 0)).toBe(512 * 1024);
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
     expect(invoke).toHaveBeenCalledOnce();
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -1169,32 +1453,54 @@ describe("TerminalView latest-output control", () => {
   it("parks a lost live view after subscribing and cancels its pending restore while obscured", async () => {
     vi.useFakeTimers();
     let resolve!: (result: boolean) => void;
-    const pending = new Promise<boolean>((done) => { resolve = done; });
+    const pending = new Promise<boolean>((done) => {
+      resolve = done;
+    });
     const events: string[] = [];
     const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
       events.push(channel);
       return channel === ipcChannels.terminalRestore ? pending : undefined;
     });
-    const pane = (foreground: boolean) => <TerminalView connectionId="live" active recoveryActive={foreground}
-      restoreFromMirror="park-first" subscriptionGeneration={3}
-      subscribeData={(listener) => { events.push("subscribe"); terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />;
+    const pane = (foreground: boolean) => (
+      <TerminalView
+        connectionId="live"
+        active
+        recoveryActive={foreground}
+        restoreFromMirror="park-first"
+        subscriptionGeneration={3}
+        subscribeData={(listener) => {
+          events.push("subscribe");
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />
+    );
     const view = render(pane(true));
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     expect(events).toEqual(["subscribe", ipcChannels.terminalPark, ipcChannels.terminalRestore]);
     view.rerender(pane(false));
     resolve(false);
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
     expect(invoke).toHaveBeenCalledTimes(2);
     invoke.mockResolvedValue(true);
     view.rerender(pane(true));
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     expect(invoke.mock.calls.slice(2)).toEqual([
       [ipcChannels.terminalPark, { connectionId: "live", generation: 3 }],
       [ipcChannels.terminalRestore, { connectionId: "live", generation: 3, redraw: true }],
     ]);
     act(() => terminalMock.dataListener?.({ connectionId: "live", reset: true, data: "output during failure" }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
     expect(terminalMock.instance!.writes.at(-1)).toContain("output during failure");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(4);
@@ -1203,11 +1509,22 @@ describe("TerminalView latest-output control", () => {
   it("bounds floating reattachments across changing connection IDs and retries through the same runtime", async () => {
     vi.useFakeTimers();
     const reattach = vi.fn(async () => {});
-    const pane = (id: string) => <TerminalView connectionId={id} onReattach={reattach}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />;
+    const pane = (id: string) => (
+      <TerminalView
+        connectionId={id}
+        onReattach={reattach}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />
+    );
     const view = render(pane("initial"));
-    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => { throw new Error("watermark"); });
+    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => {
+      throw new Error("watermark");
+    });
     const receive = async (connectionId: string, delay: number) => {
       view.rerender(pane(connectionId));
       await act(async () => {
@@ -1231,21 +1548,38 @@ describe("TerminalView latest-output control", () => {
   it("offers a manual retry after three failed remount attempts and clears it only after parsing", async () => {
     vi.useFakeTimers();
     const connectionId = "remount";
-    const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.terminalRestore ? false : undefined);
+    const invoke = vi
+      .mocked(window.moshi.invoke)
+      .mockImplementation(async (channel) => (channel === ipcChannels.terminalRestore ? false : undefined));
     invoke.mockRejectedValueOnce(new Error("disconnected"));
-    render(<TerminalView connectionId={connectionId} restoreFromMirror subscriptionGeneration={4}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    render(
+      <TerminalView
+        connectionId={connectionId}
+        restoreFromMirror
+        subscriptionGeneration={4}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
     expect(invoke.mock.calls.filter(([ch]) => ch === ipcChannels.terminalRestore)).toHaveLength(3);
     expect(screen.getByRole("alert")).toHaveTextContent("终端画面可能不完整");
     invoke.mockResolvedValue(true);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重新同步" })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "重新同步" }));
+    });
     expect(invoke).toHaveBeenLastCalledWith(ipcChannels.terminalRestore, { connectionId, generation: 4, redraw: true });
     terminalMock.deferWrites = true;
     act(() => terminalMock.dataListener?.({ connectionId, reset: true, outputSeq: 31, data: "full" }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(16); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16);
+    });
     expect(terminalMock.pendingWrites).toHaveLength(1);
     expect(screen.getByRole("button", { name: "正在同步…" })).toBeDisabled();
     act(() => terminalMock.pendingWrites.shift()?.());
@@ -1254,10 +1588,19 @@ describe("TerminalView latest-output control", () => {
 
   it("targets hot restore warnings to the current attachment and removes them on disconnect", () => {
     let exit!: TerminalExitListener;
-    render(<TerminalView connectionId="current" language="en"
-      subscribeData={() => () => undefined}
-      subscribeExit={(listener) => { exit = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        connectionId="current"
+        language="en"
+        subscribeData={() => () => undefined}
+        subscribeExit={(listener) => {
+          exit = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     act(() => notifyTerminalRestoreFailure("old"));
     expect(screen.queryByRole("alert")).toBeNull();
     act(() => notifyTerminalRestoreFailure("current"));
@@ -1344,9 +1687,17 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("measures characters the way tmux does instead of xterm's Unicode 6 table", () => {
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined}
-      onInput={() => undefined} onResize={() => undefined} />);
-    const { unicode } = terminalMock.instance as unknown as { unicode: { register: ReturnType<typeof vi.fn>; activeVersion: string } };
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
+    const { unicode } = terminalMock.instance as unknown as {
+      unicode: { register: ReturnType<typeof vi.fn>; activeVersion: string };
+    };
     expect(unicode.register).toHaveBeenCalledWith(modernUnicodeWidths);
     expect(unicode.activeVersion).toBe(modernUnicodeWidths.version);
   });
@@ -1389,10 +1740,11 @@ describe("TerminalView latest-output control", () => {
     expect(shell).not.toHaveClass("terminal-view-shell--scrollbar-active");
     // Output appending at the bottom moves the view, but the user did not scroll.
     // Fake timers drive animation frames too: scroll reports are handled on the next one.
-    const scrollThenFrame = (): void => act(() => {
-      terminalMock.scrollListener?.();
-      vi.advanceTimersByTime(16);
-    });
+    const scrollThenFrame = (): void =>
+      act(() => {
+        terminalMock.scrollListener?.();
+        vi.advanceTimersByTime(16);
+      });
     buffer.baseY = 10;
     buffer.viewportY = 10;
     scrollThenFrame();
@@ -1413,10 +1765,17 @@ describe("TerminalView latest-output control", () => {
     const frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
     const { container } = render(
-      <TerminalView connectionId="connection-1" subscribeData={() => () => undefined}
-        onInput={() => undefined} onResize={() => undefined} />,
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
     );
-    const flush = (): void => act(() => { while (frames.length) frames.shift()!(0); });
+    const flush = (): void =>
+      act(() => {
+        while (frames.length) frames.shift()!(0);
+      });
     flush();
     const buffer = terminalMock.instance!.buffer.active;
     const timers = vi.spyOn(window, "setTimeout");
@@ -1467,7 +1826,12 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("comes back to the line it was left at up in the scrollback, and to the end when it was there", () => {
-    const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: () => undefined, onResize: () => undefined };
+    const props = {
+      connectionId: "connection-1",
+      subscribeData: () => () => undefined,
+      onInput: () => undefined,
+      onResize: () => undefined,
+    };
     const view = render(<TerminalView {...props} active />);
     mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     const terminal = terminalMock.instance!;
@@ -1491,7 +1855,12 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("comes back to the same text when old lines fell off a full scrollback in the background", () => {
-    const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: () => undefined, onResize: () => undefined };
+    const props = {
+      connectionId: "connection-1",
+      subscribeData: () => () => undefined,
+      onInput: () => undefined,
+      onResize: () => undefined,
+    };
     const view = render(<TerminalView {...props} active />);
     mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     const terminal = terminalMock.instance!;
@@ -1522,7 +1891,9 @@ describe("TerminalView latest-output control", () => {
     vi.stubGlobal("devicePixelRatio", 2);
     vi.stubGlobal("matchMedia", match);
     const onResize = vi.fn();
-    const view = render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={onResize} />);
+    const view = render(
+      <TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={onResize} />,
+    );
     mockTerminalBounds(screen.getByLabelText("Terminal"), 720, 480);
     act(() => {
       window.dispatchEvent(new Event("resize"));
@@ -1569,7 +1940,15 @@ describe("TerminalView latest-output control", () => {
       terminalMock.instance!.screenElement!.append(canvas);
       Object.assign(terminalMock.instance!, { _core: { _renderService: { dimensions, handleResize } } });
     });
-    render(<TerminalView active connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        active
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     canvas.width = 400;
     canvas.height = 240;
     await waitFor(() => expect(canvas.width).toBe(800));
@@ -1656,7 +2035,12 @@ describe("TerminalView latest-output control", () => {
 
   it("draws with WebGL in front, keeps it in the background, and drops it for a skin, GPU off or closing", () => {
     gpuMock.calls = [];
-    const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn() };
+    const props = {
+      connectionId: "connection-1",
+      subscribeData: () => () => undefined,
+      onInput: vi.fn(),
+      onResize: vi.fn(),
+    };
     const appearance = { base: "#20131f", foreground: "#f6f4fa", accent: "#efb5d5", surface: "rgba(32,19,31,0.6)" };
     const view = render(<TerminalView {...props} active />);
     expect(gpuMock.calls).toEqual(["show"]);
@@ -1678,8 +2062,17 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("claims the incoming GPU context before charging the outgoing canvas to the hidden budget", () => {
-    const tabs = (active: number) => [0, 1].map((i) => <TerminalView key={i} connectionId={String(i)}
-      active={i === active} subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />);
+    const tabs = (active: number) =>
+      [0, 1].map((i) => (
+        <TerminalView
+          key={i}
+          connectionId={String(i)}
+          active={i === active}
+          subscribeData={() => () => undefined}
+          onInput={vi.fn()}
+          onResize={vi.fn()}
+        />
+      ));
     const view = render(<>{tabs(0)}</>);
     view.rerender(<>{tabs(1)}</>);
     gpuMock.claim.mockClear();
@@ -1692,12 +2085,19 @@ describe("TerminalView latest-output control", () => {
 
   it("turns ligatures on for a ligature font in auto, and inline images by the setting", () => {
     addonMock.calls = [];
-    const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn() };
+    const props = {
+      connectionId: "connection-1",
+      subscribeData: () => () => undefined,
+      onInput: vi.fn(),
+      onResize: vi.fn(),
+    };
     const view = render(<TerminalView {...props} />);
     expect(addonMock.calls).toEqual(["images"]);
     view.rerender(<TerminalView {...props} terminalFont="jetbrains-mono" />);
     expect(addonMock.calls).toEqual(["images", "ligatures"]);
-    view.rerender(<TerminalView {...props} terminalFont="jetbrains-mono" terminalLigatures="off" terminalInlineImages={false} />);
+    view.rerender(
+      <TerminalView {...props} terminalFont="jetbrains-mono" terminalLigatures="off" terminalInlineImages={false} />,
+    );
     expect(addonMock.calls.slice(2).sort()).toEqual(["images-off", "ligatures-off"]);
     // "on" holds even for a font without known ligatures.
     view.rerender(<TerminalView {...props} terminalLigatures="on" />);
@@ -1705,13 +2105,23 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("finds in the terminal with Command-F: Enter goes on, Shift-Enter back, Escape closes", async () => {
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     fireEvent.keyDown(screen.getByLabelText("Terminal"), { key: "f", metaKey: true });
     const input = await screen.findByRole("textbox", { name: "在终端中查找" });
     expect(input).toHaveFocus();
     fireEvent.change(input, { target: { value: "error" } });
     const search = searchMock.instance!;
-    expect(search.findNext).toHaveBeenLastCalledWith("error", expect.objectContaining({ incremental: true, caseSensitive: false, regex: false }));
+    expect(search.findNext).toHaveBeenLastCalledWith(
+      "error",
+      expect.objectContaining({ incremental: true, caseSensitive: false, regex: false }),
+    );
     act(() => search.emit(1, 7));
     expect(screen.getByText("2/7")).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter" });
@@ -1797,7 +2207,9 @@ describe("TerminalView latest-output control", () => {
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "any";
     const target = terminal.screenElement!;
-    const selectOnMove = (): void => { terminal.selection = "selected text"; };
+    const selectOnMove = (): void => {
+      terminal.selection = "selected text";
+    };
     terminal.element!.addEventListener("mousedown", (event) => {
       if (event.altKey) document.addEventListener("mousemove", selectOnMove);
     });
@@ -1818,16 +2230,29 @@ describe("TerminalView latest-output control", () => {
 
   it("keeps stdin muted through xterm's hover listener even when microtasks flush between capture and bubble", () => {
     const queued: (() => void)[] = [];
-    vi.stubGlobal("queueMicrotask", (cb: () => void) => { queued.push(cb); });
-    render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    vi.stubGlobal("queueMicrotask", (cb: () => void) => {
+      queued.push(cb);
+    });
+    render(
+      <TerminalView
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "any";
     terminal.selection = "keep me";
     const container = terminal.element!.parentElement!;
     // Simulate Chromium's trusted-event microtask checkpoint right after capture listeners.
-    container.addEventListener("mousemove", () => {
-      while (queued.length) queued.shift()!();
-    }, true);
+    container.addEventListener(
+      "mousemove",
+      () => {
+        while (queued.length) queued.shift()!();
+      },
+      true,
+    );
 
     fireEvent.mouseMove(terminal.screenElement!, { buttons: 0, clientX: 40, clientY: 10 });
     expect(terminal.remoteMouseMoves).toBe(0);
@@ -1836,12 +2261,19 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("keeps a multi-line selection ending at column 0 of the next line anchored across redraws", () => {
-    render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["header", "copy this whole line", "next line"];
     let pos: import("@xterm/xterm").IBufferRange | undefined = { start: { x: 5, y: 1 }, end: { x: 0, y: 2 } };
-    vi.spyOn(terminal, "getSelectionPosition").mockImplementation(() => terminal.selection ? pos : undefined);
+    vi.spyOn(terminal, "getSelectionPosition").mockImplementation(() => (terminal.selection ? pos : undefined));
     terminal.select.mockImplementation((col: number, y: number, len: number) => {
       // Mirrors xterm 5.5 SelectionModel.finalSelectionEnd when col + len === cols.
       pos = { start: { x: col, y }, end: { x: col + len, y } };
@@ -1873,7 +2305,14 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("keeps the matching remote mouse release after Command-dragging ordinary text", () => {
-    render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "any";
     const target = terminal.screenElement!;
@@ -1884,11 +2323,19 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("restores a released mouse selection cleared by a repaint only on matching cells of its own screen", () => {
-    render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.screenLines = ["status", "read COPY here"];
     vi.spyOn(terminal, "getSelectionPosition").mockImplementation(() =>
-      terminal.selection ? { start: { x: 5, y: 1 }, end: { x: 9, y: 1 } } : undefined);
+      terminal.selection ? { start: { x: 5, y: 1 }, end: { x: 9, y: 1 } } : undefined,
+    );
     fireEvent.mouseDown(terminal.screenElement!, { button: 0 });
     terminal.selection = "COPY";
     fireEvent.mouseUp(document, { button: 0 });
@@ -1910,13 +2357,21 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("moves the highlight with the original line and keeps its text when a streaming TUI scrolls it away", () => {
-    render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="c"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["status", "read COPY here", "working"];
     let row = 1;
     vi.spyOn(terminal, "getSelectionPosition").mockImplementation(() =>
-      terminal.selection ? { start: { x: 5, y: row }, end: { x: 9, y: row } } : undefined);
+      terminal.selection ? { start: { x: 5, y: row }, end: { x: 9, y: row } } : undefined,
+    );
     terminal.select.mockImplementation((_column: number, y: number) => {
       row = y;
       terminal.selection = terminal.screenLines[y].slice(5, 9);
@@ -1963,8 +2418,14 @@ describe("TerminalView latest-output control", () => {
 
   it("keeps selecting across normal-buffer pages while dragging at an edge, then stops on release", () => {
     vi.useFakeTimers();
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined}
-      onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     const selectionOnScroll = (event: MouseEvent): void => {
       if (event.target === document) terminal.selection = "first page\nsecond page";
@@ -1972,7 +2433,12 @@ describe("TerminalView latest-output control", () => {
     document.addEventListener("mousemove", selectionOnScroll);
     terminal.scrollLines.mockImplementation(() => terminalMock.scrollListener?.());
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100,
+      top: 0,
+      bottom: 100,
+      left: 0,
+      right: 100,
+      width: 100,
+      height: 100,
     } as DOMRect);
     fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, clientX: 50, clientY: 50 });
     fireEvent.mouseMove(terminal.screenElement!, { buttons: 1, clientX: 50, clientY: 98 });
@@ -1998,27 +2464,52 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("places history in the owning pane toolbar outside xterm and still opens that session", async () => {
-    render(<section className="terminal-workspace">
-      <header><span data-terminal-history-slot="" /></header>
-      <TerminalView connectionId="c" historySource={{ hostId: "host", sessionId: "lower" }} language="en"
-        subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />
-    </section>);
+    render(
+      <section className="terminal-workspace">
+        <header>
+          <span data-terminal-history-slot="" />
+        </header>
+        <TerminalView
+          connectionId="c"
+          historySource={{ hostId: "host", sessionId: "lower" }}
+          language="en"
+          subscribeData={() => () => undefined}
+          onInput={vi.fn()}
+          onResize={vi.fn()}
+        />
+      </section>,
+    );
     const button = screen.getByRole("button", { name: "Copy history" });
     expect(button.closest("header")).toBeInTheDocument();
     expect(button.closest(".terminal-view-shell")).toBeNull();
-    await act(async () => { fireEvent.click(button); });
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, { hostId: "host", sessionId: "lower" });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, {
+      hostId: "host",
+      sessionId: "lower",
+    });
   });
 
   it("copies a selected span of retained tmux history", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? "first\nsecond\nthird" : undefined);
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.tmuxCaptureHistory ? "first\nsecond\nthird" : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
     const textarea = await screen.findByRole("textbox", { name: "tmux 历史内容" });
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory,
-      { hostId: "host-1", sessionId: "session-1" });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, {
+      hostId: "host-1",
+      sessionId: "session-1",
+    });
     (textarea as HTMLTextAreaElement).setSelectionRange(6, 12);
     fireEvent.click(screen.getByRole("button", { name: "复制选中 / 全部" }));
     expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: "second" });
@@ -2034,27 +2525,50 @@ describe("TerminalView latest-output control", () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel, payload) => {
       if (channel !== ipcChannels.terminalHistoryPage) return undefined;
       return {
-        snapshotId: "cut", ...((payload as { cursor?: string }).cursor
+        snapshotId: "cut",
+        ...((payload as { cursor?: string }).cursor
           ? { lines: ["oldest"], startLine: 0, nextCursor: null, done: true }
           : { lines: ["older"], startLine: 1, nextCursor: "prev", done: false }),
       };
     });
-    render(<TerminalView connectionId="connection-1"
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     terminalMock.instance!.screenLines = ["recent"];
-    act(() => terminalMock.dataListener?.({ connectionId: "connection-1", data: "recent", reset: true, restoreLayer: "viewport", snapshotId: "cut" }));
+    act(() =>
+      terminalMock.dataListener?.({
+        connectionId: "connection-1",
+        data: "recent",
+        reset: true,
+        restoreLayer: "viewport",
+        snapshotId: "cut",
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "查看完整历史" }));
     const textarea = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "终端历史内容" });
     expect(textarea.value).toBe("older\nrecent");
     textarea.setSelectionRange(6, 12);
     fireEvent.click(screen.getByRole("button", { name: "加载更早的记录" }));
     await waitFor(() => expect(textarea.value).toBe("oldest\nolder\nrecent"));
-    expect(window.moshi.invoke).toHaveBeenNthCalledWith(2, ipcChannels.terminalHistoryPage,
-      { connectionId: "connection-1", snapshotId: "cut", cursor: "prev", lines: 1000 });
+    expect(window.moshi.invoke).toHaveBeenNthCalledWith(2, ipcChannels.terminalHistoryPage, {
+      connectionId: "connection-1",
+      snapshotId: "cut",
+      cursor: "prev",
+      lines: 1000,
+    });
     expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("recent");
     expect(screen.queryByRole("button", { name: "加载更早的记录" })).toBeNull();
-    act(() => terminalMock.dataListener?.({ connectionId: "connection-1", data: "fresh", reset: true, restoreLayer: "full" }));
+    act(() =>
+      terminalMock.dataListener?.({ connectionId: "connection-1", data: "fresh", reset: true, restoreLayer: "full" }),
+    );
     expect(screen.queryByRole("button", { name: "查看完整历史" })).toBeNull();
   });
 
@@ -2063,16 +2577,34 @@ describe("TerminalView latest-output control", () => {
       if (channel === ipcChannels.tmuxCaptureHistory) return "tmux history";
       if (channel !== ipcChannels.terminalHistoryPage) return undefined;
       return {
-        snapshotId: "cut", ...((payload as { cursor?: string }).cursor
+        snapshotId: "cut",
+        ...((payload as { cursor?: string }).cursor
           ? { lines: ["secret one", "Secret two"], startLine: 0, nextCursor: null, done: true }
           : { lines: ["newer"], startLine: 2, nextCursor: "older", done: false }),
       };
     });
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "h", sessionId: "s" }}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "h", sessionId: "s" }}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     terminalMock.instance!.screenLines = ["recent"];
-    act(() => terminalMock.dataListener?.({ connectionId: "connection-1", data: "recent", reset: true, restoreLayer: "viewport", snapshotId: "cut" }));
+    act(() =>
+      terminalMock.dataListener?.({
+        connectionId: "connection-1",
+        data: "recent",
+        reset: true,
+        restoreLayer: "viewport",
+        snapshotId: "cut",
+      }),
+    );
     fireEvent.keyDown(screen.getByLabelText("Terminal"), { key: "f", metaKey: true });
     const input = screen.getByRole("textbox", { name: "在终端中查找" });
     expect(screen.queryByRole("button", { name: "在完整历史中搜索" })).toBeNull();
@@ -2094,12 +2626,20 @@ describe("TerminalView latest-output control", () => {
       terminalMock.dataListener = listener;
       return () => undefined;
     };
-    const pane = (connectionId: string) => <TerminalView connectionId={connectionId}
-      subscribeData={subscribeData} onInput={vi.fn()} onResize={vi.fn()} />;
+    const pane = (connectionId: string) => (
+      <TerminalView connectionId={connectionId} subscribeData={subscribeData} onInput={vi.fn()} onResize={vi.fn()} />
+    );
     const view = render(pane("old"));
-    const restore = (connectionId: string) => act(() => terminalMock.dataListener?.({
-      connectionId, data: "recent", reset: true, restoreLayer: "viewport", snapshotId: connectionId,
-    }));
+    const restore = (connectionId: string) =>
+      act(() =>
+        terminalMock.dataListener?.({
+          connectionId,
+          data: "recent",
+          reset: true,
+          restoreLayer: "viewport",
+          snapshotId: connectionId,
+        }),
+      );
     restore("old");
     fireEvent.keyDown(screen.getByLabelText("Terminal"), { key: "f", metaKey: true });
     searchMock.instance!.findNext.mockReturnValue(false);
@@ -2113,26 +2653,47 @@ describe("TerminalView latest-output control", () => {
 
   it("ignores a pending history page from the previous connection", async () => {
     let resolvePage: (text: string) => void = () => undefined;
-    const oldPage = new Promise<string>((resolve) => { resolvePage = resolve; });
+    const oldPage = new Promise<string>((resolve) => {
+      resolvePage = resolve;
+    });
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? oldPage : undefined);
-    const pane = (connectionId: string) => <TerminalView connectionId={connectionId}
-      historySource={{ hostId: "h", sessionId: "s" }} subscribeData={() => () => undefined}
-      onInput={vi.fn()} onResize={vi.fn()} />;
+      channel === ipcChannels.tmuxCaptureHistory ? oldPage : undefined,
+    );
+    const pane = (connectionId: string) => (
+      <TerminalView
+        connectionId={connectionId}
+        historySource={{ hostId: "h", sessionId: "s" }}
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />
+    );
     const view = render(pane("old"));
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    await waitFor(() => expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, { hostId: "h", sessionId: "s" }));
+    await waitFor(() =>
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, { hostId: "h", sessionId: "s" }),
+    );
     view.rerender(pane("new"));
-    await act(async () => { resolvePage("stale output"); });
+    await act(async () => {
+      resolvePage("stale output");
+    });
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "tmux 历史内容" })).toHaveValue("");
   });
 
   it("keeps keyboard navigation inside the history dialog", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? "read me" : undefined);
-    render(<TerminalView connectionId="c" historySource={{ hostId: "h", sessionId: "s" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.tmuxCaptureHistory ? "read me" : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="c"
+        historySource={{ hostId: "h", sessionId: "s" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
     expect(await screen.findByRole("textbox", { name: "tmux 历史内容" })).toHaveFocus();
     const first = screen.getByRole("button", { name: "关闭历史" });
@@ -2146,14 +2707,25 @@ describe("TerminalView latest-output control", () => {
 
   it("does not take focus back from another pane when its history finishes loading", async () => {
     let resolveHistory!: (text: string) => void;
-    const history = new Promise<string>((resolve) => { resolveHistory = resolve; });
+    const history = new Promise<string>((resolve) => {
+      resolveHistory = resolve;
+    });
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? history : undefined);
-    const view = (takeFocus: boolean) => <>
-      <input aria-label="Other pane" />
-      <TerminalView connectionId="c" historySource={{ hostId: "h", sessionId: "s" }} takeFocus={takeFocus}
-        subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />
-    </>;
+      channel === ipcChannels.tmuxCaptureHistory ? history : undefined,
+    );
+    const view = (takeFocus: boolean) => (
+      <>
+        <input aria-label="Other pane" />
+        <TerminalView
+          connectionId="c"
+          historySource={{ hostId: "h", sessionId: "s" }}
+          takeFocus={takeFocus}
+          subscribeData={() => () => undefined}
+          onInput={() => undefined}
+          onResize={() => undefined}
+        />
+      </>
+    );
     const { rerender } = render(view(true));
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
     rerender(view(false));
@@ -2168,20 +2740,47 @@ describe("TerminalView latest-output control", () => {
 
   it("shows a full-screen Agent's own record instead of tmux history, and loads earlier pages above it", async () => {
     const pages = [
-      { available: true, agent: "claude", identity: "rec", start: 300, events: [
-        { kind: "user", text: "跑一下测试", at: "2026-11-05T06:23:54.000Z" },
-        { kind: "tool", name: "Bash", text: JSON.stringify({ command: "npm test", description: "Run tests" }) },
-        { kind: "result", text: "12 passed\n0 failed" },
-        { kind: "assistant", text: "测试全部通过。" },
-      ] },
-      { available: true, agent: "claude", identity: "rec", start: 0, events: [{ kind: "user", text: "先看看代码" }, { kind: "assistant", text: "看完了。" }] },
+      {
+        available: true,
+        agent: "claude",
+        identity: "rec",
+        start: 300,
+        events: [
+          { kind: "user", text: "跑一下测试", at: "2026-11-05T06:23:54.000Z" },
+          { kind: "tool", name: "Bash", text: JSON.stringify({ command: "npm test", description: "Run tests" }) },
+          { kind: "result", text: "12 passed\n0 failed" },
+          { kind: "assistant", text: "测试全部通过。" },
+        ],
+      },
+      {
+        available: true,
+        agent: "claude",
+        identity: "rec",
+        start: 0,
+        events: [
+          { kind: "user", text: "先看看代码" },
+          { kind: "assistant", text: "看完了。" },
+        ],
+      },
     ];
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.agentHistory ? pages.shift() : channel === ipcChannels.tmuxCaptureHistory ? "tmux text" : undefined);
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.agentHistory
+        ? pages.shift()
+        : channel === ipcChannels.tmuxCaptureHistory
+          ? "tmux text"
+          : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    const textarea = await screen.findByRole("textbox", { name: "Agent 对话记录内容" }) as HTMLTextAreaElement;
+    const textarea = (await screen.findByRole("textbox", { name: "Agent 对话记录内容" })) as HTMLTextAreaElement;
     expect(screen.getByText("Agent 对话记录")).toBeInTheDocument();
     expect(textarea.value).toContain("❯ 跑一下测试");
     expect(textarea.value).toContain("⏺ Bash(npm test)\n  ⎿ 12 passed\n    0 failed");
@@ -2192,8 +2791,12 @@ describe("TerminalView latest-output control", () => {
     textarea.setSelectionRange(selectedStart, selectedStart + 6, "backward");
     fireEvent.click(screen.getByRole("button", { name: "加载更早的记录" }));
     await waitFor(() => expect(textarea.value.startsWith("❯ 先看看代码\n\n看完了。\n\n")).toBe(true));
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.agentHistory,
-      { hostId: "host-1", sessionId: "session-1", end: 300, identity: "rec" });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.agentHistory, {
+      hostId: "host-1",
+      sessionId: "session-1",
+      end: 300,
+      identity: "rec",
+    });
     expect(screen.queryByRole("button", { name: "加载更早的记录" })).not.toBeInTheDocument();
     expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("测试全部通过");
     expect(textarea.selectionDirection).toBe("backward");
@@ -2206,29 +2809,53 @@ describe("TerminalView latest-output control", () => {
 
   it("falls back to tmux history when no Agent record can be read", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.agentHistory ? { available: false, reason: "no agent" }
-        : channel === ipcChannels.tmuxCaptureHistory ? "$ ls\nREADME.md" : undefined);
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.agentHistory
+        ? { available: false, reason: "no agent" }
+        : channel === ipcChannels.tmuxCaptureHistory
+          ? "$ ls\nREADME.md"
+          : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    const textarea = await screen.findByRole("textbox", { name: "tmux 历史内容" }) as HTMLTextAreaElement;
+    const textarea = (await screen.findByRole("textbox", { name: "tmux 历史内容" })) as HTMLTextAreaElement;
     expect(textarea.value).toBe("$ ls\nREADME.md");
     expect(screen.getByText("终端历史")).toBeInTheDocument();
   });
 
   const renderTmuxDrag = (history: string) => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? history : undefined);
+      channel === ipcChannels.tmuxCaptureHistory ? history : undefined,
+    );
     const onInput = vi.fn();
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={onInput} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={onInput}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.rows = 3;
     terminal.buffer.active.type = "alternate";
     terminal.modes.mouseTrackingMode = "any";
     terminal.screenLines = ["first line", "middle line", "last line"];
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 120, left: 0, right: 200, width: 200, height: 120,
+      top: 0,
+      bottom: 120,
+      left: 0,
+      right: 200,
+      width: 200,
+      height: 120,
     } as DOMRect);
     return { terminal, onInput };
   };
@@ -2236,26 +2863,32 @@ describe("TerminalView latest-output control", () => {
   it.each([
     { direction: "up", x: -30, y: -20, selected: "first line\n" },
     { direction: "down", x: 230, y: 150, selected: "middle line\nlast line" },
-  ])("continues a tmux drag past the $direction edge, even diagonally, in history without sending input", async ({ x, y, selected }) => {
-    const { terminal, onInput } = renderTmuxDrag("older output\nfirst line\nmiddle line\nlast line\n");
-    fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, detail: 1, clientX: 0, clientY: 60 });
-    fireEvent.mouseMove(document, { buttons: 1, clientX: x, clientY: y });
+  ])(
+    "continues a tmux drag past the $direction edge, even diagonally, in history without sending input",
+    async ({ x, y, selected }) => {
+      const { terminal, onInput } = renderTmuxDrag("older output\nfirst line\nmiddle line\nlast line\n");
+      fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, detail: 1, clientX: 0, clientY: 60 });
+      fireEvent.mouseMove(document, { buttons: 1, clientX: x, clientY: y });
 
-    const history = await screen.findByRole("textbox", { name: "tmux 历史内容" });
-    expect(history.tagName).toBe("PRE");
-    expect(history.closest("section")).toHaveAttribute("role", "region");
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, { hostId: "host-1", sessionId: "session-1" });
-    await waitFor(() => expect(window.getSelection()?.toString()).toBe(selected));
-    fireEvent.mouseUp(document, { button: 0 });
-    fireEvent.click(screen.getByRole("button", { name: "复制选中" }));
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: selected });
-    expect(onInput).not.toHaveBeenCalled();
-    expect(terminal.writes).toEqual([]);
-    expect(terminal.remoteMouseMoves).toBe(0);
+      const history = await screen.findByRole("textbox", { name: "tmux 历史内容" });
+      expect(history.tagName).toBe("PRE");
+      expect(history.closest("section")).toHaveAttribute("role", "region");
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, {
+        hostId: "host-1",
+        sessionId: "session-1",
+      });
+      await waitFor(() => expect(window.getSelection()?.toString()).toBe(selected));
+      fireEvent.mouseUp(document, { button: 0 });
+      fireEvent.click(screen.getByRole("button", { name: "复制选中" }));
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: selected });
+      expect(onInput).not.toHaveBeenCalled();
+      expect(terminal.writes).toEqual([]);
+      expect(terminal.remoteMouseMoves).toBe(0);
 
-    fireEvent.click(screen.getByRole("button", { name: "返回实时终端" }));
-    expect(screen.queryByRole("region", { name: "终端历史复制" })).not.toBeInTheDocument();
-  });
+      fireEvent.click(screen.getByRole("button", { name: "返回实时终端" }));
+      expect(screen.queryByRole("region", { name: "终端历史复制" })).not.toBeInTheDocument();
+    },
+  );
 
   it("anchors a drag in tmux's history, not in the full-screen pages that repeat the same screen after it", async () => {
     const { terminal } = renderTmuxDrag("older output\nfirst line\nmiddle line\nlast line\n");
@@ -2316,30 +2949,55 @@ describe("TerminalView latest-output control", () => {
 
   it("adds full-screen pages seen during this connection to copyable history", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined);
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
-    terminal.screenLines = ["first line of full-screen output", "second line of full-screen output", "third line of full-screen output"];
+    terminal.screenLines = [
+      "first line of full-screen output",
+      "second line of full-screen output",
+      "third line of full-screen output",
+    ];
     act(() => terminalMock.parsedListener?.());
-    terminal.screenLines = ["second line of full-screen output", "third line of full-screen output", "fourth line of full-screen output"];
+    terminal.screenLines = [
+      "second line of full-screen output",
+      "third line of full-screen output",
+      "fourth line of full-screen output",
+    ];
     act(() => terminalMock.parsedListener?.());
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    const textarea = await screen.findByRole("textbox", { name: "tmux 历史内容" }) as HTMLTextAreaElement;
+    const textarea = (await screen.findByRole("textbox", { name: "tmux 历史内容" })) as HTMLTextAreaElement;
     expect(textarea.value).toBe("tmux retained output");
     fireEvent.click(screen.getByRole("button", { name: "查看本次全屏画面" }));
-    expect(screen.getByRole("textbox", { name: "全屏画面内容" })).toHaveValue("first line of full-screen output\nsecond line of full-screen output\nthird line of full-screen output\nfourth line of full-screen output");
+    expect(screen.getByRole("textbox", { name: "全屏画面内容" })).toHaveValue(
+      "first line of full-screen output\nsecond line of full-screen output\nthird line of full-screen output\nfourth line of full-screen output",
+    );
     fireEvent.click(screen.getByRole("button", { name: "返回历史记录" }));
     expect(screen.getByRole("textbox", { name: "tmux 历史内容" })).toHaveValue("tmux retained output");
   });
 
   it("keeps an open tmux history and the captured screen archive when only the connection changes", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined);
-    const pane = (connectionId: string | null) => <TerminalView connectionId={connectionId}
-      historySource={{ hostId: "h", sessionId: "s" }} subscribeData={() => () => undefined}
-      onInput={vi.fn()} onResize={vi.fn()} />;
+      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined,
+    );
+    const pane = (connectionId: string | null) => (
+      <TerminalView
+        connectionId={connectionId}
+        historySource={{ hostId: "h", sessionId: "s" }}
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />
+    );
     const view = render(pane("old"));
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
@@ -2364,20 +3022,33 @@ describe("TerminalView latest-output control", () => {
 
   it("captures full-screen text without eagerly reading any cells on scroll", async () => {
     vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
-      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined);
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+      channel === ipcChannels.tmuxCaptureHistory ? "tmux retained output" : undefined,
+    );
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     const reads = new Map<string, number>();
     const getLine = terminal.buffer.active.getLine;
     terminal.buffer.active.getLine = (row) => {
       const line = getLine(row);
-      return line && { ...line, getCell: (column: number) => {
-        const text = line.translateToString(true);
-        reads.set(text, (reads.get(text) ?? 0) + 1);
-        return line.getCell(column);
-      } };
+      return (
+        line && {
+          ...line,
+          getCell: (column: number) => {
+            const text = line.translateToString(true);
+            reads.set(text, (reads.get(text) ?? 0) + 1);
+            return line.getCell(column);
+          },
+        }
+      );
     };
     terminal.screenLines = ["first line of the stream", "second line of the stream"];
     act(() => terminalMock.parsedListener?.());
@@ -2386,14 +3057,25 @@ describe("TerminalView latest-output control", () => {
     expect(reads.size).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
     fireEvent.click(await screen.findByRole("button", { name: "查看本次全屏画面" }));
-    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "全屏画面内容" }).value).toContain("third line of the stream");
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "全屏画面内容" }).value).toContain(
+      "third line of the stream",
+    );
   });
 
   it("includes retained full-screen pages in the terminal context reader", () => {
     const context = { reader: null as (() => string) | null };
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      onContextReader={(value) => { context.reader = value; }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        onContextReader={(value) => {
+          context.reader = value;
+        }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["old full-screen content", "middle full-screen content", "recent full-screen content"];
@@ -2406,14 +3088,21 @@ describe("TerminalView latest-output control", () => {
 
   it("keeps locally captured full-screen history available if remote history fails", async () => {
     vi.mocked(window.moshi.invoke).mockRejectedValue(new Error("tmux unavailable"));
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["retained local full-screen line"];
     act(() => terminalMock.parsedListener?.());
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    const textarea = await screen.findByRole("textbox", { name: "tmux 历史内容" }) as HTMLTextAreaElement;
+    const textarea = (await screen.findByRole("textbox", { name: "tmux 历史内容" })) as HTMLTextAreaElement;
     expect(textarea.value).toContain("retained local full-screen line");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -2433,23 +3122,35 @@ describe("TerminalView latest-output control", () => {
     act(() => terminalMock.parsedListener?.());
     view.rerender(<TerminalView {...props} historySource={{ hostId: "host-1", sessionId: "session-2" }} />);
     fireEvent.click(screen.getByRole("button", { name: "历史复制" }));
-    const textarea = await screen.findByRole("textbox", { name: "tmux 历史内容" }) as HTMLTextAreaElement;
+    const textarea = (await screen.findByRole("textbox", { name: "tmux 历史内容" })) as HTMLTextAreaElement;
     expect(textarea.value).not.toContain("private page from session one");
   });
 
   it("extends an ordinary drag through a redrawn Codex page and copies the complete range", async () => {
     vi.useFakeTimers();
     const onInput = vi.fn();
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      onPageWheelProbe={async () => true} subscribeData={() => () => undefined}
-      onInput={onInput} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        onPageWheelProbe={async () => true}
+        subscribeData={() => () => undefined}
+        onInput={onInput}
+        onResize={() => undefined}
+      />,
+    );
     await act(async () => Promise.resolve());
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["first page line", "second page line", "third page line"];
     act(() => terminalMock.parsedListener?.());
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 120, left: 0, right: 800, width: 800, height: 120,
+      top: 0,
+      bottom: 120,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 120,
     } as DOMRect);
     fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, detail: 1, clientX: 0, clientY: 2 });
     fireEvent.mouseMove(document, { buttons: 1, clientX: 800, clientY: 118 });
@@ -2459,15 +3160,20 @@ describe("TerminalView latest-output control", () => {
     act(() => terminalMock.parsedListener?.());
     fireEvent.mouseUp(document, { button: 0 });
     fireEvent.keyDown(terminal.screenElement!, { key: "c", metaKey: true });
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText,
-      { text: "first page line\nsecond page line\nthird page line\nfourth page line" });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
+      text: "first page line\nsecond page line\nthird page line\nfourth page line",
+    });
     vi.mocked(window.moshi.invoke).mockClear();
     act(() => terminalMock.inputListener?.("\x1b[6;19R"));
     fireEvent.keyDown(terminal.screenElement!, { key: "c", metaKey: true });
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText,
-      { text: "first page line\nsecond page line\nthird page line\nfourth page line" });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
+      text: "first page line\nsecond page line\nthird page line\nfourth page line",
+    });
     vi.mocked(window.moshi.invoke).mockClear();
-    act(() => { terminalMock.keyListener?.(); terminalMock.inputListener?.("x"); });
+    act(() => {
+      terminalMock.keyListener?.();
+      terminalMock.inputListener?.("x");
+    });
     fireEvent.keyDown(terminal.screenElement!, { key: "c", metaKey: true });
     expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.clipboardWriteText, expect.anything());
   });
@@ -2475,16 +3181,28 @@ describe("TerminalView latest-output control", () => {
   it("keeps the selection anchor when an earlier full-screen page is prepended", async () => {
     vi.useFakeTimers();
     const onInput = vi.fn();
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      onPageWheelProbe={async () => true} subscribeData={() => () => undefined}
-      onInput={onInput} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        onPageWheelProbe={async () => true}
+        subscribeData={() => () => undefined}
+        onInput={onInput}
+        onResize={() => undefined}
+      />,
+    );
     await act(async () => Promise.resolve());
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["third page line", "fourth page line", "fifth page line"];
     act(() => terminalMock.parsedListener?.());
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 120, left: 0, right: 800, width: 800, height: 120,
+      top: 0,
+      bottom: 120,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 120,
     } as DOMRect);
     fireEvent.mouseDown(terminal.screenElement!, { button: 0, buttons: 1, detail: 1, clientX: 800, clientY: 12 });
     fireEvent.mouseMove(document, { buttons: 1, clientX: 0, clientY: 2 });
@@ -2494,24 +3212,44 @@ describe("TerminalView latest-output control", () => {
     act(() => terminalMock.parsedListener?.());
     fireEvent.mouseUp(document, { button: 0 });
     fireEvent.keyDown(terminal.screenElement!, { key: "c", metaKey: true });
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText,
-      { text: "second page line\nthird page line\nfourth page line\nfifth page line" });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, {
+      text: "second page line\nthird page line\nfourth page line\nfifth page line",
+    });
   });
 
   it("leaves ordinary clicks in a Codex full-screen page to xterm", async () => {
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }}
-      onPageWheelProbe={async () => true} subscribeData={() => () => undefined}
-      onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        onPageWheelProbe={async () => true}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     await act(async () => Promise.resolve());
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     terminal.screenLines = ["clickable page line"];
     act(() => terminalMock.parsedListener?.());
     vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
-      top: 0, bottom: 120, left: 0, right: 800, width: 800, height: 120,
+      top: 0,
+      bottom: 120,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 120,
     } as DOMRect);
-    const click = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1,
-      detail: 1, clientX: 10, clientY: 2 });
+    const click = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      buttons: 1,
+      detail: 1,
+      clientX: 10,
+      clientY: 2,
+    });
     terminal.screenElement!.dispatchEvent(click);
     fireEvent.mouseUp(document, { button: 0 });
     expect(click.defaultPrevented).toBe(false);
@@ -2579,8 +3317,12 @@ describe("TerminalView latest-output control", () => {
   it("forwards separate clicks after the double-click interval", () => {
     vi.useFakeTimers();
     render(
-      <TerminalView connectionId="connection-1" subscribeData={() => () => undefined}
-        onInput={() => undefined} onResize={() => undefined} />,
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
     );
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "any";
@@ -2614,79 +3356,96 @@ describe("TerminalView latest-output control", () => {
     expect(terminal.mouseDownEvents[0].altKey).toBe(true);
   });
 
-  it.each(["none", "x10"] as const)("blocks wheel-to-arrow fallback with %s mouse tracking despite tmux redraws", (mouseMode) => {
-    const onInput = vi.fn();
-    render(
-      <TerminalView
-        connectionId="connection-1"
-        subscribeData={(listener) => {
-          terminalMock.dataListener = listener;
-          return () => undefined;
-        }}
-        onInput={onInput}
-        onResize={() => undefined}
-      />,
-    );
-    const terminal = terminalMock.instance!;
-    terminal.buffer.active.type = "alternate";
-    terminal.modes.mouseTrackingMode = mouseMode;
-    for (const output of [
-      "", // Before the first output/prompt has arrived.
-      "\r\n~\r\n> ",
-      "echo partially typed command",
-      "\x1b7\x1b[24;1H[session] 0:bash* 12:34\x1b8", // tmux status redraw.
-      "\r\n(project) worktree ❯ ", // Custom prompt.
-      "\x1b[2J\x1b[Hfull-screen program", // No prompt to recognize.
-    ]) {
-      act(() => terminalMock.dataListener?.({ connectionId: "connection-1", data: output }));
-      for (const deltaY of [-100, 100]) {
-        const event = new WheelEvent("wheel", { cancelable: true, deltaY });
-        expect(terminalMock.wheelEventHandler?.(event)).toBe(false);
-        expect(event.defaultPrevented).toBe(true);
+  it.each(["none", "x10"] as const)(
+    "blocks wheel-to-arrow fallback with %s mouse tracking despite tmux redraws",
+    (mouseMode) => {
+      const onInput = vi.fn();
+      render(
+        <TerminalView
+          connectionId="connection-1"
+          subscribeData={(listener) => {
+            terminalMock.dataListener = listener;
+            return () => undefined;
+          }}
+          onInput={onInput}
+          onResize={() => undefined}
+        />,
+      );
+      const terminal = terminalMock.instance!;
+      terminal.buffer.active.type = "alternate";
+      terminal.modes.mouseTrackingMode = mouseMode;
+      for (const output of [
+        "", // Before the first output/prompt has arrived.
+        "\r\n~\r\n> ",
+        "echo partially typed command",
+        "\x1b7\x1b[24;1H[session] 0:bash* 12:34\x1b8", // tmux status redraw.
+        "\r\n(project) worktree ❯ ", // Custom prompt.
+        "\x1b[2J\x1b[Hfull-screen program", // No prompt to recognize.
+      ]) {
+        act(() => terminalMock.dataListener?.({ connectionId: "connection-1", data: output }));
+        for (const deltaY of [-100, 100]) {
+          const event = new WheelEvent("wheel", { cancelable: true, deltaY });
+          expect(terminalMock.wheelEventHandler?.(event)).toBe(false);
+          expect(event.defaultPrevented).toBe(true);
+        }
       }
-    }
 
-    // Enter and real cursor keys must still work, without reopening the wheel fallback.
-    terminalMock.inputListener?.("\r");
-    const wheelAfterSubmit = new WheelEvent("wheel", { cancelable: true, deltaY: -100 });
-    expect(terminalMock.wheelEventHandler?.(wheelAfterSubmit)).toBe(false);
-    expect(wheelAfterSubmit.defaultPrevented).toBe(true);
-    expect(onInput).toHaveBeenCalledWith("connection-1", "\r");
-    terminalMock.inputListener?.("\x1b[A");
-    expect(onInput).toHaveBeenLastCalledWith("connection-1", "\x1b[A");
-  });
+      // Enter and real cursor keys must still work, without reopening the wheel fallback.
+      terminalMock.inputListener?.("\r");
+      const wheelAfterSubmit = new WheelEvent("wheel", { cancelable: true, deltaY: -100 });
+      expect(terminalMock.wheelEventHandler?.(wheelAfterSubmit)).toBe(false);
+      expect(wheelAfterSubmit.defaultPrevented).toBe(true);
+      expect(onInput).toHaveBeenCalledWith("connection-1", "\r");
+      terminalMock.inputListener?.("\x1b[A");
+      expect(onInput).toHaveBeenLastCalledWith("connection-1", "\x1b[A");
+    },
+  );
 
-  it.each(["vt200", "drag", "any"] as const)("preserves native wheel reports with %s mouse tracking and blocks fallback when it stops", (mouseMode) => {
+  it.each(["vt200", "drag", "any"] as const)(
+    "preserves native wheel reports with %s mouse tracking and blocks fallback when it stops",
+    (mouseMode) => {
+      render(
+        <TerminalView
+          connectionId="connection-1"
+          subscribeData={(listener) => {
+            terminalMock.dataListener = listener;
+            return () => undefined;
+          }}
+          onInput={() => undefined}
+          onResize={() => undefined}
+        />,
+      );
+      const terminal = terminalMock.instance!;
+      terminal.buffer.active.type = "alternate";
+      terminal.modes.mouseTrackingMode = mouseMode;
+      const wheelInProgram = new WheelEvent("wheel", {
+        cancelable: true,
+        deltaY: -3,
+        deltaMode: WheelEvent.DOM_DELTA_LINE,
+      });
+      expect(terminalMock.wheelEventHandler?.(wheelInProgram)).toBe(true);
+      expect(wheelInProgram.defaultPrevented).toBe(false);
+
+      terminal.modes.mouseTrackingMode = "none";
+      expect(terminalMock.wheelEventHandler?.(new WheelEvent("wheel", { cancelable: true, deltaY: -100 }))).toBe(false);
+
+      // Leaving tmux restores local scrollback, including before it contains any history.
+      terminal.buffer.active.type = "normal";
+      const localWheel = new WheelEvent("wheel", { cancelable: true, deltaY: -100 });
+      expect(terminalMock.wheelEventHandler?.(localWheel)).toBe(true);
+      expect(localWheel.defaultPrevented).toBe(false);
+    },
+  );
+
+  it("leaves wheel reports to xterm for a program that is not tmux, as vim over a plain shell", () => {
     render(
       <TerminalView
         connectionId="connection-1"
-        subscribeData={(listener) => {
-          terminalMock.dataListener = listener;
-          return () => undefined;
-        }}
+        subscribeData={() => () => undefined}
         onInput={() => undefined}
         onResize={() => undefined}
       />,
     );
-    const terminal = terminalMock.instance!;
-    terminal.buffer.active.type = "alternate";
-    terminal.modes.mouseTrackingMode = mouseMode;
-    const wheelInProgram = new WheelEvent("wheel", { cancelable: true, deltaY: -3, deltaMode: WheelEvent.DOM_DELTA_LINE });
-    expect(terminalMock.wheelEventHandler?.(wheelInProgram)).toBe(true);
-    expect(wheelInProgram.defaultPrevented).toBe(false);
-
-    terminal.modes.mouseTrackingMode = "none";
-    expect(terminalMock.wheelEventHandler?.(new WheelEvent("wheel", { cancelable: true, deltaY: -100 }))).toBe(false);
-
-    // Leaving tmux restores local scrollback, including before it contains any history.
-    terminal.buffer.active.type = "normal";
-    const localWheel = new WheelEvent("wheel", { cancelable: true, deltaY: -100 });
-    expect(terminalMock.wheelEventHandler?.(localWheel)).toBe(true);
-    expect(localWheel.defaultPrevented).toBe(false);
-  });
-
-  it("leaves wheel reports to xterm for a program that is not tmux, as vim over a plain shell", () => {
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "vt200";
     const event = new WheelEvent("wheel", { cancelable: true, deltaY: -2 });
@@ -2694,11 +3453,29 @@ describe("TerminalView latest-output control", () => {
   });
 
   it("sends tmux one wheel report per five lines a trackpad travels, and answers a single notch at once", () => {
-    render(<TerminalView connectionId="connection-1" historySource={{ hostId: "host-1", sessionId: "session-1" }} subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        historySource={{ hostId: "host-1", sessionId: "session-1" }}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "vt200";
     // 24 rows of 20px.
-    vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 800, height: 480, bottom: 480, right: 800, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
+    vi.spyOn(terminal.screenElement!, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      left: 0,
+      width: 800,
+      height: 480,
+      bottom: 480,
+      right: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
     const reports: number[] = [];
     terminal.element!.addEventListener("wheel", (event) => {
       if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) reports.push(event.deltaY);
@@ -2751,7 +3528,9 @@ describe("TerminalView latest-output control", () => {
         onPageWheelProbe={onPageWheelProbe}
       />,
     );
-    await act(async () => { await Promise.resolve(); });
+    await act(async () => {
+      await Promise.resolve();
+    });
     const terminal = terminalMock.instance!;
     terminal.buffer.active.type = "alternate";
     fireEvent.wheel(terminal.screenElement!, { deltaY: -100 });
@@ -2777,8 +3556,14 @@ describe("TerminalView latest-output control", () => {
       const answers: Array<Promise<boolean>> = [];
       const onPageWheelProbe = vi.fn(() => answers.shift() ?? new Promise<boolean>(() => undefined));
       const props = {
-        connectionId, onInput, onResize: () => undefined, onPageWheelProbe,
-        subscribeData: (listener: (chunk: TerminalChunk) => void) => { terminalMock.dataListener = listener; return () => undefined; },
+        connectionId,
+        onInput,
+        onResize: () => undefined,
+        onPageWheelProbe,
+        subscribeData: (listener: (chunk: TerminalChunk) => void) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        },
         ...extra,
       };
       answers.push(Promise.resolve(true));
@@ -2788,18 +3573,30 @@ describe("TerminalView latest-output control", () => {
       answers.push(Promise.resolve(true));
       terminal.buffer.active.type = "alternate";
       act(() => terminalMock.dataListener?.({ connectionId, data: "\x1b[?1049h" }));
-      await act(async () => { await Promise.resolve(); });
+      await act(async () => {
+        await Promise.resolve();
+      });
       fireEvent.wheel(terminal.screenElement!, { deltaY: -100 });
       expect(onInput).toHaveBeenLastCalledWith(connectionId, "\x1b[5~");
       onInput.mockClear();
       answers.length = 0;
       // Down from here on: wheel turns the same way within 120 ms count as one page.
-      const wheelDown = (): void => { fireEvent.wheel(terminal.screenElement!, { deltaY: 100 }); };
+      const wheelDown = (): void => {
+        fireEvent.wheel(terminal.screenElement!, { deltaY: 100 });
+      };
       /** The next probe's answer, given when the test says. */
       const nextAnswer = (): ((pages: boolean) => Promise<void>) => {
         let resolve!: (pages: boolean) => void;
-        answers.push(new Promise<boolean>((done) => { resolve = done; }));
-        return (pages) => act(async () => { resolve(pages); await Promise.resolve(); });
+        answers.push(
+          new Promise<boolean>((done) => {
+            resolve = done;
+          }),
+        );
+        return (pages) =>
+          act(async () => {
+            resolve(pages);
+            await Promise.resolve();
+          });
       };
       return { view, props, terminal, onInput, onPageWheelProbe, answers, wheelDown, nextAnswer };
     };
@@ -2842,7 +3639,9 @@ describe("TerminalView latest-output control", () => {
     const setWindowShown = (shown: boolean): void => {
       pageVisibility ??= vi.spyOn(document, "visibilityState", "get");
       pageVisibility.mockReturnValue(shown ? "visible" : "hidden");
-      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
     };
 
     it("types nothing on a yes from before the window was minimized, and asks again once it is shown", async () => {
@@ -2864,13 +3663,28 @@ describe("TerminalView latest-output control", () => {
       vi.useFakeTimers();
       const onInput = vi.fn();
       let answer!: (pages: boolean) => void;
-      const onPageWheelProbe = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
-      render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined}
-        onInput={onInput} onResize={() => undefined} onPageWheelProbe={onPageWheelProbe} />);
+      const onPageWheelProbe = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      render(
+        <TerminalView
+          connectionId="connection-1"
+          subscribeData={() => () => undefined}
+          onInput={onInput}
+          onResize={() => undefined}
+          onPageWheelProbe={onPageWheelProbe}
+        />,
+      );
       const terminal = terminalMock.instance!;
       terminal.buffer.active.type = "alternate";
       setWindowShown(false);
-      await act(async () => { answer(true); await Promise.resolve(); });
+      await act(async () => {
+        answer(true);
+        await Promise.resolve();
+      });
       setWindowShown(true);
       fireEvent.wheel(terminal.screenElement!, { deltaY: 100 });
       expect(onInput).not.toHaveBeenCalled();
@@ -2885,7 +3699,10 @@ describe("TerminalView latest-output control", () => {
       codex.view.rerender(<TerminalView {...codex.props} active={false} />);
       codex.answers.push(Promise.reject(new Error("ssh timed out")));
       codex.view.rerender(<TerminalView {...codex.props} active />);
-      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
       codex.wheelDown();
       expect(codex.onInput).not.toHaveBeenCalled();
     });
@@ -2943,37 +3760,58 @@ describe("TerminalView latest-output control", () => {
     screen.getByLabelText("Terminal").dispatchEvent(event);
 
     expect(event.defaultPrevented).toBe(true);
-    expect(setData).toHaveBeenCalledWith(
-      "text/plain",
-      "https://claude.ai/code/artifact/very-long-identifier",
-    );
+    expect(setData).toHaveBeenCalledWith("text/plain", "https://claude.ai/code/artifact/very-long-identifier");
   });
 
-  it.each([false, true])("keeps hovered link presses intact in tmux and suppresses activation after dragging (Cmd: %s)", (metaKey) => {
-    const open = vi.fn();
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} onOpenWebLink={open} />);
-    const terminal = terminalMock.instance!;
-    terminal.modes.mouseTrackingMode = "any";
-    const target = terminal.screenElement!;
-    const handler = terminal.options.linkHandler!;
-    handler.hover?.(new MouseEvent("mousemove"), "https://example.com");
-    fireEvent.mouseDown(target, { button: 0, buttons: 1, clientX: 10, clientY: 10, metaKey });
-    expect(terminal.mouseDownEvents).toHaveLength(1);
-    expect(terminal.mouseDownEvents[0].metaKey).toBe(metaKey);
-    fireEvent.mouseUp(target, { button: 0, clientX: 10, clientY: 10, metaKey });
-    handler.activate(new MouseEvent("mouseup", { button: 0, clientX: 10, clientY: 10, metaKey }), "https://example.com");
-    expect(open).toHaveBeenCalledTimes(1);
-    expect(terminal.remoteMouseUps).toBe(0);
-    fireEvent.mouseDown(target, { button: 0, buttons: 1, clientX: 10, clientY: 10, metaKey });
-    fireEvent.mouseMove(target, { buttons: 1, clientX: 20, clientY: 10, metaKey });
-    expect(terminal.mouseDownEvents.at(-1)?.altKey).toBe(true);
-    fireEvent.mouseUp(target, { button: 0, clientX: 20, clientY: 10, metaKey });
-    handler.activate(new MouseEvent("mouseup", { button: 0, clientX: 20, clientY: 10, metaKey }), "https://example.com");
-    expect(open).toHaveBeenCalledTimes(1);
-  });
+  it.each([false, true])(
+    "keeps hovered link presses intact in tmux and suppresses activation after dragging (Cmd: %s)",
+    (metaKey) => {
+      const open = vi.fn();
+      render(
+        <TerminalView
+          connectionId="connection-1"
+          subscribeData={() => () => undefined}
+          onInput={() => undefined}
+          onResize={() => undefined}
+          onOpenWebLink={open}
+        />,
+      );
+      const terminal = terminalMock.instance!;
+      terminal.modes.mouseTrackingMode = "any";
+      const target = terminal.screenElement!;
+      const handler = terminal.options.linkHandler!;
+      handler.hover?.(new MouseEvent("mousemove"), "https://example.com");
+      fireEvent.mouseDown(target, { button: 0, buttons: 1, clientX: 10, clientY: 10, metaKey });
+      expect(terminal.mouseDownEvents).toHaveLength(1);
+      expect(terminal.mouseDownEvents[0].metaKey).toBe(metaKey);
+      fireEvent.mouseUp(target, { button: 0, clientX: 10, clientY: 10, metaKey });
+      handler.activate(
+        new MouseEvent("mouseup", { button: 0, clientX: 10, clientY: 10, metaKey }),
+        "https://example.com",
+      );
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(terminal.remoteMouseUps).toBe(0);
+      fireEvent.mouseDown(target, { button: 0, buttons: 1, clientX: 10, clientY: 10, metaKey });
+      fireEvent.mouseMove(target, { buttons: 1, clientX: 20, clientY: 10, metaKey });
+      expect(terminal.mouseDownEvents.at(-1)?.altKey).toBe(true);
+      fireEvent.mouseUp(target, { button: 0, clientX: 20, clientY: 10, metaKey });
+      handler.activate(
+        new MouseEvent("mouseup", { button: 0, clientX: 20, clientY: 10, metaKey }),
+        "https://example.com",
+      );
+      expect(open).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("keeps link hover detection running while retaining an any-motion selection", () => {
-    render(<TerminalView connectionId="connection-1" subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="connection-1"
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     const terminal = terminalMock.instance!;
     terminal.modes.mouseTrackingMode = "any";
     terminal.selection = "keep me";
@@ -3094,10 +3932,15 @@ describe("TerminalView latest-output control", () => {
     const event = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(event, "clipboardData", { value: { types: ["image/png"], files: [] } });
 
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(event); });
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(event);
+    });
 
     expect(event.defaultPrevented).toBe(true);
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalPasteImage, { hostId: "host-1", connectionId: expect.any(String) });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalPasteImage, {
+      hostId: "host-1",
+      connectionId: expect.any(String),
+    });
     expect(terminalMock.instance!.input).toHaveBeenCalledWith("/tmp/image-123.png", true);
   });
 
@@ -3114,8 +3957,13 @@ describe("TerminalView latest-output control", () => {
     );
     const event = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(event, "clipboardData", { value: { types: ["image/png"], files: [] } });
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(event); });
-    expect(terminalMock.instance!.input).toHaveBeenCalledWith("/Users/me/Library/Application\\ Support/x/image-1.png", true);
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(event);
+    });
+    expect(terminalMock.instance!.input).toHaveBeenCalledWith(
+      "/Users/me/Library/Application\\ Support/x/image-1.png",
+      true,
+    );
   });
 
   it("clears a failed image paste's notice on its own after a while", async () => {
@@ -3133,12 +3981,18 @@ describe("TerminalView latest-output control", () => {
       );
       const event = new Event("paste", { bubbles: true, cancelable: true });
       Object.defineProperty(event, "clipboardData", { value: { types: ["image/png"], files: [] } });
-      await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(event); });
+      await act(async () => {
+        terminalMock.instance!.textarea!.dispatchEvent(event);
+      });
       expect(screen.getByRole("alert")).toHaveTextContent("剪贴板里的图片读不出来");
 
-      await act(async () => { vi.advanceTimersByTime(pasteErrorMs - 100); });
+      await act(async () => {
+        vi.advanceTimersByTime(pasteErrorMs - 100);
+      });
       expect(screen.queryByText("剪贴板里的图片读不出来")).toBeInTheDocument();
-      await act(async () => { vi.advanceTimersByTime(200); });
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+      });
       expect(screen.queryByText("剪贴板里的图片读不出来")).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -3151,12 +4005,18 @@ describe("TerminalView latest-output control", () => {
       <TerminalView
         connectionId="connection-1"
         restoreFromMirror
-        subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
         onInput={() => undefined}
         onResize={() => undefined}
       />,
     );
-    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, { connectionId: "connection-1", redraw: true });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, {
+      connectionId: "connection-1",
+      redraw: true,
+    });
     act(() => {
       terminalMock.dataListener?.({ connectionId: "connection-1", data: "old" });
       terminalMock.dataListener?.({ connectionId: "connection-1", data: "SNAPSHOT", reset: true });
@@ -3175,9 +4035,18 @@ describe("TerminalView latest-output control", () => {
     ["composing", true, 20],
     ["key", false, 20],
   ] as const)("respects %s during a sliced reset with scroll-on-input %s", (event, enabled, expected) => {
-    render(<TerminalView connectionId="live" terminalSettings={{ terminalScrollOnInput: enabled }}
-      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />);
+    render(
+      <TerminalView
+        connectionId="live"
+        terminalSettings={{ terminalScrollOnInput: enabled }}
+        subscribeData={(listener) => {
+          terminalMock.dataListener = listener;
+          return () => undefined;
+        }}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />,
+    );
     const terminal = terminalMock.instance!;
     const buffer = terminal.buffer.active;
     terminalMock.deferWrites = true;
@@ -3189,12 +4058,24 @@ describe("TerminalView latest-output control", () => {
     act(() => {
       const textarea = terminal.textarea!;
       switch (event) {
-        case "key": terminalMock.keyListener?.(); break;
-        case "commit": fireEvent.compositionEnd(textarea, { data: "终" }); break;
-        case "input": fireEvent.input(textarea, { data: "x" }); break;
-        case "composing": fireEvent.input(textarea, { data: "zh", isComposing: true }); break;
-        case "paste": fireEvent.paste(textarea, { clipboardData: { types: ["text/plain"], getData: () => "test" } }); break;
-        case "protocol": terminalMock.inputListener?.("\x1b[1;1R"); break;
+        case "key":
+          terminalMock.keyListener?.();
+          break;
+        case "commit":
+          fireEvent.compositionEnd(textarea, { data: "终" });
+          break;
+        case "input":
+          fireEvent.input(textarea, { data: "x" });
+          break;
+        case "composing":
+          fireEvent.input(textarea, { data: "zh", isComposing: true });
+          break;
+        case "paste":
+          fireEvent.paste(textarea, { clipboardData: { types: ["text/plain"], getData: () => "test" } });
+          break;
+        case "protocol":
+          terminalMock.inputListener?.("\x1b[1;1R");
+          break;
       }
       terminalMock.pendingWrites.shift()?.();
     });
@@ -3216,14 +4097,27 @@ describe("TerminalView latest-output control", () => {
   it("reports the fitted grid of a remounted visible pane before requesting its mirror", () => {
     const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(960);
     const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(640);
-    vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn(() => 1),
+    );
     terminalMock.fit.mockImplementation(() => Object.assign(terminalMock.instance!, { cols: 120, rows: 40 }));
     const onResize = vi.fn();
     try {
-      render(<TerminalView connectionId="connection-1" restoreFromMirror
-        subscribeData={() => () => undefined} onInput={() => undefined} onResize={onResize} />);
+      render(
+        <TerminalView
+          connectionId="connection-1"
+          restoreFromMirror
+          subscribeData={() => () => undefined}
+          onInput={() => undefined}
+          onResize={onResize}
+        />,
+      );
       expect(onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 120, 40);
-      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, { connectionId: "connection-1", redraw: true });
+      expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, {
+        connectionId: "connection-1",
+        redraw: true,
+      });
       expect(onResize).toHaveBeenCalledBefore(vi.mocked(window.moshi.invoke));
     } finally {
       width.mockRestore();
@@ -3243,7 +4137,9 @@ describe("TerminalView latest-output control", () => {
     );
     const paste = (text: string): Event => {
       const event = new Event("paste", { bubbles: true, cancelable: true });
-      Object.defineProperty(event, "clipboardData", { value: { types: ["text/plain"], files: [], getData: () => text } });
+      Object.defineProperty(event, "clipboardData", {
+        value: { types: ["text/plain"], files: [], getData: () => text },
+      });
       terminalMock.instance!.textarea!.dispatchEvent(event);
       return event;
     };
@@ -3271,7 +4167,9 @@ describe("TerminalView latest-output control", () => {
     const event = new Event("paste", { bubbles: true, cancelable: true });
     const big = "x".repeat(16 * 1024 * 1024 + 1);
     Object.defineProperty(event, "clipboardData", { value: { types: ["text/plain"], files: [], getData: () => big } });
-    act(() => { terminalMock.instance!.textarea!.dispatchEvent(event); });
+    act(() => {
+      terminalMock.instance!.textarea!.dispatchEvent(event);
+    });
     expect(onInput).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent("over 16 MB");
   });
@@ -3289,25 +4187,35 @@ describe("TerminalView latest-output control", () => {
       />,
     );
     const textPaste = new Event("paste", { bubbles: true, cancelable: true });
-    Object.defineProperty(textPaste, "clipboardData", { value: { types: ["text/plain"], files: [], getData: () => "ls" } });
+    Object.defineProperty(textPaste, "clipboardData", {
+      value: { types: ["text/plain"], files: [], getData: () => "ls" },
+    });
     terminalMock.instance!.textarea!.dispatchEvent(textPaste);
     expect(textPaste.defaultPrevented).toBe(true);
     expect(onInput).toHaveBeenCalledWith("connection-1", "ls");
     expect(window.moshi.invoke).not.toHaveBeenCalled();
 
     await act(async () => {
-      terminalMock.instance!.textarea!.dispatchEvent(new KeyboardEvent("keydown", {
-        bubbles: true, cancelable: true, ctrlKey: true, key: "v",
-      }));
+      terminalMock.instance!.textarea!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          ctrlKey: true,
+          key: "v",
+        }),
+      );
     });
     expect(onInput).toHaveBeenCalledWith("connection-1", "\x16");
   });
 
   it("does not paste an uploaded image into a newly selected connection", async () => {
     let finishUpload!: (path: string) => void;
-    vi.mocked(window.moshi.invoke).mockImplementationOnce(() => new Promise((resolve) => {
-      finishUpload = resolve;
-    }));
+    vi.mocked(window.moshi.invoke).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishUpload = resolve;
+        }),
+    );
     const view = render(
       <TerminalView
         connectionId="connection-1"
@@ -3330,14 +4238,14 @@ describe("TerminalView latest-output control", () => {
       />,
     );
 
-    await act(async () => { finishUpload("/tmp/image-123.png"); });
+    await act(async () => {
+      finishUpload("/tmp/image-123.png");
+    });
     expect(terminalMock.instance!.paste).not.toHaveBeenCalled();
   });
 
   it("falls back to the native clipboard when Cmd+V has neither text nor files, staying quiet when empty", async () => {
-    vi.mocked(window.moshi.invoke)
-      .mockResolvedValueOnce("/tmp/image-wechat.jpg")
-      .mockResolvedValueOnce(null);
+    vi.mocked(window.moshi.invoke).mockResolvedValueOnce("/tmp/image-wechat.jpg").mockResolvedValueOnce(null);
     render(
       <TerminalView
         connectionId="connection-1"
@@ -3349,19 +4257,27 @@ describe("TerminalView latest-output control", () => {
     );
     const nativeOnly = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(nativeOnly, "clipboardData", { value: { types: [], files: [], getData: () => "" } });
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(nativeOnly); });
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(nativeOnly);
+    });
     expect(nativeOnly.defaultPrevented).toBe(true);
     expect(terminalMock.instance!.input).toHaveBeenCalledWith("/tmp/image-wechat.jpg", true);
 
     const emptyPaste = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(emptyPaste, "clipboardData", { value: { types: [], files: [], getData: () => "" } });
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(emptyPaste); });
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(emptyPaste);
+    });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     vi.mocked(window.moshi.invoke).mockClear();
     const htmlOnlyPaste = new Event("paste", { bubbles: true, cancelable: true });
-    Object.defineProperty(htmlOnlyPaste, "clipboardData", { value: { types: ["text/html"], files: [], getData: () => "" } });
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(htmlOnlyPaste); });
+    Object.defineProperty(htmlOnlyPaste, "clipboardData", {
+      value: { types: ["text/html"], files: [], getData: () => "" },
+    });
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(htmlOnlyPaste);
+    });
     expect(window.moshi.invoke).not.toHaveBeenCalled();
   });
 
@@ -3381,15 +4297,22 @@ describe("TerminalView latest-output control", () => {
 
     const imagePaste = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(imagePaste, "clipboardData", { value: { types: ["image/png"], files: [] } });
-    await act(async () => { terminalMock.instance!.textarea!.dispatchEvent(imagePaste); });
+    await act(async () => {
+      terminalMock.instance!.textarea!.dispatchEvent(imagePaste);
+    });
     expect(onBeforePasteImage).toHaveBeenCalledTimes(1);
     expect(window.moshi.invoke).not.toHaveBeenCalled();
     expect(onInput).not.toHaveBeenCalled();
 
     await act(async () => {
-      terminalMock.instance!.textarea!.dispatchEvent(new KeyboardEvent("keydown", {
-        bubbles: true, cancelable: true, ctrlKey: true, key: "v",
-      }));
+      terminalMock.instance!.textarea!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          ctrlKey: true,
+          key: "v",
+        }),
+      );
     });
     expect(onBeforePasteImage).toHaveBeenCalledTimes(2);
     expect(window.moshi.invoke).not.toHaveBeenCalled();
@@ -3400,39 +4323,78 @@ describe("TerminalView latest-output control", () => {
 it("applies first-batch options live without recreating the terminal", () => {
   const props = { connectionId: "c", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn() };
   const preferences = {
-    terminalFontWeight: 500, terminalFontWeightBold: 800, terminalLineHeight: 1.5,
-    terminalCursorStyle: "bar" as const, terminalCursorBlink: false, terminalCursorOpacity: 0.5,
-    terminalPadding: 12, terminalScrollOnInput: false, terminalScrollback: 25_000,
-    terminalScrollSensitivity: 2, terminalFastScrollSensitivity: 8, terminalMacOptionAsAlt: "both" as const,
+    terminalFontWeight: 500,
+    terminalFontWeightBold: 800,
+    terminalLineHeight: 1.5,
+    terminalCursorStyle: "bar" as const,
+    terminalCursorBlink: false,
+    terminalCursorOpacity: 0.5,
+    terminalPadding: 12,
+    terminalScrollOnInput: false,
+    terminalScrollback: 25_000,
+    terminalScrollSensitivity: 2,
+    terminalFastScrollSensitivity: 8,
+    terminalMacOptionAsAlt: "both" as const,
   };
   const view = render(<TerminalView {...props} terminalSettings={preferences} />);
   const terminal = terminalMock.instance!;
-  expect(terminal.options).toMatchObject({ fontWeight: 500, fontWeightBold: 800, lineHeight: 1.5,
-    cursorStyle: "bar", cursorBlink: false, scrollOnUserInput: false, scrollback: 25_000,
-    scrollSensitivity: 2, fastScrollSensitivity: 8, macOptionIsMeta: true });
+  expect(terminal.options).toMatchObject({
+    fontWeight: 500,
+    fontWeightBold: 800,
+    lineHeight: 1.5,
+    cursorStyle: "bar",
+    cursorBlink: false,
+    scrollOnUserInput: false,
+    scrollback: 25_000,
+    scrollSensitivity: 2,
+    fastScrollSensitivity: 8,
+    macOptionIsMeta: true,
+  });
   expect(terminal.options.theme).toMatchObject({ cursor: "#30d15880" });
   expect(document.querySelector(".terminal-view-shell")).toHaveStyle({ "--mh-terminal-padding": "12px" });
   expect(document.querySelector(".terminal-view-shell")).toHaveStyle({ "--mh-terminal-cursor-opacity": "0.5" });
-  view.rerender(<TerminalView {...props} terminalSettings={{ ...preferences, terminalScrollback: 50_000, terminalLineHeight: 2 }} />);
+  view.rerender(
+    <TerminalView
+      {...props}
+      terminalSettings={{ ...preferences, terminalScrollback: 50_000, terminalLineHeight: 2 }}
+    />,
+  );
   expect(terminalMock.instance).toBe(terminal);
   expect(terminal.options).toMatchObject({ scrollback: 50_000, lineHeight: 2 });
 });
 it("trims copied gutter and copies only after selection finishes; right paste is opt-in", async () => {
   const props = { connectionId: "c", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn() };
-  const view = render(<TerminalView {...props} terminalSettings={{ terminalCopyOnSelect: true, terminalTrimGutter: true, terminalRightClickPaste: true }} />);
+  const view = render(
+    <TerminalView
+      {...props}
+      terminalSettings={{ terminalCopyOnSelect: true, terminalTrimGutter: true, terminalRightClickPaste: true }}
+    />,
+  );
   terminalMock.instance!.selection = "   alpha\n  beta";
   const invoke = vi.mocked(window.moshi.invoke);
   expect(invoke).not.toHaveBeenCalledWith(ipcChannels.clipboardWriteText, expect.anything());
   fireEvent.mouseDown(view.container.querySelector(".terminal-view")!, { button: 0 });
   fireEvent.mouseUp(document, { button: 0 });
   expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: "alpha\nbeta" });
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: vi.fn().mockResolvedValue("paste me") } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { readText: vi.fn().mockResolvedValue("paste me") },
+  });
   fireEvent.contextMenu(view.container.querySelector(".terminal-view")!);
   await waitFor(() => expect(props.onInput).toHaveBeenCalledWith("c", "paste me"));
 });
 it("scales travel before tmux pacing and keeps Codex page-wheel rate limited", () => {
   const onInput = vi.fn();
-  const view = render(<TerminalView connectionId="c" historySource={{ hostId: "h", sessionId: "s" }} subscribeData={() => () => undefined} onInput={onInput} onResize={vi.fn()} terminalSettings={{ terminalTuiScrollSensitivity: 2 }} />);
+  const view = render(
+    <TerminalView
+      connectionId="c"
+      historySource={{ hostId: "h", sessionId: "s" }}
+      subscribeData={() => () => undefined}
+      onInput={onInput}
+      onResize={vi.fn()}
+      terminalSettings={{ terminalTuiScrollSensitivity: 2 }}
+    />,
+  );
   terminalMock.instance!.modes.mouseTrackingMode = "vt200";
   const reports: WheelEvent[] = [];
   terminalMock.instance!.element!.addEventListener("wheel", (e) => reports.push(e));
@@ -3442,37 +4404,80 @@ it("scales travel before tmux pacing and keeps Codex page-wheel rate limited", (
 });
 
 it("does not multiply paced tmux reports by the normal speed again", () => {
-  render(<TerminalView connectionId="c" historySource={{ hostId: "h", sessionId: "s" }} subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} terminalSettings={{ terminalScrollSensitivity: 3, terminalTuiScrollSensitivity: 2 }} />);
+  render(
+    <TerminalView
+      connectionId="c"
+      historySource={{ hostId: "h", sessionId: "s" }}
+      subscribeData={() => () => undefined}
+      onInput={vi.fn()}
+      onResize={vi.fn()}
+      terminalSettings={{ terminalScrollSensitivity: 3, terminalTuiScrollSensitivity: 2 }}
+    />,
+  );
   terminalMock.instance!.modes.mouseTrackingMode = "vt200";
   const speeds: unknown[] = [];
-  terminalMock.instance!.element!.addEventListener("wheel", () => speeds.push((terminalMock.instance!.options as Record<string, unknown>).scrollSensitivity));
+  terminalMock.instance!.element!.addEventListener("wheel", () =>
+    speeds.push((terminalMock.instance!.options as Record<string, unknown>).scrollSensitivity),
+  );
   terminalMock.wheelEventHandler!(new WheelEvent("wheel", { deltaY: 80, deltaMode: 0 }));
   expect(speeds).toEqual([1, 1]);
 });
 it("applies TUI speed to plain alternate-screen apps, and normal speed to scrollback", () => {
-  render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} terminalSettings={{ terminalScrollSensitivity: 3, terminalTuiScrollSensitivity: 2 }} />);
+  render(
+    <TerminalView
+      connectionId="c"
+      subscribeData={() => () => undefined}
+      onInput={vi.fn()}
+      onResize={vi.fn()}
+      terminalSettings={{ terminalScrollSensitivity: 3, terminalTuiScrollSensitivity: 2 }}
+    />,
+  );
   const terminal = terminalMock.instance!;
-  terminal.buffer.active.type = "alternate"; terminal.modes.mouseTrackingMode = "vt200";
+  terminal.buffer.active.type = "alternate";
+  terminal.modes.mouseTrackingMode = "vt200";
   terminalMock.wheelEventHandler!(new WheelEvent("wheel", { deltaY: 16 }));
   expect((terminal.options as Record<string, unknown>).scrollSensitivity).toBe(2);
-  terminal.buffer.active.type = "normal"; terminal.modes.mouseTrackingMode = "none";
+  terminal.buffer.active.type = "normal";
+  terminal.modes.mouseTrackingMode = "none";
   terminalMock.wheelEventHandler!(new WheelEvent("wheel", { deltaY: 16 }));
   expect((terminal.options as Record<string, unknown>).scrollSensitivity).toBe(3);
 });
 
 it("copies selection only from the pane where the gesture started", () => {
-  const props = { connectionId: "c", subscribeData: () => () => undefined, onInput: vi.fn(), onResize: vi.fn(), terminalSettings: { terminalCopyOnSelect: true } };
-  const first = render(<TerminalView {...props} />); const a = terminalMock.instance!;
-  render(<TerminalView {...props} />); const b = terminalMock.instance!;
-  a.selection = "first"; b.selection = "stale second selection";
+  const props = {
+    connectionId: "c",
+    subscribeData: () => () => undefined,
+    onInput: vi.fn(),
+    onResize: vi.fn(),
+    terminalSettings: { terminalCopyOnSelect: true },
+  };
+  const first = render(<TerminalView {...props} />);
+  const a = terminalMock.instance!;
+  render(<TerminalView {...props} />);
+  const b = terminalMock.instance!;
+  a.selection = "first";
+  b.selection = "stale second selection";
   fireEvent.mouseDown(first.container.querySelector(".terminal-view")!, { button: 0 });
   fireEvent.mouseUp(document, { button: 0 });
-  expect(vi.mocked(window.moshi.invoke).mock.calls.filter(([channel]) => channel === ipcChannels.clipboardWriteText)).toEqual([[ipcChannels.clipboardWriteText, { text: "first" }]]);
+  expect(
+    vi.mocked(window.moshi.invoke).mock.calls.filter(([channel]) => channel === ipcChannels.clipboardWriteText),
+  ).toEqual([[ipcChannels.clipboardWriteText, { text: "first" }]]);
 });
 it("sanitizes right-click paste through the same path as keyboard paste", async () => {
   const onInput = vi.fn();
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: vi.fn().mockResolvedValue("a\x1b[201~\nb") } });
-  const view = render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={onInput} onResize={vi.fn()} terminalSettings={{ terminalRightClickPaste: true }} />);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { readText: vi.fn().mockResolvedValue("a\x1b[201~\nb") },
+  });
+  const view = render(
+    <TerminalView
+      connectionId="c"
+      subscribeData={() => () => undefined}
+      onInput={onInput}
+      onResize={vi.fn()}
+      terminalSettings={{ terminalRightClickPaste: true }}
+    />,
+  );
   fireEvent.contextMenu(view.container.querySelector(".terminal-view")!);
   await waitFor(() => expect(onInput).toHaveBeenCalledWith("c", "a␛[201~\rb"));
   expect(terminalMock.instance!.paste).not.toHaveBeenCalled();
@@ -3492,16 +4497,28 @@ it("resolves Auto Option from the main process and keeps left/right keys indepen
 });
 
 it("keeps fast Codex wheel input as bounded page turns", async () => {
-  let now = 1_000; const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  let now = 1_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const onInput = vi.fn();
-  render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={onInput} onResize={vi.fn()} onPageWheelProbe={async () => true} terminalSettings={{ terminalTuiScrollSensitivity: 2, terminalFastScrollSensitivity: 3 }} />);
+  render(
+    <TerminalView
+      connectionId="c"
+      subscribeData={() => () => undefined}
+      onInput={onInput}
+      onResize={vi.fn()}
+      onPageWheelProbe={async () => true}
+      terminalSettings={{ terminalTuiScrollSensitivity: 2, terminalFastScrollSensitivity: 3 }}
+    />,
+  );
   await act(async () => Promise.resolve());
   terminalMock.instance!.buffer.active.type = "alternate";
   const el = terminalMock.instance!.screenElement!;
   fireEvent.wheel(el, { deltaY: 100, altKey: true });
-  now += 1; fireEvent.wheel(el, { deltaY: 100, altKey: true });
+  now += 1;
+  fireEvent.wheel(el, { deltaY: 100, altKey: true });
   expect(onInput).toHaveBeenCalledExactlyOnceWith("c", "\x1b[6~");
-  now += 25; fireEvent.wheel(el, { deltaY: 100, altKey: true });
+  now += 25;
+  fireEvent.wheel(el, { deltaY: 100, altKey: true });
   expect(onInput).toHaveBeenCalledTimes(2);
   clock.mockRestore();
 });
@@ -3537,20 +4554,24 @@ describe("OSC 8 link routing, context menu link actions, and hover hygiene", () 
     const fileUrlEvent = new MouseEvent("click", { cancelable: true });
     handler.activate(fileUrlEvent, "file:///repo/src/app.ts#L18C5");
     expect(fileUrlEvent.defaultPrevented).toBe(true);
-    await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith({
-      absolutePath: "/repo/src/app.ts",
-      line: 18,
-      column: 5,
-    }));
+    await waitFor(() =>
+      expect(onOpenFile).toHaveBeenCalledWith({
+        absolutePath: "/repo/src/app.ts",
+        line: 18,
+        column: 5,
+      }),
+    );
 
     const pathEvent = new MouseEvent("click", { cancelable: true });
     handler.activate(pathEvent, "src/util.ts:42:9");
     expect(pathEvent.defaultPrevented).toBe(true);
-    await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith({
-      absolutePath: "/repo/src/util.ts",
-      line: 42,
-      column: 9,
-    }));
+    await waitFor(() =>
+      expect(onOpenFile).toHaveBeenCalledWith({
+        absolutePath: "/repo/src/util.ts",
+        line: 42,
+        column: 9,
+      }),
+    );
     expect(invoke).toHaveBeenCalledWith(ipcChannels.remoteFileResolveLinks, {
       hostId: "host-1",
       sessionId: "session-1",
@@ -3715,11 +4736,15 @@ describe("OSC 8 link routing, context menu link actions, and hover hygiene", () 
 
   it("uploads dropped files to remote hosts with progress tray and injects escaped remote paths without auto-Enter", async () => {
     const onInput = vi.fn();
-    let progressCb: ((e: { jobId: string; transferredBytes: number; totalBytes: number; progress: number }) => void) | undefined;
+    let progressCb:
+      | ((e: { jobId: string; transferredBytes: number; totalBytes: number; progress: number }) => void)
+      | undefined;
     let resolveStage!: (val: unknown) => void;
     const invoke = vi.fn((channel: string, _payload?: unknown) => {
       if (channel === "attachment:stage") {
-        return new Promise((resolve) => { resolveStage = resolve; });
+        return new Promise((resolve) => {
+          resolveStage = resolve;
+        });
       }
       return Promise.resolve(undefined);
     });
@@ -3728,7 +4753,9 @@ describe("OSC 8 link routing, context menu link actions, and hover hygiene", () 
       getPathForFile: (file: File) => `/Users/me/${file.name}`,
       onAttachmentProgress: (cb: typeof progressCb) => {
         progressCb = cb;
-        return () => { progressCb = undefined; };
+        return () => {
+          progressCb = undefined;
+        };
       },
     });
 
@@ -3770,10 +4797,127 @@ describe("OSC 8 link routing, context menu link actions, and hover hygiene", () 
       });
     });
 
-    await waitFor(() => expect(onInput).toHaveBeenCalledExactlyOnceWith(
-      "c-remote-drop",
-      "/home/dev/.moshi/attachments/bundle.zip",
-    ));
+    await waitFor(() =>
+      expect(onInput).toHaveBeenCalledExactlyOnceWith("c-remote-drop", "/home/dev/.moshi/attachments/bundle.zip"),
+    );
     expect(screen.queryByTestId("terminal-upload-tray")).toBeNull();
+  });
+});
+
+describe("workspace terminal lifecycle", () => {
+  const props = {
+    connectionId: "workspace",
+    deliveryParked: false,
+    subscribeData: (listener: (chunk: TerminalChunk) => void) => {
+      terminalMock.dataListener = listener;
+      return () => undefined;
+    },
+    onInput: () => undefined,
+    onResize: () => undefined,
+  };
+
+  it("keeps the grid when delivery parks and issues exactly one redraw when foregrounded", () => {
+    vi.mocked(window.moshi.invoke).mockResolvedValue(true);
+    const pane = render(<TerminalView {...props} />);
+    const terminal = terminalMock.instance;
+    pane.rerender(<TerminalView {...props} deliveryParked active={false} />);
+    expect(window.moshi.invoke).not.toHaveBeenCalledWith(ipcChannels.terminalRestore, expect.anything());
+    pane.rerender(<TerminalView {...props} deliveryParked />);
+    pane.rerender(<TerminalView {...props} />);
+    pane.rerender(<TerminalView {...props} />);
+    expect(terminalMock.instance).toBe(terminal);
+    const calls = vi.mocked(window.moshi.invoke).mock.calls.filter(([name]) => name === ipcChannels.terminalRestore);
+    expect(calls).toEqual([[ipcChannels.terminalRestore, { connectionId: "workspace", redraw: true }]]);
+  });
+
+  it("batches adjacent live packets on the next frame", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+    render(<TerminalView {...props} />);
+    const terminal = terminalMock.instance!;
+    const emit = (data: string) => terminalMock.dataListener?.({ connectionId: "workspace", data });
+    const before = terminal.writes.length;
+    act(() => {
+      emit("a");
+      emit("b");
+      emit("c");
+    });
+    expect(terminal.writes).toHaveLength(before);
+    act(() => frames.splice(0).forEach((fn) => fn(performance.now())));
+    expect(terminal.writes.slice(before)).toEqual(["abc"]);
+  });
+
+  it("measures only visible workspace panes and reports the last drag grid at 100ms", () => {
+    vi.useFakeTimers();
+    const observers = recordResizeObservers();
+    const onResize = vi.fn();
+    const pane = render(<TerminalView {...props} active={false} onResize={onResize} />);
+    const bounds = mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
+    const terminal = terminalMock.instance!;
+    terminalMock.fit.mockImplementation(() => {
+      terminal.cols = bounds.width / 10;
+    });
+    act(() => {
+      observers[0].emit(900, 600);
+      vi.advanceTimersByTime(200);
+    });
+    expect(terminalMock.fit).not.toHaveBeenCalled();
+    pane.rerender(<TerminalView {...props} onResize={onResize} />);
+    for (const width of [870, 840, 770]) {
+      act(() => {
+        vi.advanceTimersByTime(30);
+        bounds.width = width;
+        observers[0].emit(width, 600);
+      });
+    }
+    act(() => vi.advanceTimersByTime(99));
+    expect(onResize).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(onResize).toHaveBeenCalledExactlyOnceWith("workspace", 77, 24);
+    act(() => {
+      observers[0].emit(770, 600);
+      vi.advanceTimersByTime(200);
+    });
+    expect(onResize).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds IME preedit input, leaves candidate keys to the browser and forwards the CJK commit once", () => {
+    const onInput = vi.fn();
+    render(<TerminalView {...props} onInput={onInput} />);
+    const textarea = terminalMock.instance!.textarea!;
+    const key = vi.fn();
+    textarea.addEventListener("keydown", key);
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(textarea, { key: "Enter", isComposing: true });
+    expect(key).not.toHaveBeenCalled();
+    fireEvent.compositionStart(textarea);
+    terminalMock.inputListener?.("zhong");
+    expect(onInput).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(textarea, { data: "中" });
+    terminalMock.inputListener?.("中");
+    terminalMock.inputListener?.("中");
+    expect(onInput).toHaveBeenCalledExactlyOnceWith("workspace", "中");
+  });
+
+  it("keeps exit output readable, guards composing Enter and reopens only on explicit Enter", () => {
+    vi.useFakeTimers();
+    let exit!: (id: string, reason: "process-exit", code?: number) => void;
+    const onReady = vi.fn();
+    const subscribeExit = (listener: TerminalExitListener) => {
+      exit = listener;
+      return () => undefined;
+    };
+    const pane = render(<TerminalView {...props} subscribeExit={subscribeExit} onReady={onReady} />);
+    const terminal = terminalMock.instance!;
+    act(() => exit("workspace", "process-exit", 7));
+    pane.rerender(<TerminalView {...props} connectionId={null} subscribeExit={subscribeExit} onReady={onReady} />);
+    act(() => vi.advanceTimersByTime(16));
+    expect(terminal.writes.join("")).toContain("已退出（代码 7），按回车重新打开");
+    act(() => vi.advanceTimersByTime(15000));
+    fireEvent.keyDown(terminal.textarea!, { key: "Enter", keyCode: 229 });
+    expect(onReady).not.toHaveBeenCalled();
+    fireEvent.keyDown(terminal.textarea!, { key: "Enter" });
+    expect(onReady).toHaveBeenCalledExactlyOnceWith(terminal.cols, terminal.rows);
+    expect(terminalMock.instance).toBe(terminal);
   });
 });

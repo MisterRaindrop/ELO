@@ -37,7 +37,7 @@ vi.mock("./terminal-gpu", () => ({
   repaint: () => undefined,
 }));
 vi.mock("./terminal-addons", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./terminal-addons")>(),
+  ...(await importOriginal<typeof import("./terminal-addons")>()),
   attachInlineImages: () => () => undefined,
   attachLigatures: () => () => undefined,
 }));
@@ -51,9 +51,19 @@ const cellHeight = 16;
 beforeEach(() => {
   xterm.instances.length = 0;
   vi.stubGlobal("moshi", { invoke: vi.fn().mockResolvedValue(undefined), send: vi.fn() });
-  vi.stubGlobal("ResizeObserver", class { observe(): void {} disconnect(): void {} });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe(): void {}
+      disconnect(): void {}
+    },
+  );
   vi.stubGlobal("matchMedia", () => ({
-    matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
+    matches: false,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
   }));
   // jsdom lays nothing out; give xterm's character measure a size so it can place the pointer.
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
@@ -75,7 +85,12 @@ afterEach(() => {
 type XtermWithCore = Terminal & { _core: { coreMouseService: { activeEncoding: string } } };
 
 /** A session's view fed through the main process's mirror, as App wires it. */
-async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView>, "historySource" | "scrollback" | "parkedScroll" | "restoreFromMirror"> = {}) {
+async function mountSession(
+  props: Pick<
+    React.ComponentProps<typeof TerminalView>,
+    "historySource" | "scrollback" | "parkedScroll" | "restoreFromMirror"
+  > = {},
+) {
   const mirrors = new TerminalMirrors();
   let listener: ((chunk: TerminalChunk) => void) | undefined;
   mirrors.open("c1", 80, 24);
@@ -83,10 +98,22 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
   const onResize = vi.fn();
   let context: (() => string) | null = null;
   const tab = (active: boolean) => (
-    <TerminalView connectionId="c1" active={active} {...props}
-      onContextReader={(reader) => { context = reader; }}
-      subscribeData={(next) => { listener = next; return () => { listener = undefined; }; }}
-      onInput={onInput} onResize={onResize} />
+    <TerminalView
+      connectionId="c1"
+      active={active}
+      {...props}
+      onContextReader={(reader) => {
+        context = reader;
+      }}
+      subscribeData={(next) => {
+        listener = next;
+        return () => {
+          listener = undefined;
+        };
+      }}
+      onInput={onInput}
+      onResize={onResize}
+    />
   );
   const view = render(tab(true));
   const setActive = (active: boolean) => view.rerender(tab(active));
@@ -109,7 +136,8 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
     await act(async () => {
       const drawn = new Promise<void>((resolve) => {
         onReceipt = (receipt) => {
-          if (receipt.connectionId === last.connectionId && receipt.epoch === ack.epoch && receipt.chars === ack.chars) resolve();
+          if (receipt.connectionId === last.connectionId && receipt.epoch === ack.epoch && receipt.chars === ack.chars)
+            resolve();
         };
       });
       for (const chunk of chunks.slice(0, -1)) listener?.(chunk);
@@ -124,10 +152,16 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
   };
   /** A trackpad scroll up over the cell at 0-based `column`, `row`, long enough for one report. */
   const wheelUp = (column: number, row: number): void => {
-    screen.dispatchEvent(new WheelEvent("wheel", {
-      deltaY: -cellHeight * linesPerWheelReport, deltaMode: WheelEvent.DOM_DELTA_PIXEL, bubbles: true, cancelable: true,
-      clientX: column * cellWidth + cellWidth / 2, clientY: row * cellHeight + cellHeight / 2,
-    }));
+    screen.dispatchEvent(
+      new WheelEvent("wheel", {
+        deltaY: -cellHeight * linesPerWheelReport,
+        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+        bubbles: true,
+        cancelable: true,
+        clientX: column * cellWidth + cellWidth / 2,
+        clientY: row * cellHeight + cellHeight / 2,
+      }),
+    );
   };
   /** Switch to another session and back after the hidden session printed something. */
   const switchAwayAndBack = async (printedWhileHidden: string): Promise<void> => {
@@ -136,15 +170,33 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
     await receive(snapshot);
   };
   const painted = async (): Promise<string[]> => {
-    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    return [...screen.querySelectorAll(".xterm-rows > div")].map((row) => (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd());
+    await act(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    return [...screen.querySelectorAll(".xterm-rows > div")].map((row) =>
+      (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd(),
+    );
   };
-  return { terminal, mirrors, onInput, onResize, binary, print, receive, painted, wheelUp, switchAwayAndBack, setActive, unmount: view.unmount, context: () => context?.() };
+  return {
+    terminal,
+    mirrors,
+    onInput,
+    onResize,
+    binary,
+    print,
+    receive,
+    painted,
+    wheelUp,
+    switchAwayAndBack,
+    setActive,
+    unmount: view.unmount,
+    context: () => context?.(),
+  };
 }
 
 const historyLine = (index: number) => `record-${String(index).padStart(4, "0")} ${"x".repeat(56)}`;
-const coloredHistory = (start: number, count: number) => Array.from({ length: count }, (_, i) =>
-  `\x1b[38;5;${100 + i % 100}m${historyLine(start + i)}\x1b[0m`).join("\r\n");
+const coloredHistory = (start: number, count: number) =>
+  Array.from({ length: count }, (_, i) => `\x1b[38;5;${100 + (i % 100)}m${historyLine(start + i)}\x1b[0m`).join("\r\n");
 
 function trackViewportRefreshes(terminal: Terminal): number[] {
   const viewport = terminalViewport(terminal)!;
@@ -161,13 +213,21 @@ function serveHistory(mirrors: TerminalMirrors): void {
   vi.mocked(window.moshi.invoke).mockImplementation(async (channel, payload) =>
     channel === ipcChannels.terminalHistoryPage
       ? mirrors.readHistoryPage(payload as TerminalHistoryPageRequest)
-      : undefined);
+      : undefined,
+  );
 }
 
 describe("terminal parking", () => {
   it("leaves a new connection visible when its ID arrives after mount", () => {
-    const tab = (id: string | null) => <TerminalView connectionId={id} restoreFromMirror="park-first"
-      subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />;
+    const tab = (id: string | null) => (
+      <TerminalView
+        connectionId={id}
+        restoreFromMirror="park-first"
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={vi.fn()}
+      />
+    );
     const view = render(tab(null));
     expect(view.container.querySelector(".terminal-view--restoring")).toBeNull();
     view.rerender(tab("new"));
@@ -190,10 +250,12 @@ describe("terminal parking", () => {
       const positions = trackViewportRefreshes(terminal);
       const maskedDuringParse: boolean[] = [];
       const write = terminal.write.bind(terminal);
-      vi.spyOn(terminal, "write").mockImplementation((data, callback) => write(data, () => {
-        if (data.length) maskedDuringParse.push(masked());
-        callback?.();
-      }));
+      vi.spyOn(terminal, "write").mockImplementation((data, callback) =>
+        write(data, () => {
+          if (data.length) maskedDuringParse.push(masked());
+          callback?.();
+        }),
+      );
       await session.switchAwayAndBack(coloredHistory(0, 420));
       const buffer = terminal.buffer.active;
       expect(maskedDuringParse.length).toBeGreaterThan(1);
@@ -208,35 +270,52 @@ describe("terminal parking", () => {
     }
   });
 
-  it.each(["degraded", "exit", "replacement", "disconnect", "timeout"])("unmasks a cold remount on %s without a snapshot", async (reason) => {
-    vi.useFakeTimers();
-    const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
-      if (channel === ipcChannels.terminalRestore && reason === "degraded") throw new Error("restore failed");
-      return true;
-    });
-    let exit!: TerminalExitListener;
-    const tab = (id: string | null) => <TerminalView connectionId={id} restoreFromMirror="park-first"
-      subscribeData={() => () => undefined} subscribeExit={(listener) => { exit = listener; return () => undefined; }}
-      onInput={vi.fn()} onResize={vi.fn()} />;
-    const view = render(tab("c1"));
-    const pane = view.getByLabelText("Terminal");
-    const masked = () => pane.classList.contains("terminal-view--restoring");
-    expect(masked()).toBe(true);
-    if (reason === "degraded") {
-      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
-      expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalRestore)).toHaveLength(3);
-      expect(view.getByRole("alert").textContent).toContain("终端画面可能不完整");
-    } else if (reason === "timeout") {
-      await act(async () => { await vi.advanceTimersByTimeAsync(4_999); });
+  it.each(["degraded", "exit", "replacement", "disconnect", "timeout"])(
+    "unmasks a cold remount on %s without a snapshot",
+    async (reason) => {
+      vi.useFakeTimers();
+      const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
+        if (channel === ipcChannels.terminalRestore && reason === "degraded") throw new Error("restore failed");
+        return true;
+      });
+      let exit!: TerminalExitListener;
+      const tab = (id: string | null) => (
+        <TerminalView
+          connectionId={id}
+          restoreFromMirror="park-first"
+          subscribeData={() => () => undefined}
+          subscribeExit={(listener) => {
+            exit = listener;
+            return () => undefined;
+          }}
+          onInput={vi.fn()}
+          onResize={vi.fn()}
+        />
+      );
+      const view = render(tab("c1"));
+      const pane = view.getByLabelText("Terminal");
+      const masked = () => pane.classList.contains("terminal-view--restoring");
       expect(masked()).toBe(true);
-      act(() => vi.advanceTimersByTime(1));
-    } else if (reason === "exit") {
-      act(() => exit("c1", "process-exit"));
-    } else {
-      view.rerender(tab(reason === "replacement" ? "c2" : null));
-    }
-    expect(masked()).toBe(false);
-  });
+      if (reason === "degraded") {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(600);
+        });
+        expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalRestore)).toHaveLength(3);
+        expect(view.getByRole("alert").textContent).toContain("终端画面可能不完整");
+      } else if (reason === "timeout") {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(4_999);
+        });
+        expect(masked()).toBe(true);
+        act(() => vi.advanceTimersByTime(1));
+      } else if (reason === "exit") {
+        act(() => exit("c1", "process-exit"));
+      } else {
+        view.rerender(tab(reason === "replacement" ? "c2" : null));
+      }
+      expect(masked()).toBe(false);
+    },
+  );
 
   it("restores a reader directly on the first snapshot after the hidden grid was evicted", async () => {
     const parkedScroll = { current: undefined };
@@ -260,30 +339,35 @@ describe("terminal parking", () => {
     }
   });
 
-  it.each([true, false])("retains the same reading anchor across a truncated mirror replay (after activation %s)", async (late) => {
-    const session = await mountSession();
-    try {
-      const { terminal } = session;
-      const pane = terminal.element!.parentElement!;
-      vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 655, 384));
-      Object.assign(pane.style, { width: "655px", height: "384px" });
-      terminal.element!.style.padding = "0px";
-      await session.print(Array.from({ length: 420 }, (_, i) => i % 2 ? "repeated prompt" : `record ${i}`).join("\r\n"));
-      act(() => terminal.scrollToLine(171));
-      session.setActive(false);
-      if (late) session.setActive(true);
-      await session.switchAwayAndBack("\r\nmore output".repeat(20));
-      if (!late) session.setActive(true);
-      const buffer = terminal.buffer.active;
-      expect(buffer.length).toBe(350);
-      expect(buffer.getLine(buffer.viewportY)?.translateToString(true)).toBe("repeated prompt");
-      expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
-      await session.print("\r\nlatest output");
-      expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
-    } finally {
-      session.mirrors.dispose();
-    }
-  });
+  it.each([true, false])(
+    "retains the same reading anchor across a truncated mirror replay (after activation %s)",
+    async (late) => {
+      const session = await mountSession();
+      try {
+        const { terminal } = session;
+        const pane = terminal.element!.parentElement!;
+        vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 655, 384));
+        Object.assign(pane.style, { width: "655px", height: "384px" });
+        terminal.element!.style.padding = "0px";
+        await session.print(
+          Array.from({ length: 420 }, (_, i) => (i % 2 ? "repeated prompt" : `record ${i}`)).join("\r\n"),
+        );
+        act(() => terminal.scrollToLine(171));
+        session.setActive(false);
+        if (late) session.setActive(true);
+        await session.switchAwayAndBack("\r\nmore output".repeat(20));
+        if (!late) session.setActive(true);
+        const buffer = terminal.buffer.active;
+        expect(buffer.length).toBe(350);
+        expect(buffer.getLine(buffer.viewportY)?.translateToString(true)).toBe("repeated prompt");
+        expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
+        await session.print("\r\nlatest output");
+        expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
+      } finally {
+        session.mirrors.dispose();
+      }
+    },
+  );
 
   it("respects one row of scrollback and resumes following after a deliberate return to bottom", async () => {
     const session = await mountSession();
@@ -321,8 +405,9 @@ describe("terminal parking", () => {
   it("replays only the viewport tail and restores CommandMarks before live output arrives", async () => {
     const session = await mountSession();
     try {
-      await session.switchAwayAndBack("old\r\n".repeat(400) +
-        "\x1b[?2004h\x1b]133;A\x07$ test\r\n\x1b]133;C\x07最新🙂\r\n\x1b]133;D;0\x07$ ");
+      await session.switchAwayAndBack(
+        "old\r\n".repeat(400) + "\x1b[?2004h\x1b]133;A\x07$ test\r\n\x1b]133;C\x07最新🙂\r\n\x1b]133;D;0\x07$ ",
+      );
       const buffer = session.terminal.buffer.active;
       expect(buffer.length).toBe(350);
       expect(buffer.getLine(348)?.translateToString(true)).toBe("最新🙂");
@@ -410,8 +495,13 @@ describe("terminal parking", () => {
       const oldMarkers = [...terminal.markers];
       expect(oldMarkers.map((marker) => marker.line)).toEqual([9_700, 9_701, 9_702]);
 
-      await session.switchAwayAndBack("hidden output\r\n".repeat(400) +
-        command("new prompt one") + "between\r\n".repeat(45) + command("new prompt two") + "after\r\n".repeat(60));
+      await session.switchAwayAndBack(
+        "hidden output\r\n".repeat(400) +
+          command("new prompt one") +
+          "between\r\n".repeat(45) +
+          command("new prompt two") +
+          "after\r\n".repeat(60),
+      );
       expect(oldMarkers.every((marker) => marker.isDisposed)).toBe(true);
       const buffer = terminal.buffer.normal;
       const lines = Array.from({ length: buffer.length }, (_, row) => buffer.getLine(row)?.translateToString(true));
@@ -434,26 +524,54 @@ describe("terminal parking", () => {
 
   it("requests the generation's mirror after attaching the rebuilt view's listeners", () => {
     const attached: string[] = [];
-    const invoke = vi.fn(async () => { attached.push("restore"); });
+    const invoke = vi.fn(async () => {
+      attached.push("restore");
+    });
     vi.stubGlobal("moshi", { invoke, send: vi.fn() });
-    render(<TerminalView connectionId="c1" restoreFromMirror subscriptionGeneration={3}
-      subscribeData={() => { attached.push("data"); return () => undefined; }}
-      subscribeExit={() => { attached.push("exit"); return () => undefined; }}
-      onInput={() => undefined} onResize={() => undefined} />);
+    render(
+      <TerminalView
+        connectionId="c1"
+        restoreFromMirror
+        subscriptionGeneration={3}
+        subscribeData={() => {
+          attached.push("data");
+          return () => undefined;
+        }}
+        subscribeExit={() => {
+          attached.push("exit");
+          return () => undefined;
+        }}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
+    );
     expect(attached).toEqual(["data", "exit", "restore"]);
-    expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, { connectionId: "c1", generation: 3, redraw: true });
+    expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalRestore, {
+      connectionId: "c1",
+      generation: 3,
+      redraw: true,
+    });
   });
 
   it.each(["open", "reset"])("unmounts with pending xterm viewport callbacks after %s", (action) => {
     vi.useFakeTimers();
     const { unmount } = render(
-      <TerminalView connectionId="c1" active={false} takeFocus={false} closeOnUnmount={false}
-        subscribeData={() => () => undefined} onInput={() => undefined} onResize={() => undefined} />,
+      <TerminalView
+        connectionId="c1"
+        active={false}
+        takeFocus={false}
+        closeOnUnmount={false}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={() => undefined}
+      />,
     );
     const terminal = xterm.instances[0] as Terminal;
     if (action === "reset") {
       // Drain the constructor's timer while the view is mounted to isolate the reset frame.
-      act(() => { vi.runAllTimers(); });
+      act(() => {
+        vi.runAllTimers();
+      });
       act(() => terminal.reset());
     }
     // Sync the buffer length while leaving the queued viewport callbacks pending.
@@ -496,12 +614,21 @@ describe("the wheel after a view is redrawn from the main process's mirror", () 
     const session = await mountSession({ historySource: { hostId: "h", sessionId: "s" } });
     await session.print("\x1b[?1049h\x1b[?1002h\x1b[?1006h");
     await session.switchAwayAndBack("x");
-    expect(debug).toHaveBeenCalledWith("[terminal] redrawn from the main process's mirror",
-      { connectionId: "c1", mouseTracking: "drag", mouseEncoding: "SGR" });
-    expect(window.__moshiTerminals?.()).toEqual([expect.objectContaining({
-      connectionId: "c1", buffer: "alternate", mouseTracking: "drag", mouseEncoding: "SGR", pagesOnWheel: false,
-      terminal: session.terminal,
-    })]);
+    expect(debug).toHaveBeenCalledWith("[terminal] redrawn from the main process's mirror", {
+      connectionId: "c1",
+      mouseTracking: "drag",
+      mouseEncoding: "SGR",
+    });
+    expect(window.__moshiTerminals?.()).toEqual([
+      expect.objectContaining({
+        connectionId: "c1",
+        buffer: "alternate",
+        mouseTracking: "drag",
+        mouseEncoding: "SGR",
+        pagesOnWheel: false,
+        terminal: session.terminal,
+      }),
+    ]);
   });
 });
 
@@ -520,7 +647,8 @@ describe("large scrollback redraws in a real xterm viewport", () => {
     if (reading) act(() => terminal.scrollToLine(119));
     session.setActive(false);
     const pane = terminal.element!.parentElement!;
-    const width = 96 * cellWidth + 15, height = 30 * cellHeight;
+    const width = 96 * cellWidth + 15,
+      height = 30 * cellHeight;
     Object.defineProperties(pane, { clientWidth: { value: width }, clientHeight: { value: height } });
     Object.assign(pane.style, { width: `${width}px`, height: `${height}px` });
     terminal.element!.style.padding = "0px";
@@ -537,39 +665,42 @@ describe("large scrollback redraws in a real xterm viewport", () => {
     expect(terminal.buffer.active.viewportY).toBe(reading ? 120 : 390);
   }
 
-  it.each([false, true])("commits an unmarked live redraw only after the queue goes quiet (reading = %s)", async (reading) => {
-    const session = await mountSession();
-    const { terminal } = session;
-    try {
-      await activateAndResize(session, reading);
-      const buffer = terminal.buffer.active;
-      const element = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
-      const originalTop = element.scrollTop;
-      expect(originalTop).toBe(buffer.viewportY * cellHeight);
-      const positions = trackViewportRefreshes(terminal);
-      const writes = vi.spyOn(terminal, "write");
-      await session.receive(packet(first));
-      expect(buffer.baseY).toBe(370);
-      expect(positions).toEqual([]);
-      expect(element.scrollTop).toBe(originalTop);
-      await session.receive(packet(middle), packet(last));
-      expect(writes.mock.calls.length).toBeGreaterThan(3);
-      expect(buffer.baseY).toBe(630);
-      expect(positions).toEqual([]);
-      expect(element.scrollTop).toBe(originalTop);
+  it.each([false, true])(
+    "commits an unmarked live redraw only after the queue goes quiet (reading = %s)",
+    async (reading) => {
+      const session = await mountSession();
+      const { terminal } = session;
+      try {
+        await activateAndResize(session, reading);
+        const buffer = terminal.buffer.active;
+        const element = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
+        const originalTop = element.scrollTop;
+        expect(originalTop).toBe(buffer.viewportY * cellHeight);
+        const positions = trackViewportRefreshes(terminal);
+        const writes = vi.spyOn(terminal, "write");
+        await session.receive(packet(first));
+        expect(buffer.baseY).toBe(370);
+        expect(positions).toEqual([]);
+        expect(element.scrollTop).toBe(originalTop);
+        await session.receive(packet(middle), packet(last));
+        expect(writes.mock.calls.length).toBeGreaterThan(3);
+        expect(buffer.baseY).toBe(630);
+        expect(positions).toEqual([]);
+        expect(element.scrollTop).toBe(originalTop);
 
-      const target = reading ? 50 : buffer.baseY;
-      await waitFor(() => expect(positions).toEqual([target]));
-      expect(buffer.viewportY).toBe(target);
-      expect(element.scrollTop).toBe(target * cellHeight);
-      const rows = await session.painted();
-      expect(rows[0]).toBe(historyLine(reading ? 120 : 700));
-      expect(positions.every((position) => position === target)).toBe(true);
-      expect(!!screen.queryByRole("button", { name: "滚动到最新输出" })).toBe(reading);
-    } finally {
-      session.mirrors.dispose();
-    }
-  });
+        const target = reading ? 50 : buffer.baseY;
+        await waitFor(() => expect(positions).toEqual([target]));
+        expect(buffer.viewportY).toBe(target);
+        expect(element.scrollTop).toBe(target * cellHeight);
+        const rows = await session.painted();
+        expect(rows[0]).toBe(historyLine(reading ? 120 : 700));
+        expect(positions.every((position) => position === target)).toBe(true);
+        expect(!!screen.queryByRole("button", { name: "滚动到最新输出" })).toBe(reading);
+      } finally {
+        session.mirrors.dispose();
+      }
+    },
+  );
 
   it("keeps the reading anchor when a second redraw finishes in the background", async () => {
     const session = await mountSession();
@@ -608,38 +739,41 @@ describe("large scrollback redraws in a real xterm viewport", () => {
     }
   });
 
-  it.each(["scrollbar", "wheel", "input"])("lets %s interrupt a live redraw before its remaining packets arrive", async (gesture) => {
-    const session = await mountSession();
-    const { terminal } = session;
-    try {
-      await activateAndResize(session, gesture === "input");
-      const element = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
-      // jsdom has no layout or scroll events. Deliver the event for xterm's last
-      // scrollTop assignment before moving the thumb, just as Chromium would.
-      Object.defineProperty(element, "offsetParent", { value: terminal.element });
-      fireEvent.scroll(element);
-      const positions = trackViewportRefreshes(terminal);
-      await session.receive(packet(first));
-      expect(positions).toEqual([]);
-      if (gesture === "input") {
-        fireEvent.input(terminal.textarea!, { data: "a" });
-      } else {
-        if (gesture === "wheel") act(() => session.wheelUp(5, 2));
-        else element.scrollTop = 75 * cellHeight;
+  it.each(["scrollbar", "wheel", "input"])(
+    "lets %s interrupt a live redraw before its remaining packets arrive",
+    async (gesture) => {
+      const session = await mountSession();
+      const { terminal } = session;
+      try {
+        await activateAndResize(session, gesture === "input");
+        const element = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
+        // jsdom has no layout or scroll events. Deliver the event for xterm's last
+        // scrollTop assignment before moving the thumb, just as Chromium would.
+        Object.defineProperty(element, "offsetParent", { value: terminal.element });
         fireEvent.scroll(element);
+        const positions = trackViewportRefreshes(terminal);
+        await session.receive(packet(first));
+        expect(positions).toEqual([]);
+        if (gesture === "input") {
+          fireEvent.input(terminal.textarea!, { data: "a" });
+        } else {
+          if (gesture === "wheel") act(() => session.wheelUp(5, 2));
+          else element.scrollTop = 75 * cellHeight;
+          fireEvent.scroll(element);
+        }
+        expect(positions).toHaveLength(1);
+        const target = gesture === "wheel" ? 370 - linesPerWheelReport : gesture === "scrollbar" ? 75 : 370;
+        expect(terminal.buffer.active.viewportY).toBe(target);
+        await session.receive(packet(middle), packet(last));
+        await act(() => new Promise<void>((resolve) => setTimeout(resolve, 150)));
+        const final = gesture === "input" ? 630 : target;
+        expect(terminal.buffer.active.viewportY).toBe(final);
+        expect((await session.painted())[0]).toBe(historyLine(70 + final));
+      } finally {
+        session.mirrors.dispose();
       }
-      expect(positions).toHaveLength(1);
-      const target = gesture === "wheel" ? 370 - linesPerWheelReport : gesture === "scrollbar" ? 75 : 370;
-      expect(terminal.buffer.active.viewportY).toBe(target);
-      await session.receive(packet(middle), packet(last));
-      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 150)));
-      const final = gesture === "input" ? 630 : target;
-      expect(terminal.buffer.active.viewportY).toBe(final);
-      expect((await session.painted())[0]).toBe(historyLine(70 + final));
-    } finally {
-      session.mirrors.dispose();
-    }
-  });
+    },
+  );
 
   it("keeps the live redraw guard armed when an initial attach/restore reset snapshot is immediately followed by a SIGWINCH ESC[3J redraw", async () => {
     const session = await mountSession();
@@ -702,7 +836,7 @@ describe("terminal grid and synchronized repaint", () => {
   it("retains unique alternate-screen lines before a CSI 13S scroll over repeated separators", async () => {
     const session = await mountSession({ historySource: { hostId: "h", sessionId: "s" } });
     const separator = "----------------";
-    const old = Array.from({ length: 24 }, (_, i) => i >= 3 && i < 13 ? `old-content-${i - 3}` : separator);
+    const old = Array.from({ length: 24 }, (_, i) => (i >= 3 && i < 13 ? `old-content-${i - 3}` : separator));
     const added = Array.from({ length: 13 }, (_, i) => `new-content-${i}`);
     try {
       await session.print("\x1b[?1049h" + old.map((text, i) => row(i + 1, text)).join(""));
@@ -732,71 +866,92 @@ describe("terminal grid and synchronized repaint", () => {
     }
   });
 
-  it.each([false, true])("keeps 120-column CJK and ASCII rows when a restored view starts hidden (alternate = %s)", async (alternate) => {
-    const mirrors = new TerminalMirrors();
-    let receive: ((chunk: TerminalChunk) => void) | undefined;
-    const delivery = new TerminalDelivery("c1", mirrors, 120, 40, vi.fn());
-    const viewer = { output: { dirty: true }, outputSeq: 0 };
-    delivery.subscribers.set(1, viewer);
-    const first = "中".repeat(42) + "ASCII through the right margin".padEnd(36, "!");
-    const second = "mixed ASCII and 中文".padEnd(99, "a") + "到了目标 END";
-    delivery.write({
-      connectionId: "c1",
-      data: (alternate ? "\x1b[?1049h" : "") + row(1, first) + row(2, second) + row(35, "第 35 行"),
-    }, undefined, vi.fn());
-    let restored: Promise<boolean> | undefined;
-    vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
-      if (channel === ipcChannels.terminalRestore) {
-        return (restored = Promise.resolve(delivery.restoreSubscriber(viewer, true, {
-          current: () => true, flush: vi.fn(), deliver: vi.fn(), goLive: vi.fn(), setProducerPaused: vi.fn(),
-          sendRecovery: (chunk) => { receive?.(chunk); return true; },
-        })));
-      }
-      return undefined;
-    });
-    const onResize = vi.fn();
-    const props = {
-      connectionId: "c1", restoreFromMirror: true, onResize, onInput: vi.fn(),
-      subscribeData: (listener: (chunk: TerminalChunk) => void) => {
-        receive = listener;
-        return () => { receive = undefined; };
-      },
-    };
-    try {
-      const view = render(<TerminalView {...props} active={false} />);
-      const terminal = xterm.instances[0] as Terminal;
-      expect(terminal.cols).toBe(80);
-      expect(terminal.rows).toBe(24);
-      const expectRows = (): void => {
-        const buffer = terminal.buffer.active;
-        expect(buffer.type).toBe(alternate ? "alternate" : "normal");
-        expect(buffer.getLine(buffer.viewportY)?.translateToString(true)).toBe(first);
-        expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe(second);
-        expect(buffer.getLine(buffer.viewportY + 34)?.translateToString(true)).toBe("第 35 行");
-      };
-      await act(async () => {
-        expect(await restored).toBe(true);
-        // A background snapshot waits for its shared frame before xterm sees
-        // it. A direct xterm.write sentinel can jump ahead of that frame.
-        await vi.waitFor(expectRows);
+  it.each([false, true])(
+    "keeps 120-column CJK and ASCII rows when a restored view starts hidden (alternate = %s)",
+    async (alternate) => {
+      const mirrors = new TerminalMirrors();
+      let receive: ((chunk: TerminalChunk) => void) | undefined;
+      const delivery = new TerminalDelivery("c1", mirrors, 120, 40, vi.fn());
+      const viewer = { output: { dirty: true }, outputSeq: 0 };
+      delivery.subscribers.set(1, viewer);
+      const first = "中".repeat(42) + "ASCII through the right margin".padEnd(36, "!");
+      const second = "mixed ASCII and 中文".padEnd(99, "a") + "到了目标 END";
+      delivery.write(
+        {
+          connectionId: "c1",
+          data: (alternate ? "\x1b[?1049h" : "") + row(1, first) + row(2, second) + row(35, "第 35 行"),
+        },
+        undefined,
+        vi.fn(),
+      );
+      let restored: Promise<boolean> | undefined;
+      vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
+        if (channel === ipcChannels.terminalRestore) {
+          return (restored = Promise.resolve(
+            delivery.restoreSubscriber(viewer, true, {
+              current: () => true,
+              flush: vi.fn(),
+              deliver: vi.fn(),
+              goLive: vi.fn(),
+              setProducerPaused: vi.fn(),
+              sendRecovery: (chunk) => {
+                receive?.(chunk);
+                return true;
+              },
+            }),
+          ));
+        }
+        return undefined;
       });
-      expect(terminal).toMatchObject({ cols: 120, rows: 40 });
-      expect(onResize).not.toHaveBeenCalled();
-      expectRows();
+      const onResize = vi.fn();
+      const props = {
+        connectionId: "c1",
+        restoreFromMirror: true,
+        onResize,
+        onInput: vi.fn(),
+        subscribeData: (listener: (chunk: TerminalChunk) => void) => {
+          receive = listener;
+          return () => {
+            receive = undefined;
+          };
+        },
+      };
+      try {
+        const view = render(<TerminalView {...props} active={false} />);
+        const terminal = xterm.instances[0] as Terminal;
+        expect(terminal.cols).toBe(80);
+        expect(terminal.rows).toBe(24);
+        const expectRows = (): void => {
+          const buffer = terminal.buffer.active;
+          expect(buffer.type).toBe(alternate ? "alternate" : "normal");
+          expect(buffer.getLine(buffer.viewportY)?.translateToString(true)).toBe(first);
+          expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe(second);
+          expect(buffer.getLine(buffer.viewportY + 34)?.translateToString(true)).toBe("第 35 行");
+        };
+        await act(async () => {
+          expect(await restored).toBe(true);
+          // A background snapshot waits for its shared frame before xterm sees
+          // it. A direct xterm.write sentinel can jump ahead of that frame.
+          await vi.waitFor(expectRows);
+        });
+        expect(terminal).toMatchObject({ cols: 120, rows: 40 });
+        expect(onResize).not.toHaveBeenCalled();
+        expectRows();
 
-      const pane = view.container.querySelector<HTMLElement>(".terminal-view")!;
-      // FitAddon subtracts xterm's default 15px scrollbar.
-      Object.defineProperties(pane, { clientWidth: { value: 975 }, clientHeight: { value: 640 } });
-      Object.assign(pane.style, { width: "975px", height: "640px" });
-      terminal.element!.style.padding = "0px";
-      vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 975, 640));
-      view.rerender(<TerminalView {...props} active />);
-      await vi.waitFor(() => expect(onResize).toHaveBeenCalledExactlyOnceWith("c1", 120, 40));
-      expectRows();
-    } finally {
-      mirrors.dispose();
-    }
-  });
+        const pane = view.container.querySelector<HTMLElement>(".terminal-view")!;
+        // FitAddon subtracts xterm's default 15px scrollbar.
+        Object.defineProperties(pane, { clientWidth: { value: 975 }, clientHeight: { value: 640 } });
+        Object.assign(pane.style, { width: "975px", height: "640px" });
+        terminal.element!.style.padding = "0px";
+        vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 975, 640));
+        view.rerender(<TerminalView {...props} active />);
+        await vi.waitFor(() => expect(onResize).toHaveBeenCalledExactlyOnceWith("c1", 120, 40));
+        expectRows();
+      } finally {
+        mirrors.dispose();
+      }
+    },
+  );
 
   it("refreshes xterm's cached 15px fallback scrollbar width to the live CSS scrollbar width on first visible fit", async () => {
     const onResize = vi.fn();
@@ -821,7 +976,10 @@ describe("terminal grid and synchronized repaint", () => {
     Object.assign(pane.style, { width: "970px", height: "640px" });
     terminal.element!.style.padding = "0px";
     vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 970, 640));
-    Object.defineProperty(terminal._core.viewport._viewportElement, "offsetWidth", { configurable: true, get: () => 970 });
+    Object.defineProperty(terminal._core.viewport._viewportElement, "offsetWidth", {
+      configurable: true,
+      get: () => 970,
+    });
     Object.defineProperty(terminal._core.viewport._scrollArea, "offsetWidth", { configurable: true, get: () => 960 });
 
     view.rerender(
@@ -846,8 +1004,16 @@ describe("terminal grid and synchronized repaint", () => {
       return shown && this.classList.contains("xterm-char-measure-element") ? cellHeight : 0;
     });
     const onResize = vi.fn();
-    const tab = (active: boolean) => <TerminalView connectionId="c1" active={active} scrollback={0}
-      subscribeData={() => () => undefined} onInput={() => undefined} onResize={onResize} />;
+    const tab = (active: boolean) => (
+      <TerminalView
+        connectionId="c1"
+        active={active}
+        scrollback={0}
+        subscribeData={() => () => undefined}
+        onInput={() => undefined}
+        onResize={onResize}
+      />
+    );
     const view = render(tab(false));
     const terminal = xterm.instances[0] as Terminal;
     const container = view.getByLabelText("Terminal");
@@ -867,38 +1033,45 @@ describe("terminal grid and synchronized repaint", () => {
     expect(onResize).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("replays wide cells at their saved width then fits the split before live text (alternate = %s)", async (alternate) => {
-    const session = await mountSession();
-    const continuous = new headless.Terminal({ cols: 80, rows: 24, allowProposedApi: true });
-    continuous.unicode.register(modernUnicodeWidths);
-    continuous.unicode.activeVersion = modernUnicodeWidths.version;
-    const write = (data: string): Promise<void> => new Promise((resolve) => continuous.write(data, resolve));
-    const grid = (term: Pick<Terminal, "buffer" | "cols" | "rows">) => {
-      const buffer = term.buffer.active;
-      return Array.from({ length: buffer.length }, (_, y) => {
-        const line = buffer.getLine(y);
-        return Array.from({ length: term.cols }, (_, x) => {
-          const cell = line?.getCell(x);
-          return [cell?.getChars(), cell?.getWidth()];
+  it.each([false, true])(
+    "replays wide cells at their saved width then fits the split before live text (alternate = %s)",
+    async (alternate) => {
+      const session = await mountSession();
+      const continuous = new headless.Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+      continuous.unicode.register(modernUnicodeWidths);
+      continuous.unicode.activeVersion = modernUnicodeWidths.version;
+      const write = (data: string): Promise<void> => new Promise((resolve) => continuous.write(data, resolve));
+      const grid = (term: Pick<Terminal, "buffer" | "cols" | "rows">) => {
+        const buffer = term.buffer.active;
+        return Array.from({ length: buffer.length }, (_, y) => {
+          const line = buffer.getLine(y);
+          return Array.from({ length: term.cols }, (_, x) => {
+            const cell = line?.getCell(x);
+            return [cell?.getChars(), cell?.getWidth()];
+          });
         });
-      });
-    };
-    try {
-      const frame = (alternate ? "\x1b[?1049h" : "") + row(1, "一 " + "A".repeat(65)) + row(2, "二 中文✅ " + "B".repeat(62)) + row(3, "三 Done");
-      await write(frame);
-      continuous.resize(18, 24);
-      act(() => session.terminal.resize(18, 24));
-      await session.switchAwayAndBack(frame);
-      expect(session.terminal.cols).toBe(18);
-      expect(grid(session.terminal)).toEqual(grid(continuous));
-      const tail = row(2, "完成 updated");
-      await session.print(tail);
-      await write(tail);
-      expect(grid(session.terminal)).toEqual(grid(continuous));
-    } finally {
-      continuous.dispose();
-    }
-  });
+      };
+      try {
+        const frame =
+          (alternate ? "\x1b[?1049h" : "") +
+          row(1, "一 " + "A".repeat(65)) +
+          row(2, "二 中文✅ " + "B".repeat(62)) +
+          row(3, "三 Done");
+        await write(frame);
+        continuous.resize(18, 24);
+        act(() => session.terminal.resize(18, 24));
+        await session.switchAwayAndBack(frame);
+        expect(session.terminal.cols).toBe(18);
+        expect(grid(session.terminal)).toEqual(grid(continuous));
+        const tail = row(2, "完成 updated");
+        await session.print(tail);
+        await write(tail);
+        expect(grid(session.terminal)).toEqual(grid(continuous));
+      } finally {
+        continuous.dispose();
+      }
+    },
+  );
 
   it("cancels the retained view's partial OSC before replay, including the mirror's own unfinished CSI", async () => {
     const session = await mountSession();
@@ -924,7 +1097,11 @@ describe("terminal grid and synchronized repaint", () => {
     expect((await session.painted()).slice(0, 2)).toEqual(["A 旧标题", "A old body"]);
     await session.print("\x1b[?20");
     await session.receive({ connectionId: "c1", data: "26;2004h" + row(1, "B 新标题"), ack: { chars: 27, epoch: 2 } });
-    expect(window.moshi.send).toHaveBeenCalledWith(ipcChannels.terminalAck, { connectionId: "c1", chars: 27, epoch: 2 });
+    expect(window.moshi.send).toHaveBeenCalledWith(ipcChannels.terminalAck, {
+      connectionId: "c1",
+      chars: 27,
+      epoch: 2,
+    });
     expect(session.terminal.modes.bracketedPasteMode).toBe(true);
     expect((await session.painted()).slice(0, 2)).toEqual(["A 旧标题", "A old body"]);
     await session.print("\x1b[?2026$p");
@@ -957,13 +1134,18 @@ describe("terminal grid and synchronized repaint", () => {
     const screen = session.terminal.element!.querySelector<HTMLElement>(".xterm-screen")!;
     const seenFirstRows: string[] = [];
     const observer = new MutationObserver(() => {
-      const firstRow = (screen.querySelector(".xterm-rows > div")?.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd();
+      const firstRow = (screen.querySelector(".xterm-rows > div")?.textContent ?? "")
+        .replace(/\u00a0/gu, " ")
+        .trimEnd();
       if (firstRow) seenFirstRows.push(firstRow);
     });
     observer.observe(screen, { childList: true, subtree: true, characterData: true });
     try {
       // > 40 KB spans multiple TerminalFrameWriter slices (initial slice limit is 16 KB).
-      const lines = Array.from({ length: 600 }, (_, index) => `history-line-${String(index).padStart(4, "0")} ${"x".repeat(60)}`);
+      const lines = Array.from(
+        { length: 600 },
+        (_, index) => `history-line-${String(index).padStart(4, "0")} ${"x".repeat(60)}`,
+      );
       const payload = lines.join("\r\n");
       await session.receive({ connectionId: "c1", reset: true, data: payload });
       // The native scrollbar must already be at the bottom at parse completion,
@@ -990,7 +1172,8 @@ describe("terminal grid and synchronized repaint", () => {
     const { terminal } = session;
     try {
       const pane = terminal.element!.parentElement!;
-      const width = 80 * cellWidth + 15, height = 24 * cellHeight;
+      const width = 80 * cellWidth + 15,
+        height = 24 * cellHeight;
       Object.defineProperties(pane, { clientWidth: { value: width }, clientHeight: { value: height } });
       Object.assign(pane.style, { width: `${width}px`, height: `${height}px` });
       terminal.element!.style.padding = "0px";
@@ -1008,9 +1191,11 @@ describe("terminal grid and synchronized repaint", () => {
       // Simulate Blink hiding (`display: none`): scrollTop drops to 0, xterm's
       // IntersectionObserver pauses RenderService, and DOM rows are cleared.
       viewportEl.scrollTop = 0;
-      const service = (terminal as unknown as {
-        _core: { _renderService: { _isPaused: boolean; _needsFullRefresh: boolean } };
-      })._core._renderService;
+      const service = (
+        terminal as unknown as {
+          _core: { _renderService: { _isPaused: boolean; _needsFullRefresh: boolean } };
+        }
+      )._core._renderService;
       service._isPaused = true;
       service._needsFullRefresh = true;
       for (const row of [...rowsEl.children]) row.replaceChildren();
@@ -1020,7 +1205,9 @@ describe("terminal grid and synchronized repaint", () => {
       expect(service._isPaused).toBe(false);
       expect(service._needsFullRefresh).toBe(false);
       expect(viewportEl.scrollTop).toBe(expectedTop);
-      const immediateRows = [...rowsEl.children].map((row) => (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd());
+      const immediateRows = [...rowsEl.children].map((row) =>
+        (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd(),
+      );
       expect(immediateRows.at(-1)).toBe(historyLine(419));
     } finally {
       session.mirrors.dispose();
@@ -1053,7 +1240,9 @@ describe("real xterm mouse-tracking selection preservation", () => {
 
     // Moving the mouse over the terminal must keep the selection without firing onOptionChange.
     const optionChanges = vi.fn();
-    const core = session.terminal._core as unknown as { optionsService: { onOptionChange: (fn: () => void) => { dispose(): void } } };
+    const core = session.terminal._core as unknown as {
+      optionsService: { onOptionChange: (fn: () => void) => { dispose(): void } };
+    };
     const sub = core.optionsService.onOptionChange(optionChanges);
     session.onInput.mockClear();
     const screen = session.terminal.element!.querySelector<HTMLElement>(".xterm-screen")!;
@@ -1071,10 +1260,46 @@ describe("real xterm mouse-tracking selection preservation", () => {
     session.terminal.blur();
     session.onInput.mockClear();
     const screen = session.terminal.element!.querySelector<HTMLElement>(".xterm-screen")!;
-    session.terminal.options.linkHandler?.hover?.(new MouseEvent("mousemove"), "https://example.com", { start: { x: 7, y: 1 }, end: { x: 25, y: 1 } });
-    screen.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 60, clientY: 8 }));
+    session.terminal.options.linkHandler?.hover?.(new MouseEvent("mousemove"), "https://example.com", {
+      start: { x: 7, y: 1 },
+      end: { x: 25, y: 1 },
+    });
+    screen.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 60, clientY: 8 }),
+    );
     session.terminal.focus();
     expect(session.onInput).toHaveBeenCalledWith("c1", "\x1b[I");
     expect(session.onInput.mock.calls.some(([, data]) => String(data).startsWith("\x1b[<"))).toBe(false);
   });
+});
+
+it("masks the native viewport through the last history slice and appends live bytes after the reading anchor", async () => {
+  const session = await mountSession();
+  const { terminal } = session;
+  try {
+    const viewport = terminal.element!.querySelector<HTMLElement>(".xterm-viewport")!;
+    const writes: string[] = [];
+    const visibility: string[] = [];
+    const write = terminal.write.bind(terminal);
+    vi.spyOn(terminal, "write").mockImplementation((data, done) => {
+      if (typeof data === "string" && data) {
+        writes.push(data);
+        visibility.push(viewport.style.visibility);
+      }
+      write(data, done);
+    });
+    await session.receive(
+      { connectionId: "c1", data: coloredHistory(0, 420), reset: true },
+      { connectionId: "c1", data: "\r\nlive tail" },
+    );
+    expect(writes.length).toBeGreaterThan(2);
+    expect(writes.at(-1)).toBe("\r\nlive tail");
+    expect(visibility.slice(0, -1).every((v) => v === "hidden")).toBe(true);
+    expect(visibility.at(-1)).toBe("");
+    expect(viewport.style.visibility).toBe("");
+    expect((await session.painted()).slice(-2)).toEqual([historyLine(419), "live tail"]);
+    expect(terminal.buffer.active.viewportY).toBe(terminal.buffer.active.baseY);
+  } finally {
+    session.mirrors.dispose();
+  }
 });

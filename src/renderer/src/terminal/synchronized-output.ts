@@ -104,6 +104,37 @@ function holdViewport(viewport: ScrollViewport): () => void {
   };
 }
 
+const snapshotMasks = new WeakMap<HTMLElement, { count: number; visibility: string }>();
+
+/** Keep the native scrollbar hidden until the parser, marker restore and
+ * synchronous paint have all finished. Warm replays keep the last painted
+ * screen, even if restoring the mirror takes several display frames. */
+export function holdSnapshotViewport(terminal: Pick<Terminal, "element">, gate?: SynchronizedOutputGate): () => void {
+  const viewport = terminal.element?.querySelector<HTMLElement>(".xterm-viewport");
+  const target = gate ? viewport : terminal.element;
+  const release = gate?.holdReplay();
+  if (!target) return release ?? (() => {});
+  // When Chromium suspends animation frames, several queued resets may
+  // enter xterm's asynchronous write buffer before the first callback.
+  const mask = snapshotMasks.get(target) ?? { count: 0, visibility: target.style.visibility };
+  snapshotMasks.set(target, mask);
+  mask.count++;
+  target.style.visibility = "hidden";
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      release?.();
+    } finally {
+      if (--mask.count === 0) {
+        snapshotMasks.delete(target);
+        target.style.visibility = mask.visibility;
+      }
+    }
+  };
+}
+
 export interface SynchronizedOutputGate {
   readonly active: boolean;
   /** Suppress intermediate paints across a multi-slice snapshot replay until the returned callback runs. */
@@ -122,7 +153,8 @@ export function attachSynchronizedOutput(
   onHold?: () => void,
 ): SynchronizedOutputGate | undefined {
   const service = (terminal as Terminal & { _core?: { _renderService?: RenderService } })._core?._renderService;
-  if (typeof service?._renderRows !== "function" || typeof service.setRenderer !== "function" || !service._renderer) return;
+  if (typeof service?._renderRows !== "function" || typeof service.setRenderer !== "function" || !service._renderer)
+    return;
 
   const renderRows = service._renderRows;
   const rendererSlot = service._renderer;
@@ -211,11 +243,16 @@ export function attachSynchronizedOutput(
       terminal.input(`\x1b[?2026;${deadline === undefined ? 2 : 1}$y`, false);
       return true;
     }),
-    terminal.parser.registerEscHandler({ final: "c" }, () => { releaseDec2026(); return false; }),
+    terminal.parser.registerEscHandler({ final: "c" }, () => {
+      releaseDec2026();
+      return false;
+    }),
   ];
 
   return {
-    get active() { return isHeld(); },
+    get active() {
+      return isHeld();
+    },
     holdReplay() {
       if (disposed) return () => undefined;
       onHold?.();
