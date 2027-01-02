@@ -599,13 +599,16 @@ export class RemoteChatRouter extends StructuredChatService {
   }
 
   /** The host's "stop" only interrupts, and misses an Agent that is still starting: asked again until no
-   *  turn runs, which the worktree's deletion relies on. Undefined: a local or legacy chat. */
+   *  turn runs, which the worktree's deletion relies on. Twice in a row, as a queued message may be about to
+   *  follow a turn that just ended. Undefined: a local or legacy chat. */
   private async settle(value: unknown): Promise<true | undefined> {
     const chatId = requireChatId(value);
+    let quiet = 0;
     for (const deadline = Date.now() + SETTLE_MS; ;) {
       if (!await this.remoteCommand("stop", value)) return;
       const status = this.rows.get(chatId)?.status;
-      if (status !== "starting" && status !== "working" && status !== "waiting") return true;
+      quiet = status === "starting" || status === "working" || status === "waiting" ? 0 : quiet + 1;
+      if (quiet === 2) return true;
       if (Date.now() > deadline) throw new Error("远程主机上的这段聊天还没有停下来，请稍后再试");
       await new Promise((resolve) => setTimeout(resolve, 250));
     }

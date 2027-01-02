@@ -1314,11 +1314,14 @@ export class AutopilotEngine {
         detachParentAbort?.();
         childGrant?.revoke?.();
         this.deps.control.revokeWorker?.(workerId);
-        if (subWorktree?.ownerRef && !workspaceSucceeded) {
-          await this.rollbackWorkspace(parentRunId, project, subWorktree);
+        try {
+          if (subWorktree?.ownerRef && !workspaceSucceeded) {
+            await this.rollbackWorkspace(parentRunId, project, subWorktree);
+          }
+        } finally {
+          releaseWorktree?.();
+          this.activeSubWorkers.delete(workerId);
         }
-        releaseWorktree?.();
-        this.activeSubWorkers.delete(workerId);
         this.emitChanged([parentRunId], "sub_worker_finished");
       }
     })();

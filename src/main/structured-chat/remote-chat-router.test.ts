@@ -449,11 +449,11 @@ describe("RemoteChatRouter", () => {
     const router = make();
     await router.observeHosts([b]);
     const before = call.mock.calls.length;
-    for (const status of ["starting", "working", "idle"] as const) {
+    for (const status of ["starting", "idle", "working", "idle", "idle"] as const) {
       call.mockImplementationOnce(async () => ({ ok: true, chat: row("busy", { status }) }));
     }
     await router.close({ chatId: "busy", waitExit: true });
-    expect(call.mock.calls.slice(before).map(([, method]) => method)).toEqual(["stop", "stop", "stop"]);
+    expect(call.mock.calls.slice(before).map(([, method]) => method)).toEqual(["stop", "stop", "stop", "stop", "stop"]);
 
     vi.useFakeTimers();
     onTestFinished(() => { vi.useRealTimers(); });
