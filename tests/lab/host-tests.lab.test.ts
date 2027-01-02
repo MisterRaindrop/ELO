@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { Lab } from "./lab";
+import { Lab, type HostKind } from "./lab";
 
 interface Report {
   numPassedTests: number;
@@ -34,8 +34,8 @@ async function runs(lab: Lab, file: string, env: Record<string, string>): Promis
 const root = () => `/tmp/zz-moshi-remote-${Math.random().toString(36).slice(2, 10)}`;
 
 describe("tests that need a real host", { concurrent: true }, () => {
-  const withLab = async (forwarding: boolean, body: (lab: Lab) => Promise<void>) => {
-    const lab = await Lab.open(["ubuntu"], { forwarding });
+  const withLab = async (forwarding: boolean, body: (lab: Lab) => Promise<void>, kind: HostKind = "ubuntu") => {
+    const lab = await Lab.open([kind], { forwarding });
     try {
       await body(lab);
     } finally {
@@ -63,21 +63,35 @@ describe("tests that need a real host", { concurrent: true }, () => {
     }),
   );
 
+  const roundTrip = async (lab: Lab, files: string) => {
+    const [{ record, run }] = lab.hosts;
+    // Agents somebody already uses, with a hook of their own that has to survive.
+    const own = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }] }] } });
+    await run(`mkdir -p ~/.claude ~/.codex && echo '${own}' | tee ~/.claude/settings.json > ~/.codex/hooks.json`);
+    return runs(lab, files, {
+      MOSHI_E2E_SSH: `${record.username}@127.0.0.1`,
+      MOSHI_E2E_PORT: String(record.sshPort),
+      MOSHI_E2E_SSH_BIN: lab.ssh,
+      MOSHI_E2E_KEY: lab.key,
+      MOSHI_E2E_TERMINAL: "1",
+      MOSHI_E2E_HOOKS: "roundtrip",
+    });
+  };
+
   it("stops hung checks and round-trips agent hooks", { timeout: 300_000 }, () =>
     withLab(true, async (lab) => {
-      const [{ record, run }] = lab.hosts;
-      // Agents somebody already uses, with a hook of their own that has to survive.
-      const own = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }] }] } });
-      await run(`mkdir -p ~/.claude ~/.codex && echo '${own}' | tee ~/.claude/settings.json > ~/.codex/hooks.json`);
-      const passed = await runs(lab, "src/main/e2e", {
-        MOSHI_E2E_SSH: `${record.username}@127.0.0.1`,
-        MOSHI_E2E_PORT: String(record.sshPort),
-        MOSHI_E2E_SSH_BIN: lab.ssh,
-        MOSHI_E2E_KEY: lab.key,
-        MOSHI_E2E_TERMINAL: "1",
-        MOSHI_E2E_HOOKS: "roundtrip",
-      });
-      expect(passed).toHaveLength(3);
+      expect(await roundTrip(lab, "src/main/e2e")).toHaveLength(3);
     }),
+  );
+
+  // ELO needs Python 3.11 to edit Codex's approvals. Alpine has none, and most Macs have an older one.
+  it("removes agent hooks from a host without Python", { timeout: 300_000 }, () =>
+    withLab(
+      true,
+      async (lab) => {
+        expect(await roundTrip(lab, "src/main/e2e/hooks.e2e.test.ts")).toHaveLength(1);
+      },
+      "alpine",
+    ),
   );
 });

@@ -8,7 +8,7 @@ These tests need Docker and Xcode, so they do not run in `npm test` or in CI.
 
 | Part        | What it really is                                                                                                                           |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux hosts | Containers with their own sshd: Ubuntu 24.04, AlmaLinux 8 (oldest supported glibc), Alpine (no glibc)                                       |
+| Linux hosts | Containers with their own sshd: Ubuntu 24.04, AlmaLinux 8 (oldest supported glibc), Alpine (no glibc, no Python)                            |
 | Mac host    | A macOS virtual machine, cloned for each run. Apple allows two running at once, and macOS cannot run in a Docker container on Apple silicon |
 | Phone       | The ELO app in an iPhone simulator that only the lab uses                                                                                   |
 | Relay       | The Go relay from this repository                                                                                                           |
@@ -35,15 +35,17 @@ npm run lab:build-mac-app  # the packaged app, signed ad hoc
 npm run test:lab:mac       # a Mac as remote host, and the packaged app on a clean Mac
 ```
 
-| Variable                   | Effect                                            |
-| -------------------------- | ------------------------------------------------- |
-| `ELO_LAB_HOSTS=ubuntu,mac` | Only these hosts; the phone uses the first        |
-| `ELO_LAB_ARTIFACTS=dir`    | Test another build of the remote daemon           |
-| `ELO_LAB_KEEP=1`           | Leave the simulator running after the test        |
-| `ELO_TEST_CLAUDE=path`     | Use this Claude Code instead of the one on `PATH` |
+| Variable                                      | Effect                                     |
+| --------------------------------------------- | ------------------------------------------ |
+| `ELO_LAB_HOSTS=ubuntu,mac`                    | Only these hosts; the phone uses the first |
+| `ELO_LAB_ARTIFACTS=dir`                       | Test another build of the remote daemon    |
+| `ELO_LAB_KEEP=1`                              | Leave the simulator running after the test |
+| `ELO_TEST_CLAUDE=path`, `ELO_TEST_CODEX=path` | Use this CLI instead of the one on `PATH`  |
 
-What people do in the desktop app itself (chat, approvals, questions, queue, worktrees, commits,
-restarts) is tested without the lab, in `tests/nightly/L3-gui`. It needs the built app and Claude Code:
+What people do in the desktop app itself is tested without the lab, in `tests/nightly/L3-gui`: chat,
+approvals, questions, queue, worktrees, commits and restarts (`agent-work`), and Bots that answer and
+run scheduled tasks (`bot-work`). `tests/harness/shop.ts` opens the app for both. They need the built
+app, Claude Code and Codex:
 
 ```bash
 npm run build:app

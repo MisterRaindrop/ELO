@@ -1,137 +1,55 @@
-// What people use ELO for, from the first click to the commit: a real Claude Code, in the real app,
+// What people use ELO for, from the first click to the commit: a real Claude Code or Codex, in the real app,
 // on a real repository. Only the model's words are scripted (see stand-in-model.ts).
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import type { Locator, Page } from "playwright";
 import { describe, expect, it } from "vitest";
-import { ElectronPlaywrightDriver } from "../../harness/drivers/electron-playwright";
-import { assertHealthy, hostMoshiStamp } from "../../harness/oracle";
-import { type Answer, StandInModel } from "../../harness/stand-in-model";
+import { Shop, soon } from "../../harness/shop";
+import type { Answer } from "../../harness/stand-in-model";
 
 const exec = promisify(execFile);
-const soon = { timeout: 20_000 };
-/** Has a test of its own below; elsewhere it would only fail the runs that happen to last long enough. */
-const recallError = "domain routed to legacy-node";
-
-class Shop {
-  private constructor(
-    readonly driver: ElectronPlaywrightDriver,
-    readonly model: StandInModel,
-    readonly repo: string,
-  ) {}
-
-  /** The app with one project, a repository whose price.txt says 10. */
-  static async open(run: (shop: Shop) => Promise<void>, surface: "chat" | "terminal" = "chat"): Promise<void> {
-    const stamp = await hostMoshiStamp();
-    const model = await StandInModel.open();
-    let repo = "";
-    const driver = new ElectronPlaywrightDriver({
-      readySelector: 'button.sidebar-nav-item:has-text("工作区看板")',
-      dialogPath: "workspaces/shop",
-      prepareProfile: async (root, env) => {
-        await mkdir(join(root, "userData"), { recursive: true });
-        await writeFile(join(root, "userData", "language.json"), JSON.stringify({ language: "zh-CN" }));
-        repo = join(root, "workspaces", "shop");
-        await mkdir(repo, { recursive: true });
-        await writeFile(join(repo, "price.txt"), "10\n");
-        for (const args of [
-          ["init", "-b", "main"],
-          ["config", "user.name", "ELO E2E"],
-          ["config", "user.email", "e2e@example.invalid"],
-          ["add", "."],
-          ["commit", "-m", "First"],
-        ]) {
-          await exec("git", args, { cwd: repo, env });
-        }
-        await model.install(root, [repo]);
-      },
-    });
-    let failed = false;
-    try {
-      await driver.launch();
-      const shop = new Shop(driver, model, repo);
-      if (surface === "chat") await shop.openAgentsAsChat();
-      await shop.addProject();
-      await run(shop);
-      assertHealthy({ getErrors: () => driver.getErrors().filter(({ message }) => !message.includes(recallError)) });
-    } catch (error) {
-      failed = true;
-      throw error;
-    } finally {
-      await driver.stop({ failure: failed });
-      await model.close();
-      expect(await hostMoshiStamp(), "The host's real ~/.moshi directory changed").toEqual(stamp);
-    }
-  }
-
-  get page(): Page {
-    return this.driver.getPage();
-  }
-  get chat(): Locator {
-    return this.page.locator(".chat-view");
-  }
-  get box(): Locator {
-    return this.chat.locator(".chat-composer textarea");
-  }
-
-  price(directory = this.repo): Promise<string> {
-    return readFile(join(directory, "price.txt"), "utf8");
-  }
-  async git(...args: string[]): Promise<string> {
-    return (await exec("git", args, { cwd: this.repo })).stdout.trim();
-  }
-
-  async start(task: string): Promise<void> {
-    await this.page.locator("textarea.fast-composer-card__input").fill(task);
-    await this.page.locator('button.fast-composer-card__send[aria-label="开始任务"]').click();
-  }
-  async say(text: string): Promise<void> {
-    await this.box.fill(text);
-    await this.box.press("Enter");
-  }
-  async decide(name: string | RegExp): Promise<void> {
-    await this.chat.locator(".ci-actions").getByRole("button", { name }).click(soon);
-  }
-  async sees(text: string): Promise<void> {
-    await this.chat
-      .getByText(text, { exact: true })
-      .last()
-      .waitFor({ state: "visible", ...soon });
-  }
-
-  async openSourceControl(): Promise<Locator> {
-    await this.page.locator('button.workspace__titlebar-button[aria-label="右侧 Surface 工作台"]').click();
-    const panel = this.page.locator(".right-surface-panel");
-    await panel.getByText("Code", { exact: true }).first().click();
-    await panel.getByLabel("源码管理").first().click();
-    return panel;
-  }
-
-  private async openAgentsAsChat(): Promise<void> {
-    await this.page.locator("button.sidebar-footer__account").click();
-    await this.page.getByRole("menuitem", { name: "设置" }).click();
-    const settings = this.page.locator("section.settings-screen");
-    await settings.getByText("Agent Client", { exact: true }).first().click();
-    const chat = settings.getByRole("radiogroup", { name: "智能体打开方式" }).getByRole("radio", { name: /聊天/u });
-    await chat.click();
-    await expect.poll(() => chat.getAttribute("aria-checked")).toBe("true");
-    await settings.getByRole("button", { name: "返回应用" }).click();
-    await settings.waitFor({ state: "hidden" });
-  }
-  private async addProject(): Promise<void> {
-    await this.page.locator('.new-session [data-ns-menu="project"] button').click();
-    await this.page.getByRole("menuitem", { name: "新建项目" }).click();
-    await this.page.getByRole("dialog", { name: "创建项目" }).getByRole("button", { name: "添加文件夹" }).click();
-    await this.page.locator('.new-session [data-ns-menu="checkout"] button').waitFor({ state: "visible", ...soon });
-  }
-}
 
 const writesPrice = (repo: string): Answer[] => [
   { text: "我来改价格。", tools: [{ name: "Write", input: { file_path: join(repo, "price.txt"), content: "8\n" } }] },
   { text: "改完了。" },
 ];
+
+/** One lesson as the Knowledge Base keeps it: a file in its own git repository. */
+async function knowledgeEntry(root: string, repo: string): Promise<void> {
+  const knowledge = join(root, "userData", "plugins", "knowledge", "knowledge");
+  await mkdir(join(knowledge, "experience", "shop"), { recursive: true });
+  await writeFile(
+    join(knowledge, "experience", "shop", "price.md"),
+    [
+      "---",
+      'id: "experience/shop/price"',
+      'title: "改价格前先看进价"',
+      'kind: "experience"',
+      "tags: []",
+      'keywords: ["price"]',
+      "hosts: []",
+      `project: ${JSON.stringify(repo)}`,
+      'created: "2026-12-16T07:15:12.839Z"',
+      'updated: "2026-12-16T07:15:12.839Z"',
+      "sources: []",
+      'status: "active"',
+      "---",
+      "# 改价格前先看进价",
+      "",
+      "进价 7 元，price.txt 不能低于它。",
+      "",
+    ].join("\n"),
+  );
+  const author = ["-c", "user.name=ELO E2E", "-c", "user.email=e2e@example.invalid"];
+  for (const args of [
+    ["init", "-b", "main"],
+    ["add", "."],
+    [...author, "commit", "-m", "First"],
+  ]) {
+    await exec("git", args, { cwd: knowledge });
+  }
+}
 
 describe("working with an agent", () => {
   it("changes a file only after the person allows it", () =>
@@ -231,13 +149,104 @@ describe("working with an agent", () => {
 
   it("recalls what the knowledge base knows about the changed files", () =>
     Shop.open(async (shop) => {
+      await knowledgeEntry(dirname(dirname(shop.repo)), shop.repo);
+      shop.model.script("降价", ...writesPrice(shop.repo));
+      await shop.start("降价到 8");
+      await shop.decide(/^允许/u);
+      await shop.sees("改完了。");
+      const panel = await shop.openSourceControl();
+      const recalled = panel.getByTestId("knowledge-recall-banner");
+      await recalled.getByText("改价格前先看进价").first().waitFor({ state: "visible", timeout: 30_000 });
+    }));
+
+  it("keeps the old knowledge base, adds a reviewed lesson and finds a new conversation", () =>
+    Shop.open(
+      async (shop) => {
+        shop.model.script("斑马价签", { text: "斑马价签已经核对。" });
+        await shop.start("核对斑马价签");
+        await shop.sees("斑马价签已经核对。");
+
+        const wiki = await shop.openKnowledge();
+        const shows = (text: string) => expect.poll(() => wiki.text(), { timeout: 30_000 }).toContain(text);
+        await wiki.click("知识");
+        await shows("改价格前先看进价");
+        await wiki.click("待审核");
+        await shows("改完价格要重印价签");
+        await wiki.click("改完价格要重印价签");
+        await wiki.click("通过");
+        await expect
+          .poll(() => shop.inKnowledge("log", "--format=%s%n%b", "--name-only"), { timeout: 30_000 })
+          .toMatch(/experience\/(?!shop\/price\.md).+\.md/u);
+        await wiki.click("知识");
+        await shows("改完价格要重印价签");
+
+        // It reads the conversations of a computer only once that computer is chosen.
+        await wiki.click("原始会话");
+        await wiki.click("选择采集主机");
+        const computer = shop.page.locator(".plugin-settings__host-item").first();
+        await computer.click();
+        await expect.poll(() => computer.locator("input").isChecked()).toBe(true);
+        await shop.page.getByRole("button", { name: "保存设置" }).click();
+        await shop.page.getByText("设置已保存").first().waitFor();
+        await shop.page.getByRole("button", { name: "返回应用" }).click();
+        await wiki.click("原始会话");
+        await wiki.click("立即收集");
+        await shows("斑马价签");
+        expect(await shop.engineRuns()).toBe(true);
+      },
+      {
+        prepare: async (root, repo) => {
+          await knowledgeEntry(root, repo);
+          const now = Date.now();
+          const id = "5f0c8c5e-3f1b-4d57-9a53-0d9a6b7c1e22";
+          const items = join(root, "userData", "plugins", "knowledge", "pending", "items");
+          await mkdir(items, { recursive: true });
+          await writeFile(
+            join(items, `${id}.json`),
+            JSON.stringify({
+              id,
+              kind: "experience",
+              action: "create",
+              title: "改完价格要重印价签",
+              body: "## 步骤\n\n1. 改 price.txt\n2. 重印价签",
+              tags: ["price"],
+              hosts: [],
+              project: repo,
+              sources: [],
+              origin: "mcp",
+              proposedBy: "Claude",
+              createdAt: now - 86_400_000,
+              updatedAt: now - 86_400_000,
+              revision: 1,
+            }),
+          );
+        },
+      },
+    ));
+
+  it("lists this Mac's simulators and phones", () =>
+    Shop.open(async (shop) => {
       shop.model.script("你好", { text: "你好。" });
       await shop.start("你好");
       await shop.sees("你好。");
-      await shop.openSourceControl();
-      // The first question starts the Rust core, which takes a few seconds to answer.
-      await new Promise((resolve) => setTimeout(resolve, 12_000));
-      expect(shop.driver.getErrors().filter(({ message }) => message.includes(recallError))).toEqual([]);
+      const panel = await shop.openSurface("Devices");
+      // Which ones there are depends on the machine, and none is an answer too. A refusal is not.
+      const { stdout } = await exec("xcrun", ["simctl", "list", "devices", "booted", "--json"]);
+      const booted = Object.values(
+        (JSON.parse(stdout) as { devices: Record<string, { name: string }[]> }).devices,
+      ).flat();
+      if (booted[0]) await panel.getByText(booted[0].name).first().waitFor({ state: "visible", timeout: 30_000 });
+      await expect
+        .poll(
+          () =>
+            panel
+              .getByRole("button", { name: /^(?:刷新|Refresh)/u })
+              .first()
+              .isEnabled(),
+          soon,
+        )
+        .toBe(true);
+      expect(await panel.innerText()).not.toMatch(/Unsupported IPC|legacy-node/u);
     }));
 
   it("continues the same conversation after the app restarts", () =>
@@ -245,11 +254,7 @@ describe("working with an agent", () => {
       shop.model.script("记住", { text: "记住了。" });
       await shop.start("记住暗号是海棠");
       await shop.sees("记住了。");
-      await shop.driver.executeAction({ type: "restart" });
-      await shop.page
-        .locator("button.flat-project-row, .flat-session-row", { hasText: "记住暗号是海棠" })
-        .first()
-        .click(soon);
+      await shop.restartInto("记住暗号是海棠");
       await shop.sees("记住了。");
       shop.model.script("暗号是什么", { text: "海棠。" });
       await shop.say("暗号是什么");
@@ -259,14 +264,46 @@ describe("working with an agent", () => {
     }));
 
   it("runs the agent in a terminal", () =>
-    Shop.open(async (shop) => {
-      shop.model.script("降价", ...writesPrice(shop.repo));
-      await shop.start("降价到 8");
-      await shop.page
-        .locator(".xterm")
-        .first()
-        .waitFor({ state: "visible", ...soon });
-      await expect.poll(() => shop.price(), soon).toBe("8\n");
-      expect(shop.model.asked).toEqual(["降价"]);
-    }, "terminal"));
+    Shop.open(
+      async (shop) => {
+        shop.model.script("降价", ...writesPrice(shop.repo));
+        await shop.start("降价到 8");
+        await shop.page
+          .locator(".xterm")
+          .first()
+          .waitFor({ state: "visible", ...soon });
+        await expect.poll(() => shop.price(), soon).toBe("8\n");
+        expect(shop.model.asked).toEqual(["降价"]);
+      },
+      { surface: "terminal" },
+    ));
+
+  it("runs a command of Codex only after the person allows it, and continues after a restart", () =>
+    Shop.open(
+      async (shop) => {
+        const lower = { name: "exec_command", input: { cmd: "echo 8 > price.txt" } };
+        shop.model.script("先改一次", { text: "我来改价格。", tools: [lower] });
+        await shop.start("先改一次价格");
+        await shop.chat.locator(".ci-actions").waitFor({ state: "visible", ...soon });
+        expect(await shop.price()).toBe("10\n");
+        // Unlike Claude Code, Codex offers no way to refuse and go on.
+        await shop.decide("拒绝并停止这一轮");
+        await shop.sees("已中断这一轮。");
+        expect(await shop.price()).toBe("10\n");
+
+        shop.model.script("再改一次", { tools: [lower] }, { text: "改完了。" });
+        await shop.say("再改一次价格");
+        await shop.decide(/^允许(?!并)/u);
+        await shop.sees("改完了。");
+        expect(await shop.price()).toBe("8\n");
+
+        await shop.restartInto("改一次价格");
+        await shop.sees("改完了。");
+        shop.model.script("改过几次", { text: "一次。" });
+        await shop.say("你改过几次");
+        await shop.sees("一次。");
+        expect(shop.model.latest).toContain("再改一次价格");
+      },
+      { codex: true },
+    ));
 });
