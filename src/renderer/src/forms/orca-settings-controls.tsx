@@ -100,7 +100,8 @@ export function SettingsSegmented<T extends string>({
   onChange,
 }: {
   ariaLabel: string;
-  value: T;
+  /** Undefined until it is known: none is marked. */
+  value: T | undefined;
   options: ReadonlyArray<{ value: T; label: string; disabled?: boolean }>;
   disabled?: boolean;
   onChange(value: T): void;

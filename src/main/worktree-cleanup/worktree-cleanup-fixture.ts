@@ -30,7 +30,7 @@ export interface CleanupFixture {
   env: NodeJS.ProcessEnv;
   git(cwd: string, ...args: string[]): Promise<string>;
   write(path: string, content: string): void;
-  run(request: Record<string, unknown>, options?: { path?: string; home?: string }): Promise<Record<string, unknown>>;
+  run(request: Record<string, unknown>, options?: { path?: string; home?: string; script?: string }): Promise<Record<string, unknown>>;
   /**
    * A `tmux` on PATH that prints these panes for `list-panes -a`, and a `ps` that shows a tmux server
    * for each of `servers` (its arguments; the default server when none are given).
@@ -76,7 +76,7 @@ export function cleanupFixture(): CleanupFixture {
       writeFileSync(path, content);
     },
     run: async (request, options = {}) => {
-      const result = await runPython(["-I", "-B", "-c", worktreeCleanupScript], JSON.stringify({ v: 1, seconds: 60, ...request }), home, {
+      const result = await runPython(["-I", "-B", "-c", options.script ?? worktreeCleanupScript], JSON.stringify({ v: 1, seconds: 60, ...request }), home, {
         ...env,
         ...(options.path ? { PATH: `${options.path}:${env.PATH}` } : {}),
         ...(options.home ? { HOME: options.home } : {}),

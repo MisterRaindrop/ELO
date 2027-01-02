@@ -5,12 +5,16 @@
 // commits on no remote, the sessions that end), and an unmerged branch is kept and said so rather
 // than force-deleted (Orca's preserved branches). The evidence and its wording are worktree
 // cleanup's (src/shared/worktree-cleanup.ts, src/renderer/src/cleanup/worktree-cleanup-model.ts).
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { deletionLabel, useDeletingWorktrees, WorktreeJobsContext } from "../cleanup/worktree-jobs";
+import { worktreeKey } from "./worktree-groups";
 import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import {
   hasWorktreeCleanupLock,
   WORKTREE_CLEANUP_LOCKS,
+  isWorktreeCleanupAccepted,
+  type WorktreeCleanupRemoveAnswer,
   worktreeCleanupChannels,
   type WorktreeCleanupCandidate,
   type WorktreeCleanupInspectInput,
@@ -31,6 +35,7 @@ export interface WorktreeDeleteTarget {
 
 const copy = {
   "zh-CN": {
+    reasons: { unmerged: "可能有未合并的提交", moved: "分支已变化", "checked-out": "其他 worktree 可能正在使用这个分支", gone: "找不到分支", interrupted: "删除中断过，分支没有再处理" },
     title: (label: string) => `删除 worktree「${label}」？`,
     checking: "正在检查这个 worktree…",
     failed: "没能检查这个 worktree",
@@ -48,6 +53,7 @@ const copy = {
     ok: "好",
   },
   en: {
+    reasons: { unmerged: "it may contain unmerged commits", moved: "the branch changed", "checked-out": "another worktree may be using it", gone: "branch not found", interrupted: "the deletion was interrupted" },
     title: (label: string) => `Delete worktree “${label}”?`,
     checking: "Checking this worktree…",
     failed: "Could not check this worktree",
@@ -89,6 +95,13 @@ type Phase =
   | { kind: "removing"; candidate: WorktreeCleanupCandidate }
   | { kind: "kept"; branch: string; reason?: string };
 
+export function keptBranchText(language: Language, branch: string, reason?: string): string {
+  const t = copy[language];
+  const explanation = reason && Object.hasOwn(t.reasons, reason)
+    ? t.reasons[reason as keyof typeof t.reasons] : reason;
+  return t.kept(branch, explanation);
+}
+
 export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, onClose, onDeleted, onDisableConfirm, initialResult }: {
   language: Language;
   target: WorktreeDeleteTarget;
@@ -102,6 +115,8 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
   /** The worktree is gone (its branch deleted or kept). */
   onDeleted(result: WorktreeCleanupRemoveResult): void;
 }): React.JSX.Element {
+  const jobs = useContext(WorktreeJobsContext);
+  const active = useDeletingWorktrees().get(worktreeKey(target.hostId, target.path));
   const t = copy[language];
   const [phase, setPhase] = useState<Phase>(() => initialResult?.branch?.outcome === "kept"
     ? { kind: "kept", branch: initialResult.branch.name, reason: initialResult.branch.reason }
@@ -134,7 +149,13 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
       hostId: target.hostId,
       ...(sessionCwds ? { sessionCwds } : {}),
     };
-    void invoke<WorktreeCleanupRemoveResult>(worktreeCleanupChannels.remove, input).then((result) => {
+    const send = () => invoke<WorktreeCleanupRemoveAnswer>(worktreeCleanupChannels.remove, input);
+    void (jobs ? jobs.submit(candidate, send) : send()).then((result) => {
+      if (isWorktreeCleanupAccepted(result)) {
+        if (dontAsk) onDisableConfirm?.();
+        onClose();
+        return;
+      }
       if (!result.ok) {
         setPhase({ kind: "ready", candidate, error: result.error ?? t.failed, ...(result.stale ? { stale: true } : {}) });
         return;
@@ -169,12 +190,13 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
       >
         <h2 id="wtd-title">{t.title(target.label)}</h2>
         <p className="wtd-path">{target.path}</p>
+        {active && <p className="wtd-status" role="status">{deletionLabel(active, language)}</p>}
         {phase.kind === "checking" ? <p className="wtd-status" role="status">{t.checking}</p> : null}
         {phase.kind === "error" ? <p className="wtd-error" role="alert">{t.failed}：{phase.message}</p> : null}
         {phase.kind === "kept" ? (
           <>
             <p className="wtd-status" role="status">{t.removed}</p>
-            <p className="wtd-kept">{t.kept(phase.branch, phase.reason)}</p>
+            <p className="wtd-kept">{keptBranchText(language, phase.branch, phase.reason)}</p>
           </>
         ) : null}
         {candidate ? (
@@ -213,7 +235,7 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
               {phase.kind === "error" || (phase.kind === "ready" && phase.stale) ? <button type="button" onClick={() => inspect()}>{t.recheck}</button> : null}
               <button type="button" onClick={close} disabled={busy}>{candidate && !locks.length ? t.cancel : t.close}</button>
               {candidate && !locks.length && !(phase.kind === "ready" && phase.stale) ? (
-                <button type="button" className="wtd-danger" disabled={busy} onClick={() => remove(candidate)}>{busy ? t.removing : t.remove}</button>
+                <button type="button" className="wtd-danger" disabled={busy || Boolean(active)} onClick={() => remove(candidate)}>{busy ? t.removing : t.remove}</button>
               ) : null}
             </>
           )}

@@ -1,13 +1,15 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AutopilotProject, RunWorktreeInfo } from "../../shared/autopilot-contracts";
 import type { HostRecord } from "../../shared/contracts";
+import { gitDiscards } from "../worktrees/worktree-guard-fixture";
+import { setWorktreeTimingSink, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
 import { DirectLockBusyError, WorktreeRuntime, shortRunId, type ManagedRunWorktree } from "./WorktreeRuntime";
 
@@ -75,6 +77,9 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+let discards: ReturnType<typeof gitDiscards>;
+beforeEach(() => { discards = gitDiscards(); });
 
 describe("WorktreeRuntime (local)", () => {
   it("computes deterministic, collision-free 8-hex SHA-256 shortRunId values", () => {
@@ -245,6 +250,17 @@ describe("WorktreeRuntime (local)", () => {
     expect(gitSync(repo, ["branch", "--list", "moshi/*"])).toBe("");
   });
 
+  it("removes the read-only directories a failed setup left, too", async () => {
+    const repo = await initGitRepo();
+    const root = await makeTempDir("moshi-wt-root-");
+    const runtime = new WorktreeRuntime({ worktreeRoot: root });
+    const project = makeProject({ path: repo, setupCommands: ["mkdir -p node_modules/a/b; touch node_modules/a/b/c; chmod -R a-w node_modules/a; exit 7"] });
+
+    await expect(runtime.prepare(project, "read-only", false)).rejects.toThrow(/Setup command failed.*worktree rollback: removed/u);
+    expect(readdirSync(root)).toEqual([]);
+    expect(gitSync(repo, ["branch", "--list", "moshi/*"])).toBe("");
+  });
+
   it("cleans up when git worktree add itself fails after creating the checkout", async () => {
     const repo = await initGitRepo();
     const hook = join(repo, ".git", "hooks", "post-checkout");
@@ -300,6 +316,52 @@ describe("WorktreeRuntime (local)", () => {
     await expect(runtime.rollback(project, worktree)).resolves.toMatchObject({ status: "preserved", reason: expect.stringContaining("locked") });
     expect(await readFile(join(worktree.workPath, "unfinished.txt"), "utf8")).toBe("keep me");
     expect(gitSync(repo, ["rev-parse", worktree.branch!])).toBe(worktree.baseCommit);
+  });
+
+  it("preserves a worktree that holds another repository", async () => {
+    const repo = await initGitRepo();
+    await writeFile(join(repo, ".gitignore"), "vendor/\n");
+    gitSync(repo, ["add", ".gitignore"]);
+    gitSync(repo, ["commit", "-m", "ignore"]);
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, setupCommands: ["git init -q vendor/tool && exit 3"] });
+
+    await expect(runtime.prepare(project, "nested", false)).rejects.toThrow(/worktree rollback: The worktree contains another repository: .*vendor\/tool/u);
+    expect(gitSync(repo, ["worktree", "list", "--porcelain"])).toContain(shortRunId("nested"));
+  });
+
+  it("preserves a submodule's own commit when git cannot read the worktree's status", async () => {
+    const library = await initGitRepo();
+    const repo = await initGitRepo();
+    gitSync(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", library, "lib"]);
+    gitSync(repo, ["commit", "-m", "submodule"]);
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, setupCommands: [[
+      "git -c protocol.file.allow=always submodule update -q --init",
+      "git -C lib -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m 'only here'",
+      "git submodule deinit -q -f lib",
+      "printf damaged > \"$(git rev-parse --git-path index)\"",
+      "exit 3",
+    ].join(" && ")] });
+
+    await expect(runtime.prepare(project, "submodule", false)).rejects.toThrow(/worktree rollback: Moshi could not check/u);
+    const [, checkout] = gitSync(repo, ["worktree", "list", "--porcelain"]).match(/^worktree (.*moshi-wt-root-.*)$/mu)!;
+    const lib = join(gitSync(checkout!, ["rev-parse", "--absolute-git-dir"]), "modules", "lib");
+    expect(gitSync(lib, ["--work-tree=/", "log", "--all", "--format=%s", "HEAD", "--"])).toContain("only here");
+  });
+
+  it("preserves a commit made on a detached HEAD while it looks", async () => {
+    const repo = await initGitRepo();
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo });
+    const worktree = await runtime.prepare(project, "detached", false);
+    vi.spyOn(runtime as unknown as { bystanders(): Promise<undefined> }, "bystanders").mockImplementation(async () => {
+      gitSync(worktree.rootPath!, ["checkout", "-q", "--detach"]);
+      gitSync(worktree.rootPath!, ["commit", "-q", "--allow-empty", "-m", "only here"]);
+      return undefined;
+    });
+    await expect(runtime.rollback(project, worktree)).resolves.toMatchObject({ status: "preserved" });
+    expect(existsSync(worktree.rootPath!)).toBe(true);
   });
 
   it("preserves the branch after its commits have already been merged", async () => {
@@ -403,6 +465,70 @@ describe("WorktreeRuntime (local)", () => {
     // cleanWorktree on direct_lock is a safe no-op
     await runtime.cleanWorktree(project, { mode: "direct_lock", repoPath: repo, workPath: repo }, true);
     expect(existsSync(repo)).toBe(true);
+  });
+
+  it("does not merge or push without the commits made on another branch or a detached HEAD", async () => {
+    for (const [name, leave, where] of [["switched", "git checkout -q -b elsewhere", "elsewhere"], ["detached", "git checkout -q --detach", "detached HEAD"]] as const) {
+      const repo = await initGitRepo();
+      const remote = await makeTempDir("moshi-wt-bare-");
+      gitSync(remote, ["init", "-q", "--bare"]);
+      gitSync(repo, ["remote", "add", "origin", remote]);
+      const base = gitSync(repo, ["rev-parse", "main"]);
+      const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+      const project = makeProject({ path: repo, baseBranch: "main", setupCommands: [leave] });
+      const wt = await runtime.prepare(project, name, false);
+      await writeFile(join(wt.workPath, "feature.txt"), "x\n");
+      const { commitSha } = await runtime.commit(project, wt, "feat: x");
+
+      await expect(runtime.mergeToBase(project, wt, "main")).rejects.toThrow(where);
+      await expect(runtime.pushBranch(project, wt)).rejects.toThrow(where);
+      expect(gitSync(repo, ["rev-parse", "main"])).toBe(base);
+      expect(gitSync(remote, ["for-each-ref"])).toBe("");
+
+      // Once the run's branch has them, it does not matter what is checked out.
+      gitSync(repo, ["branch", "-f", wt.branch!, commitSha]);
+      await runtime.pushBranch(project, wt);
+      expect(await runtime.mergeToBase(project, wt, "main")).toEqual({ commitSha });
+    }
+  });
+
+  it("times creation by stage, also when setup fails", async () => {
+    const timings: WorktreeTiming[] = [];
+    setWorktreeTimingSink((timing) => timings.push(timing));
+    try {
+      const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+      const project = makeProject({ path: await initGitRepo(), isolation: "worktree", setupCommands: ["true"] });
+      await runtime.prepare(project, "run-timed001", false);
+      await expect(runtime.prepare({ ...project, setupCommands: ["exit 3"] }, "run-timed002", false)).rejects.toThrow("Setup command failed");
+    } finally {
+      setWorktreeTimingSink(undefined);
+    }
+    expect(timings.map(({ operation, source, ok, stagesMs }) => [operation, source, ok, Object.keys(stagesMs)])).toEqual([
+      ["create", "autopilot", true, ["create", "copy", "setup"]],
+      ["create", "autopilot", false, ["create", "copy", "setup"]],
+    ]);
+  });
+
+  it("drops only its own record: another worktree whose directory is missing keeps its own", async () => {
+    const repo = await initGitRepo();
+    const elsewhere = await makeTempDir("moshi-wt-unmounted-");
+    const unmounted = join(elsewhere, "checkout");
+    gitSync(repo, ["worktree", "add", "--detach", unmounted]);
+    await writeFile(join(unmounted, "only-here.txt"), "x\n", "utf8");
+    gitSync(unmounted, ["add", "-A"]);
+    gitSync(unmounted, ["commit", "-m", "only on this detached HEAD"]);
+    const commit = gitSync(unmounted, ["rev-parse", "HEAD"]);
+    // An unplugged disk: the directory is away for now, git's record names its only commit.
+    await rename(unmounted, join(elsewhere, "away"));
+
+    const runtime = new WorktreeRuntime({ worktreeRoot: await makeTempDir("moshi-wt-root-") });
+    const project = makeProject({ path: repo, isolation: "worktree" });
+    const wt = await runtime.prepare(project, "run-prune001", false);
+    await runtime.cleanWorktree(project, wt, true);
+
+    const listed = gitSync(repo, ["worktree", "list", "--porcelain"]);
+    expect(listed).not.toContain(wt.workPath);
+    expect(listed).toContain(commit);
   });
 
   it("detects uncommitted changes accurately via hasUncommittedChanges", async () => {
@@ -533,6 +659,9 @@ describe("WorktreeRuntime (SSH)", () => {
       if (argv[0] === "git" && argv[3] === "rev-parse" && argv[4] === "--abbrev-ref") {
         return { stdout: "main\n", stderr: "", exitCode: 0 };
       }
+      if (argv[0] === "git" && argv[3] === "rev-list" && argv[4] === "--count") {
+        return { stdout: "0\n", stderr: "", exitCode: 0 };
+      }
       if (argv[0] === "git" && argv[3] === "rev-parse" && argv[4] === "--show-toplevel") {
         return { stdout: `${argv[2]}\n`, stderr: "", exitCode: 0 };
       }
@@ -592,16 +721,8 @@ describe("WorktreeRuntime (SSH)", () => {
       ),
     ).toBe(true);
 
-    await runtime.cleanWorktree(project, wt, false);
-    expect(
-      calls.some(
-        (argv) =>
-          argv[0] === "git" &&
-          argv[3] === "worktree" &&
-          argv[4] === "remove" &&
-          argv[5] === wt.workPath,
-      ),
-    ).toBe(true);
+    await expect(runtime.cleanWorktree(project, wt, false)).rejects.toThrow();
+    expect(discards).toEqual([[remoteHost, { repo: wt.repoPath, path: wt.workPath, force: false }]]);
   });
 
   it("rolls back a remote setup failure through the same Git ownership checks", async () => {

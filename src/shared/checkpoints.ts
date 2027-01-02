@@ -17,6 +17,7 @@ export interface CheckpointRecord {
   hostId: string;
   directory: string;
   repositoryRoot: string;
+  workspaceId?: string;
   label: string;
   createdAt: number;
   treeHash: string;

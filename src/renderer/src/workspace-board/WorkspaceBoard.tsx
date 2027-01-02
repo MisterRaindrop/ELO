@@ -1,3 +1,5 @@
+import { useDeletingWorktrees } from "../cleanup/worktree-jobs";
+import { worktreeKey } from "../session/worktree-groups";
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 // Full Orca-style Workspace Board (工作区看板): customizable status lanes, pointer drag-and-drop
 // across and within lanes, pin drop bar, multi-select + marquee area selection, live search,
@@ -37,7 +39,6 @@ import type { WorktreeInvoke } from "../session/useWorktreeOverviews";
 import {
   addWorkspaceBoardKeys,
   applyWorkspaceBoardMetaUpdates,
-  cleanDeletedWorktreeState,
   getEligibleParents,
   getWorktreeDescendants,
   hideProject,
@@ -52,6 +53,7 @@ import {
   setWorktreeDetails,
   setWorktreeParent,
   setWorktreeShown,
+  cleanDeletedWorktreeState,
   setWorktreeSleeping,
   setWorktreesPinned,
   setWorktreeUnread,
@@ -398,6 +400,8 @@ export function WorkspaceBoard({
   const deferredQuery = useDeferredValue(query);
   const projection = useMemo(() => filterWorkspaceBoardProjection(boardIndex, deferredQuery), [boardIndex, deferredQuery]);
 
+  const deleting = useDeletingWorktrees();
+  const isDeleting = useCallback((item: WorkspaceBoardItem) => deleting.has(worktreeKey(item.hostId, item.path)), [deleting]);
   const allBoardIds = useMemo(() => projection.filteredItems.map((item) => item.key), [projection.filteredItems]);
   const renderedIds = useMemo(() => projection.renderedItems.map((item) => item.key), [projection.renderedItems]);
 
@@ -593,7 +597,7 @@ export function WorkspaceBoard({
     fromSidebar?: boolean;
   }) => {
     const validKeys = [...new Set(drop.keys)].filter((key) => projection.itemByKey.has(key));
-    if (!validKeys.length) return;
+    if (!validKeys.length || validKeys.some((key) => isDeleting(projection.itemByKey.get(key)!))) return;
 
     const fullLaneIds = projection.unfilteredLaneIds.get(drop.status) ?? [];
     const renderedLaneIds = (projection.laneViews.get(drop.status)?.items ?? []).map((item) => item.key);
@@ -639,7 +643,7 @@ export function WorkspaceBoard({
         ...(writeManualOrder && orderResult.changed && sortBy !== "manual" ? { sortBy: "manual" } : {}),
       });
     });
-  }, [commitProjects, projection, rankByKey, shouldWriteDropManualOrder, sortBy]);
+  }, [commitProjects, isDeleting, projection, rankByKey, shouldWriteDropManualOrder, sortBy]);
 
   const removeFromBoard = useCallback((keys: readonly string[]) => {
     const membershipKeys = keys.flatMap((key) => {
@@ -795,7 +799,7 @@ export function WorkspaceBoard({
   ), []);
 
   const sleepTargetsSafe = useCallback((targets: readonly SidebarWorktreeView[]) => {
-    if (!targets.length) return;
+    if (!targets.length || targets.some((item) => deleting.has(item.key))) return;
     const generations = new Map<string, number>();
     for (const target of targets) {
       generations.set(target.key, bumpSleepGen(target.key));
@@ -816,7 +820,7 @@ export function WorkspaceBoard({
       return;
     }
     commitIfCurrent();
-  }, [bumpSleepGen, commitProjects, onSleepWorktrees, runAction, t.sleepFailed]);
+  }, [bumpSleepGen, commitProjects, deleting, onSleepWorktrees, runAction, t.sleepFailed]);
 
   const wakeKeysSafe = useCallback((keys: readonly string[]) => {
     if (!keys.length) return;
@@ -830,6 +834,7 @@ export function WorkspaceBoard({
     selectionRef.current = { renderedIds, selectedKeys, selectionAnchorId };
   }, [renderedIds, selectedKeys, selectionAnchorId]);
   const handleCardClick = useCallback((event: React.MouseEvent<HTMLElement>, item: WorkspaceBoardItem) => {
+    if (isDeleting(item)) return;
     const isMac = navigator.userAgent.includes("Mac");
     const intent = getSelectionIntent(event.nativeEvent, isMac);
     if (intent !== "replace") {
@@ -871,7 +876,7 @@ export function WorkspaceBoard({
       return;
     }
     onNewSession({ hostId: item.hostId, directory: item.path, fromWorktree: item.isWorktree });
-  }, [onNewSession, onOpenChat, onOpenSession, wakeKeysSafe]);
+  }, [isDeleting, onNewSession, onOpenChat, onOpenSession, wakeKeysSafe]);
 
   const handleCardContextMenu = useCallback((event: React.MouseEvent<HTMLElement>, item: WorkspaceBoardItem) => {
     setSwipedCardKey(null);
@@ -1120,7 +1125,7 @@ export function WorkspaceBoard({
       .map((key) => projection.itemByKey.get(key))
       .filter((item): item is WorkspaceBoardItem => Boolean(item));
     const primary = projection.itemByKey.get(contextMenu.primaryKey) ?? targets[0];
-    if (!primary || targets.length === 0) return null;
+    if (!primary || targets.length === 0 || targets.some(isDeleting)) return null;
 
     // Multi-selection batch context menu
     if (targets.length > 1) {
@@ -1278,7 +1283,7 @@ export function WorkspaceBoard({
     const hasActiveWorkIn = (view: SidebarWorktreeView): boolean =>
       view.sessions.length > 0 || view.chats.some((c) => c.status !== "stopped" && c.status !== "unavailable");
     const eligibleParents = getEligibleParents(repoWorktrees, projects.worktreeParents, wt.key);
-    const validParent = wt.parentKey ? worktreeByKey.get(wt.parentKey) : undefined;
+    const validParent = wt.parentKey && !deleting.has(wt.parentKey) ? worktreeByKey.get(wt.parentKey) : undefined;
     const isUnread = Boolean(wt.manualUnread || wt.sessions.some((s) => unreadCompletedSessionIds.has(s.id)));
     const repoKey = projectKey(wt.hostId, wt.repo);
     const allRepoPaths = [
@@ -1638,9 +1643,11 @@ export function WorkspaceBoard({
             invoke={worktreeInvoke}
             onClose={() => setDialog(null)}
             onDeleted={(result) => {
-              onRefreshWorktrees?.(dialog.target.hostId);
-              commitProjects((current) => cleanDeletedWorktreeState(current, dialog.target.hostId, dialog.target.path));
-              onWorktreeDeleted?.(dialog.target, result);
+              if (onWorktreeDeleted) onWorktreeDeleted(dialog.target, result);
+              else {
+                onRefreshWorktrees?.(dialog.target.hostId);
+                commitProjects((current) => cleanDeletedWorktreeState(current, dialog.target.hostId, dialog.target.path));
+              }
             }}
           />
         ) : dialog.kind === "settings" && worktreeInvoke ? (

@@ -28,9 +28,10 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import {
+  isWorktreeCleanupAccepted,
   isWorktreeCleanupBulkSelectable,
   needsWorktreeCleanupForce,
   needsWorktreeCleanupReview,
@@ -38,6 +39,8 @@ import {
   type WorktreeCleanupCandidate,
   type WorktreeCleanupHost,
   type WorktreeCleanupHostScan,
+  type WorktreeCleanupJob,
+  type WorktreeCleanupRemoveAnswer,
   type WorktreeCleanupRemoveResult,
   type WorktreeCleanupSession,
 } from "../../../shared/worktree-cleanup";
@@ -63,6 +66,10 @@ import { localeTag } from "../locale";
 import { useFocusScope } from "../focus-scope";
 import { CloudSessionBadge } from "../app/WorkspaceTitlebar";
 import { cloudSessionCloseNote } from "../session/SessionDeleteDialog";
+import { keptBranchText } from "../session/WorktreeDeleteDialog";
+import type { DeletedWorktreeEntry } from "../session/new-session-draft";
+import { worktreeKey } from "../session/worktree-groups";
+import { deletionLabel, useDeletingWorktrees, WorktreeJobsContext } from "./worktree-jobs";
 import "./worktree-cleanup.css";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -173,6 +180,7 @@ const copy = {
     sessions: "运行中",
     created: (value: string) => `创建于 ${value}`,
     deletingRow: "正在删除…",
+    deleteFailed: "未能删除 worktree",
     queuedRow: "已加入删除队列",
     confirmTitle: (count: number) => `删除 ${count} 个 worktree`,
     permanent: "这将永久删除它们的本地文件，无法撤销。",
@@ -270,6 +278,7 @@ const copy = {
     sessions: "Running",
     created: (value: string) => `Created ${value}`,
     deletingRow: "Deleting…",
+    deleteFailed: "Could not delete the worktree",
     queuedRow: "Queued for deletion",
     confirmTitle: (count: number) => `Delete ${count} worktrees`,
     permanent: "This permanently deletes their local files. You can't undo this.",
@@ -331,6 +340,8 @@ interface Notice {
 
 export function WorktreeCleanupDialog({ language, onClose, inline = false, onExpandDialog, expandDialogLabel, expandButtonRef, onIgnoredChange, onBusyChange, restoredEntry, scope, sessionCwds, directories, onOpenDirectory, onRemoved, invoke = bridgeInvoke }: WorktreeCleanupDialogProps): React.JSX.Element {
   const t = copy[language];
+  const jobs = useContext(WorktreeJobsContext);
+  const active = useDeletingWorktrees();
   const [hosts, setHosts] = useState<WorktreeCleanupHost[]>();
   const [scans, setScans] = useState<Record<string, WorktreeCleanupHostScan>>({});
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
@@ -354,6 +365,7 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
   const [now, setNow] = useState(() => Date.now());
   const scopeApplied = useRef(!scope?.directory);
   const scanRound = useRef(0);
+  const removedDuringScan = useRef(new Set<string>());
   const mounted = useRef(true);
   // Set again on every mount: React's development StrictMode unmounts and remounts once, and a flag
   // left false by that drops every scan result, so the dialog stays on 正在检查 forever.
@@ -365,6 +377,7 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
 
   const scanAll = useCallback(async (options?: { force?: boolean }) => {
     const round = ++scanRound.current;
+    removedDuringScan.current.clear();
     const useCache = inline && !options?.force;
     setListing(true);
     setListError(undefined);
@@ -406,7 +419,9 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
         const repos = scopeRepos(result.candidates, scope);
         if (repos.length) setFilters((current) => ({ ...current, repos }));
       }
-      setScans((current) => ({ ...current, [host.hostId]: result }));
+      // A scan can have listed a directory just before its deletion finished.
+      const candidates = result.candidates.filter((row) => !removedDuringScan.current.has(row.id));
+      setScans((current) => ({ ...current, [host.hostId]: { ...result, candidates } }));
       setPending((current) => {
         const next = new Set(current);
         next.delete(host.hostId);
@@ -443,6 +458,24 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
     });
   }, [restoredEntry]);
 
+  const dropRow = useCallback((hostId: string, path: string) => {
+    setScans((current) => {
+      const scan = current[hostId];
+      if (!scan?.candidates.some((row) => row.path === path)) return current;
+      return { ...current, [hostId]: { ...scan, candidates: scan.candidates.filter((row) => row.path !== path) } };
+    });
+  }, []);
+
+  useEffect(() => jobs?.observe((job) => {
+    if (job.state === "completed") {
+      removedDuringScan.current.add(job.id);
+      dropRow(job.hostId, job.path);
+    } else {
+      const error = job.result?.error || t.deleteFailed;
+      setFailures((current) => ({ ...current, [job.id]: job.result?.stale ? `${error} ${t.staleHint}` : error }));
+    }
+  }), [jobs, dropRow, t]);
+
   const candidates = useMemo(() => Object.values(scans).flatMap((scan) => scan.candidates), [scans]);
   const byId = useMemo(() => new Map(candidates.map((candidate) => [candidate.id, candidate])), [candidates]);
 
@@ -473,8 +506,21 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
     window.addEventListener("keydown", onWindowKeyDown, true);
     return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [inline, view]);
-  const bulkIds = useMemo(() => busy ? [] : visible.filter((candidate) => isWorktreeCleanupBulkSelectable(candidate) && !rowState[candidate.id]).map((candidate) => candidate.id), [busy, rowState, visible]);
+  useEffect(() => {
+    if (!active.size) return;
+    setSelected((current) => {
+      const next = new Set(current);
+      for (const job of active.values()) next.delete(job.id);
+      return next.size === current.size ? current : next;
+    });
+  }, [active]);
+
+  const runningJob = useCallback((row: WorktreeCleanupCandidate) => active.get(worktreeKey(row.hostId, row.path)), [active]);
+  const available = useCallback((row: WorktreeCleanupCandidate | undefined): row is WorktreeCleanupCandidate =>
+    row !== undefined && !runningJob(row) && !rowState[row.id] && isSelectable(row), [rowState, runningJob]);
+  const bulkIds = useMemo(() => busy ? [] : visible.filter((candidate) => isWorktreeCleanupBulkSelectable(candidate) && !runningJob(candidate) && !rowState[candidate.id]).map((candidate) => candidate.id), [busy, rowState, runningJob, visible]);
   const scanningNow = listing || pending.size > 0;
+  const submitting = progress !== undefined;
   // Periodic background refresh in inline mode (every 5 min) instead of live/continuous rescanning.
   const scanAllRef = useRef(scanAll);
   scanAllRef.current = scanAll;
@@ -483,15 +529,15 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
   const selectedSizeRef = useRef(selected.size);
   selectedSizeRef.current = selected.size;
   useEffect(() => {
-    if (!inline || view !== "list" || busy) return;
+    if (!inline || view !== "list" || submitting) return;
     const timer = window.setInterval(() => {
       if (!document.hidden && !scanningRef.current && selectedSizeRef.current === 0) {
         void scanAllRef.current({ force: true });
       }
     }, INLINE_CACHE_TTL_MS);
     return () => window.clearInterval(timer);
-  }, [busy, inline, view]);
-  const selectedRows = useMemo(() => [...selected].map((id) => byId.get(id)).filter((candidate): candidate is WorktreeCleanupCandidate => Boolean(candidate) && isSelectable(candidate!)), [byId, selected]);
+  }, [inline, submitting, view]);
+  const selectedRows = useMemo(() => [...selected].map((id) => byId.get(id)).filter(available), [available, byId, selected]);
 
   // Orca: a filter change deselects what it hides, and says so.
   const filtersRef = useRef(filters);
@@ -569,8 +615,8 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
 
   const openConfirm = (ids: string[]): void => {
     // Not while a scan runs: its answer would replace the rows being confirmed.
-    if (busy || scanningNow) return;
-    const rows = ids.map((id) => byId.get(id)).filter((candidate): candidate is WorktreeCleanupCandidate => Boolean(candidate) && isSelectable(candidate!));
+    if (submitting || scanningNow) return;
+    const rows = ids.map((id) => byId.get(id)).filter(available);
     if (!rows.length) return;
     setConfirmRows(rows);
     setView("confirm");
@@ -580,73 +626,108 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
   // confirms again what is there now, never facts that arrived after they looked.
   useEffect(() => {
     if (view !== "confirm" && view !== "stop") return;
-    if (confirmRows.every((candidate) => byId.get(candidate.id)?.token === candidate.token)) return;
+    if (confirmRows.every((candidate) => !runningJob(candidate) && byId.get(candidate.id)?.token === candidate.token)) return;
     setView("list");
     setConfirmRows([]);
     setNotices((list) => [...list, { tone: "info", text: t.refreshed }]);
-  }, [byId, confirmRows, t, view]);
+  }, [byId, confirmRows, runningJob, t, view]);
 
   const runDeletion = async (): Promise<void> => {
-    const rows = [...confirmRows].sort((left, right) => right.path.length - left.path.length);
+    const rows = confirmRows.filter(available).sort((left, right) => right.path.length - left.path.length);
     if (!rows.length) return;
     setView("deleting");
     setNotices([]);
-    setFailures({});
+    setFailures((current) => {
+      const next = { ...current };
+      for (const row of rows) delete next[row.id];
+      return next;
+    });
     setRowState(Object.fromEntries(rows.map((candidate) => [candidate.id, "queued" as const])));
     setProgress({ done: 0, failed: 0, total: rows.length });
-    const removed: Array<{ hostId: string; path: string }> = [];
-    const nextFailures: Record<string, string> = {};
+    const removed: DeletedWorktreeEntry[] = [];
+    const retry = new Set<string>();
+    let done = 0;
+    let failed = 0;
     let kept = 0;
+    const otherBranches: string[] = [];
     let stale = false;
-    // One at a time, deepest path first: each row's result is its own, and a nested worktree goes before its parent.
-    for (const candidate of rows) {
-      if (mounted.current) setRowState((current) => ({ ...current, [candidate.id]: "deleting" }));
-      let result: WorktreeCleanupRemoveResult;
-      try {
-        result = await invoke<WorktreeCleanupRemoveResult>(worktreeCleanupChannels.remove, {
-          id: candidate.id,
-          token: candidate.token,
-          acknowledged: needsWorktreeCleanupReview(candidate),
-          endSessions: candidate.running.sessions.length > 0,
-          deleteBranch,
-          ...(sessionCwds ? { sessionCwds } : {}),
-        });
-      } catch (error) {
-        result = { id: candidate.id, ok: false, error: errorText(error), endedSessions: [] };
-      }
+    let submitted = false;
+    let background = false;
+    const summarize = (): void => {
+      if (!submitted || done + failed !== rows.length || !mounted.current) return;
+      setNotices((list) => [
+        ...list,
+        ...(done ? [{ tone: "info" as const, text: t.done(done, kept) }] : []),
+        ...otherBranches.map((text) => ({ tone: "info" as const, text })),
+        ...(failed ? [{ tone: "danger" as const, text: t.someFailed(failed) }] : []),
+        ...(stale ? [{ tone: "danger" as const, text: t.staleHint }] : []),
+      ]);
+    };
+    const record = (result: WorktreeCleanupRemoveResult): void => {
       if (result.ok) {
-        removed.push({ hostId: candidate.hostId, path: candidate.path });
-        if (result.branch?.outcome === "kept" && result.branch.reason === "unmerged") kept += 1;
+        done += 1;
+        const branch = result.branch;
+        if (branch?.outcome === "kept" && branch.reason !== "option" && branch.reason !== "gone") {
+          if (branch.reason === "unmerged") kept += 1;
+          else otherBranches.push(keptBranchText(language, branch.name, branch.reason));
+        }
       } else {
-        nextFailures[candidate.id] = result.error ?? "";
+        failed += 1;
         if (result.stale) stale = true;
       }
-      if (!mounted.current) continue;
-      setRowState((current) => {
-        const next = { ...current };
-        if (result.ok) next[candidate.id] = "done";
-        else delete next[candidate.id];
-        return next;
+      summarize();
+    };
+    // A nested worktree goes before its parent. Only submission is serial when main owns the job.
+    for (const candidate of rows) {
+      if (mounted.current) setRowState((current) => ({ ...current, [candidate.id]: "deleting" }));
+      const send = () => invoke<WorktreeCleanupRemoveAnswer>(worktreeCleanupChannels.remove, {
+        id: candidate.id,
+        token: candidate.token,
+        acknowledged: needsWorktreeCleanupReview(candidate),
+        endSessions: candidate.running.sessions.length > 0,
+        deleteBranch,
+        ...(sessionCwds ? { sessionCwds } : {}),
       });
-      if (!result.ok) setFailures((current) => ({ ...current, [candidate.id]: result.error ?? "" }));
-      setProgress((current) => current && ({ ...current, done: current.done + (result.ok ? 1 : 0), failed: current.failed + (result.ok ? 0 : 1) }));
-      if (result.ok) {
-        setScans((current) => {
-          const scan = current[candidate.hostId];
-          return scan ? { ...current, [candidate.hostId]: { ...scan, candidates: scan.candidates.filter((row) => row.id !== candidate.id) } } : current;
+      const result = await (jobs ? jobs.submit(candidate, send, (job) => {
+        if (!mounted.current) return false;
+        record(job.result ?? { id: candidate.id, ok: job.state === "completed", endedSessions: [] });
+        return true;
+      }) : send()).catch((error): WorktreeCleanupRemoveAnswer => ({ id: candidate.id, ok: false, error: errorText(error), endedSessions: [] }));
+      const accepted = isWorktreeCleanupAccepted(result);
+      if (mounted.current) {
+        setRowState((current) => {
+          const next = { ...current };
+          if (!accepted && result.ok) next[candidate.id] = "done";
+          else delete next[candidate.id];
+          return next;
         });
       }
+      if (accepted) {
+        if (!background && mounted.current) setView("list");
+        background = true;
+        continue;
+      }
+      record(result);
+      if (result.ok) {
+        const { hostId, path, repo } = candidate;
+        removed.push(jobs ? {
+          hostId, path, repo, endedSessions: result.endedSessions,
+          ...(result.removedChats ? { removedChats: result.removedChats } : {}),
+        } : { hostId, path });
+      }
+      if (!mounted.current) continue;
+      if (!result.ok) {
+        retry.add(candidate.id);
+        setFailures((current) => ({ ...current, [candidate.id]: result.error || t.deleteFailed }));
+      }
+      setProgress({ done, failed, total: rows.length });
+      if (result.ok) dropRow(candidate.hostId, candidate.path);
     }
     if (removed.length) onRemoved?.(removed);
     if (!mounted.current) return;
-    setFailures(nextFailures);
-    setSelected((current) => new Set([...current].filter((id) => nextFailures[id] !== undefined)));
-    const failedCount = Object.keys(nextFailures).length;
-    setNotices([
-      ...(removed.length ? [{ tone: "info" as const, text: t.done(removed.length, kept) }] : []),
-      ...(failedCount ? [{ tone: "danger" as const, text: t.someFailed(failedCount) }] : []),
-      ...(stale ? [{ tone: "danger" as const, text: t.staleHint }] : []),
-    ]);
+    submitted = true;
+    summarize();
+    setSelected(retry);
     setProgress(undefined);
     setRowState({});
     setConfirmRows([]);
@@ -709,7 +790,7 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
               <p role="status">{scanning ? t.scanning(totalHosts - pending.size, totalHosts) : lastScan ? t.updated(relativeTime(lastScan, now, language)) : ""}</p>
             </div>
             <div className="wtc-header__actions">
-              <button type="button" onClick={() => void scanAll({ force: true })} disabled={scanning}>{t.refresh}</button>
+              <button type="button" onClick={() => void scanAll({ force: true })} disabled={scanning || submitting}>{t.refresh}</button>
               {inline && onExpandDialog && expandDialogLabel ? (
                 <button ref={expandButtonRef} type="button" onClick={onExpandDialog}>{expandDialogLabel}</button>
               ) : null}
@@ -737,13 +818,14 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
               <span>{t.selected(selectedRows.length)} · {t.showing(visible.length, candidates.length)}</span>
             </label>
             {hasActiveCleanupFilters(filters) ? <button type="button" onClick={() => setFilters(defaultCleanupFilters())}>{t.clearFilters}</button> : null}
-            <button type="button" className="wtc-danger" disabled={!selectedRows.length || scanning} onClick={() => openConfirm(selectedRows.map((candidate) => candidate.id))}>{t.deleteSelected(selectedRows.length)}</button>
+            <button type="button" className="wtc-danger" disabled={!selectedRows.length || scanning || submitting} onClick={() => openConfirm(selectedRows.map((candidate) => candidate.id))}>{t.deleteSelected(selectedRows.length)}</button>
           </div>
           <ul className="wtc-rows" aria-label={t.title} aria-busy={scanning}>
             {visible.map((candidate) => (
               <Row key={candidate.id} candidate={candidate} t={t} language={language} now={now} multipleHosts={multipleHosts}
-                selected={selected.has(candidate.id)} expanded={expanded.has(candidate.id)} phase={listPhase(rowState[candidate.id])} failure={failures[candidate.id]}
-                removable={!scanning}
+                selected={selected.has(candidate.id) && !runningJob(candidate)} expanded={expanded.has(candidate.id)} phase={listPhase(rowState[candidate.id])}
+                job={runningJob(candidate)} failure={failures[candidate.id]}
+                removable={!scanning && !submitting}
                 size={showSizes ? formatSize(sizes[candidate.id]) : undefined}
                 onToggle={() => setSelected((current) => toggle(current, candidate.id))}
                 onExpand={() => setExpanded((current) => toggle(current, candidate.id))}
@@ -877,7 +959,7 @@ function CleanupSessions({ sessions, language }: { sessions: readonly WorktreeCl
   </>;
 }
 
-function Row({ candidate, t, language, now, multipleHosts, selected, expanded, phase, failure, size, removable, onToggle, onExpand, onIgnore, onRestore, onRemove, onOpen }: {
+function Row({ candidate, t, language, now, multipleHosts, selected, expanded, job, phase, failure, size, removable, onToggle, onExpand, onIgnore, onRestore, onRemove, onOpen }: {
   candidate: WorktreeCleanupCandidate;
   t: Copy;
   language: Language;
@@ -885,6 +967,7 @@ function Row({ candidate, t, language, now, multipleHosts, selected, expanded, p
   multipleHosts: boolean;
   selected: boolean;
   expanded: boolean;
+  job?: WorktreeCleanupJob | undefined;
   phase?: "queued" | "deleting";
   failure?: string;
   size?: string;
@@ -897,15 +980,17 @@ function Row({ candidate, t, language, now, multipleHosts, selected, expanded, p
   onRemove(): void;
   onOpen?(): void;
 }): React.JSX.Element {
-  const selectable = isSelectable(candidate) && !phase;
+  const deleting = Boolean(job || phase);
+  const status = job ? deletionLabel(job, language) : phase === "queued" ? t.queuedRow : t.deletingRow;
+  const selectable = isSelectable(candidate) && !deleting;
   const facts = candidateFacts(candidate, language);
   const label = multipleHosts ? `${candidate.name} · ${candidate.hostName}` : candidate.name;
   const dismissed = candidate.flags.includes("dismissed");
   const lastActive = relativeTime(candidate.lastActivityAt, now, language);
   return (
-    <li className={`wtc-row${selected ? " wtc-row--selected" : ""}${phase ? " wtc-row--busy" : ""}`} aria-label={label}>
+    <li className={`wtc-row${selected ? " wtc-row--selected" : ""}${deleting ? " wtc-row--busy" : ""}`} aria-label={label}>
       <div className="wtc-row__check">
-        {phase ? <span className="wtc-spinner" aria-label={phase === "queued" ? t.queuedRow : t.deletingRow} />
+        {deleting ? <span className="wtc-spinner" aria-label={status} />
           : selectable ? <input type="checkbox" checked={selected} aria-label={t.select(label)} onChange={onToggle} />
             : <span className="wtc-lock" role="img" aria-label={t.lockedRow} title={t.lockedRow}><Glyph name="lock" /></span>}
       </div>
@@ -917,7 +1002,7 @@ function Row({ candidate, t, language, now, multipleHosts, selected, expanded, p
           {candidate.branch ? <code>{candidate.branch}</code> : <code>{t.detached}</code>}
         </div>
         <div className="wtc-row__facts">
-          {phase ? <span className="wtc-pill wtc-pill--danger">{phase === "queued" ? t.queuedRow : t.deletingRow}</span>
+          {deleting ? <span className="wtc-pill" role="status">{status}</span>
             : facts.map((fact, index) => {
               // candidateFacts lists sessions immediately after the flags. Identical session names are allowed.
               const session = candidate.running.sessions[index - candidate.flags.length];
@@ -931,15 +1016,15 @@ function Row({ candidate, t, language, now, multipleHosts, selected, expanded, p
         {candidate.running.sessions.some((session) => session.cloud) ? (
           <div className="wtc-confirm__loss" style={{ fontSize: 12, marginTop: 4 }}>{cloudSessionCloseNote(language)}</div>
         ) : null}
-        {failure ? <p className="wtc-row__failure" role="alert">{failure}</p> : null}
+        {failure && !deleting ? <p className="wtc-row__failure" role="alert">{failure}</p> : null}
         {expanded ? <Details candidate={candidate} t={t} language={language} now={now} /> : null}
       </div>
       <div className="wtc-row__side">
         <div className="wtc-row__actions">
-          {onOpen && !candidate.missing ? <button type="button" className="wtc-icon" title={t.open} aria-label={`${t.open}：${label}`} onClick={onOpen}><Glyph name="open" /></button> : null}
+          {onOpen && !deleting && !candidate.missing ? <button type="button" className="wtc-icon" title={t.open} aria-label={`${t.open}：${label}`} onClick={onOpen}><Glyph name="open" /></button> : null}
           {dismissed
-            ? <button type="button" className="wtc-icon" title={t.stopIgnoring} aria-label={t.stopIgnoringNamed(label)} onClick={onRestore} disabled={Boolean(phase)}><Glyph name="eye" /></button>
-            : <button type="button" className="wtc-icon" title={t.ignore} aria-label={t.ignoreNamed(label)} onClick={onIgnore} disabled={Boolean(phase)}><Glyph name="eyeOff" /></button>}
+            ? <button type="button" className="wtc-icon" title={t.stopIgnoring} aria-label={t.stopIgnoringNamed(label)} onClick={onRestore} disabled={deleting}><Glyph name="eye" /></button>
+            : <button type="button" className="wtc-icon" title={t.ignore} aria-label={t.ignoreNamed(label)} onClick={onIgnore} disabled={deleting}><Glyph name="eyeOff" /></button>}
           {selectable ? <button type="button" className="wtc-icon wtc-icon--danger" title={t.remove} aria-label={t.removeNamed(label)} onClick={onRemove} disabled={!removable}><Glyph name="trash" /></button> : null}
         </div>
         <span className="wtc-row__metric" title={t.lastActive(lastActive)}>{lastActive}</span>

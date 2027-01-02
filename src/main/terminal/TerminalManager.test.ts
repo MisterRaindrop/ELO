@@ -1,6 +1,7 @@
 import { TerminalSessionEndedError } from "./TerminalSessionEndedError";
 import { describe, expect, it, vi } from "vitest";
 import { TerminalManager } from "./TerminalManager";
+import { deletingWorktree } from "../worktrees/worktree-guard-fixture";
 import type { DisposableLike, PtyExitEvent, PtyLike, PtySpawn } from "./types";
 
 class FakePty implements PtyLike {
@@ -64,6 +65,25 @@ function createManager(spawn: PtySpawn, noteTmuxClients = true, createConnection
 }
 
 describe("TerminalManager", () => {
+  it("opens no plain shell in a worktree that is being deleted, but still attaches to a session there", async () => {
+    const spawn = vi.fn(() => new FakePty());
+    let provider: "shell" | "tmux" = "shell";
+    const manager = new TerminalManager({
+      spawn,
+      resolveTarget: () => ({
+        host: { id: "host-1", address: "server.test", sshPort: 22, username: "dev", authKind: "ssh-agent", preferredTransport: "ssh" },
+        session: { id: "session-1", provider, remoteSessionId: "work", cwd: "/w/gone" },
+      }),
+    });
+    deletingWorktree("/w/gone");
+    const view = { hostId: "host-1", sessionId: "session-1", columns: 80, rows: 24 };
+    await expect(manager.open(view)).rejects.toThrow("正在删除");
+    expect(spawn).not.toHaveBeenCalled();
+    provider = "tmux";
+    await manager.open(view);
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
   it("has a tmux client note its name only where window sizing takes part", async () => {
     for (const note of [true, false]) {
       const commands: string[] = [];

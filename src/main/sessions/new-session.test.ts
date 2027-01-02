@@ -867,7 +867,7 @@ describe("startNewSession", () => {
     expect(dependencies.worktreeSettings).toHaveBeenCalledWith(host, "/srv/example-repo");
     // The task name goes to the host as an argument, made into a branch, never into the script.
     expect(vi.mocked(commands.run).mock.calls[0][1].slice(3)).toEqual(["moshi-worktree", "/srv/example-repo", "head", "", "1a2b3c4d", "", "2000", "moshi/fix-login", "suffix", "fix-login"]);
-    expect(vi.mocked(commands.run).mock.calls[1][1].slice(3)).toEqual(["moshi-worktree-provision", "/srv/example-repo", "/home/dev/.moshi/worktrees/example-repo-1a2b3c4d", "1", "node_modules", ".cache"]);
+    expect(vi.mocked(commands.run).mock.calls[1][1].slice(3)).toEqual(["moshi-worktree-provision", "/srv/example-repo", "/home/dev/.moshi/worktrees/example-repo-1a2b3c4d", "1", "1", "node_modules", ".cache"]);
     expect(vi.mocked(commands.run).mock.calls[1][2]).toMatchObject({ stdin: "pnpm install\n" });
     expectClaudeLaunch(backend, `bash ${runner} && `, " '修一下 登录'");
     // While the setup script runs nothing in front of the shell says anything about the Agent.

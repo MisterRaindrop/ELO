@@ -97,6 +97,7 @@ import {
 import {
   CHAT_CONTINUE_TEXT, RESTART_CONTINUED_NOTICE, USAGE_LIMIT_CONTINUED_NOTICE, restartRecovery, usageLimitContinueAt, usageLimitRecovery, type ChatRecoverySettings,
 } from "./chat-recovery";
+import { holdWorktree } from "../worktrees/worktree-guard";
 import { readHistoryPage } from "./history";
 import { StructuredChatLedger } from "./structured-chat-ledger";
 import { AGENT_SESSION_ID, type StoredTurnCheckpoint, type StructuredChatStore } from "./structured-chat-store";
@@ -1040,6 +1041,15 @@ export class StructuredChatService {
   }
 
   async create(value: unknown): Promise<CreateStructuredChatResult> {
+    const held: Array<() => void> = [];
+    try {
+      return await this.createHolding(value, held);
+    } finally {
+      for (const release of held) release();
+    }
+  }
+
+  private async createHolding(value: unknown, held: Array<() => void>): Promise<CreateStructuredChatResult> {
     if (!isRecord(value)) throw new Error("新建聊天的请求无效");
     if (value.cloud !== undefined) {
       throw new Error("Phase 1 云端会话仅支持终端模式，不支持本地结构化聊天 / Cloud sessions run in terminal mode only and cannot start as local structured chat");
@@ -1058,6 +1068,8 @@ export class StructuredChatService {
     const host = await this.requireHost(input.hostId);
     const local = this.options.isLocal(host);
     let cwd = input.directory ?? (local ? homedir() : await this.remoteHome(host));
+    // Until it is listed, a deletion cannot see that it starts there.
+    held.push(holdWorktree(host, cwd));
     let worktree: CreateStructuredChatResult["worktree"];
     if (input.checkout === "worktree") {
       if (!this.options.commands) throw new Error("这个版本不能在主机上新建 worktree");
@@ -2726,12 +2738,14 @@ export class StructuredChatService {
     if (chat.connection && !chat.connection.ended) return chat.connection;
     if (chat.starting) return chat.starting;
     const startGeneration = chat.generation;
+    let release: (() => void) | undefined;
     const starting = (async (): Promise<ChatConnection> => {
       const host = await this.options.host(chat.record.hostId);
       if (!host) {
         chat.unavailable = "这台主机已从 Moshi 中删除";
         throw new Error(chat.unavailable);
       }
+      release = holdWorktree(host, chat.record.cwd);
       // Earlier rows go in before anything new is said.
       if (chat.history === "none" || chat.history === "loading") await this.loadHistory(chat);
       const local = this.options.isLocal(host);
@@ -2833,6 +2847,7 @@ export class StructuredChatService {
       chat.stoppedReason = `${(error instanceof Error ? error.message : String(error)).replace(/[。.]$/u, "")}。发消息会再试一次`;
       throw error;
     } finally {
+      release?.();
       chat.starting = undefined;
       this.schedule(chat, true);
     }

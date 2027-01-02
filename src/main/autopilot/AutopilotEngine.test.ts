@@ -24,6 +24,7 @@ import {
 } from "../agents/agent-backend";
 import type { ManagedRunWorktree } from "./WorktreeRuntime";
 import { AutopilotBrowserHost } from "./AutopilotBrowserHost";
+import { deletingWorktree, heldWorktrees } from "../worktrees/worktree-guard-fixture";
 import {
   AutopilotEngine,
   RATE_LIMIT_SAFETY_MARGIN_MS,
@@ -234,6 +235,94 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
 }
 
 describe("AutopilotEngine", () => {
+  it("keeps a deletion out of its directories while a run is going, and starts none that waited in one being deleted", async () => {
+    const store = new InMemoryAutopilotStore();
+    store.projects.set("proj-1", makeProject({ path: "/w/project", verifyCommands: [] }));
+    const finish: Array<() => void> = [];
+    const run = vi.fn(async () => { await new Promise<void>((resolve) => { finish.push(resolve); }); return { sessionId: "s", text: "" }; });
+    const agent = { id: "codex", label: "Codex", capabilities: { enforcesReadOnly: true, resume: true, approvals: true, questions: true, locations: ["local"] }, availability: async () => ({ ok: true }), run } as unknown as AgentBackend;
+    const worktrees = makeWorktreeStub({
+      prepare: vi.fn(async (_project, id, _readOnly, checkpoint) => {
+        const root = id === store.listRuns()[0]?.id ? "/w/run" : "/w/sub";
+        const worktree = { mode: "worktree" as const, location: { kind: "local" as const }, repoPath: "/w/project", workPath: `${root}/app`, rootPath: root, ownerRef: "refs/moshi/autopilot/x", branch: "moshi/ap-1", baseCommit: "a".repeat(40) };
+        checkpoint?.(worktree);
+        duringSetup.push(held.includes(root));
+        return worktree;
+      }),
+    });
+    const engine = new AutopilotEngine({
+      store, worktrees, backends: new AgentBackendRegistry([agent]), verifier: { runSuite: vi.fn(async () => ({ passed: true, results: [] })), runCrossReview: vi.fn() } as never, control: makeControlStub(),
+    });
+    const held = heldWorktrees();
+    const duringSetup: boolean[] = [];
+    engine.start();
+    const first = engine.enqueue({ projectId: "proj-1", goal: "First" });
+    await waitFor(() => finish.length === 1);
+    expect([...held].sort()).toEqual(["/w/project", "/w/run", "/w/run/app"]);
+    const worker = await engine.spawnSubWorker(first.id, 0, { prompt: "Aside", worktree: true });
+    await waitFor(() => finish.length === 2);
+    expect(held).toContain("/w/sub");
+    expect(duringSetup).toEqual([true, true]);
+    finish[1]!();
+    await engine.waitSubWorker(worker.id, 5_000);
+    expect(held).not.toContain("/w/sub");
+    finish[0]!();
+    await waitFor(() => held.length === 0);
+
+    // Queued before the deletion was asked for, taken up after.
+    await engine.stop();
+    const waiting = engine.enqueue({ projectId: "proj-1", goal: "Second" });
+    deletingWorktree("/w/project");
+    engine.start();
+    await waitFor(() => store.getRun(waiting.id)?.state === "failed");
+    expect(store.getRun(waiting.id)?.failure).toMatch(/正在删除|being deleted/u);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(worktrees.prepare).toHaveBeenCalledTimes(2);
+    await engine.stop();
+  });
+
+  it("does not roll back a worktree that is being deleted already", async () => {
+    const store = new InMemoryAutopilotStore();
+    store.projects.set("proj-1", makeProject({ path: "/w/project", verifyCommands: [] }));
+    const worktrees = makeWorktreeStub({ rollback: vi.fn(async () => ({ status: "removed" as const })) });
+    const engine = new AutopilotEngine({
+      store, worktrees, backends: new AgentBackendRegistry(), verifier: { runSuite: vi.fn(), runCrossReview: vi.fn() }, control: makeControlStub(),
+    });
+    const run = engine.enqueue({ projectId: "proj-1", goal: "First" });
+    store.updateRun(run.id, { worktree: { mode: "worktree", location: { kind: "local" }, repoPath: "/w/project", workPath: "/w/run", rootPath: "/w/run", ownerRef: "refs/moshi/autopilot/x", branch: "moshi/ap-1", baseCommit: "a".repeat(40) } as never });
+    deletingWorktree("/w/run");
+    engine.start();
+    await waitFor(() => store.getRun(run.id)?.state === "failed");
+    await engine.stop();
+    expect(worktrees.rollback).not.toHaveBeenCalled();
+  });
+
+  it("queues nothing in a worktree that is being deleted: a run that failed later would remove it itself", () => {
+    const store = new InMemoryAutopilotStore();
+    store.projects.set("proj-1", makeProject({ path: "/w/project" }));
+    const worktrees = makeWorktreeStub();
+    const engine = new AutopilotEngine({
+      store, worktrees, backends: new AgentBackendRegistry(), verifier: { runSuite: vi.fn(), runCrossReview: vi.fn() }, control: makeControlStub(),
+    });
+    const run = engine.enqueue({ projectId: "proj-1", goal: "First" });
+    const worktree = { mode: "worktree" as const, location: { kind: "local" as const }, repoPath: "/w/project", workPath: "/w/run", branch: "moshi/ap-1" };
+    store.updateRun(run.id, { state: "paused", worktree });
+
+    deletingWorktree("/w/run");
+    expect(() => engine.resume(run.id)).toThrow(/正在删除|being deleted/u);
+    store.updateRun(run.id, { state: "inbox_ready" });
+    expect(() => engine.followUp(run.id, "More")).toThrow(/正在删除|being deleted/u);
+    expect(store.getRun(run.id)?.state).toBe("inbox_ready");
+    // Its own worktree is gone already: the next run makes another.
+    store.updateRun(run.id, { worktree: { ...worktree, cleaned: true } });
+    expect(engine.followUp(run.id, "More").state).toBe("queued");
+
+    deletingWorktree("/w/project");
+    expect(() => engine.enqueue({ projectId: "proj-1", goal: "Second" })).toThrow(/正在删除|being deleted/u);
+    expect(store.listRuns()).toHaveLength(1);
+    expect(worktrees.cleanup).not.toHaveBeenCalled();
+  });
+
   it("scopes project model and effort to the default backend", () => {
     const store = new InMemoryAutopilotStore();
     store.projects.set("proj-1", makeProject({ defaultModel: "gpt", defaultEffort: "high" }));
@@ -1072,12 +1161,21 @@ describe("AutopilotEngine", () => {
     expect(worktrees.cleanup).toHaveBeenCalledTimes(1);
     expect(tasks.completeTask).toHaveBeenCalledWith("task-43");
 
+    // Merged is merged, also when the worktree has to stay.
+    const rKept = makeReadyRun("task-44");
+    vi.mocked(worktrees.cleanup).mockRejectedValueOnce(new Error("it holds another repository"));
+    expect(await engine.ship({ runId: rKept.id, action: "merge", cleanWorktree: true }))
+      .toMatchObject({ ok: true, message: expect.stringContaining("The worktree was kept: it holds another repository") });
+    expect(store.getRun(rKept.id)).toMatchObject({ state: "merged", worktree: expect.not.objectContaining({ cleaned: true }) });
+    expect(tasks.completeTask).toHaveBeenCalledWith("task-44");
+    vi.mocked(worktrees.cleanup).mockClear();
+
     // 4. discard
     const rDiscard = makeReadyRun();
     const discardRes = await engine.ship({ runId: rDiscard.id, action: "discard" });
     expect(discardRes.ok).toBe(true);
     expect(store.getRun(rDiscard.id)?.state).toBe("discarded");
-    expect(worktrees.cleanup).toHaveBeenCalledTimes(2);
+    expect(worktrees.cleanup).toHaveBeenCalledTimes(1);
   });
 
   it("builds safe terminalResumeCommand and enforces maxConcurrentRuns + startup recovery", async () => {

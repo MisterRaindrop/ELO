@@ -50,10 +50,12 @@ import {
   type WorktreeCleanupSession,
 } from "../../shared/worktree-cleanup";
 import { MOSHI_WORKTREE_ROOT } from "../../shared/worktrees";
+import { WorktreeTimer, type WorktreeTiming } from "../health/worktree-timing";
 import type { RemoteCommandRunner } from "../remote";
-import { parseRemoveAnswer, parseScanAnswer, parseSizesAnswer, type ScriptScan, type ScriptWorktree } from "./worktree-cleanup-protocol";
+import { parseRemoveAnswer, parseScanAnswer, parseSettleAnswer, parseSizesAnswer, REMOVE_REFUSALS, type ScriptScan, type ScriptSettle, type ScriptWorktree } from "./worktree-cleanup-protocol";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import type { WorktreeCleanupStore } from "./worktree-cleanup-store";
+import type { WorktreeTrash, WorktreeTrashPlace } from "./worktree-trash";
 
 /** Where the new-session page puts its worktrees on every host (session-worktree.ts). */
 const DEFAULT_SEED_ROOTS = [MOSHI_WORKTREE_ROOT];
@@ -61,6 +63,8 @@ const SCAN_SECONDS = 90;
 const REMOVE_SECONDS = 300;
 /** On top of the script's own budget: ssh connection setup and the answer's way back. */
 const GRACE_MS = 20_000;
+/** A removal started on a host is over after this long, also when the connection to it was lost. */
+export const REMOVE_ENDS_WITHIN_MS = REMOVE_SECONDS * 1000 + GRACE_MS;
 const MAX_DIRECTORIES = 500;
 
 export interface WorktreeCleanupServiceOptions {
@@ -85,6 +89,8 @@ export interface WorktreeCleanupServiceOptions {
     referenced?: () => Promise<readonly string[]>;
   };
   isLocal: (host: HostRecord) => boolean;
+  /** Lets a worktree on this Mac be gone before its files are deleted. */
+  trash?: Pick<WorktreeTrash, "place" | "add">;
   seedRoots?: readonly string[];
   scanSeconds?: number;
   now?: () => number;
@@ -98,9 +104,60 @@ export interface WorktreeCleanupActions {
   forgetChat?(chatId: string): Promise<void>;
 }
 
+/** What a removal needs to be told apart from another and followed up on: kept across a restart. */
+export interface WorktreeRemovalTarget {
+  hostId: string;
+  /** The machine the host record reached when the user confirmed. */
+  machine: string;
+  common: string;
+  path: string;
+  head?: string;
+  branch?: string;
+  /** The name of git's record of it, which tells it from one that was moved; absent when that could not be found. */
+  record?: string;
+  deleteBranch: boolean;
+  /** Where it goes before its files are deleted, when the host script finds that possible. */
+  trash?: WorktreeTrashPlace;
+}
+
+/** Told before each step, so that what it was up to is known if it never gets to answer. */
+export type WorktreeRemovalProgress = (step: { state: "checking" } | { state: "removing"; forget: readonly string[] }) => void;
+
+/** `unknown`: the host went away while it may have been removing. */
+export type WorktreeRemovalOutcome = WorktreeCleanupRemoveResult & { unknown?: true };
+
+/** A removal the user's request allows. Nothing has run yet; the worktree counts as being deleted until `run` ends or `release`. */
+export interface WorktreeRemovalAdmission {
+  candidate: WorktreeCleanupCandidate;
+  target: WorktreeRemovalTarget;
+  run(actions: WorktreeCleanupActions, progress?: WorktreeRemovalProgress): Promise<WorktreeRemovalOutcome>;
+  release(): void;
+}
+
+/** A deletion asked for by a caller that shows no evidence and confirms nothing. */
+export interface WorktreeDiscardRequest {
+  hostId: string;
+  /** A directory of its repository. */
+  repo: string;
+  path: string;
+  /** Gives up its uncommitted files. */
+  force?: boolean;
+}
+
+interface RemovalInput {
+  sessionCwds: Record<string, string>;
+  deleteBranch: boolean;
+  /** Nobody confirmed what goes along: its chats stay, and no commit of a submodule may be lost. */
+  unconfirmed?: true;
+  /** Nobody asked for --force either, so git is not given it, whatever the worktree holds. */
+  unforced?: true;
+  trash?: WorktreeTrashPlace;
+}
+
 interface StoredCandidate {
   candidate: WorktreeCleanupCandidate;
   common: string;
+  record?: string;
   statusDigest?: string;
   ignoredDigest?: string;
   machine: string;
@@ -108,10 +165,20 @@ interface StoredCandidate {
   others: string[];
   /** The tmux panes in it the user is shown ("session\tpane"); the removal accepts these and no other. */
   panes: string[];
+  submoduleCommits?: number | null;
   /** Stopped structured chats whose directory lies inside this worktree, forgotten once removed. */
   stoppedChatIds: string[];
   /** Nested repository or mount point found during a targeted preflight before ending sessions. */
-  nestedBlocker?: { code: "nested" | "mount" | "nested-unknown"; path?: string };
+  nestedBlocker?: { code: "nested" | "mount" | "undeletable" | "nested-unknown"; path?: string };
+}
+
+interface HostScanInput {
+  directories: readonly string[];
+  sessionCwds: Record<string, string>;
+  /** Only this worktree, by any name of its directory. */
+  only?: string;
+  checkNested?: boolean;
+  submoduleCommits?: boolean;
 }
 
 interface HostState {
@@ -168,6 +235,12 @@ function cleanDirectory(value: unknown): string | undefined {
   if (!text || text.length > 4_096 || /[\0\r\n]/u.test(text)) return undefined;
   if (!(text.startsWith("/") || text === "~" || text.startsWith("~/"))) return undefined;
   return text.length > 1 ? text.replace(/\/+$/u, "") || "/" : text;
+}
+
+/** A path as git lists it, for naming a worktree to delete: a name that ends in a space is another one. */
+function exactPath(value: unknown): string | undefined {
+  return typeof value === "string" && value.startsWith("/") && value.length <= 4_096 && !/[\0\r\n]/u.test(value)
+    ? value.replace(/(?!^)\/+$/u, "") : undefined;
 }
 
 function cleanCwds(value: unknown): Record<string, string> {
@@ -322,8 +395,8 @@ export class WorktreeCleanupService {
     const input = isRecord(value) ? value : {};
     const hostId = requireId(input.hostId, "host");
     const repo = cleanDirectory(input.repo);
-    const path = cleanDirectory(input.path);
-    if (!repo || !path || !path.startsWith("/")) throw new Error("Invalid worktree path");
+    const path = exactPath(input.path);
+    if (!repo || !path) throw new Error("Invalid worktree path");
     // Two requests at once (React StrictMode mounts the dialog twice) share one look, so a request
     // let go never replaces the row, and its token, that the other one shows.
     const key = `${hostId}\u0000${path}`;
@@ -337,18 +410,8 @@ export class WorktreeCleanupService {
   }
 
   private async look(hostId: string, repo: string, path: string, sessionCwds: unknown): Promise<WorktreeCleanupCandidate> {
-    const entry = this.options.snapshot().hosts.find((item) => item.host.id === hostId);
-    const host = await this.options.host(hostId);
-    if (!entry || !host) throw new Error("这台主机已从 Moshi 中删除");
-    if (!connected(entry)) throw new Error("主机未连接，没法检查这个 worktree");
-    let scanned;
-    try {
-      scanned = await this.scanHost(host, entry, { directories: [repo], sessionCwds: cleanCwds(sessionCwds), only: path });
-    } catch (error) {
-      throw new Error(hostFailure(error));
-    }
-    const stored = [...scanned.stored.values()].find((record) => record.candidate.path === path);
-    if (!stored) throw new Error(path === repo ? "这是仓库的主 checkout，不能删除" : "这个 worktree 已不存在，或不是这个仓库的 worktree");
+    const stored = await this.lookAt(hostId, { directories: [repo], sessionCwds: cleanCwds(sessionCwds), only: path });
+    if (stored?.candidate.path !== path) throw new Error(path === repo ? "这是仓库的主 checkout，不能删除" : "这个 worktree 已不存在，或不是这个仓库的 worktree");
     for (const [id, record] of this.inspected) if (record.candidate.hostId === hostId && record.candidate.path === path) this.inspected.delete(id);
     this.inspected.set(stored.candidate.id, stored);
     while (this.inspected.size > 50) this.inspected.delete(this.inspected.keys().next().value!);
@@ -359,6 +422,20 @@ export class WorktreeCleanupService {
       return { ...stored.candidate, git: { ...stored.candidate.git, clean: null } };
     }
     return stored.candidate;
+  }
+
+  /** One worktree as it is now; `only` is its path, or another name of its directory. */
+  private async lookAt(hostId: string, input: HostScanInput & { only: string }): Promise<StoredCandidate | undefined> {
+    const entry = this.options.snapshot().hosts.find((item) => item.host.id === hostId);
+    const host = await this.options.host(hostId);
+    if (!entry || !host) throw new Error("这台主机已从 Moshi 中删除");
+    if (!connected(entry) && !(input.submoduleCommits && this.options.isLocal(host))) throw new Error("主机未连接，没法检查这个 worktree");
+    try {
+      const { stored } = await this.scanHost(host, entry, input);
+      return [...stored.values()][0];
+    } catch (error) {
+      throw new Error(hostFailure(error));
+    }
   }
 
   /** `du` of the given rows, by row id; bytes, or null when it could not be measured. */
@@ -435,16 +512,21 @@ export class WorktreeCleanupService {
     return this.ignored();
   }
 
-  /**
-   * Deletes one row the user confirmed. Its host is looked at again first: the row must be the one
-   * the user saw (same scan, same host, same HEAD, branch, status and at-risk files) with no new
-   * session or tmux pane in it. Then the Moshi sessions in it are ended, and the host script
-   * verifies once more and removes it.
-   */
+  /** Deletes one row the user confirmed: `admit` and, when it is allowed, the removal itself. */
   async remove(value: unknown, actions: WorktreeCleanupActions): Promise<WorktreeCleanupRemoveResult> {
+    const admission = this.admit(value);
+    return "run" in admission ? admission.run(actions) : admission;
+  }
+
+  /**
+   * Whether the request names a row as the user saw it and confirms all it has to. The row is kept
+   * with the admission: a scan that retires its token meanwhile does not take the consent back, as
+   * the removal looks at the worktree again anyway.
+   */
+  admit(value: unknown): WorktreeCleanupRemoveResult | WorktreeRemovalAdmission {
     const input = isRecord(value) ? value : {};
     const id = requireId(input.id, "worktree");
-    const fail = (error: string, stale = false, endedSessions: string[] = []): WorktreeCleanupRemoveResult => ({ id, ok: false, error, endedSessions, ...(stale ? { stale: true } : {}) });
+    const fail = (error: string, stale = false): WorktreeCleanupRemoveResult => ({ id, ok: false, error, endedSessions: [], ...(stale ? { stale: true } : {}) });
     const stored = typeof input.token === "string" ? this.find(id, input.token) : undefined;
     if (!stored) return fail("这个 worktree 的信息已过期，请刷新后再删除", true);
     if (this.removing.has(id)) return fail("这个 worktree 正在删除");
@@ -456,21 +538,80 @@ export class WorktreeCleanupService {
       return fail("请先确认关闭云端会话的本机终端。关闭终端不会停止云端任务。");
     }
     if (confirmed.running.sessions.length > 0 && input.endSessions !== true) return fail("需要先同意结束在这个 worktree 里的会话");
-    this.removing.add(id);
+    return this.admission(stored, { sessionCwds: cleanCwds(input.sessionCwds), deleteBranch: input.deleteBranch === true });
+  }
+
+  /**
+   * For the phone, the CLI, Bots and Autopilot, which cannot show the user what goes along: the worktree
+   * is looked at now and has to be free of everything that would be lost or interrupted with it. `force`
+   * gives up its uncommitted files, as with git, and nothing else. Its branch and its chats stay.
+   */
+  async admitDiscard(request: WorktreeDiscardRequest): Promise<WorktreeCleanupRemoveResult | WorktreeRemovalAdmission> {
+    const repo = exactPath(request.repo);
+    const path = exactPath(request.path);
+    if (!repo || !path) throw new Error("Invalid worktree path");
+    const stored = await this.lookAt(requireId(request.hostId, "host"), { directories: [repo], sessionCwds: {}, only: path, submoduleCommits: true });
+    const refusal = !stored ? "这个 worktree 已不存在，或不是这个仓库的 worktree"
+      : this.removing.has(stored.candidate.id) ? "这个 worktree 正在删除"
+        : discardRefusal(stored, request.force === true);
+    if (refusal !== undefined || !stored) return { id: stored?.candidate.id ?? candidateId(request.hostId, path), ok: false, error: refusal, endedSessions: [] };
+    return this.admission(stored, { sessionCwds: {}, deleteBranch: false, unconfirmed: true, ...(request.force === true ? {} : { unforced: true }) });
+  }
+
+  private admission(stored: StoredCandidate, input: RemovalInput): WorktreeRemovalAdmission {
+    const { candidate } = stored;
+    const host = this.options.snapshot().hosts.find((item) => item.host.id === candidate.hostId)?.host;
+    const trash = host && this.options.isLocal(host) && !candidate.missing ? this.options.trash?.place(candidate.realPath, randomUUID()) : undefined;
+    this.removing.add(candidate.id);
+    return {
+      candidate,
+      target: {
+        hostId: candidate.hostId, machine: stored.machine, common: stored.common, path: candidate.path,
+        ...(candidate.head ? { head: candidate.head } : {}), ...(candidate.branch ? { branch: candidate.branch } : {}),
+        ...(stored.record ? { record: stored.record } : {}), deleteBranch: input.deleteBranch, ...(trash ? { trash } : {}),
+      },
+      run: (actions, progress) => this.removeAdmitted(stored, { ...input, ...(trash ? { trash } : {}) }, actions, progress),
+      release: () => { this.removing.delete(candidate.id); },
+    };
+  }
+
+  /**
+   * The host is looked at again first: the row must be the one the user saw (same scan, same host,
+   * same HEAD, branch, status and at-risk files) with no new session or tmux pane in it. Then the
+   * Moshi sessions in it are ended, and the host script verifies once more and removes it.
+   */
+  private async removeAdmitted(
+    stored: StoredCandidate,
+    input: RemovalInput,
+    actions: WorktreeCleanupActions,
+    progress?: WorktreeRemovalProgress,
+  ): Promise<WorktreeRemovalOutcome> {
+    const confirmed = stored.candidate;
+    const { id } = confirmed;
+    const fail = (error: string, stale = false, endedSessions: string[] = []): WorktreeCleanupRemoveResult => ({ id, ok: false, error, endedSessions, ...(stale ? { stale: true } : {}) });
+    let timer: WorktreeTimer | undefined;
+    let removed = false;
+    const detail: NonNullable<WorktreeTiming["detail"]> = {
+      missing: confirmed.missing, force: needsWorktreeCleanupForce(confirmed), ...(input.unconfirmed ? { unconfirmed: true } : {}),
+    };
     try {
+      progress?.({ state: "checking" });
       const host = await this.options.host(confirmed.hostId);
       if (!host) return fail("这台主机已从 Moshi 中删除", true);
+      timer = new WorktreeTimer({ operation: "remove", source: "cleanup" }, host);
       if (machineKey(host) !== stored.machine) return fail("主机设置已改动，请重新扫描", true);
       const entry = this.options.snapshot().hosts.find((item) => item.host.id === confirmed.hostId);
-      if (!entry || !connected(entry)) return fail("主机未连接，没有删除");
+      if (!entry || !(connected(entry) || (input.unconfirmed && this.options.isLocal(host)))) return fail("主机未连接，没有删除");
 
       // Orca's preflight: the newest look at the row decides, never the scan the user started from.
       let look: StoredCandidate | undefined;
       try {
-        const scanned = await this.scanHost(host, entry, { directories: [confirmed.repo], sessionCwds: cleanCwds(input.sessionCwds), only: confirmed.path, checkNested: true });
+        const scanned = await this.scanHost(host, entry, { directories: [confirmed.repo], sessionCwds: input.sessionCwds, only: confirmed.path, checkNested: true });
         look = [...scanned.stored.values()].find((record) => record.candidate.path === confirmed.path);
       } catch (error) {
         return fail(hostFailure(error));
+      } finally {
+        timer.mark("preflight");
       }
       const changed = "确认之后这个 worktree 有了变化，请刷新后再看";
       if (!look && !confirmed.missing) return fail("这个 worktree 已不存在", true);
@@ -509,6 +650,8 @@ export class WorktreeCleanupService {
         }
       }
 
+      timer.mark("endSessions");
+
       // Re-check Bot references after ending sessions so a conversation that bound this worktree meanwhile cannot lose it.
       const postEndBot = await this.resolveBotWorktreeGuard(host);
       if (isLockedByBot(postEndBot, confirmed.path, confirmed.realPath)) {
@@ -526,11 +669,14 @@ export class WorktreeCleanupService {
           head: confirmed.head ?? null, branch: confirmed.branch ?? null,
           status: stored.statusDigest ?? null, ignored: stored.ignoredDigest ?? null, missing: confirmed.missing,
           unpushed: confirmed.git.unpushed, landed: confirmed.git.landedIn ?? null,
+          detachedCommits: confirmed.git.detachedCommits ?? null, submodules: confirmed.git.submodules,
+          ...(input.unconfirmed ? { submoduleCommits: 0 } : {}),
         },
-        force: needsWorktreeCleanupForce(confirmed),
-        deleteBranch: input.deleteBranch === true,
+        force: !input.unforced && needsWorktreeCleanupForce(confirmed),
+        deleteBranch: input.deleteBranch,
         allowPanes: stored.panes,
         others: stored.others,
+        ...(input.trash ? { trash: input.trash } : {}),
       });
       const runRemove = async () => {
         const run = await this.options.runner.run(host, ["python3", "-I", "-B", "-c", worktreeCleanupScript], {
@@ -539,6 +685,8 @@ export class WorktreeCleanupService {
         });
         return parseRemoveAnswer(run.stdout);
       };
+      const chatsToForget = input.unconfirmed ? [] : [...new Set([...closedChatIds, ...(look?.stoppedChatIds ?? stored.stoppedChatIds)])];
+      progress?.({ state: "removing", forget: chatsToForget });
       let answer;
       try {
         answer = await runRemove();
@@ -548,29 +696,26 @@ export class WorktreeCleanupService {
           answer = await runRemove();
         }
       } catch (error) {
-        return fail(hostFailure(error), false, ended);
+        return { ...fail(hostFailure(error), false, ended), unknown: true };
+      } finally {
+        timer.mark("remove");
       }
+      for (const [name, ms] of Object.entries(answer.stages ?? {})) detail[`${name}Ms`] = ms;
       if (!answer.ok) {
-        const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running";
+        detail.refused = answer.code !== undefined && REMOVE_REFUSALS.has(answer.code) ? answer.code : "unknown";
+        const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running" || answer.code === "left";
         return fail(removeRefusal(answer.code, answer.error), stale, ended);
       }
-      const chatsToForget = [...new Set([...closedChatIds, ...(look?.stoppedChatIds ?? stored.stoppedChatIds)])];
-      const removedChats: string[] = [];
-      if (actions.forgetChat) {
-        for (const chatId of chatsToForget) {
-          try {
-            await actions.forgetChat(chatId);
-            removedChats.push(chatId);
-          } catch {
-            // The worktree is already deleted; chat removal is best-effort.
-          }
-        }
+      removed = true;
+      if (input.trash) detail.moved = answer.moved === true;
+      try {
+        if (answer.moved && input.trash) this.options.trash?.add(input.trash.id);
+      } catch (error) {
+        // Gone, but nothing would delete its files: found out again by `settle`, until that is written down.
+        return { ...fail(`没能记录待清理的文件：${errorText(error)}`, false, ended), unknown: true };
       }
-      for (const state of this.hostsState.values()) {
-        if (state.stored.delete(id)) state.result = { ...state.result, candidates: state.result.candidates.filter((candidate) => candidate.id !== id) };
-      }
-      this.inspected.delete(id);
-      await this.options.store.forget([{ hostId: confirmed.hostId, path: confirmed.path }]).catch(() => undefined);
+      const removedChats = await this.forgetWorktree(stored.candidate, chatsToForget, actions);
+      if (actions.forgetChat) timer.mark("forgetChats");
       return {
         id,
         ok: true,
@@ -580,7 +725,66 @@ export class WorktreeCleanupService {
       };
     } finally {
       this.removing.delete(id);
+      timer?.finish(removed, detail);
     }
+  }
+
+  /** After a worktree is gone: its chats, which cannot go on without it, its row and its 忽略. Answers the chats forgotten. */
+  async forgetWorktree(row: { id: string; hostId: string; path: string }, chats: readonly string[], actions: Pick<WorktreeCleanupActions, "forgetChat">): Promise<string[]> {
+    const removedChats: string[] = [];
+    for (const chatId of actions.forgetChat ? chats : []) {
+      try {
+        await actions.forgetChat!(chatId);
+        removedChats.push(chatId);
+      } catch {
+        // The worktree is already deleted; chat removal is best-effort.
+      }
+    }
+    for (const state of this.hostsState.values()) {
+      if (state.stored.delete(row.id)) state.result = { ...state.result, candidates: state.result.candidates.filter((candidate) => candidate.id !== row.id) };
+    }
+    this.inspected.delete(row.id);
+    await this.options.store.forget([{ hostId: row.hostId, path: row.path }]).catch(() => undefined);
+    return removedChats;
+  }
+
+  /**
+   * What became of a removal whose answer never came. Undefined while the host cannot be asked or is
+   * still at it, `unanswered` when it was asked and the look failed; an error when it never can be, or the
+   * removal is over without having removed. It starts no removal, whatever it finds.
+   */
+  async settle(target: WorktreeRemovalTarget): Promise<Extract<ScriptSettle, { removed: boolean }> | { error: string } | { unanswered: string } | undefined> {
+    const host = await this.options.host(target.hostId);
+    if (!host) return { error: "这台主机已从 Moshi 中删除，无法确认这个 worktree 是否已删除" };
+    if (machineKey(host) !== target.machine) return { error: "主机设置已改动，无法确认这个 worktree 是否已删除" };
+    if (!this.options.isLocal(host) && !connected(this.options.snapshot().hosts.find((item) => item.host.id === target.hostId))) return undefined;
+    // One left half-way in the trash is looked through once more.
+    const seconds = target.trash ? REMOVE_SECONDS : 60;
+    let stdout: string;
+    try {
+      ({ stdout } = await this.options.runner.run(host, ["python3", "-I", "-B", "-c", worktreeCleanupScript], {
+        stdin: JSON.stringify({
+          v: 1, op: "settle", seconds, common: target.common, path: target.path, record: target.record ?? null, branch: target.branch ?? null, deleteBranch: target.deleteBranch,
+          ...(target.trash ? { trash: target.trash } : {}),
+        }),
+        timeoutMs: seconds * 1000 + GRACE_MS,
+      }));
+    } catch (error) {
+      return { unanswered: hostFailure(error) };
+    }
+    let found: ScriptSettle;
+    try {
+      found = parseSettleAnswer(stdout);
+      if ("busy" in found) return undefined;
+      if (!found.removed && found.restored) return { error: "删除中断了，没有删除：这个 worktree 还在原来的位置，文件都在" };
+      if (!found.removed && found.elsewhere) return { error: "删除中断了，没法确认是否已删除：它可能被移到了别的位置。它的聊天记录都保留着" };
+    } catch (error) {
+      if ((error as { code?: unknown }).code === "quarantined") return { error: removeRefusal("quarantined", errorText(error)) };
+      return { error: `无法确认这个 worktree 是否已删除：${errorText(error)}` };
+    }
+    // Not caught: until that is written down, what became of it is not known.
+    if (found.removed && found.moved && target.trash) this.options.trash?.add(target.trash.id);
+    return found;
   }
 
   /** A row by id; with a token, only the look that gave it (a scan's, or the sidebar's inspect). */
@@ -627,7 +831,7 @@ export class WorktreeCleanupService {
   private async scanHost(
     host: HostRecord,
     entry: HostSnapshot,
-    input: { directories: readonly string[]; sessionCwds: Record<string, string>; only?: string; checkNested?: boolean },
+    input: HostScanInput,
   ): Promise<{ result: WorktreeCleanupHostScan; stored: Map<string, StoredCandidate> }> {
     const scannedAt = this.now();
     const running = await this.runningItems(host, entry, input.sessionCwds, input.only !== undefined);
@@ -652,6 +856,7 @@ export class WorktreeCleanupService {
         seedRoots: input.only ? [] : this.options.seedRoots ?? DEFAULT_SEED_ROOTS,
         ...(input.only ? { only: input.only } : {}),
         ...(input.checkNested ? { checkNested: true } : {}),
+        ...(input.submoduleCommits ? { submoduleCommits: true } : {}),
         probes: running.flatMap((item) => item.probes.map((probe) => ({ k: probe.key, p: probe.path }))),
       }),
       timeoutMs: seconds * 1000 + GRACE_MS,
@@ -668,12 +873,14 @@ export class WorktreeCleanupService {
       const record: StoredCandidate = {
         candidate,
         common: worktree.common,
+        ...(worktree.record ? { record: worktree.record } : {}),
         ...(worktree.status?.ok ? { statusDigest: worktree.status.digest } : {}),
         ...(worktree.ignored ? { ignoredDigest: worktree.ignored.digest } : {}),
         machine: machineKey(host),
         others: others.filter((path) => path !== worktree.real),
         panes: candidate.running.tmux.length ? (scan.tmux ?? []).filter((pane) => inside(pane.path, worktree.real) && candidate.running.tmux.includes(pane.session)).map((pane) => `${pane.session}\t${pane.pane}`) : [],
         stoppedChatIds,
+        ...(worktree.submoduleCommits !== undefined ? { submoduleCommits: worktree.submoduleCommits } : {}),
         ...(worktree.nestedBlocker ? { nestedBlocker: worktree.nestedBlocker } : {}),
       };
       stored.set(candidate.id, record);
@@ -760,6 +967,8 @@ export class WorktreeCleanupService {
     if (!worktree.utf8) flags.push("path-unreadable");
     if (worktree.locked !== undefined) flags.push("locked");
     if (worktree.detached && worktree.detachedCommits !== 0) flags.push("detached-commits");
+    // Dropping the record of a missing worktree deletes its git directory, its submodules' repositories with it.
+    if (worktree.missing && worktree.submodules) flags.push("submodules");
     if (!worktree.missing) {
       if (!status || !status.ok) flags.push("git-status-error");
       else {
@@ -862,6 +1071,27 @@ export class WorktreeCleanupService {
   }
 }
 
+/** Why a worktree is not deleted for a caller that cannot confirm anything; undefined when nothing stands in the way. */
+function discardRefusal({ candidate, submoduleCommits }: StoredCandidate, force: boolean): string | undefined {
+  const { flags, git, running } = candidate;
+  const has = (flag: WorktreeCleanupFlag): boolean => flags.includes(flag);
+  if (has("locked")) return removeRefusal("locked", undefined);
+  if (has("protected-path")) return removeRefusal("protected", undefined);
+  if (has("contains-worktree")) return removeRefusal("nested", git.nested[0]);
+  if (has("bot-in-use")) return "还有 Bot 对话在用这个 worktree，没有删除";
+  const working = [...running.sessions.map((session) => session.name), ...running.tmux];
+  if (working.length) return `还有会话在这个 worktree 里（${working.slice(0, 3).join("、").slice(0, 200)}），请先结束它再删除`;
+  if (has("tmux-unknown")) return removeRefusal("tmux", undefined);
+  if (has("detached-commits")) return "里面有不属于任何分支、标签或远端的提交，删除后就找不回来了，没有删除";
+  if (git.submodules && submoduleCommits !== 0) return "它的子模块里有（或可能有）没推送的提交，没有删除；请在电脑上的「Worktree 清理」里核对后再删除";
+  if (has("too-many-files")) return removeRefusal("too-many", undefined);
+  if (hasWorktreeCleanupLock(candidate)) return "没能检查完这个 worktree 的状态，没有删除";
+  // As git: their ignored files, and commits only their logs still name, would go along unseen.
+  if (git.submodules && !force) return "它带有子模块，没有删除。确定不要子模块里的文件时，请用强制删除（--force）";
+  if (has("dirty-files") && !force) return `里面有 ${git.changes} 处未提交的改动，没有删除。确定不要它们时，请用强制删除（--force）`;
+  return undefined;
+}
+
 function removeRefusal(code: string | undefined, detail: string | undefined): string {
   switch (code) {
     case "missing": return "这个 worktree 已不存在";
@@ -871,10 +1101,13 @@ function removeRefusal(code: string | undefined, detail: string | undefined): st
     case "nested": return detail ? `里面还有别的仓库或 worktree（${detail.slice(0, 300)}），没有删除` : "里面还有别的 worktree，没有删除";
     case "nested-unknown": return "没能检查完里面是否还有别的仓库（文件太多或有读不了的目录），没有删除；请在主机上自己删除它";
     case "mount": return `里面有挂载的目录（${(detail ?? "").slice(0, 300)}），git 会把挂载的内容一起删掉，没有删除`;
+    case "undeletable": return `里面有别的用户的文件（${(detail ?? "").slice(0, 300)}），ELO 没有权限删除，所以整个 worktree 都没有删除`;
     case "too-many": return "改动或 Git 忽略的文件太多，无法核对确认之后的变化，没有删除";
     case "running": return "有不在确认列表里的 tmux 会话在这个 worktree 里运行，没有删除";
     case "tmux": return "无法读取主机上的 tmux 会话，没有删除";
     case "protected": return "这个目录是根目录、主目录或其上级，或是一个符号链接，Moshi 不会删除它";
+    case "quarantined": return `没有删完，也没法放回原来的位置。文件都还在 ${(detail ?? "").slice(0, 500)}，请自己检查后处理`;
+    case "left": return `git 已经去掉它的记录，但有些文件删不掉，还在 ${(detail ?? "").slice(0, 500)}，请自己检查后删除`;
     case "git": return `git 没能删除它：${(detail ?? "").slice(0, 300)}`;
     default: return "删除请求无效";
   }

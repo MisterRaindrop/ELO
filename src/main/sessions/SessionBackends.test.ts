@@ -8,6 +8,7 @@ import { SessionBackends } from "./SessionBackends";
 import { DaemonBackend, type DaemonBackendClient } from "./DaemonBackend";
 import { TmuxBackend } from "./TmuxBackend";
 import { TmuxService } from "./TmuxService";
+import { deletingWorktree } from "../worktrees/worktree-guard-fixture";
 
 const host = { id: "h1" } as HostRecord;
 const session = (overrides: Partial<SessionRecord>): SessionRecord => ({
@@ -130,6 +131,17 @@ describe("creating a session", () => {
     // tmux unreachable (remote login off): nothing to clash with.
     vi.spyOn(tmux, "listSessions").mockRejectedValue(new Error("ssh: connect refused"));
     await expect(backends.createSession(local, { hostId: "mac", name: "work" })).resolves.toMatchObject({ name: "work", backend: "moshi" });
+  });
+
+  it("starts none in a worktree that is being deleted", async () => {
+    const tmux = new TmuxBackend({ run: vi.fn() } as unknown as RemoteCommandRunner);
+    const create = vi.spyOn(tmux, "createSession").mockImplementation(async (_host, input) => ({ name: input.name, windows: 1, attachedClients: 0 }));
+    const backends = new SessionBackends([tmux]);
+    const asked = deletingWorktree("/w/gone");
+    await expect(backends.createSession(host, { hostId: "h1", name: "a", cwd: "/w/gone" })).rejects.toThrow("正在删除");
+    expect(create).not.toHaveBeenCalled();
+    await expect(backends.createSession(host, { hostId: "h1", name: "a", cwd: "/w/kept" })).resolves.toMatchObject({ name: "a" });
+    expect(asked).toEqual([[host, "/w/gone"], [host, "/w/kept"]]);
   });
 });
 

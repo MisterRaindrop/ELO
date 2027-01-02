@@ -138,11 +138,126 @@ fn id(checkpoint: &CheckpointRecord) -> CheckpointIdInput {
 }
 
 #[tokio::test]
+async fn reused_worktree_path_rejects_old_checkpoints() {
+    for legacy in [false, true] {
+        let repo = Repo::new();
+        let linked = repo.data.with_file_name("linked");
+        let path = linked.to_str().unwrap();
+        repo.git(&["worktree", "add", "-b", "linked", path]);
+        let mut input = repo.create_input();
+        input.directory = path.into();
+        let record = repo.service.create(input.clone()).await.unwrap();
+        if legacy {
+            let mut old = json!(record);
+            old.as_object_mut().unwrap().remove("workspaceId");
+            old["createdAt"] = json!(1000);
+            repo.service.history.save(&[old]).unwrap();
+        }
+        repo.git(&["worktree", "remove", path]);
+        repo.git(&["worktree", "add", path, "linked"]);
+        let file = linked.join("tracked.txt");
+        fs::write(&file, "new checkout").unwrap();
+        let failure = repo
+            .service
+            .restore(id(&record))
+            .await
+            .expect_err("restored into replacement");
+        assert!(failure.message.contains("workspace"), "{failure}");
+        assert!(repo.service.diff(id(&record)).await.is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new checkout");
+        assert_eq!(repo.list().len(), 1);
+        fs::remove_file(&file).unwrap();
+        assert_ne!(repo.service.create(input).await.unwrap().id, record.id);
+        assert!(repo.service.restore(id(&record)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_workspace_id_is_read_only_and_invalid_ids_are_preserved() {
+    let repo = Repo::new();
+    let record = repo.create().await;
+    let file = repo.path.join(".git/moshi-workspace-id");
+    fs::remove_file(&file).unwrap();
+    assert!(repo.service.diff(id(&record)).await.is_err());
+    assert!(repo.service.restore(id(&record)).await.is_err());
+    assert!(!file.exists());
+    fs::write(&file, "invalid").unwrap();
+    assert!(repo.service.create(repo.create_input()).await.is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), "invalid");
+}
+
+#[tokio::test]
+async fn older_linked_checkout_accepts_legacy_history() {
+    let repo = Repo::new();
+    let linked = repo.data.with_file_name("linked");
+    let path = linked.to_str().unwrap();
+    repo.git(&["worktree", "add", "-b", "linked", path]);
+    let mut input = repo.create_input();
+    input.directory = path.into();
+    let record = repo.service.create(input.clone()).await.unwrap();
+    let mut old = json!(record);
+    old.as_object_mut().unwrap().remove("workspaceId");
+    repo.service.history.save(&[old]).unwrap();
+    let file = repo.path.join(".git/worktrees/linked/moshi-workspace-id");
+    fs::remove_file(&file).unwrap();
+    repo.service.diff(id(&record)).await.unwrap();
+    let backup = repo
+        .service
+        .restore(id(&record))
+        .await
+        .unwrap()
+        .safety_backup;
+    assert!(json!(backup).get("workspaceId").is_none());
+    assert!(!file.exists());
+    let current = repo.service.create(input).await.unwrap();
+    assert_ne!(current.id, backup.id);
+    let backup = repo
+        .service
+        .restore(id(&record))
+        .await
+        .unwrap()
+        .safety_backup;
+    assert_eq!(backup.workspace_id, current.workspace_id);
+}
+
+#[tokio::test]
+async fn preserves_ts_workspace_id_and_unknown_fields() {
+    let repo = Repo::new();
+    let mut ts = json!(repo.create().await);
+    ts["workspaceId"] = json!(state_id());
+    ts["futureField"] = json!({"version": 2});
+    repo.service.history.save(&[&ts]).unwrap();
+    repo.create().await;
+    let history: Vec<Value> = repo.service.history.load().unwrap();
+    assert_eq!(history.last().unwrap(), &ts);
+    assert_eq!(history.len(), 2);
+}
+
+#[tokio::test]
 async fn creates_and_deduplicates_private_snapshots() {
     let repo = Repo::new();
     repo.write("new.txt", "private content");
+    // Race the host commands directly, outside the process-wide mutation lock.
+    let directory = repo.path.to_str().unwrap();
+    let create_id = || repo.service.workspace("local", directory, None);
+    let (left, right) = tokio::join!(create_id(), create_id());
+    assert_eq!(left.unwrap(), right.unwrap());
     let (first, second) = tokio::join!(repo.create(), repo.create());
     assert_eq!(first, second);
+    let admin = repo.path.join(".git");
+    let workspace = fs::read_to_string(admin.join("moshi-workspace-id")).unwrap();
+    assert_eq!(json!(first)["workspaceId"], workspace.trim());
+    assert_eq!(
+        fs::read_dir(admin)
+            .unwrap()
+            .flatten()
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("moshi-workspace-id"))
+            .count(),
+        1
+    );
     assert_eq!(first.branch, "main");
     assert_eq!(first.summary, "1 file modified");
     assert_eq!(repo.list(), [first.clone()]);

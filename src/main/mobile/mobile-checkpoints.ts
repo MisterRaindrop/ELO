@@ -6,6 +6,7 @@ import { checkpointChannels } from "../../shared/checkpoints";
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandRunner } from "../remote";
 import { HostCommandRunner, outputExcerpt, succeededOrCut } from "../workbench/git-actions/host-command";
+import { startInWorktree } from "../worktrees/worktree-guard";
 import { writeMobileFile } from "./mobile-persistence";
 import { serializeWorkspaceMutation, workspaceForwarder, type RustCoreForwarder } from "../shell/ipc-routing-table";
 
@@ -20,6 +21,44 @@ const gitEnvironment = ["env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GI
 const gitCommand = ["git", "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
   "-c", "core.sparseCheckout=false", "-c", "submodule.recurse=false"];
 const diffOptions = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+// Keep the host protocol in sync with elo-workspace/src/checkpoints.rs.
+const workspaceIdentity = String.raw`
+set -eu
+umask 077
+candidate=$1
+legacy=$2
+shift 2
+"$@" rev-parse --show-toplevel
+admin=$("$@" rev-parse --absolute-git-dir)
+file="$admin/moshi-workspace-id"
+fail() { echo "Cannot verify checkpoint workspace identity" >&2; exit 1; }
+[ ! -L "$file" ] || fail
+if [ -n "$candidate" ] && [ ! -e "$file" ]; then
+  tmp=$(mktemp "$file.XXXXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' "$candidate" > "$tmp"
+  # The first writer wins. mv covers filesystems without hard links.
+  ln "$tmp" "$file" 2>/dev/null || [ -e "$file" ] || mv -n "$tmp" "$file"
+  rm -f "$tmp"
+  trap - EXIT
+fi
+id=
+if [ -e "$file" ]; then
+  [ -f "$file" ] || fail
+  id=$(cat "$file")
+  [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || fail
+elif [ -n "$candidate" ]; then
+  fail
+fi
+mtime=main
+marker="$admin/commondir"
+# Only linked worktrees have commondir, written once when Git creates them.
+if [ "$legacy" = yes ] && [ -e "$marker" ]; then
+  mtime=$(stat -c %Y "$marker" 2>/dev/null || stat -f %m "$marker") || fail
+  [[ "$mtime" =~ ^[0-9]+$ ]] || fail
+fi
+printf '%s\n%s\n' "$id" "$mtime"
+`;
 const shadowIndex = String.raw`
 set -eu
 tmp=$(mktemp -d /tmp/moshi-checkpoint.XXXXXXXX)
@@ -117,6 +156,7 @@ export interface MobileCheckpoint {
   hostId: string;
   directory: string;
   repositoryRoot: string;
+  workspaceId?: string;
   label: string;
   createdAt: number;
   treeHash: string;
@@ -124,7 +164,7 @@ export interface MobileCheckpoint {
   summary: string;
 }
 
-type CheckpointTarget = Pick<MobileCheckpoint, "sessionId" | "hostId" | "directory" | "repositoryRoot">;
+type CheckpointTarget = Pick<MobileCheckpoint, "sessionId" | "hostId" | "directory" | "repositoryRoot" | "workspaceId">;
 type TreeSnapshot = Pick<MobileCheckpoint, "treeHash" | "branch" | "summary">;
 
 function inputOf(value: unknown): Record<string, unknown> {
@@ -177,6 +217,7 @@ function isCheckpoint(value: unknown): value is MobileCheckpoint {
     && typeof checkpoint.sessionId === "string" && typeof checkpoint.hostId === "string"
     && typeof checkpoint.directory === "string" && checkpoint.directory.startsWith("/") && !/[\0\r\n]/u.test(checkpoint.directory)
     && typeof checkpoint.repositoryRoot === "string" && checkpoint.repositoryRoot.startsWith("/") && !/[\0\r\n]/u.test(checkpoint.repositoryRoot)
+    && (checkpoint.workspaceId === undefined || typeof checkpoint.workspaceId === "string")
     && typeof checkpoint.label === "string" && Number.isFinite(checkpoint.createdAt)
     && typeof checkpoint.branch === "string" && typeof checkpoint.summary === "string";
 }
@@ -217,16 +258,16 @@ export class MobileCheckpoints {
     const sessionId = requiredText(input.sessionId, "session ID");
     const label = input.label === undefined || input.label === "" ? "" : requiredText(input.label, "checkpoint label", 1024);
     const host = this.host(hostId);
-    const root = directoryOf((await this.run(host, directory, ["rev-parse", "--show-toplevel"])).stdout.replace(/\n$/u, ""));
+    const { root, workspaceId } = await this.workspace(host, directory);
     return this.inRepository(hostId, root, async () => {
       const tree = await this.capture(host, root);
       const history = await this.load();
       const latest = history.find((entry) => entry.hostId === hostId && entry.directory === directory && entry.sessionId === sessionId);
-      if (latest?.treeHash === tree.treeHash) {
+      if (latest?.treeHash === tree.treeHash && latest.workspaceId === workspaceId) {
         await this.pin(host, latest);
         return { checkpoint: latest };
       }
-      return { checkpoint: await this.save(host, { hostId, directory, repositoryRoot: root, sessionId }, tree, label) };
+      return { checkpoint: await this.save(host, { hostId, directory, repositoryRoot: root, workspaceId, sessionId }, tree, label) };
     });
   }
 
@@ -254,7 +295,7 @@ export class MobileCheckpoints {
     const { hostId, repositoryRoot: directory, treeHash } = checkpoint;
     const host = this.host(hostId);
     return this.inRepository(hostId, directory, async () => {
-      await this.verifyRepository(host, directory);
+      await this.workspace(host, directory, checkpoint);
       const store = await this.pin(host, checkpoint);
       const current = await this.capture(host, directory);
       const trees = [...diffOptions, treeHash, current.treeHash, "--"];
@@ -270,23 +311,27 @@ export class MobileCheckpoints {
   async restore(value: unknown): Promise<{ restored: MobileCheckpoint; safetyBackup: MobileCheckpoint }> {
     const forward = this.forwarder();
     if (forward) {
-      return forward(checkpointChannels.restore, value) as ReturnType<MobileCheckpoints["restore"]>;
+      // Core does the work, and does not know of the deletions that run here.
+      const known = await this.lookup(value).catch(() => undefined);
+      const at = known && this.findHost(known.hostId);
+      return startInWorktree(at, at && known.repositoryRoot, () =>
+        forward(checkpointChannels.restore, value) as ReturnType<MobileCheckpoints["restore"]>);
     }
     const { hostId, repositoryRoot: directory } = await this.lookup(value);
     const host = this.host(hostId);
-    return this.inRepository(hostId, directory, async () => {
+    return startInWorktree(host, directory, () => this.inRepository(hostId, directory, async () => {
       const restored = await this.lookup(value);
       const { treeHash } = restored;
-      await this.verifyRepository(host, directory);
+      const { workspaceId } = await this.workspace(host, directory, restored);
       const store = await this.pin(host, restored);
       const current = await this.capture(host, directory);
-      const safetyBackup = await this.save(host, restored, current, SAFETY_LABEL, restored.id);
+      const safetyBackup = await this.save(host, { ...restored, workspaceId }, current, SAFETY_LABEL, restored.id);
       if (current.treeHash !== treeHash) {
         await this.run(host, directory, ["bash", "-c", restoreTree, "moshi-checkpoint",
           current.treeHash, treeHash, ...gitCommand], { shell: true, store });
       }
       return { restored, safetyBackup };
-    });
+    }));
   }
 
   private host(hostId: string): HostRecord {
@@ -332,9 +377,23 @@ export class MobileCheckpoints {
     return { treeHash, branch: branch ?? "", summary: filesChanged === 1 ? "1 file modified" : `${filesChanged} files modified` };
   }
 
-  private async verifyRepository(host: HostRecord, directory: string): Promise<void> {
-    const { stdout } = await this.run(host, directory, ["rev-parse", "--show-toplevel"]);
-    if (stdout.replace(/\n$/u, "") !== directory) throw new Error("Checkpoint repository is no longer at its original path");
+  private async workspace(host: HostRecord, directory: string, record?: MobileCheckpoint) {
+    const legacy = record && record.workspaceId === undefined;
+    const { stdout } = await this.run(host, directory, ["bash", "-c", workspaceIdentity, "moshi-checkpoint",
+      record ? "" : randomUUID(), legacy ? "yes" : "no", ...gitCommand], { shell: true });
+    const [path, id, seconds, end, ...extra] = stdout.split("\n");
+    const root = directoryOf(path);
+    if (end !== "" || extra.length || !/^(?:main|\d+)$/u.test(seconds) || (!record && !id)) {
+      throw new Error("Invalid checkpoint workspace identity");
+    }
+    if (record && root !== directory) throw new Error("Checkpoint repository is no longer at its original path");
+    if (record?.workspaceId !== undefined && (!id || record.workspaceId !== id)) {
+      throw new Error("Checkpoint workspace identity is missing or different");
+    }
+    if (legacy && seconds !== "main" && Number(seconds) > Math.floor(record.createdAt / 1000)) {
+      throw new Error("The workspace was created after this checkpoint");
+    }
+    return { root, workspaceId: id || undefined };
   }
 
   private async backupStore(host: HostRecord, directory: string): Promise<string> {
@@ -360,9 +419,9 @@ export class MobileCheckpoints {
     await this.run(host, repositoryRoot, ["--git-dir=" + store, "gc", "--auto"]).catch(() => undefined);
   }
 
-  private async save(host: HostRecord, { hostId, directory, repositoryRoot, sessionId }: CheckpointTarget,
+  private async save(host: HostRecord, { hostId, directory, repositoryRoot, workspaceId, sessionId }: CheckpointTarget,
     tree: TreeSnapshot, label: string, protectedId?: string): Promise<MobileCheckpoint> {
-    const checkpoint = { id: randomUUID(), hostId, directory, repositoryRoot, sessionId, label, createdAt: this.now(), ...tree };
+    const checkpoint = { id: randomUUID(), hostId, directory, repositoryRoot, ...(workspaceId ? { workspaceId } : {}), sessionId, label, createdAt: this.now(), ...tree };
     await this.pin(host, checkpoint);
     const path = this.storagePath();
     const mutate = async () => {

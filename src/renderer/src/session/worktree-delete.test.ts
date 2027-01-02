@@ -49,3 +49,10 @@ describe("deleteCleanWorktree", () => {
     }
   });
 });
+
+it("returns an accepted deletion without asking for another review", async () => {
+  const answer = { id: clean.id, accepted: true, operationId: "op" };
+  const invoke = vi.fn(async (channel: string) => channel === worktreeCleanupChannels.inspect ? clean : answer);
+  expect(await deleteCleanWorktree(invoke as never, target, "en")).toEqual(answer);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});

@@ -38,6 +38,7 @@ import { MoshiLookup } from "../mcp/MoshiLookup";
 import { MOSHI_KB_READ_ONLY_TOOLS, MOSHI_KB_TOOLS, type McpCaller } from "../mcp/MoshiMcpServer";
 import { MOSHI_MEMORY_TOOLS } from "../mcp/memory-tools";
 import { MOSHI_SCHEDULE_TOOLS } from "../mcp/schedule-tools";
+import { deletingWorktree } from "../worktrees/worktree-guard-fixture";
 
 /** Lets a test hold a directory move, or act right after one, to replay what can happen meanwhile. */
 const renameHooks = vi.hoisted(() => ({ before: undefined as undefined | (() => Promise<void>), after: undefined as undefined | ((from: string, to: string) => void) }));
@@ -483,6 +484,20 @@ describe("durable native turns", () => {
       expect(replies.map(({ modelSwitch }) => modelSwitch)).toEqual([undefined, { from: selections[0], to: selections[1] }]);
       expect(reopened.findMessage(replies[1].id)?.modelSwitch).toEqual(replies[1].modelSwitch);
       expect(reopened.snapshot().conversations[0].lastMessage?.modelSwitch).toEqual(replies[1].modelSwitch);
+    } finally { await t.close(); }
+  });
+
+  it("fails a turn in a worktree that is being deleted, before an Agent starts there", async () => {
+    const run = vi.fn(async () => ({ sessionId: "thread", text: "done" }));
+    const t = fixture(run);
+    try {
+      const asked = deletingWorktree(resolve("/tmp/project"));
+      const execution = t.send();
+      await t.cycle();
+      expect(run).not.toHaveBeenCalled();
+      expect(t.store.get(execution.id)).toMatchObject({ state: "failed" });
+      expect(t.texts().join("\n")).toMatch(/正在删除|being deleted/u);
+      expect(asked[0]).toEqual([undefined, resolve("/tmp/project")]);
     } finally { await t.close(); }
   });
 

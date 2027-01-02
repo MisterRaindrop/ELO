@@ -196,7 +196,13 @@ async fn mutate(
         let _held = lock_worktree_mutations().await;
         let host = &request.host_id;
         let runner = registry.runner.as_ref();
-        if remove && let Some(guard) = &registry.guard {
+        if remove {
+            let guard = registry.guard.as_ref().ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::Unavailable,
+                    "Live worktree cleanup guard is unavailable",
+                )
+            })?;
             let plan: MultiRepoWorktree = run(runner, host, "planRemove", &request, false).await?;
             for entry in plan.worktrees {
                 guard

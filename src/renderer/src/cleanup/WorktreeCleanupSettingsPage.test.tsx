@@ -116,6 +116,38 @@ describe("WorktreeCleanupSettingsPage", () => {
     expect(onWorktreeDrivenModeChange).toHaveBeenLastCalledWith(false);
   });
 
+  it("shows how worktrees are deleted, saves another choice, and goes back when that fails", async () => {
+    let stored = "background";
+    let locked = false;
+    const invoke = vi.fn(async (channel: string, payload?: unknown): Promise<any> => {
+      if (channel === worktreeCleanupChannels.deletionMode) return stored;
+      if (channel !== worktreeCleanupChannels.setDeletionMode) return [];
+      if (locked) throw new Error("database is locked");
+      return stored = (payload as { mode: string }).mode;
+    });
+    render(<WorktreeCleanupSettingsPage language="zh-CN" invoke={invoke} />);
+    const group = screen.getByRole("radiogroup", { name: "删除 worktree 时" });
+    const option = (name: string): HTMLElement => within(group).getByRole("radio", { name });
+    expect(option("后台删除")).toBeDisabled();
+    await vi.waitFor(() => expect(option("后台删除")).toBeChecked());
+    expect(screen.getByText(/失败时会提示/u)).toBeInTheDocument();
+    fireEvent.click(option("快速删除（实验）"));
+    expect(invoke).toHaveBeenCalledWith(worktreeCleanupChannels.setDeletionMode, { mode: "fast" });
+    expect(option("快速删除（实验）")).toBeChecked();
+    expect(screen.getByText(/先把 worktree 移走/u)).toBeInTheDocument();
+    locked = true;
+    fireEvent.click(option("等待完成"));
+    locked = false;
+    // Chosen before the one that failed is answered: it stays.
+    fireEvent.click(option("后台删除"));
+    expect(await screen.findByText("保存失败：database is locked")).toHaveAttribute("role", "alert");
+    await vi.waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === worktreeCleanupChannels.deletionMode)).toHaveLength(2));
+    expect(option("后台删除")).toBeChecked();
+    locked = true;
+    fireEvent.click(option("等待完成"));
+    await vi.waitFor(() => expect(option("后台删除")).toBeChecked());
+  });
+
   it("is a page of 设置 under 工作流程, and its dialog's Escape does not leave 设置", async () => {
     const invoke = vi.fn(async (channel: string): Promise<any> => channel === worktreeCleanupChannels.ignored || channel === worktreeCleanupChannels.hosts ? [] : undefined);
     const onClose = vi.fn();

@@ -1,3 +1,5 @@
+import { deletionLabel, useDeletingWorktrees } from "../cleanup/worktree-jobs";
+import { worktreeKey } from "./worktree-groups";
 import { Fragment, type DragEvent, type MouseEvent, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Language, SessionRecord } from "../../../shared/contracts";
 import { withTerminalActivity } from "../../../shared/session-turn-state";
@@ -271,6 +273,7 @@ function rowDrag(item: FlatProjectItem) {
 
 export function FlatProjectList(props: FlatProjectListProps) {
   const { active, overflows } = useProjectActivity(props);
+  const deleting = useDeletingWorktrees();
   const { groups, language, isGroupCollapsed, onToggleGroup, onNewSession } = props;
   const nowMs = useMinuteClock(true);
   const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -324,6 +327,8 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   function renderButton(item: FlatProjectItem, showLocation: boolean, status: FlatItemStatus, session?: SessionRecord) {
     const checkout = item.checkout ?? item.worktree?.entry;
+    const job = deleting.get(worktreeKey(item.hostId, checkout?.path ?? item.directoryPath));
+    const locked = Boolean(job && !session && !item.chat);
     const hideWorktreeMeta = Boolean(props.hideWorktrees || session?.cloud);
     const hideBranch = hideWorktreeMeta || (props.hideMainCheckout && checkout?.main);
     const state = session && status === "idle" ? props.sessionState?.(session) : undefined;
@@ -351,18 +356,19 @@ export function FlatProjectList(props: FlatProjectListProps) {
       <button
         type="button"
         key={`${item.kind}:${item.id}`}
-        className={`flat-project-row${selected ? " flat-project-row--active" : ""}`}
+        className={`flat-project-row${job ? " worktree-deleting" : ""}${selected ? " flat-project-row--active" : ""}`}
         data-session-id={item.session?.id}
         data-chat-id={item.chat?.id}
         data-worktree-key={item.worktree?.key}
         aria-current={selected || undefined}
-        aria-description={state}
+        disabled={locked}
+        aria-description={job ? deletionLabel(job, language) : state}
         title={item.tooltip ?? [item.title, location, main, dirtyTooltip, state].filter(Boolean).join("\n")}
-        {...rowDrag(item)}
+        {...(job ? {} : rowDrag(item))}
         onClick={() => select(item)}
         onMouseDown={openMenu && preserveContextFocus}
         onContextMenu={(event) => {
-          if (!openMenu) return;
+          if (job || !openMenu) return;
           event.preventDefault();
           openMenu(item.id, event.clientX, event.clientY);
         }}
@@ -373,7 +379,9 @@ export function FlatProjectList(props: FlatProjectListProps) {
             <span className="flat-project-row__location" title={location}>{locationLabel}</span>
           </span>
         ) : <span className="flat-project-row__title">{item.title}</span>}
-        <span className="flat-project-row__meta" style={session?.cloud ? { maxWidth: "62%" } : undefined}>
+        {job ? <span className="worktree-deletion-state" role="status">
+          <i className="wtc-spinner" aria-hidden="true" />{deletionLabel(job, language)}
+        </span> : <span className="flat-project-row__meta" style={session?.cloud ? { maxWidth: "62%" } : undefined}>
           {session?.cloud ? <CloudSessionBadge cloud={session.cloud} language={language} /> : null}
           {dirty && <span className="flat-project-row__dirty" role="img" aria-label={dirty} title={dirty} />}
           {main && <span className="flat-project-row__main" title={main} aria-label={main}>{zh ? "主" : "Main"}</span>}
@@ -390,7 +398,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
           {stateLabel && <span className="flat-project-row__state" aria-hidden="true">{stateLabel}</span>}
           {timeLabel && <span className="flat-project-row__time" aria-hidden="true">{timeLabel}</span>}
           <StatusDot status={status} language={language} />
-        </span>
+        </span>}
       </button>
     );
   }
@@ -403,6 +411,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   function renderGroup(group: FlatProjectGroup, mixedHosts: boolean) {
     const collapsed = isCollapsed(group.key);
+    const removing = deleting.has(worktreeKey(group.hostId, group.directoryPath));
     const cloud = group.items[0]?.session?.cloud;
     const cloudProject = cloudProjectLabel(cloud);
     const hint = cloudProject && cloud && cloud.provider !== "unknown" ? cloud.repo ?? group.repo : group.directoryPath;
@@ -416,7 +425,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
           className="flat-project-group__header"
           onMouseDown={!cloudProject && props.onDirectoryMenu ? preserveContextFocus : undefined}
           onContextMenu={(event) => {
-            if (cloudProject || !props.onDirectoryMenu) return;
+            if (removing || cloudProject || !props.onDirectoryMenu) return;
             event.preventDefault();
             props.onDirectoryMenu(group.directoryKey, event.clientX, event.clientY);
           }}
@@ -427,7 +436,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
             aria-expanded={!collapsed}
             aria-label={cloudProject ? `${group.repo} · ${zh ? "云端项目" : "Cloud project"}` : `${group.repo} ${host}`}
             title={hint}
-            {...(!cloudProject && group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
+            {...(!removing && !cloudProject && group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
             onClick={() => toggleGroup(group.key)}
           >
             {cloudProject ? <CloudIcon size={16} /> : <FolderIcon size={16} open={!collapsed} />}
@@ -445,6 +454,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
           {!cloudProject && <button
             type="button"
             className="flat-project-group__add"
+            disabled={removing}
             aria-label={`${addLabel} · ${group.repo} ${host}`}
             title={`${addLabel} · ${group.repo}`}
             onClick={() => onNewSession({ hostId: group.hostId, directory: group.directoryPath })}

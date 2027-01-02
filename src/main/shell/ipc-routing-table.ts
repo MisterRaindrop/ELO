@@ -238,6 +238,8 @@ const WORKTREES_ROUTES: readonly IpcDomainRoute[] = [
     channel: worktreeCleanupChannels.inspect,
     domain: "worktrees",
     method: "worktrees.plan-cleanup",
+    // The dialog needs a cleanup row with its evidence and token; Rust answers with a plan for a path.
+    legacyOnly: true,
     buildParams: (args) => {
       const input = asRecord(args[0]);
       return {
@@ -251,6 +253,10 @@ const WORKTREES_ROUTES: readonly IpcDomainRoute[] = [
     channel: worktreeCleanupChannels.remove,
     domain: "worktrees",
     method: "worktrees.remove",
+    // Named by row id and token, which only the service that scanned it knows. Were Rust to serve it,
+    // an answer lost on the way may still mean the worktree is gone: never try again on the other engine.
+    legacyOnly: true,
+    fallbackOnUnavailable: false,
     buildParams: (args) => {
       const input = asRecord(args[0]);
       return {

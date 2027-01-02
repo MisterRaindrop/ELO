@@ -5,6 +5,7 @@
 // nested parent-child tree with collapsible child count pill, and the agents' activity) and its
 // hidden-worktrees card with 显示 (src/renderer/src/components/sidebar). Session rows themselves
 // are the sidebar's own: SessionHub renders them.
+import { useDeletingWorktrees, deletionLabel } from "../cleanup/worktree-jobs";
 import { useMemo, useState, type ReactNode } from "react";
 import { ipcChannels, type Language, type SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
@@ -158,6 +159,7 @@ export function WorktreeRows({
   worktreeVms,
 }: WorktreeRowsProps): React.JSX.Element {
   const t = copy[language];
+  const deleting = useDeletingWorktrees();
   const [collapsedChildren, setCollapsedChildren] = useState<ReadonlySet<string>>(() => new Set());
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ key: string; edge: "before" | "after" } | null>(null);
@@ -211,7 +213,10 @@ export function WorktreeRows({
       entry.prunable ? t.missing : undefined,
     ].filter(Boolean).join(" · ");
     const tooltip = [entry.path, details, worktree.details?.notes].filter(Boolean).join("\n");
-    const menuAt = (x: number, y: number): void => onMenu(worktree, x, y);
+    const job = deleting.get(worktree.key);
+    const menuAt = (x: number, y: number): void => {
+      if (!job) onMenu(worktree, x, y);
+    };
     const customStatusDef = resolvedStatusId
       ? workspaceStatuses?.find((s) => s.id === resolvedStatusId)
       : undefined;
@@ -230,14 +235,15 @@ export function WorktreeRows({
         aria-label={entry.main ? `${label} · ${t.main}` : label}
       >
         <div
-          className="sidebar-folder__row"
+          className={job ? "sidebar-folder__row worktree-deleting" : "sidebar-folder__row"}
           data-dragging={isDragging ? "true" : undefined}
-          data-sidebar-swipe={!entry.main && onDelete ? "" : undefined}
-          data-swipe-open={!entry.main && onDelete && swipe?.openKey === worktree.key ? "true" : undefined}
-          onWheel={!entry.main && onDelete ? (event) => swipe?.onWheel(worktree.key, event) : undefined}
+          data-sidebar-swipe={!job && !entry.main && onDelete ? "" : undefined}
+          data-swipe-open={!job && !entry.main && onDelete && swipe?.openKey === worktree.key ? "true" : undefined}
+          onWheel={!job && !entry.main && onDelete ? (event) => swipe?.onWheel(worktree.key, event) : undefined}
           title={tooltip}
-          draggable
+          draggable={!job}
           onDragStart={(event) => {
+            if (job) { event.preventDefault(); return; }
             swipe?.close();
             event.stopPropagation();
             setDraggingKey(worktree.key);
@@ -292,6 +298,7 @@ export function WorktreeRows({
           <button
             type="button"
             className="sidebar-folder__main"
+            disabled={Boolean(job)}
             aria-expanded={count ? open : undefined}
             onClick={() => {
               swipe?.close();
@@ -345,7 +352,9 @@ export function WorktreeRows({
                 {status.ahead ? `↑${status.ahead}` : ""}{status.behind ? `↓${status.behind}` : ""}
               </span>
             ) : null}
-            {state ? (
+            {job ? (
+              <span role="status" className="worktree-deletion-state"><i className="wtc-spinner" aria-hidden="true" />{deletionLabel(job, language)}</span>
+            ) : state ? (
               <span className={`sidebar-session__state sidebar-session__state--${state} sidebar-worktree__state`}>
                 <i aria-hidden="true" />
                 {t.states[state]}
@@ -356,7 +365,7 @@ export function WorktreeRows({
           {(worktreeVms?.[worktree.key] ?? worktree.vm) ? (
             <WorktreeVmBadge language={language} {...(worktreeVms?.[worktree.key] ?? worktree.vm)!} />
           ) : null}
-          <span className="sidebar-folder__actions">
+          {!job && <span className="sidebar-folder__actions">
             <button type="button" className="sidebar-icon-button" aria-label={`${t.newHere}: ${label}`} title={t.newHere} onClick={() => onNewSession(worktree)}>
               <PlusIcon size={14} />
             </button>
@@ -370,8 +379,8 @@ export function WorktreeRows({
                 menuAt(bounds.left, bounds.bottom + 4);
               }}
             ><MoreIcon size={14} /></button>
-          </span>
-          {!entry.main && onDelete && swipe?.openKey === worktree.key ? <button type="button" className="sidebar-swipe-delete" aria-label={`${language === "zh-CN" ? "删除工作树" : "Delete worktree"}: ${label}`} onClick={(event) => { event.stopPropagation(); swipe.close(); onDelete(worktree); }}>{language === "zh-CN" ? "删除" : "Delete"}</button> : null}
+          </span>}
+          {!job && !entry.main && onDelete && swipe?.openKey === worktree.key ? <button type="button" className="sidebar-swipe-delete" aria-label={`${language === "zh-CN" ? "删除工作树" : "Delete worktree"}: ${label}`} onClick={(event) => { event.stopPropagation(); swipe.close(); onDelete(worktree); }}>{language === "zh-CN" ? "删除" : "Delete"}</button> : null}
         </div>
         {open && count ? (
           <div className="sidebar-folder__items">

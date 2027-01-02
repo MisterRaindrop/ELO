@@ -208,8 +208,8 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
   },
   worktrees: {
     id: "worktrees", icon: "merge",
-    "zh-CN": { label: "Worktree 清理", hint: "设置是否默认通过 Worktree 启动新会话，并检查各主机上项目仓库的 git worktree，看清删除会丢失什么，再删除不用的。", terms: ["worktree", "Worktree 驱动模式", "默认通过 Worktree 启动", "通过 Worktree 启动", "清理", "删除", "未提交的更改", "未推送的提交", "Git 忽略的本地文件", "已忽略的建议", "扫描 worktree 大小"] },
-    en: { label: "Worktree cleanup", hint: "Choose whether new sessions start in a worktree by default, and check or delete git worktrees of your projects' repositories on every host.", terms: ["Worktrees", "Worktree-driven mode", "Start new sessions in a worktree by default", "Cleanup", "Delete", "Uncommitted changes", "Unpushed commits", "Ignored local files", "Ignored suggestions", "Scan workspace sizes"] },
+    "zh-CN": { label: "Worktree 清理", hint: "设置是否默认通过 Worktree 启动新会话和删除方式，并检查各主机上项目仓库的 git worktree，看清删除会丢失什么，再删除不用的。", terms: ["worktree", "Worktree 驱动模式", "默认通过 Worktree 启动", "通过 Worktree 启动", "清理", "删除", "删除方式", "后台删除", "快速删除", "未提交的更改", "未推送的提交", "Git 忽略的本地文件", "已忽略的建议", "扫描 worktree 大小"] },
+    en: { label: "Worktree cleanup", hint: "Choose whether new sessions start in a worktree by default and how worktrees are deleted, and check or delete git worktrees of your projects' repositories on every host.", terms: ["Worktrees", "Worktree-driven mode", "Start new sessions in a worktree by default", "Cleanup", "Delete", "How worktrees are deleted", "Delete in background", "Fast delete", "Uncommitted changes", "Unpushed commits", "Ignored local files", "Ignored suggestions", "Scan workspace sizes"] },
   },
   cleanup: {
     id: "cleanup", icon: "trash",

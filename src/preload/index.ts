@@ -52,7 +52,7 @@ import { floatingWorkspaceEventChannel } from "../shared/settings/floating-works
 import type { FloatingWorkspaceEvent } from "../shared/floating-workspace";
 import { surfaceWorkbenchEventChannel, surfaceWorkbenchInvokeChannels, type SurfaceWorkbenchEvent } from "../shared/surface-workbench";
 import { sessionSearchInvokeChannels } from "../shared/session-search";
-import { worktreeCleanupChannels } from "../shared/worktree-cleanup";
+import { worktreeCleanupChannels, worktreeCleanupJobChanged, type WorktreeCleanupJob } from "../shared/worktree-cleanup";
 import { cloudInvokeChannels } from "../shared/cloud-sessions";
 import { activityChannels, activityFocusChannel, activitySessionTitlesChannel, type SessionTitlesSnapshot } from "../shared/activity";
 import { worktreeChannels } from "../shared/worktrees";
@@ -595,6 +595,11 @@ const bridge = {
     const handler = (_event: Electron.IpcRendererEvent, patch: StructuredChatPatch): void => listener(patch);
     ipcRenderer.on(ipcChannels.structuredChatChanged, handler);
     return () => ipcRenderer.removeListener(ipcChannels.structuredChatChanged, handler);
+  },
+  onWorktreeCleanupJob: (listener: (job: WorktreeCleanupJob) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, job: WorktreeCleanupJob): void => listener(job);
+    ipcRenderer.on(worktreeCleanupJobChanged, handler);
+    return () => ipcRenderer.removeListener(worktreeCleanupJobChanged, handler);
   },
   onDailyChatModelsInvalidated: (listener: () => void): (() => void) => {
     const handler = (): void => listener();

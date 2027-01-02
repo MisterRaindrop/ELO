@@ -82,6 +82,7 @@ vi.mock("electron", () => ({
 import { ackSilenceMs, connectionInFlightChars, pendingHardLimitChars } from "./terminal-output-scheduler";
 import { registerIpcHandlers, sessionKeeperField, type IpcDependencies } from "./register-ipc";
 import { DaemonBackend, ManualSessionStore, SessionBackends, TmuxBackend } from "../sessions";
+import { heldWorktrees } from "../worktrees/worktree-guard-fixture";
 
 beforeEach(() => {
   electron.handlers.clear();
@@ -362,6 +363,7 @@ describe("IPC handlers", () => {
     const sessionStarted = vi.fn();
     values.usageStats = { sessionStarted } as unknown as IpcDependencies["usageStats"];
     registerIpcHandlers(values);
+    const held = heldWorktrees();
 
     const list = (includePending = false) => electron.handlers.get(ipcChannels.tmuxList)!({}, { hostId: "host-1", includePending });
     const starting = electron.handlers.get(ipcChannels.sessionStart)!({}, {
@@ -377,8 +379,10 @@ describe("IPC handlers", () => {
     await publishing.promise;
     await expect(list()).resolves.toMatchObject([{ name: "app-claude" }]);
     expect(tmux.panes).not.toHaveBeenCalled();
+    expect(held).toEqual(["/srv/app"]);
     publishGate.resolve();
     await waitingForPrompt.promise;
+    expect(held).toEqual([]);
     expect(values.coordinator.getSnapshot().hosts[0].sessions).toContain(record);
     expect(typeCommand).not.toHaveBeenCalled();
     await expect(list()).resolves.toMatchObject([{ name: "app-claude" }, { name: "app-claude-3" }]);
@@ -468,7 +472,8 @@ describe("IPC handlers", () => {
     const dispose = registerIpcHandlers(values);
     try {
       const list = () => electron.handlers.get(ipcChannels.tmuxList)!({}, { hostId: host.id });
-      const create = (name: string) => electron.handlers.get(ipcChannels.tmuxCreate)!({}, { hostId: host.id, name });
+      const held = heldWorktrees();
+      const create = (name: string) => electron.handlers.get(ipcChannels.tmuxCreate)!({}, { hostId: host.id, name, cwd: `/w/${name}` });
       await expect(create(terminal.name)).resolves.toMatchObject({ terminalId: terminal.terminalId, backend: "moshi" });
       await expect(list()).resolves.toMatchObject([other, abandoned]);
       const attaching = electron.handlers.get(ipcChannels.sessionCreate)!({}, {
@@ -477,14 +482,18 @@ describe("IPC handlers", () => {
       await publishing.promise;
       await vi.advanceTimersByTimeAsync(10_001);
       await expect(list()).resolves.toMatchObject([other, abandoned]);
+      expect(held).toEqual(["/w/moshi-1"]);
       publishGate.resolve();
       await expect(attaching).resolves.toMatchObject({ createdSessionId: record.id });
+      expect(held).toEqual([]);
       await expect(list()).resolves.toMatchObject([terminal, other, abandoned]);
 
       await create(abandoned.name);
       await expect(list()).resolves.toMatchObject([terminal, other]);
+      expect(held).toEqual(["/w/moshi-2"]);
       await vi.advanceTimersByTimeAsync(10_001);
       await expect(list()).resolves.toMatchObject([terminal, other, abandoned]);
+      expect(held).toEqual([]);
     } finally {
       dispose();
       vi.useRealTimers();
@@ -1283,9 +1292,15 @@ describe("IPC handlers", () => {
     values.manualSessionStore = { list: vi.fn().mockResolvedValue([]) } as unknown as IpcDependencies["manualSessionStore"];
     const close = vi.fn(async () => undefined);
     values.structuredChats = { close, subscribe: () => () => undefined } as unknown as IpcDependencies["structuredChats"];
+    let tell: ((job: unknown) => void) | undefined;
+    const unsubscribe = vi.fn();
     const cleanup = {
       hosts: vi.fn(() => []), scan: vi.fn(async () => ({})), sizes: vi.fn(async () => ({})), ignore: vi.fn(async () => ({})),
       restore: vi.fn(async () => []), ignored: vi.fn(async () => []),
+    };
+    const jobs = {
+      list: vi.fn(() => []), seen: vi.fn(),
+      subscribe: vi.fn((listener: (job: unknown) => void) => { tell = listener; return unsubscribe; }),
       remove: vi.fn(async (_value: unknown, actions: { endSession(id: string): Promise<void>; closeChat(id: string): Promise<void>; forgetChat?(id: string): Promise<void> }) => {
         await actions.endSession("kept");
         await actions.closeChat("chat-1");
@@ -1294,7 +1309,9 @@ describe("IPC handlers", () => {
       }),
     };
     values.worktreeCleanup = cleanup as unknown as IpcDependencies["worktreeCleanup"];
-    registerIpcHandlers(values);
+    values.worktreeCleanupJobs = jobs as unknown as IpcDependencies["worktreeCleanupJobs"];
+    values.worktreeDeletion = { get: vi.fn(() => "background" as const), set: vi.fn(() => "fast" as const) };
+    const dispose = registerIpcHandlers(values);
     for (const channel of Object.values(worktreeCleanupChannels)) {
       expect(electron.handlers.has(channel)).toBe(true);
       expect(commands.has(channel)).toBe(false);
@@ -1303,9 +1320,20 @@ describe("IPC handlers", () => {
     await electron.handlers.get(worktreeCleanupChannels.scan)?.({}, { hostId: "host-1" });
     expect(cleanup.scan).toHaveBeenCalledWith({ hostId: "host-1" });
     await expect(electron.handlers.get(worktreeCleanupChannels.remove)?.({}, { id: "x" })).resolves.toEqual({ ok: true });
+    expect(electron.handlers.get(worktreeCleanupChannels.deletionMode)?.({})).toBe("background");
+    expect(electron.handlers.get(worktreeCleanupChannels.setDeletionMode)?.({}, { mode: "fast" })).toBe("fast");
+    expect(values.worktreeDeletion.set).toHaveBeenCalledWith({ mode: "fast" });
     expect(killSession).toHaveBeenCalledWith(host, "work");
     expect(close).toHaveBeenNthCalledWith(1, { chatId: "chat-1", waitExit: true });
     expect(close).toHaveBeenNthCalledWith(2, { chatId: "chat-1", forget: true });
+    const windows = [1, 2].map(() => ({ isDestroyed: () => false, webContents: { send: vi.fn() }, setBackgroundColor: vi.fn() }));
+    electron.windows.push(...windows);
+    const job = { operationId: "op-1", state: "removing" };
+    tell?.(job);
+    for (const window of windows) expect(window.webContents.send).toHaveBeenCalledWith("worktree-cleanup:job-changed", job);
+    electron.windows.length = 0;
+    dispose();
+    expect(unsubscribe).toHaveBeenCalledOnce();
     // Without the service its channels are not handled at all.
     electron.handlers.clear();
     registerIpcHandlers(dependencies());

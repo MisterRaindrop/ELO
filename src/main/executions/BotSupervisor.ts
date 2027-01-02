@@ -63,6 +63,7 @@ import { MOSHI_SECRET_TOOLS } from "../mcp/secret-tools";
 import { MOSHI_KB_READ_ONLY_TOOLS, MOSHI_KB_TOOLS, MOSHI_MCP_READ_ONLY_TOOLS, type McpCaller } from "../mcp/MoshiMcpServer";
 import type { BotMcpAccess } from "./mcp-access";
 import type { BotMemoryStore, MemoryRequest } from "../bots/BotMemory";
+import { isWorktreeDeleting, WORKTREE_DELETING } from "../worktrees/worktree-guard";
 import { addressedByReply, replyQuoteLine, resolveReplyTo } from "../bots/bot-group-reply";
 import type { ConversationWorktree, QueuedBotMessage, SendBotMessageInput } from "../../shared/bot-contracts";
 import { BotMessageQueue } from "./BotMessageQueue";
@@ -2940,6 +2941,10 @@ export class BotSupervisor {
     const backend = this.options.agentBackends?.get(execution.agent);
     if (!backend || !execution.cwd) {
       await this.finish(execution, "failed", (this.language === "en" ? `Agent backend "${execution.agent ?? "unknown"}" is unavailable in this build. Link a different agent.` : `Agent 后端“${execution.agent ?? "未知"}”在这个版本中不可用，请重新关联 Agent。`), { from: execution.state });
+      return;
+    }
+    if (isWorktreeDeleting(execution.hostId === coreHostId ? undefined : this.host(execution), execution.cwd)) {
+      await this.finish(execution, "failed", this.language === "en" ? "This worktree is being deleted. Nothing new can start in it." : WORKTREE_DELETING, { from: execution.state });
       return;
     }
     // The user is working in this session in a terminal: two processes must never write one session.

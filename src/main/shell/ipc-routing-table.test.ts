@@ -11,6 +11,7 @@ import { sessionSearchChannels, type SessionSearchResult } from "../../shared/se
 import { agentHubChannels } from "../../shared/settings/agent-hub-channels";
 import { voiceChannels } from "../../shared/voice";
 import { voiceActionChannels, voiceFeatureChannels, voiceGeminiChannels } from "../../shared/voice-settings";
+import { worktreeCleanupChannels } from "../../shared/worktree-cleanup";
 import { CORE_ROUTING_DOMAINS, isCoreRoutingDomainId, type IpcMainLike } from "./core-bridge";
 import { CoreRpcError } from "./core-launcher";
 import { installDualTrackIpcRouter, type CoreBridgeRoutingLike } from "./ipc-domain-proxy";
@@ -233,6 +234,15 @@ describe("ipc-routing-table", () => {
       [prReviewChannels.prWatchUpsert]: "pr-review.watch-upsert",
       [prReviewChannels.prWatchRemove]: "pr-review.watch-remove",
     });
+  });
+
+  it("keeps worktree cleanup on Electron, and never replays a removal on another engine", () => {
+    // Rust plans and removes by path and plan token; the dialog sends row ids and expects its own rows back.
+    for (const channel of [worktreeCleanupChannels.scan, worktreeCleanupChannels.inspect, worktreeCleanupChannels.remove]) {
+      expect(getIpcRouteForChannel(channel)?.legacyOnly, channel).toBe(true);
+    }
+    // Once Rust serves it, a lost answer may still mean the worktree is gone.
+    expect(getIpcRouteForChannel(worktreeCleanupChannels.remove)?.fallbackOnUnavailable).toBe(false);
   });
 
   it("maps desktop devices and the knowledge flywheel one-to-one to Rust", () => {

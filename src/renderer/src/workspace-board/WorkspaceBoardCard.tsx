@@ -11,6 +11,8 @@ import { sessionDisplayName } from "../session/labels";
 import { sessionAgent } from "../session/projects";
 import { AgentGlyph, FolderIcon, HomeIcon, PlugIcon } from "../shell/icons";
 import { BellMinusIcon, MoonIcon, PinIcon } from "../session/WorktreeContextMenu";
+import { deletionLabel, useDeletingWorktrees } from "../cleanup/worktree-jobs";
+import { worktreeKey } from "../session/worktree-groups";
 import type { WorkspaceBoardItem } from "./board-projection";
 
 const copy = {
@@ -217,6 +219,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
   onOpenChat,
 }: WorkspaceBoardCardProps): React.JSX.Element {
   const t = copy[language];
+  const job = useDeletingWorktrees().get(worktreeKey(item.hostId, item.path));
   const age = formatCompactAge(item.lastActivityAt);
   const isSingleTask = item.itemKind === "session" || item.itemKind === "chat";
   const branch = item.taskSession?.cloud ? undefined : item.branch;
@@ -246,7 +249,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
     : Boolean(item.isWorktree && item.repoName && item.repoName !== item.label);
   const showHostBadge = Boolean((showHost || !item.isLocal) && item.hostName);
   const folderPath = directoryPathDepth > 0 ? item.directoryLabel || item.repoName : undefined;
-  const removeFromBoard = item.inBoard ? onRemoveFromBoard : undefined;
+  const removeFromBoard = !job && item.inBoard ? onRemoveFromBoard : undefined;
   const hoverId = React.useId();
   const cardRef = React.useRef<HTMLDivElement>(null);
   const hoverRef = React.useRef<HTMLDivElement>(null);
@@ -385,12 +388,13 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
   return (
     <div
       ref={cardRef}
-      className={`wb-card${isActive ? " wb-card--active" : ""}${isSelected ? " wb-card--selected" : ""}${item.sleeping ? " wb-card--sleeping" : ""}${item.prunable ? " wb-card--missing" : ""}${removeFromBoard ? " wb-card--removable" : ""}${swipeRevealed ? " wb-card--swipe-revealed" : ""}${isSwiping ? " wb-card--swiping" : ""}`}
+      className={`wb-card${job ? " worktree-deleting" : ""}${isActive ? " wb-card--active" : ""}${isSelected ? " wb-card--selected" : ""}${item.sleeping ? " wb-card--sleeping" : ""}${item.prunable ? " wb-card--missing" : ""}${removeFromBoard ? " wb-card--removable" : ""}${swipeRevealed ? " wb-card--swipe-revealed" : ""}${isSwiping ? " wb-card--swiping" : ""}`}
       data-workspace-board-card-id={item.key}
       data-workspace-board-card-index={laneIndex}
       data-workspace-board-card-selected={isSelected ? "true" : "false"}
       data-workspace-board-card-kind={item.itemKind}
-      data-workspace-board-pointer-draggable="true"
+      data-wb-no-drag={job ? "true" : undefined}
+      data-workspace-board-pointer-draggable={job ? undefined : "true"}
       data-no-swipe-navigation={removeFromBoard ? "" : undefined}
       onPointerDownCapture={dismissHover}
       onDragStartCapture={dismissHover}
@@ -457,7 +461,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        onCardContextMenu(event, item);
+        if (!job) onCardContextMenu(event, item);
       }}
     >
       {removeFromBoard ? (
@@ -493,7 +497,8 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
         <button
           type="button"
           className="wb-card__trigger"
-          aria-label={item.label}
+          disabled={Boolean(job)}
+          aria-label={job ? `${item.label} · ${deletionLabel(job, language)}` : item.label}
           aria-describedby={hoverVisible ? hoverId : undefined}
           onMouseEnter={(event) => {
             if (!isBoardOpen || event.buttons !== 0 || swipeOffsetRef.current > 0) return;
@@ -610,6 +615,9 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
           ) : null}
         </button>
 
+        {job && <span className="worktree-deletion-state" role="status">
+          <i className="wtc-spinner" aria-hidden="true" />{deletionLabel(job, language)}
+        </span>}
         {removeFromBoard ? (
           <button
             type="button"
@@ -642,6 +650,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                   key={session.id}
                   type="button"
                   className="wb-subrow"
+                  disabled={Boolean(job)}
                   data-wb-no-drag="true"
                   onClick={(event) => {
                     event.stopPropagation();
@@ -650,6 +659,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                   onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
+                    if (job) return;
                     onSessionContextMenu?.(event, session, item);
                   }}
                   title={name}
@@ -676,6 +686,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                   key={`chat:${chat.id}`}
                   type="button"
                   className="wb-subrow"
+                  disabled={Boolean(job)}
                   data-wb-no-drag="true"
                   onClick={(event) => {
                     event.stopPropagation();
@@ -684,6 +695,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                   onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
+                    if (job) return;
                     onChatContextMenu?.(event, chat, item);
                   }}
                   title={chat.title}

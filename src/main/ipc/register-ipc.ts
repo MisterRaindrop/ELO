@@ -162,11 +162,13 @@ import { rateLimitInvokeChannels } from "../../shared/rate-limits";
 import { registerRateLimitsIpc, type RateLimitsIpcService } from "../rate-limits";
 import { sessionSearchInvokeChannels } from "../../shared/session-search";
 import { sessionSearchIpcHandlers, type SessionSearchService } from "../session-search";
-import { worktreeCleanupChannels } from "../../shared/worktree-cleanup";
+import { worktreeCleanupChannels, worktreeCleanupJobChanged } from "../../shared/worktree-cleanup";
 import { worktreeChannels } from "../../shared/worktrees";
-import type { WorktreeCleanupService } from "../worktree-cleanup";
+import type { WorktreeCleanupJobs, WorktreeCleanupService } from "../worktree-cleanup";
+import { holdWorktree } from "../worktrees/worktree-guard";
 import type { WorktreeOverviewService } from "../worktrees/worktree-overview";
 import type { WorktreeSettingsStore } from "../worktrees/worktree-settings-store";
+import type { WorktreeDeletionSetting } from "../worktrees/worktree-switches";
 import { detectLocalOpenInApps, openWorktreeInApp } from "../worktrees/worktree-open-in";
 import { mergeSidebarProjects, WorktreeSidebarStore } from "../worktrees/worktree-sidebar-store";
 import { registerWorktreesIpc } from "./register-worktrees-ipc";
@@ -289,7 +291,11 @@ export interface IpcDependencies {
   /** 对话搜索 across this Mac's and the hosts' Agent conversations; without it its calls say it is missing. */
   sessionSearch?: SessionSearchService;
   /** Worktree cleanup (scans hosts' git worktrees, deletes the ones the user confirmed); without it its channels are not handled. */
-  worktreeCleanup?: Pick<WorktreeCleanupService, "hosts" | "scan" | "inspect" | "sizes" | "remove" | "ignore" | "restore" | "ignored">;
+  worktreeCleanup?: Pick<WorktreeCleanupService, "hosts" | "scan" | "inspect" | "sizes" | "ignore" | "restore" | "ignored">;
+  /** Its deletions; with `worktreeCleanup` or not at all. */
+  worktreeCleanupJobs?: Pick<WorktreeCleanupJobs, "remove" | "list" | "seen" | "subscribe">;
+  /** How they go, for 设置. */
+  worktreeDeletion?: Pick<WorktreeDeletionSetting, "get" | "set">;
   /** The sidebar's worktrees on each host; without it the sidebar shows directories only. */
   worktreeOverview?: Pick<WorktreeOverviewService, "overview" | "forget">;
   /** Each repository's shared directories and setup script; without them new worktrees get neither. */
@@ -304,6 +310,7 @@ interface PendingKeeperSession {
   name: string;
   target?: string;
   timer?: ReturnType<typeof setTimeout>;
+  releaseWorktree: () => void;
 }
 
 const TMUX_CREATE_HANDOFF_MS = 10_000;
@@ -366,7 +373,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const pendingKeepers = new Set<PendingKeeperSession>();
   const releasePending = (entry: PendingKeeperSession): void => {
     clearTimeout(entry.timer);
-    pendingKeepers.delete(entry);
+    if (pendingKeepers.delete(entry)) entry.releaseWorktree();
   };
   // The keeper can list the session before createSession returns its target. Scope the initial
   // name match to this host and backend, then narrow it to the daemon's terminal id when available.
@@ -377,8 +384,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     };
     return {
       release,
-      async create(backend: SessionBackendId, name: string, create: () => Promise<TmuxSessionInfo>) {
-        const entry: PendingKeeperSession = { connectionKey: hostConnectionKey(host), backend, name };
+      async create(backend: SessionBackendId, { name, cwd }: Pick<CreateTmuxInput, "name" | "cwd">, create: () => Promise<TmuxSessionInfo>) {
+        // Until the session is in the snapshot: that is where the deletion of a worktree looks for it.
+        const entry: PendingKeeperSession = { connectionKey: hostConnectionKey(host), backend, name, releaseWorktree: holdWorktree(host, cwd) };
         pending = entry;
         pendingKeepers.add(entry);
         try {
@@ -1046,7 +1054,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       backends: {
         listAllSessions: (target) => sessionBackends.listAllSessions(target),
         get: (id) => sessionBackends.get(id),
-        createSession: (target, creation) => pending.create(sessionBackends.forHost(target).id, creation.name,
+        createSession: (target, creation) => pending.create(sessionBackends.forHost(target).id, creation,
           () => sessionBackends.createSession(target, creation)),
       },
       sessions: manualSessionStore,
@@ -1157,7 +1165,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       const created = await createSplitSession({
         backends: sessionBackends,
         sessions: manualSessionStore,
-        createKeeperSession: (backend, target, creation) => pending.create(backend.id, creation.name,
+        createKeeperSession: (backend, target, creation) => pending.create(backend.id, creation,
           () => backend.createSession(target, creation)),
       }, host, source, cwd);
       await coordinator.reloadManualSessions();
@@ -1278,7 +1286,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const host = await requireHost(hostStore, requireId(input?.hostId, "host"));
     // New sessions go to the host's keeper; the reply says which (backend "moshi" for the daemon).
     return trackKeeperCreation(host, { expiresIn: TMUX_CREATE_HANDOFF_MS }).create(
-      sessionBackends.forHost(host).id, input.name, () => sessionBackends.createSession(host, input),
+      sessionBackends.forHost(host).id, input, () => sessionBackends.createSession(host, input),
     );
   });
   handle(ipcChannels.tmuxPageWheel, async (_event, value: unknown) => {
@@ -2167,7 +2175,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     startSession,
   });
   const cleanup = dependencies.worktreeCleanup;
-  if (cleanup) {
+  const cleanupJobs = dependencies.worktreeCleanupJobs;
+  if (cleanup && cleanupJobs) {
     handle(worktreeCleanupChannels.hosts, () => cleanup.hosts());
     handle(worktreeCleanupChannels.scan, (_event, value: unknown) => cleanup.scan(value));
     handle(worktreeCleanupChannels.inspect, (_event, value: unknown) => cleanup.inspect(value));
@@ -2175,24 +2184,30 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     handle(worktreeCleanupChannels.ignore, (_event, value: unknown) => cleanup.ignore(value));
     handle(worktreeCleanupChannels.restore, (_event, value: unknown) => cleanup.restore(value));
     handle(worktreeCleanupChannels.ignored, () => cleanup.ignored());
-    handle(worktreeCleanupChannels.remove, async (_event, value: unknown) => {
-      const result = await cleanup.remove(value, {
-        endSession: async (sessionId) => { await endSession(sessionId); },
-        closeChat: async (chatId) => {
-          if (!chats) throw new Error("这个版本不能结束聊天");
-          await chats.close({ chatId, waitExit: true });
-        },
-        forgetChat: async (chatId) => {
-          if (!chats) return;
-          await chats.close({ chatId, forget: true });
-        },
-      });
-      // The sidebar's next look at that host reads its worktrees again.
-      const hostId = typeof value === "object" && value !== null && typeof (value as { hostId?: unknown }).hostId === "string" ? (value as { hostId: string }).hostId : undefined;
-      if (result.ok && hostId) dependencies.worktreeOverview?.forget(hostId);
-      return result;
-    });
+    handle(worktreeCleanupChannels.jobs, () => cleanupJobs.list());
+    handle(worktreeCleanupChannels.jobsSeen, (_event, value: unknown) => cleanupJobs.seen(value));
+    handle(worktreeCleanupChannels.remove, (_event, value: unknown) => cleanupJobs.remove(value, {
+      endSession: async (sessionId) => { await endSession(sessionId); },
+      closeChat: async (chatId) => {
+        if (!chats) throw new Error("这个版本不能结束聊天");
+        await chats.close({ chatId, waitExit: true });
+      },
+      forgetChat: async (chatId) => {
+        if (!chats) return;
+        await chats.close({ chatId, forget: true });
+      },
+    }));
   }
+  const deletion = dependencies.worktreeDeletion;
+  if (deletion) {
+    handle(worktreeCleanupChannels.deletionMode, () => deletion.get());
+    handle(worktreeCleanupChannels.setDeletionMode, (_event, value: unknown) => deletion.set(value));
+  }
+  const unsubscribeCleanup = cleanupJobs?.subscribe((job) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(worktreeCleanupJobChanged, job);
+    }
+  });
   registerWorktreesIpc(handle, {
     ...(dependencies.worktreeOverview ? { overview: dependencies.worktreeOverview } : {}),
     ...(dependencies.worktreeSettings ? { settings: dependencies.worktreeSettings } : {}),
@@ -2266,6 +2281,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     dependencies.commandRegistry?.delete("mobile:task-read");
     unsubscribeSnapshot();
     unsubscribeChats?.();
+    unsubscribeCleanup?.();
     unsubscribeTerminalData();
     unsubscribeTerminalExit();
     for (const owner of rendererSubscriptions.values()) owner.dispose();

@@ -505,10 +505,18 @@ impl WorktreeRuntime {
                 "Worktree ownership ref changed",
             ));
         }
+        // A conflict keeps the persisted setup record and both refs for recovery.
+        let tip = self.read_ref(location, repo, &branch_ref).await?;
+        if !tip.is_empty() && &tip != base {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "Run branch moved since creation; worktree preserved",
+            ));
+        }
         if matches!(directory, WorktreeDirectory::Occupied) {
             // Reservation failed before Git could check out the run branch.
             return self
-                .delete_refs(location, repo, &branch_ref, base, owner, base)
+                .delete_refs(location, repo, Some(&branch_ref), owner, base)
                 .await;
         }
 
@@ -526,10 +534,10 @@ impl WorktreeRuntime {
                 .and_then(|path| path.strip_prefix("worktree "));
             let ref_name = fields.find_map(|field| field.strip_prefix("branch "));
             if path.is_some_and(|path| equivalent_path(location, path, root)) {
-                if ref_name.is_some_and(|r| r != branch_ref) {
+                if ref_name != Some(&branch_ref) {
                     return Err(CoreError::new(
                         ErrorCode::Conflict,
-                        "Another branch occupies the worktree",
+                        "Run worktree HEAD is detached or on another branch; worktree preserved",
                     ));
                 }
                 registered = true;
@@ -563,29 +571,27 @@ impl WorktreeRuntime {
             ));
         }
 
-        let tip = self.read_ref(location, repo, &branch_ref).await?;
-        self.delete_refs(location, repo, &branch_ref, &tip, owner, base)
-            .await
+        self.delete_refs(
+            location,
+            repo,
+            (!tip.is_empty()).then_some(branch_ref.as_str()),
+            owner,
+            base,
+        )
+        .await
     }
 
     async fn delete_refs(
         &self,
         location: &Location,
         repo: &str,
-        branch_ref: &str,
-        tip: &str,
+        branch_ref: Option<&str>,
         owner: &str,
         base: &str,
     ) -> CoreResult<()> {
         let mut deletes = String::new();
-        if !tip.is_empty() {
-            if !is_git_oid(tip) {
-                return Err(CoreError::new(
-                    ErrorCode::ProtocolError,
-                    "Invalid Git branch tip",
-                ));
-            }
-            deletes.push_str(&format!("delete {branch_ref} {tip}\n"));
+        if let Some(branch_ref) = branch_ref {
+            deletes.push_str(&format!("delete {branch_ref} {base}\n"));
         }
         deletes.push_str(&format!("delete {owner} {base}\n"));
         self.git_input(

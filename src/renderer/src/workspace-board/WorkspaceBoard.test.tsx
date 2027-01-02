@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { WorktreeJobs, WorktreeJobsContext } from "../cleanup/worktree-jobs";
+import { candidate } from "../cleanup/worktree-cleanup-fixtures";
 import { useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ipcChannels, type HostSnapshot, type SessionRecord, type SidebarProjectsState } from "../../../shared/contracts";
@@ -1609,4 +1611,25 @@ describe("WorkspaceBoard drag feedback", () => {
     expect(view.projects().directories).toEqual([{ hostId: "local", path: REPO }]);
     expect(view.projects().expanded).toEqual(["host:local"]);
   });
+});
+
+it("keeps a board card in its lane but disables opening and dragging it until reconnection", () => {
+  const jobs = new WorktreeJobs(vi.fn(), vi.fn());
+  const onNewSession = vi.fn();
+  const { container } = render(<WorktreeJobsContext.Provider value={jobs}>
+    <WorkspaceBoard open language="en" hosts={[host]} localUser="me" projects={populatedBoardProjects}
+      chats={[]} overviews={{ local: overview }} paneParents={{}} where={{}}
+      connectedSessionIds={new Set()} unreadCompletedSessionIds={new Set()}
+      onProjectsChange={vi.fn()} onOpenSession={vi.fn()} onOpenChat={vi.fn()} onNewSession={onNewSession} onClose={vi.fn()} />
+  </WorktreeJobsContext.Provider>);
+  const card = screen.getByRole("button", { name: "aaa" }).closest<HTMLElement>("[data-workspace-board-card-id]")!;
+  act(() => jobs.receive({ ...candidate("aaa", { path: WT_A, hostId: "local" }), operationId: "op", state: "unknown", startedAt: 1 }));
+  expect(container).toContainElement(card);
+  expect(within(card).getByRole("status")).toHaveTextContent("Waiting for host…");
+  expect(within(card).getByRole("button", { name: /Waiting for host/ })).toBeDisabled();
+  expect(card).toHaveAttribute("data-wb-no-drag", "true");
+  fireEvent.click(card);
+  fireEvent.contextMenu(card);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(onNewSession).not.toHaveBeenCalled();
 });

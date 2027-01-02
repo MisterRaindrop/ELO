@@ -104,3 +104,16 @@ it("shows kept-branch results from silent deletion without inspecting the delete
   expect(invoke).not.toHaveBeenCalled();
   expect(screen.queryByRole("checkbox")).toBeNull();
 });
+
+it("closes and saves the opt-out on acceptance without declaring the worktree gone", async () => {
+  const onClose = vi.fn();
+  const onDisableConfirm = vi.fn();
+  const onDeleted = vi.fn();
+  const invoke = vi.fn(async (channel: string) => channel === worktreeCleanupChannels.inspect ? clean : { id: clean.id, accepted: true, operationId: "op" });
+  render(<WorktreeDeleteDialog language="en" target={target} invoke={invoke as never} onClose={onClose} onDeleted={onDeleted} onDisableConfirm={onDisableConfirm} />);
+  fireEvent.click(await screen.findByRole("checkbox"));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delete worktree" })));
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(onDisableConfirm).toHaveBeenCalledOnce();
+  expect(onDeleted).not.toHaveBeenCalled();
+});

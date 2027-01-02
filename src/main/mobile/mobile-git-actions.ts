@@ -6,6 +6,7 @@ import { hostRoutedRunner, LocalCommandRunner } from "../remote/local-runner";
 import { describeGhFailure, parsePullRequestUrl } from "../workbench/git-actions/GitHubCliService";
 import { GitWriteService } from "../workbench/git-actions/GitWriteService";
 import { HostCommandRunner, outputExcerpt, redactSecrets, type HostCommandOptions } from "../workbench/git-actions/host-command";
+import { discardWorktree } from "../worktrees/worktree-guard";
 
 const remoteName = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/u;
 const headPrefix = "refs/heads/";
@@ -415,7 +416,7 @@ export class MobileGitActions {
   async worktreeRemove(value: unknown): Promise<{ ok: true; removedPath: string }> {
     const input = request(value), path = absolutePath(input.repoPath, "Git repository path");
     const worktreePath = absolutePath(input.worktreePath, "worktree path"), force = flag(input.force, "force");
-    return this.repository({ ...input, path }, async (host, cwd) => {
+    const found = await this.repository({ ...input, path }, async (host, cwd) => {
       const worktrees = await this.readWorktrees(host, cwd);
       let entry = worktrees.find((tree) => tree.path === worktreePath);
       if (!entry) {
@@ -424,10 +425,11 @@ export class MobileGitActions {
       }
       if (!entry) throw new Error("The path is not a registered worktree of the selected repository.");
       if (entry.isMain) throw new Error("The main worktree cannot be removed.");
-      const runFrom = cwd === entry.path ? worktrees[0].path : cwd;
-      await this.run(host, runFrom, ["git", "worktree", "remove", ...(force ? ["--force"] : []), "--", entry.path], "Removing the Git worktree");
-      return { ok: true, removedPath: entry.path };
+      return { host: host === macHost ? undefined : host, repo: worktrees[0].path, path: entry.path };
     }, { localByDefault: true, allowBare: true });
+    // `force` is the client's for uncommitted files only: it confirms nothing else that would go along.
+    await discardWorktree(found.host, { repo: found.repo, path: found.path, force });
+    return { ok: true, removedPath: found.path };
   }
 
   async issues(value: unknown): Promise<{ issues: MobileGitIssue[] }> {
